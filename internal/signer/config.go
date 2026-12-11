@@ -133,7 +133,7 @@ func Open(ctx context.Context, cfg Config) (Signer, error) {
 	case BackendOpenBaoTransit:
 		return newOpenBaoTransitSigner(ctx, cfg)
 	case BackendGCPKMS:
-		return newGCPKMSSigner(cfg)
+		return newGCPKMSSigner(ctx, cfg)
 	default:
 		return nil, fmt.Errorf("unknown signer backend %q", cfg.Backend)
 	}
