@@ -145,10 +145,23 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	if !ok {
 		return
 	}
-	if !matchesRequestDevice(body.Audit, device.UUID) {
-		writeProblem(w, r, http.StatusForbidden, "DEVICE_MISMATCH", "authenticated device must match Initiator_UUID or TransportHop_UUID")
+	// The authenticated device and its stored Subject are authoritative. A
+	// TransportHop is only a declared hop; it can never stand in for the
+	// Initiator or authenticate the caller.
+	subject, err := opts.Devices.GetSubject(r.Context(), device.SubjectUUID)
+	if err != nil {
+		writeProblem(w, r, http.StatusForbidden, "DEVICE_MISMATCH", "authenticated device has no stored Subject")
 		return
 	}
+	if !requestSubjectMatches(body.Audit, subject) {
+		writeProblem(w, r, http.StatusForbidden, "DEVICE_MISMATCH", "Subject_UUID and Subject_Account must match the authenticated device's stored Subject")
+		return
+	}
+	if string(body.Audit.InitiatorUUID) != device.UUID {
+		writeProblem(w, r, http.StatusForbidden, "DEVICE_MISMATCH", "Initiator_UUID must match the authenticated device")
+		return
+	}
+	bindAuthenticatedIdentity(&body.Audit, device, subject)
 	if _, err := signer.ValidatePublicKey(body.PublicKey, body.PublicKeyFingerprintSHA256); err != nil {
 		writeProblem(w, r, http.StatusUnprocessableEntity, "PUBLIC_KEY_INVALID", err.Error())
 		return
@@ -819,12 +832,38 @@ func pendingFromDomain(req *domain.Request, fallback time.Duration) contract.Pen
 	return out
 }
 
-func matchesRequestDevice(audit contract.AuditContext, deviceUUID string) bool {
-	return string(audit.InitiatorUUID) == deviceUUID || (audit.TransportHopUUID != nil && string(*audit.TransportHopUUID) == deviceUUID)
+func requestSubjectMatches(audit contract.AuditContext, subject *domain.Subject) bool {
+	return subject != nil && string(audit.SubjectUUID) == subject.UUID && audit.SubjectAccount == subject.Account
+}
+
+// bindAuthenticatedIdentity overwrites caller-declared identity fields with the
+// authenticated Subject and device so the stored request and audit outbox
+// cannot record a forged subject or initiator. TransportHop_* remains a
+// declaration; domain.ValidateAudit still enforces the mode-specific fields.
+func bindAuthenticatedIdentity(audit *contract.AuditContext, device *domain.Device, subject *domain.Subject) {
+	audit.SubjectUUID = contract.UUID(subject.UUID)
+	audit.SubjectAccount = subject.Account
+	audit.SubjectType = contract.SubjectType(subject.Type)
+	if subject.OwnerSubjectUUID != "" {
+		owner := contract.UUID(subject.OwnerSubjectUUID)
+		audit.SubjectOwnerUUID = &owner
+	} else {
+		audit.SubjectOwnerUUID = nil
+	}
+
+	audit.InitiatorUUID = contract.UUID(device.UUID)
+	if device.Hostname != "" {
+		audit.InitiatorHostname = device.Hostname
+	}
+	if device.Platform != "" {
+		audit.InitiatorPlatform = contract.Platform(device.Platform)
+	}
 }
 
 func requestVisibleToDevice(req *domain.Request, deviceUUID string) bool {
-	return req.Audit.InitiatorUUID == deviceUUID || req.Audit.TransportHopUUID == deviceUUID || req.Audit.ApproverDeviceUUID == deviceUUID
+	// TransportHop_UUID is a declaration, not an authenticated identity, so it
+	// does not grant status visibility.
+	return req.Audit.InitiatorUUID == deviceUUID || req.Audit.ApproverDeviceUUID == deviceUUID
 }
 
 func requestFallback(req *domain.Request, fallback time.Duration) time.Duration {
