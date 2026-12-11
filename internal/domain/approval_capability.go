@@ -10,14 +10,13 @@ const (
 )
 
 // ApprovalCapabilityInput is the policy input for device enrolment. It only
-// contains registry/token-derived values; caller-supplied body fields never
-// reach it as authority.
+// contains registry/token-derived values; caller-supplied body fields (including
+// platform) never reach it and cannot influence approval capability.
 type ApprovalCapabilityInput struct {
 	DeviceUUID  string
 	SubjectUUID string
 	SubjectType SubjectType
 	ClientType  ClientType
-	Platform    Platform
 }
 
 // ApprovalCapabilityDecision is a policy result. Allowed can only further

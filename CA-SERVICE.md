@@ -88,6 +88,10 @@ to the SHA-256 of the DER certificate.
   `approval_capability_policy_id` / `approval_capability_reasons` in the
   `DEVICE_ENROLLED` audit event. A policy provider error also fails closed
   (`approval_capable=false`).
+- The capability-policy input contains only token/registry-derived fields
+  (`device_uuid`, `subject_uuid`, `subject_type`, `client_type`). The enrolment
+  body `platform` is registration metadata and is never passed to the policy,
+  so a forged body platform cannot change approval capability.
 - `POST /v1/devices/{uuid}/revoke` requires `adminToken` and, when TLS is
   configured, a peer device certificate. It clears approval capability, marks
   the device revoked, queues every unexpired certificate serial (including

@@ -13,7 +13,6 @@ func approvalInput(clientType domain.ClientType) domain.ApprovalCapabilityInput 
 		SubjectUUID: "c0000000-0000-4000-8000-000000000001",
 		SubjectType: domain.SubjectTypeHuman,
 		ClientType:  clientType,
-		Platform:    domain.PlatformWindows,
 	}
 }
 

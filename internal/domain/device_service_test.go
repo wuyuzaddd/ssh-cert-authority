@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -316,6 +317,45 @@ func TestPolicyErrorFailsClosed(t *testing.T) {
 	reasons, ok := event.Details["approval_capability_reasons"].([]any)
 	if !ok || len(reasons) != 1 || reasons[0] != domain.ReasonApprovalCapabilityPolicyUnavailable {
 		t.Fatalf("missing fail-closed audit reason: %+v", event.Details)
+	}
+}
+
+func TestApprovalCapabilityInputHasNoBodyPlatformField(t *testing.T) {
+	if _, ok := reflect.TypeOf(domain.ApprovalCapabilityInput{}).FieldByName("Platform"); ok {
+		t.Fatal("ApprovalCapabilityInput must not contain a body-derived Platform field")
+	}
+}
+
+func TestBodyPlatformDoesNotAffectApprovalCapability(t *testing.T) {
+	h := newDeviceHarness(t)
+	policy := &fakeApprovalPolicy{decision: domain.ApprovalCapabilityDecision{Allowed: true, PolicyID: "allow-all"}}
+	h.dev.WithApprovalPolicy(policy)
+
+	enrollWithPlatform := func(deviceUUID string, platform domain.Platform) *domain.EnrollResult {
+		result, _, err := h.dev.Enroll(context.Background(), domain.EnrollInput{
+			DeviceUUID:     deviceUUID,
+			Hostname:       "host-" + deviceUUID[len(deviceUUID)-4:],
+			Platform:       platform,
+			ClientType:     domain.ClientTypeWindowsGUI,
+			SubjectUUID:    subjHuman,
+			SubjectAccount: "alice@corp.example.com",
+			CSRPEM:         []byte("csr"),
+		}, h.issueToken(humanSpec(deviceUUID, domain.ClientTypeWindowsGUI)),
+			"idem-platform-"+deviceUUID, "hash-platform-"+deviceUUID)
+		if err != nil {
+			t.Fatalf("enrol %s: %v", deviceUUID, err)
+		}
+		return result
+	}
+
+	windowsResult := enrollWithPlatform(devGUI, domain.PlatformWindows)
+	linuxResult := enrollWithPlatform(devGUI2, domain.PlatformLinux)
+	if !windowsResult.ApprovalCapable || !linuxResult.ApprovalCapable {
+		t.Fatalf("body platform changed approval capability: windows=%v linux=%v",
+			windowsResult.ApprovalCapable, linuxResult.ApprovalCapable)
+	}
+	if policy.calls != 2 {
+		t.Fatalf("policy calls = %d, want 2", policy.calls)
 	}
 }
 

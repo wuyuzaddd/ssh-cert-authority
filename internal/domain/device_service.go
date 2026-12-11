@@ -274,7 +274,7 @@ func (s *DeviceService) Enroll(ctx context.Context, in EnrollInput, enrollmentTo
 			if err != nil {
 				return 0, nil, err
 			}
-			approvalCapable, approvalPolicyID, approvalReasons := s.evaluateApprovalCapability(ctx, token, in.Platform)
+			approvalCapable, approvalPolicyID, approvalReasons := s.evaluateApprovalCapability(ctx, token)
 			device := &Device{
 				UUID:                  in.DeviceUUID,
 				Hostname:              in.Hostname,
@@ -308,11 +308,12 @@ func (s *DeviceService) Enroll(ctx context.Context, in EnrollInput, enrollmentTo
 				Details: map[string]any{
 					// Subject identity comes from the authoritative token, never
 					// from free-text request fields.
-					"subject_uuid":                  token.SubjectUUID,
-					"subject_account":               token.SubjectAccount,
-					"subject_type":                  token.SubjectType,
-					"owner_subject_uuid":            token.OwnerSubjectUUID,
-					"client_type":                   device.ClientType,
+					"subject_uuid":       token.SubjectUUID,
+					"subject_account":    token.SubjectAccount,
+					"subject_type":       token.SubjectType,
+					"owner_subject_uuid": token.OwnerSubjectUUID,
+					"client_type":        device.ClientType,
+					// Registration metadata from the body; never an approval-capability input.
 					"platform":                      device.Platform,
 					"hostname":                      device.Hostname,
 					"approval_capable":              device.ApprovalCapable,
@@ -706,7 +707,7 @@ func sha256Hex(b []byte) string {
 // evaluateApprovalCapability applies the security invariant and then asks
 // policy for an optional restriction. A non-GUI client type is always false,
 // even if policy returns allow. A policy error fails closed.
-func (s *DeviceService) evaluateApprovalCapability(ctx context.Context, token *EnrollmentToken, platform Platform) (bool, string, []string) {
+func (s *DeviceService) evaluateApprovalCapability(ctx context.Context, token *EnrollmentToken) (bool, string, []string) {
 	if token == nil || !token.ClientType.IsGUI() {
 		return false, "", []string{ReasonApprovalCapabilityClientTypeNotGUI}
 	}
@@ -718,7 +719,6 @@ func (s *DeviceService) evaluateApprovalCapability(ctx context.Context, token *E
 		SubjectUUID: token.SubjectUUID,
 		SubjectType: token.SubjectType,
 		ClientType:  token.ClientType,
-		Platform:    platform,
 	})
 	if err != nil {
 		return false, "", []string{ReasonApprovalCapabilityPolicyUnavailable}
