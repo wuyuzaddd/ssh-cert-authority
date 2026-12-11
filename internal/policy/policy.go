@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
@@ -152,11 +151,6 @@ func Denied(policyID string, reasons ...string) Decision {
 	}
 }
 
-var (
-	principalPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9._-]{0,63}$`)
-	appCtxRE         = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-)
-
 // validateInput rejects ambiguous or contract-invalid input before any policy
 // rule runs. UUID, Principal and GUI-capability checks are delegated to the
 // domain package so there is exactly one implementation of each contract rule.
@@ -176,7 +170,7 @@ func validateInput(in Input) error {
 	if in.ConnectionMode != string(domain.ConnectionModeDirect) && in.ConnectionMode != string(domain.ConnectionModeViaTransportHop) {
 		return fmt.Errorf("ConnectionMode must be DIRECT or VIA_TRANSPORT_HOP")
 	}
-	if !appCtxRE.MatchString(in.AppContext) {
+	if !domain.ValidAppContext(in.AppContext) {
 		return fmt.Errorf("AppContext is invalid")
 	}
 	if in.InitiatorPlatform != "" {
@@ -196,7 +190,7 @@ func validateInput(in Input) error {
 	if err := domain.ValidatePrincipals(in.Principals); err != nil {
 		return fmt.Errorf("principals: %w", err)
 	}
-	if in.CertificatePurpose != string(domain.PurposeStandard) && in.CertificatePurpose != string(domain.PurposeBreakGlassCache) {
+	if !domain.CertificatePurpose(in.CertificatePurpose).Valid() {
 		return fmt.Errorf("CertificatePurpose must be STANDARD or BREAK_GLASS_CACHE")
 	}
 	if in.RequestedTTL <= 0 {
@@ -211,9 +205,10 @@ func validateInput(in Input) error {
 	return nil
 }
 
-func validUUID(v string) bool { return domain.IsUUID(v) }
-
-func uniqueSorted(values []string) []string {
+// dedupePreserveOrder trims blank entries and removes duplicates while keeping
+// the first-seen order. It deliberately does not sort: attribute group order is
+// stable so policy reasons and diagnostics stay reproducible.
+func dedupePreserveOrder(values []string) []string {
 	seen := make(map[string]struct{}, len(values))
 	out := make([]string, 0, len(values))
 	for _, v := range values {

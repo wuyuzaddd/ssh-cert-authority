@@ -156,49 +156,9 @@ func run(logger *slog.Logger) error {
 		}
 	}()
 
-	if cfg.PolicyFile == "" {
-		return errors.New("SSHCA_POLICY_FILE is required")
-	}
-	attrs := policy.AttributeProvider(policy.StaticAttributeProvider{})
-	if cfg.PolicyAttributeURL != "" {
-		headers := map[string]string{}
-		if cfg.PolicyAttributeToken != "" {
-			headers["Authorization"] = "Bearer " + cfg.PolicyAttributeToken
-		}
-		httpAttrs, err := policy.NewHTTPAttributeProvider(policy.HTTPAttributeConfig{
-			URL:     cfg.PolicyAttributeURL,
-			Timeout: cfg.PolicyAttributeTimeout,
-			Headers: headers,
-		})
-		if err != nil {
-			return fmt.Errorf("configure IdP/CMDB attribute provider: %w", err)
-		}
-		attrs = httpAttrs
-	} else {
-		logger.Warn("no IdP/CMDB attribute provider configured; cmdb_groups/idp_groups rules will not match")
-	}
-	yamlProvider, err := policy.LoadYAMLFile(cfg.PolicyFile, attrs)
+	policyProvider, _, err := buildPolicyProvider(cfg, logger)
 	if err != nil {
 		return err
-	}
-	var policyProvider policy.Provider = yamlProvider
-	if cfg.PolicyOPAURL != "" {
-		headers := map[string]string{}
-		if cfg.PolicyOPAToken != "" {
-			headers["Authorization"] = "Bearer " + cfg.PolicyOPAToken
-		}
-		opaProvider, err := policy.NewOPAProvider(policy.OPAConfig{
-			URL:        cfg.PolicyOPAURL,
-			Timeout:    cfg.PolicyOPATimeout,
-			Headers:    headers,
-			Attributes: attrs,
-			PolicyID:   "opa",
-		})
-		if err != nil {
-			return fmt.Errorf("configure OPA provider: %w", err)
-		}
-		policyProvider = policy.NewGuardedProvider(yamlProvider, opaProvider)
-		logger.Info("OPA policy guard enabled", "url", cfg.PolicyOPAURL)
 	}
 	if capabilityPolicy, ok := policyProvider.(domain.ApprovalCapabilityPolicy); ok {
 		deviceSvc = deviceSvc.WithApprovalPolicy(capabilityPolicy)
@@ -301,6 +261,60 @@ func run(logger *slog.Logger) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)
+}
+
+// buildPolicyProvider wires the YAML policy, the optional IdP/CMDB attribute
+// adapter and the optional OPA guard. The attribute provider is always
+// non-nil so target rules can never fail open or panic on a nil adapter; with
+// no endpoint configured it is an empty static provider and cmdb/idp rules
+// simply cannot match. OPA is installed only through configuration and is
+// evaluated as a guard, never as the primary provider.
+func buildPolicyProvider(cfg config.Config, logger *slog.Logger) (policy.Provider, policy.AttributeProvider, error) {
+	if cfg.PolicyFile == "" {
+		return nil, nil, errors.New("SSHCA_POLICY_FILE is required")
+	}
+	var attrs policy.AttributeProvider = policy.StaticAttributeProvider{}
+	if cfg.PolicyAttributeURL != "" {
+		headers := map[string]string{}
+		if cfg.PolicyAttributeToken != "" {
+			headers["Authorization"] = "Bearer " + cfg.PolicyAttributeToken
+		}
+		httpAttrs, err := policy.NewHTTPAttributeProvider(policy.HTTPAttributeConfig{
+			URL:     cfg.PolicyAttributeURL,
+			Timeout: cfg.PolicyAttributeTimeout,
+			Headers: headers,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure IdP/CMDB attribute provider: %w", err)
+		}
+		attrs = httpAttrs
+	} else {
+		logger.Warn("no IdP/CMDB attribute provider configured; cmdb_groups/idp_groups rules will not match")
+	}
+	yamlProvider, err := policy.LoadYAMLFile(cfg.PolicyFile, attrs)
+	if err != nil {
+		return nil, nil, err
+	}
+	var provider policy.Provider = yamlProvider
+	if cfg.PolicyOPAURL != "" {
+		headers := map[string]string{}
+		if cfg.PolicyOPAToken != "" {
+			headers["Authorization"] = "Bearer " + cfg.PolicyOPAToken
+		}
+		opaProvider, err := policy.NewOPAProvider(policy.OPAConfig{
+			URL:        cfg.PolicyOPAURL,
+			Timeout:    cfg.PolicyOPATimeout,
+			Headers:    headers,
+			Attributes: attrs,
+			PolicyID:   "opa",
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure OPA provider: %w", err)
+		}
+		provider = policy.NewGuardedProvider(yamlProvider, opaProvider)
+		logger.Info("OPA policy guard enabled", "url", cfg.PolicyOPAURL)
+	}
+	return provider, attrs, nil
 }
 
 func loadDeviceCA(cfg config.Config, logger *slog.Logger) (*deviceca.Authority, error) {
