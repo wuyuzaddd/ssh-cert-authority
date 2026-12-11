@@ -37,8 +37,8 @@ func NewGcpKmsSigner(keyUrl string) (*GcpKmsSigner, error) {
 	if err != nil {
 		return nil, fmt.Errorf("Unable to initialize kms client: %s", err)
 	}
-	ctx := context.Background()
-	ctx, _ = context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	getPubKeyReq := &kmspb.GetPublicKeyRequest{
 		Name: keyUrl,
 	}
@@ -66,8 +66,8 @@ func (g GcpKmsSigner) Public() crypto.PublicKey {
 }
 
 func (g GcpKmsSigner) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts) (signature []byte, err error) {
-	ctx := context.Background()
-	ctx, _ = context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 
 	req := &kmspb.AsymmetricSignRequest{
 		Name: g.keyUrl,

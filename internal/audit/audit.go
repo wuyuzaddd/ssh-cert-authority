@@ -1,0 +1,49 @@
+// Package audit defines the audit event model and the outbox hook used by the
+// /v1 CA service.
+//
+// S1 deliberately stops at durable outbox persistence: audit events are written
+// in the same database transaction as the state change that produced them, but
+// are not yet forwarded to WORM/SIEM storage (S7). A future WORM/SIEM forwarder
+// consumes rows in audit_events whose outbox_state is PENDING.
+package audit
+
+import (
+	"context"
+	"time"
+)
+
+// SchemaVersion is the audit event schema version from the frozen contract.
+const SchemaVersion = "1.0"
+
+// EventType matches the contract's AuditEvent.EventType enum.
+type EventType string
+
+const (
+	EventTypeRequestReceived    EventType = "REQUEST_RECEIVED"
+	EventTypeApprovalGranted    EventType = "APPROVAL_GRANTED"
+	EventTypeApprovalDenied     EventType = "APPROVAL_DENIED"
+	EventTypeCertificateIssued  EventType = "CERTIFICATE_ISSUED"
+	EventTypeIssuanceFailed     EventType = "ISSUANCE_FAILED"
+	EventTypeRequestExpired     EventType = "REQUEST_EXPIRED"
+	EventTypeRequestCancelled   EventType = "REQUEST_CANCELLED"
+	EventTypeCertificateRevoked EventType = "CERTIFICATE_REVOKED"
+)
+
+// Event is one immutable outbox record. Payload is the canonical JSON object
+// that will later be forwarded to WORM/SIEM; it must not contain private keys,
+// tokens or full certificates beyond what the contract's AuditEvent permits.
+type Event struct {
+	EventID       string
+	SchemaVersion string
+	RequestID     string
+	EventType     EventType
+	EventTime     time.Time
+	RecordedAt    time.Time
+	Payload       []byte
+}
+
+// Hook is the forwarder boundary. S1 only persists the outbox row through the
+// repository; a WORM/SIEM implementation will consume PENDING rows later (S7).
+type Hook interface {
+	Emit(ctx context.Context, event Event) error
+}

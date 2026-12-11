@@ -1,0 +1,473 @@
+// Package postgres implements the S1 persistence layer for the /v1 CA service.
+package postgres
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/audit"
+	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+)
+
+// Store owns the connection pool. Repository methods are promoted from
+// baseRepo, which uses the pool directly; WithTx starts a transaction and hands
+// callers a transaction-scoped Repository.
+type Store struct {
+	pool *pgxpool.Pool
+	*baseRepo
+}
+
+type querier interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+type baseRepo struct {
+	q    querier
+	inTx bool
+}
+
+var _ domain.Repository = (*Store)(nil)
+
+// Open connects to Postgres and verifies connectivity.
+func Open(ctx context.Context, dsn string) (*Store, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse database url: %w", err)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("connect postgres: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+	return &Store{pool: pool, baseRepo: &baseRepo{q: pool}}, nil
+}
+
+// Close releases all pooled connections.
+func (s *Store) Close() { s.pool.Close() }
+
+// Pool exposes the underlying pool to migration/bootstrap commands. Callers
+// must not retain it beyond process setup.
+func (s *Store) Pool() *pgxpool.Pool { return s.pool }
+
+// Ping reports database readiness.
+func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
+
+// WithTx runs fn in a transaction. Nested calls reuse the current transaction.
+func (s *Store) WithTx(ctx context.Context, fn func(domain.Repository) error) error {
+	if s.baseRepo.inTx {
+		return fn(s.baseRepo)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+	repo := &baseRepo{q: tx, inTx: true}
+	if err := fn(repo); err != nil {
+		_ = tx.Rollback(ctx)
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit transaction: %w", err)
+	}
+	return nil
+}
+
+func (b *baseRepo) WithTx(ctx context.Context, fn func(domain.Repository) error) error {
+	if b.inTx {
+		return fn(b)
+	}
+	return errors.New("postgres: nested WithTx must be started from Store")
+}
+
+// Ping executes a trivial statement so a transaction-scoped repository also
+// satisfies domain.Repository.
+func (b *baseRepo) Ping(ctx context.Context) error {
+	_, err := b.q.Exec(ctx, `SELECT 1`)
+	return err
+}
+
+const requestColumns = `
+	request_id, status, revision, created_at, updated_at, expires_at,
+	requested_ttl_seconds, effective_ttl_seconds, certificate_purpose, break_glass_entitlement_id,
+	principals, public_key, public_key_fingerprint_sha256,
+	subject_uuid, subject_account, subject_type, subject_owner_uuid, approver_device_uuid,
+	initiator_uuid, initiator_hostname, initiator_ip, initiator_platform, initiator_account,
+	target_uuid, target_hostname, target_ip,
+	connection_mode, app_context, app_context_source,
+	transport_hop_uuid, transport_hop_hostname, transport_hop_ip, transport_hop_session_id,
+	required_approvals, single_device_mode, approver_fallback_seconds, policy_id, policy_reasons, policy_decision, policy_denied,
+	certificate_options, decision, failure, certificate`
+
+func (b *baseRepo) CreateRequest(ctx context.Context, r *domain.Request) error {
+	reasons, err := encodeJSON(r.PolicyReasons, []byte("[]"))
+	if err != nil {
+		return err
+	}
+	options, err := encodeJSON(r.CertificateOptions, nil)
+	if err != nil {
+		return err
+	}
+	decision, err := encodeJSON(r.Decision, nil)
+	if err != nil {
+		return err
+	}
+	failure, err := encodeJSON(r.Failure, nil)
+	if err != nil {
+		return err
+	}
+	certificate := rawJSON(r.Certificate)
+
+	_, err = b.q.Exec(ctx, `
+		INSERT INTO certificate_requests (`+requestColumns+`)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
+		        $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44)`,
+		r.ID, string(r.Status), r.Revision, r.CreatedAt, r.UpdatedAt, r.ExpiresAt,
+		r.RequestedTTLSeconds, r.EffectiveTTLSeconds, string(r.CertificatePurpose), r.BreakGlassEntitlementID,
+		r.Principals, r.PublicKey, r.PublicKeyFingerprintSHA256,
+		r.Audit.SubjectUUID, r.Audit.SubjectAccount, string(r.Audit.SubjectType),
+		nullableText(r.Audit.SubjectOwnerUUID), nullableText(r.Audit.ApproverDeviceUUID),
+		r.Audit.InitiatorUUID, r.Audit.InitiatorHostname, r.Audit.InitiatorIP,
+		nullableText(string(r.Audit.InitiatorPlatform)), r.Audit.InitiatorAccount,
+		r.Audit.TargetUUID, r.Audit.TargetHostname, r.Audit.TargetIP,
+		string(r.Audit.ConnectionMode), r.Audit.AppContext, string(r.Audit.AppContextSource),
+		nullableText(r.Audit.TransportHopUUID), r.Audit.TransportHopHostname, r.Audit.TransportHopIP, r.Audit.TransportHopSessionID,
+		r.RequiredApprovals, r.SingleDeviceMode, r.ApproverFallbackSeconds, r.PolicyID, reasons, r.PolicyDecision, r.PolicyDenied,
+		options, decision, failure, certificate)
+	if err != nil {
+		return fmt.Errorf("insert certificate request: %w", err)
+	}
+	return nil
+}
+
+func (b *baseRepo) GetRequest(ctx context.Context, id string) (*domain.Request, error) {
+	row := b.q.QueryRow(ctx, `SELECT `+requestColumns+` FROM certificate_requests WHERE request_id = $1`, id)
+	r, err := scanRequest(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	return r, err
+}
+
+func (b *baseRepo) UpdateRequest(ctx context.Context, r *domain.Request, expectedRevision int64) error {
+	decision, err := encodeJSON(r.Decision, nil)
+	if err != nil {
+		return err
+	}
+	failure, err := encodeJSON(r.Failure, nil)
+	if err != nil {
+		return err
+	}
+	certificate := rawJSON(r.Certificate)
+
+	tag, err := b.q.Exec(ctx, `
+		UPDATE certificate_requests
+		SET status = $2, revision = $3, updated_at = $4,
+		    decision = $5, failure = $6, certificate = $7
+		WHERE request_id = $1 AND revision = $8`,
+		r.ID, string(r.Status), r.Revision, r.UpdatedAt, decision, failure, certificate, expectedRevision)
+	if err != nil {
+		return fmt.Errorf("update certificate request: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		var exists bool
+		if err := b.q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM certificate_requests WHERE request_id = $1)`, r.ID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return domain.ErrNotFound
+		}
+		return domain.ErrRevisionConflict
+	}
+	return nil
+}
+
+func (b *baseRepo) ListExpiredRequests(ctx context.Context, now time.Time, limit int) ([]*domain.Request, error) {
+	rows, err := b.q.Query(ctx, `
+		SELECT `+requestColumns+`
+		FROM certificate_requests
+		WHERE status = 'PENDING' AND expires_at <= $1
+		ORDER BY expires_at
+		LIMIT $2`, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*domain.Request
+	for rows.Next() {
+		r, err := scanRequest(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (b *baseRepo) ListPendingRequests(ctx context.Context, subjectUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if after == nil {
+		rows, err = b.q.Query(ctx, `
+			SELECT `+requestColumns+`
+			FROM certificate_requests
+			WHERE status = 'PENDING' AND subject_uuid = $1
+			ORDER BY created_at, request_id
+			LIMIT $2`, subjectUUID, limit)
+	} else {
+		rows, err = b.q.Query(ctx, `
+			SELECT `+requestColumns+`
+			FROM certificate_requests
+			WHERE status = 'PENDING' AND subject_uuid = $1
+			  AND (created_at, request_id) > ($2::timestamptz, $3::uuid)
+			ORDER BY created_at, request_id
+			LIMIT $4`, subjectUUID, after.CreatedAt, after.RequestID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*domain.Request
+	for rows.Next() {
+		r, err := scanRequest(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (b *baseRepo) ListApprovals(ctx context.Context, requestID string) ([]domain.Approval, error) {
+	rows, err := b.q.Query(ctx, `
+		SELECT approval_id, request_id, approver_subject_uuid, approver_account, approver_device_uuid,
+		       decision, reason, auth_method, decided_at, request_revision
+		FROM approvals
+		WHERE request_id = $1
+		ORDER BY decided_at, approval_id`, requestID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.Approval
+	for rows.Next() {
+		var (
+			a           domain.Approval
+			decision    string
+			approverDev *string
+		)
+		if err := rows.Scan(&a.ID, &a.RequestID, &a.ApproverSubjectUUID, &a.ApproverAccount,
+			&approverDev, &decision, &a.Reason, &a.AuthMethod, &a.DecidedAt, &a.RequestRevision); err != nil {
+			return nil, err
+		}
+		a.Decision = domain.Decision(decision)
+		if approverDev != nil {
+			a.ApproverDeviceUUID = *approverDev
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (b *baseRepo) CreateApproval(ctx context.Context, a *domain.Approval) error {
+	_, err := b.q.Exec(ctx, `
+		INSERT INTO approvals (approval_id, request_id, approver_subject_uuid, approver_account,
+		                       approver_device_uuid, decision, reason, auth_method, decided_at, request_revision)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+		a.ID, a.RequestID, a.ApproverSubjectUUID, a.ApproverAccount, nullableText(a.ApproverDeviceUUID),
+		string(a.Decision), a.Reason, a.AuthMethod, a.DecidedAt, a.RequestRevision)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return domain.ErrDuplicateApproval
+		}
+		return fmt.Errorf("insert approval: %w", err)
+	}
+	return nil
+}
+
+func (b *baseRepo) LockIdempotency(ctx context.Context, scope, key string) error {
+	sum := sha256.Sum256([]byte(scope + "\x00" + key))
+	_, err := b.q.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, hex.EncodeToString(sum[:]))
+	return err
+}
+
+func (b *baseRepo) GetIdempotency(ctx context.Context, scope, key string) (*domain.IdempotencyRecord, error) {
+	var rec domain.IdempotencyRecord
+	err := b.q.QueryRow(ctx, `
+		SELECT scope, idempotency_key, request_hash, status_code, response, created_at, expires_at
+		FROM idempotency_keys WHERE scope = $1 AND idempotency_key = $2`, scope, key).
+		Scan(&rec.Scope, &rec.Key, &rec.RequestHash, &rec.StatusCode, &rec.Response, &rec.CreatedAt, &rec.ExpiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func (b *baseRepo) PutIdempotency(ctx context.Context, rec *domain.IdempotencyRecord) error {
+	tag, err := b.q.Exec(ctx, `
+		INSERT INTO idempotency_keys (scope, idempotency_key, request_hash, status_code, response, created_at, expires_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		ON CONFLICT (scope, idempotency_key) DO NOTHING`,
+		rec.Scope, rec.Key, rec.RequestHash, rec.StatusCode, rec.Response, rec.CreatedAt, rec.ExpiresAt)
+	if err != nil {
+		return fmt.Errorf("insert idempotency key: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		return nil
+	}
+	existing, err := b.GetIdempotency(ctx, rec.Scope, rec.Key)
+	if err != nil {
+		return err
+	}
+	if existing.RequestHash != rec.RequestHash {
+		return domain.ErrIdempotencyConflict
+	}
+	return nil
+}
+
+func (b *baseRepo) AppendAudit(ctx context.Context, event audit.Event) error {
+	_, err := b.q.Exec(ctx, `
+		INSERT INTO audit_events (event_id, schema_version, request_id, event_type, event_time, recorded_at, payload, outbox_state)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,'PENDING')`,
+		event.EventID, event.SchemaVersion, event.RequestID, string(event.EventType),
+		event.EventTime, event.RecordedAt, event.Payload)
+	if err != nil {
+		return fmt.Errorf("append audit outbox: %w", err)
+	}
+	return nil
+}
+
+func scanRequest(row pgx.Row) (*domain.Request, error) {
+	var (
+		r domain.Request
+
+		status, purpose, subjectType                 string
+		connectionMode, appContext, appContextSource string
+
+		principals                   []string
+		subjectOwner, approverDevice *string
+		initiatorPlatform            *string
+		transportHopUUID             *string
+
+		policyReasons     []byte
+		options, decision []byte
+		failure, certJSON []byte
+	)
+	err := row.Scan(
+		&r.ID, &status, &r.Revision, &r.CreatedAt, &r.UpdatedAt, &r.ExpiresAt,
+		&r.RequestedTTLSeconds, &r.EffectiveTTLSeconds, &purpose, &r.BreakGlassEntitlementID,
+		&principals, &r.PublicKey, &r.PublicKeyFingerprintSHA256,
+		&r.Audit.SubjectUUID, &r.Audit.SubjectAccount, &subjectType, &subjectOwner, &approverDevice,
+		&r.Audit.InitiatorUUID, &r.Audit.InitiatorHostname, &r.Audit.InitiatorIP, &initiatorPlatform, &r.Audit.InitiatorAccount,
+		&r.Audit.TargetUUID, &r.Audit.TargetHostname, &r.Audit.TargetIP,
+		&connectionMode, &appContext, &appContextSource,
+		&transportHopUUID, &r.Audit.TransportHopHostname, &r.Audit.TransportHopIP, &r.Audit.TransportHopSessionID,
+		&r.RequiredApprovals, &r.SingleDeviceMode, &r.ApproverFallbackSeconds, &r.PolicyID, &policyReasons, &r.PolicyDecision, &r.PolicyDenied,
+		&options, &decision, &failure, &certJSON,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	r.Status = domain.Status(status)
+	r.CertificatePurpose = domain.CertificatePurpose(purpose)
+	r.Audit.SubjectType = domain.SubjectType(subjectType)
+	r.Audit.ConnectionMode = domain.ConnectionMode(connectionMode)
+	r.Audit.AppContext = appContext
+	r.Audit.AppContextSource = domain.AppContextSource(appContextSource)
+	r.Principals = principals
+	if subjectOwner != nil {
+		r.Audit.SubjectOwnerUUID = *subjectOwner
+	}
+	if approverDevice != nil {
+		r.Audit.ApproverDeviceUUID = *approverDevice
+	}
+	if initiatorPlatform != nil {
+		r.Audit.InitiatorPlatform = domain.Platform(*initiatorPlatform)
+	}
+	if transportHopUUID != nil {
+		r.Audit.TransportHopUUID = *transportHopUUID
+	}
+
+	if len(policyReasons) > 0 {
+		if err := json.Unmarshal(policyReasons, &r.PolicyReasons); err != nil {
+			return nil, fmt.Errorf("decode policy reasons: %w", err)
+		}
+	}
+	if len(options) > 0 {
+		var opts domain.CertificateOptions
+		if err := json.Unmarshal(options, &opts); err != nil {
+			return nil, fmt.Errorf("decode certificate options: %w", err)
+		}
+		r.CertificateOptions = &opts
+	}
+	if len(decision) > 0 {
+		var summary domain.DecisionSummary
+		if err := json.Unmarshal(decision, &summary); err != nil {
+			return nil, fmt.Errorf("decode decision: %w", err)
+		}
+		r.Decision = &summary
+	}
+	if len(failure) > 0 {
+		var f domain.Failure
+		if err := json.Unmarshal(failure, &f); err != nil {
+			return nil, fmt.Errorf("decode failure: %w", err)
+		}
+		r.Failure = &f
+	}
+	if len(certJSON) > 0 {
+		r.Certificate = certJSON
+	}
+	return &r, nil
+}
+
+func nullableText(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func encodeJSON(v any, fallback []byte) ([]byte, error) {
+	if v == nil {
+		return fallback, nil
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Slice, reflect.Map, reflect.Interface:
+		if rv.IsNil() {
+			return fallback, nil
+		}
+	}
+	return json.Marshal(v)
+}
+
+func rawJSON(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	return b
+}

@@ -734,10 +734,11 @@ func signCertd(c *cli.Context) error {
 	return err
 }
 
-func makeCertRequestHandler(config map[string]ssh_ca_util.SignerdConfig) certRequestHandler {
-	var requestHandler certRequestHandler
-	requestHandler.Config = config
-	requestHandler.state = make(map[string]certRequest)
+func makeCertRequestHandler(config map[string]ssh_ca_util.SignerdConfig) *certRequestHandler {
+	requestHandler := &certRequestHandler{
+		Config: config,
+		state:  make(map[string]certRequest),
+	}
 	return requestHandler
 }
 

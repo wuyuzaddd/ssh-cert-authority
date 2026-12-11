@@ -1,0 +1,165 @@
+# TODO — /v1 CA service
+
+This file tracks follow-ups for the new `/v1` service built on top of the
+`wuyuzaddd/ssh-cert-authority` fork. The legacy `sign_certd` package remains for
+signer/certificate-encoding reuse only; it is not the `/v1` API.
+
+## S1 follow-ups
+
+- [x] **S5 HTTP handlers** — certificate create/poll, approval
+      list/detail/decision, policy evaluation, TTL/approval clamping, ETag/304,
+      long polling and RFC 9457 mapping implemented in `internal/api`. Requests
+      persist `PolicyID`/`PolicyDecision`/`PolicyReasons`; policy denials are
+      stored as `DENIED` so the audit outbox records the reason. (2026-12-10 S5)
+- [x] **S2 devices/subjects** — one-time enrolment tokens, internal device mTLS
+      CA, HMAC device tokens bound to the certificate fingerprint, server-decided
+      `approval_capable`, revocation to the next-KRL queue, BreakGlass cache
+      clearance, 60/30-day approval-capability sweeper and real-TLS integration
+      tests. (2026-12-10 S2)
+- [x] **S3 policy provider** — built-in YAML policy, optional OPA HTTP provider
+      and IdP/CMDB attribute adapters implemented in `internal/policy`, with
+      data-driven vectors in `internal/policy/testdata/`. (2026-12-10 S3)
+- [x] **S3 policy config wiring** — `cmd/ca-service` loads `SSHCA_POLICY_FILE`,
+      installs a non-nil IdP/CMDB `AttributeProvider`, and optionally enables an
+      OPA guard (`SSHCA_POLICY_OPA_URL`). Per-request fallback and
+      single-device fields flow into S5 and are persisted. (2026-12-10 S3-FIX)
+- [x] **S4 signer** — `internal/signer` now has file/ssh-agent, OpenBao Transit,
+      retained GCP KMS, PKCS#11 placeholder, production backend guard, stable
+      error codes, TTL clamping and OpenSSH certificate assembly. Unit tests use
+      a local fake/real key and `ssh-keygen -L`; no live KMS integration test was
+      run. (2026-12-10 S4)
+- [ ] **S6 trust** — `ca_keys`, `bundles`, `krl_versions` tables exist but are not
+      read/written until S6.
+- [ ] **S7 audit forwarder** — `audit_events.outbox_state=PENDING` rows are not
+      forwarded to WORM/SIEM yet. Add the forwarder and hash-chain verification.
+- [ ] **S12 BreakGlass** — `break_glass_entitlements` and the
+      `BREAK_GLASS_CACHE` domain validation exist; offline activation and
+      entitlement issuance are S12.
+- [ ] **Idempotency cleanup** — records carry `expires_at` but S1 has no delete
+      job. Add a periodic cleanup task with a safe grace period.
+- [ ] **CI Postgres** — `internal/store/postgres/integration_test.go` is skipped
+      unless `SSHCA_TEST_DATABASE_URL` is set. Add a CI service container and
+      run the `Integration` tests as a required job.
+- [ ] **OpenAPI generated types** — S2 device endpoints import the frozen
+      contract module (`sshca.local/contract`) instead of hand-writing DTOs.
+      When S5 exposes the remaining HTTP routes, use the fixed OpenAPI Generator
+      version from `sshCA-center/docs/CONTRACT-VERSION.md` for the whole surface;
+      do not hand-write a second DTO. See the S2 follow-up on CI checkout.
+
+## S2 follow-ups
+
+- [x] **S5 approval guard wiring** — certificate requests call
+      `AuthenticateDevice`; approval list/detail/decision call
+      `AuthorizeApprover`; `RecordApprovalActivity` runs after a successful
+      decision. Headless devices receive 403. (2026-12-10 S5)
+- [ ] **Device-management audit contract** — the frozen `AuditEvent.EventType`
+      enum has no `DEVICE_ENROLLED` / `DEVICE_REVOKED` /
+      `APPROVAL_CAPABILITY_REVOKED`. S2 stores these in `device_events` and emits
+      `CERTIFICATE_REVOKED` per queued serial. Decide whether to extend the
+      contract or keep a separate management audit stream before S7.
+- [ ] **Policy-gated approval capability** — S2 sets `approval_capable` from
+      the enrolment token's provisioned `client_type` only (body values are
+      ignored except for consistency checks). S3/S5 must apply policy (device
+      posture, subject, tenant) and may only further restrict, never grant,
+      capability.
+- [ ] **Device attestation** — the enrolment schema accepts `attestation`, but
+      S2 does not verify TPM/device attestation. Add verification and risk
+      flags before relying on it for approval capability.
+- [ ] **Enrolment token provisioning** — the contract has no HTTP endpoint for
+      issuing one-time tokens. S2 exposes `DeviceService.IssueEnrollmentToken`
+      for bootstrap/tests; integrate MDM/CMDB provisioning before production.
+- [ ] **Reverse-proxy mTLS** — revocation requires a peer certificate and
+      `cmd/ca-service` verifies it directly. If TLS terminates at a trusted
+      reverse proxy, the proxy must forward the verified client certificate and
+      the service must validate it; do not trust a bare header.
+- [ ] **Revocation notification to GUI peers** — v1 uses polling, so S2 records
+      the revocation and the affected serials but does not push a message to the
+      Subject's other GUI devices. S5 must surface revoked/pending state; later
+      push (WebSocket/SSE) is already in the contract repository TODO.
+- [ ] **S6 consume `pending_revocations`** — S2 only records intent. S6 must
+      generate KRL binary, assign `krl_version`, and update `krl_versions`.
+- [ ] **S12 populate `break_glass_cache`** — S2 clears entries and queues their
+      serials. S12 owns pre-issuance, renewal and cache storage.
+- [ ] **Device CA key management** — `internal/deviceca.Load` reads a PEM key
+      from disk. Move the device CA key to an HSM/KMS and add rotation/CRL or
+      OCSP strategy; the current revocation check is a database lookup during
+      the TLS handshake.
+- [ ] **Contract type sourcing in CI** — device DTOs come from
+      `sshca.local/contract` via a local `replace`. CI must check out the contract
+      repo at `../sshCA-center/models/go` or switch to a pinned module version;
+      add a regeneration/diff gate as described in
+      `sshCA-center/docs/CONTRACT-VERSION.md`.
+- [ ] **Idempotency cleanup includes device keys** — S2 reuses the S1
+      `idempotency_keys` table for enrolment/revocation; the S1 cleanup job must
+      cover these scopes too.
+
+## S4 follow-ups
+
+- [x] **Wire signer into startup (S5)** — `cmd/ca-service` calls
+      `signer.Open` and `signer.NewIssuer` at startup and refuses to start when
+      the signer configuration is invalid. (2026-12-10 S5)
+- [ ] **Live KMS integration tests** — OpenBao Transit and GCP KMS are covered
+      by protocol-level unit tests (and the retained upstream client); add
+      opt-in integration tests against real/containerised endpoints.
+- [ ] **PKCS#11 backend** — not exposed as a `signer.Backend` value today; an
+      unknown `"pkcs11"` value fails closed. Implement the backend and its
+      configuration together in a later session.
+- [ ] **OpenBao key refresh** — the OpenBao signer caches the latest key version
+      at startup. Define restart or hot-refresh behaviour before CA key rotation
+      automation (S6) is enabled.
+- [ ] **BreakGlass entitlement enforcement** — the issuer enforces TTL, single
+      principal and no-forwarding, but entitlement validity/approval belongs to
+      S5/S12 and is not checked in S4.
+
+## S5 follow-ups
+
+- [ ] **LocalGrant / auto-sign contract gap** — the frozen contract has no
+      request field carrying a LocalGrant assertion, so S5 does **not** silently
+      bypass human approval when `AutoSignAllowed=true`; only
+      `required_approvals=0` auto-approves. Extend the contract (and C#/Kotlin
+      types, samples, docs) before implementing the LocalGrant fast path.
+- [ ] **Attestation persistence and verification** — S5 validates public keys
+      and records the response, but does not persist the optional
+      `attestation` payload or its verification result. Pending approvals
+      currently always surface `ATTESTATION_MISSING`. S7 should persist it and
+      verify the signer/nonce/payload hash before clearing the risk flag.
+- [ ] **Approver assertion verification** — the decision endpoint checks the
+      device UUID and AMR match the approver token, but does not verify the
+      optional Windows Hello/WebAuthn `assertion` cryptographically. Add a
+      device-signing public key registry and bind the assertion to
+      `request_id` + `expected_revision`.
+- [ ] **Approver token federation** — `cmd/ca-service` verifies the internal
+      HMAC approver token as a local/dev implementation. Production must
+      federate the `approverToken` from the IdP/Windows Hello flow and validate
+      `amr`/`auth_time` there.
+- [ ] **Approval fallback policy** — S5 opens the routed request to same-Subject
+      GUI devices after a fixed `SSHCA_APPROVER_FALLBACK_SECONDS` (default 15s).
+      The S3 policy document has no explicit fallback flag; add one instead of
+      treating the timeout as an unconditional policy.
+- [ ] **Second-approver routing** — for `required_approvals=2`, S5 allows a
+      different-Subject GUI to decide so the two-person rule can be met. The
+      approval inbox still lists by the request Subject, and the contract has no
+      explicit second-approver routing field. Define policy/CMDB routing before
+      production.
+- [ ] **Filtered-inbox pagination** — the pending list fetches one raw page and
+      filters by routing/risk/approval state. If many filtered items are
+      skipped, the page can be short before the next cursor. Add a loop or a
+      store-level approver query for large deployments.
+- [ ] **410 Gone retention** — S5 returns 404 for unknown requests and terminal
+      status for expired requests; there is no cleanup job that deletes records
+      and returns `410 REQUEST_EXPIRED`. Add retention/cleanup semantics.
+- [ ] **BreakGlass entitlement enforcement** — S4 enforces TTL/single
+      principal/no forwarding for `BREAK_GLASS_CACHE`, but S5 does not validate
+      `break_glass_entitlement_id` against the entitlements table. S12 owns
+      entitlement approval and reuse rules.
+- [ ] **Post-sign crash recovery** — the decision transaction commits
+      `APPROVED` before signing; a crash between the two leaves a request stuck
+      in `APPROVED`. Add a reconciliation worker that retries or fails stale
+      approved requests with the same stable failure codes.
+
+## Test-only compatibility note
+
+The legacy `sign_certd_test.go` fixtures use 768-bit RSA keys and `ssh-rsa`
+(SHA-1) certificates. Modern Go/x/crypto rejects them, so `TestValidateCert`
+now generates a fresh certificate and `TestSaveForeverCertDisallowed` moves the
+fixture expiry forward in memory. No production behaviour was changed.

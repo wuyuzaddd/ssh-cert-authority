@@ -1,9 +1,13 @@
 package main
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"testing"
+	"time"
+
 	"github.com/cloudtools/ssh-cert-authority/util"
 	"golang.org/x/crypto/ssh"
-	"testing"
 )
 
 // 768 bit key to try to keep the paste as small as possible
@@ -146,9 +150,14 @@ func TestSaveForeverCertDisallowed(t *testing.T) {
 		t.Fatalf("Parsing canned cert failed: %v", err)
 	}
 	cert = pubKey.(*ssh.Certificate)
+	// The canned cert's historical validity is in the past. Move its expiry
+	// forward in memory so this test still exercises the max-lifetime policy
+	// (saveSigningRequest only inspects ValidBefore; it does not verify the
+	// fixture signature).
+	cert.ValidBefore = uint64(time.Now().Add(24 * time.Hour).Unix())
 	_, err = requestHandler.saveSigningRequest(envConfig, environment, "reason: testing", "DEADBEEFDEADBEEF", 1, cert)
 	if err == nil {
-		t.Fatalf("Should have failed because cert expires in 2025.")
+		t.Fatalf("Should have failed because cert expires beyond the maximum permitted lifetime.")
 	}
 }
 
@@ -283,24 +292,49 @@ func TestValidateCert(t *testing.T) {
 	envConfig := allConfig[environment]
 	requestHandler := makeCertRequestHandler(allConfig)
 
-	pubKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(boringUserCertString))
+	// The historical fixtures use 768-bit RSA keys and ssh-rsa (SHA-1)
+	// signatures, which modern Go and x/crypto reject. Generate a fresh
+	// certificate so this test still verifies the authorization logic.
+	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
-		t.Fatalf("Parsing canned cert failed: %v", err)
+		t.Fatalf("generate CA key: %v", err)
 	}
-	cert := pubKey.(*ssh.Certificate)
+	caSigner, err := ssh.NewSignerFromKey(caKey)
+	if err != nil {
+		t.Fatalf("CA signer: %v", err)
+	}
+	userKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate user key: %v", err)
+	}
+	userPublic, err := ssh.NewPublicKey(&userKey.PublicKey)
+	if err != nil {
+		t.Fatalf("user public key: %v", err)
+	}
+	cert := &ssh.Certificate{
+		Key:             userPublic,
+		CertType:        ssh.UserCert,
+		ValidPrincipals: []string{"ubuntu"},
+		ValidAfter:      uint64(time.Now().Add(-time.Hour).Unix()),
+		ValidBefore:     uint64(time.Now().Add(time.Hour).Unix()),
+		KeyId:           "test-user",
+		Serial:          1,
+	}
+	if err := cert.SignCert(rand.Reader, caSigner); err != nil {
+		t.Fatalf("sign cert: %v", err)
+	}
 
 	// test-user is *not* in the list of authorized signers
-
 	err = requestHandler.validateCert(cert, envConfig.AuthorizedSigners)
-
 	if err == nil {
 		t.Fatalf("Should have failed. Succeeded with: %v", err)
 	}
 
 	// test-user *is* in the list of authorized users
-
-	err = requestHandler.validateCert(cert, envConfig.AuthorizedUsers)
-	if err != nil {
+	authorized := map[string]string{
+		ssh_ca_util.MakeFingerprint(caSigner.PublicKey().Marshal()): "test-user",
+	}
+	if err := requestHandler.validateCert(cert, authorized); err != nil {
 		t.Fatalf("Should have succeeded. Failed with: %v", err)
 	}
 }

@@ -1,0 +1,158 @@
+[
+  {
+    "name": "prod-standard-allow",
+    "input": {
+      "subject_uuid": "11111111-1111-4111-8111-111111111111",
+      "subject_type": "HUMAN",
+      "initiator_uuid": "22222222-2222-4222-8222-222222222222",
+      "initiator_platform": "WINDOWS",
+      "initiator_client_type": "WINDOWS_GUI",
+      "initiator_approval_capable": true,
+      "target_uuid": "33333333-3333-4333-8333-333333333333",
+      "connection_mode": "DIRECT",
+      "app_context": "ssh",
+      "principals": ["deploy"],
+      "certificate_purpose": "STANDARD",
+      "ttl_seconds": 300
+    },
+    "want": {
+      "effect": "ALLOW",
+      "policy_id": "default-v1",
+      "ttl_cap_seconds": 300,
+      "required_approvals": 2,
+      "auto_sign_allowed": false,
+      "approver_device_uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "approver_fallback_seconds": 15,
+      "single_device_mode": false
+    }
+  },
+  {
+    "name": "dev-ttl-capped-by-cmdb-group",
+    "input": {
+      "subject_uuid": "11111111-1111-4111-8111-111111111111",
+      "subject_type": "HUMAN",
+      "initiator_uuid": "22222222-2222-4222-8222-222222222222",
+      "initiator_platform": "LINUX",
+      "initiator_client_type": "LINUX_GUI",
+      "initiator_approval_capable": true,
+      "target_uuid": "77777777-7777-4777-8777-777777777777",
+      "cmdb_groups": ["dev"],
+      "connection_mode": "DIRECT",
+      "app_context": "ssh",
+      "principals": ["deploy"],
+      "certificate_purpose": "STANDARD",
+      "ttl_seconds": 1800,
+      "local_grant_presented": true,
+      "local_grant_valid": true
+    },
+    "want": {
+      "effect": "ALLOW",
+      "policy_id": "default-v1",
+      "ttl_cap_seconds": 900,
+      "required_approvals": 1,
+      "auto_sign_allowed": true,
+      "approver_device_uuid": "22222222-2222-4222-8222-222222222222",
+      "approver_fallback_seconds": 15,
+      "single_device_mode": false,
+      "reason": "TTL_CAPPED"
+    }
+  },
+  {
+    "name": "break-glass-prod-allow",
+    "input": {
+      "subject_uuid": "11111111-1111-4111-8111-111111111111",
+      "subject_type": "HUMAN",
+      "initiator_uuid": "22222222-2222-4222-8222-222222222222",
+      "initiator_platform": "WINDOWS",
+      "initiator_client_type": "WINDOWS_GUI",
+      "initiator_approval_capable": true,
+      "target_uuid": "33333333-3333-4333-8333-333333333333",
+      "connection_mode": "DIRECT",
+      "app_context": "ssh",
+      "principals": ["deploy"],
+      "certificate_purpose": "BREAK_GLASS_CACHE",
+      "ttl_seconds": 604800
+    },
+    "want": {
+      "effect": "ALLOW",
+      "policy_id": "default-v1",
+      "ttl_cap_seconds": 604800,
+      "required_approvals": 2,
+      "auto_sign_allowed": false,
+      "approver_device_uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "approver_fallback_seconds": 15,
+      "single_device_mode": false,
+      "reason": "BREAK_GLASS_ALLOWED"
+    }
+  },
+  {
+    "name": "break-glass-not-allowed",
+    "input": {
+      "subject_uuid": "11111111-1111-4111-8111-111111111111",
+      "subject_type": "HUMAN",
+      "initiator_uuid": "22222222-2222-4222-8222-222222222222",
+      "initiator_platform": "WINDOWS",
+      "initiator_client_type": "WINDOWS_GUI",
+      "initiator_approval_capable": true,
+      "target_uuid": "66666666-6666-4666-8666-666666666666",
+      "connection_mode": "DIRECT",
+      "app_context": "ssh",
+      "principals": ["deploy"],
+      "certificate_purpose": "BREAK_GLASS_CACHE",
+      "ttl_seconds": 3600
+    },
+    "want": {
+      "effect": "DENY",
+      "reason": "BREAK_GLASS_NOT_ALLOWED"
+    }
+  },
+  {
+    "name": "principal-not-allowed",
+    "input": {
+      "subject_uuid": "11111111-1111-4111-8111-111111111111",
+      "subject_type": "HUMAN",
+      "initiator_uuid": "22222222-2222-4222-8222-222222222222",
+      "initiator_platform": "WINDOWS",
+      "initiator_client_type": "WINDOWS_GUI",
+      "initiator_approval_capable": true,
+      "target_uuid": "55555555-5555-4555-8555-555555555555",
+      "connection_mode": "DIRECT",
+      "app_context": "ssh",
+      "principals": ["alice"],
+      "certificate_purpose": "STANDARD",
+      "ttl_seconds": 120
+    },
+    "want": {
+      "effect": "DENY",
+      "reason": "PRINCIPAL_NOT_ALLOWED"
+    }
+  },
+  {
+    "name": "headless-designated-approver",
+    "input": {
+      "subject_uuid": "11111111-1111-4111-8111-111111111111",
+      "subject_type": "HUMAN",
+      "initiator_uuid": "22222222-2222-4222-8222-222222222222",
+      "initiator_platform": "LINUX",
+      "initiator_client_type": "LINUX_HEADLESS",
+      "initiator_approval_capable": false,
+      "target_uuid": "55555555-5555-4555-8555-555555555555",
+      "connection_mode": "DIRECT",
+      "app_context": "ssh",
+      "principals": ["dba"],
+      "certificate_purpose": "STANDARD",
+      "ttl_seconds": 120
+    },
+    "want": {
+      "effect": "ALLOW",
+      "policy_id": "default-v1",
+      "ttl_cap_seconds": 120,
+      "required_approvals": 1,
+      "auto_sign_allowed": false,
+      "approver_device_uuid": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "approver_fallback_seconds": 15,
+      "single_device_mode": false,
+      "reason": "APPROVER_DESIGNATED"
+    }
+  }
+]

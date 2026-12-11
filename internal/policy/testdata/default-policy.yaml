@@ -1,0 +1,65 @@
+version: "1"
+policy_id: default-v1
+
+principals:
+  allow:
+    - alice
+    - deploy
+    - dba
+    - svc_*
+
+defaults:
+  ttl_cap_seconds: 900
+  break_glass_ttl_cap_seconds: 86400
+
+single_device_mode: false
+required_approvals: 1
+auto_sign_allowed: true
+break_glass_allowed: false
+
+approver_routing:
+  default_self: true
+  designated: bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb
+  fallback_after_seconds: 15
+  rules:
+    - name: prod-windows
+      match:
+        target_groups:
+          - prod-db
+        subject_type: HUMAN
+        initiator_platform: WINDOWS
+      device_uuid: aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+
+target_groups:
+  - name: prod-db
+    target_uuids:
+      - 33333333-3333-4333-8333-333333333333
+    ttl_cap_seconds: 300
+    required_approvals: 2
+    auto_sign_allowed: false
+    break_glass_allowed: true
+    break_glass_ttl_cap_seconds: 604800
+  - name: dev
+    cmdb_groups:
+      - dev
+    ttl_cap_seconds: 900
+    required_approvals: 1
+    auto_sign_allowed: true
+    break_glass_allowed: true
+    break_glass_ttl_cap_seconds: 3600
+  - name: idp-dev
+    target_uuids:
+      - 99999999-9999-4999-8999-999999999999
+    idp_groups:
+      - team-a
+    ttl_cap_seconds: 300
+  - name: restricted
+    target_uuids:
+      - 55555555-5555-4555-8555-555555555555
+    principals:
+      - dba
+    ttl_cap_seconds: 120
+  - name: no-breakglass
+    target_uuids:
+      - 66666666-6666-4666-8666-666666666666
+    break_glass_allowed: false

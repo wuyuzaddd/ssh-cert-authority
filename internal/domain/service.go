@@ -1,0 +1,514 @@
+package domain
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/audit"
+)
+
+// Config holds the domain-level knobs required by S1. Transport, database and
+// process settings live in internal/config.
+type Config struct {
+	DefaultTTL       time.Duration
+	MaxTTL           time.Duration
+	BreakGlassMaxTTL time.Duration
+	ApprovalWindow   time.Duration
+	ClockSkew        time.Duration
+	IdempotencyTTL   time.Duration
+}
+
+// DefaultConfig returns the v1 defaults from the architecture contract:
+// standard TTL 5 minutes (policy cap 15 minutes), approval window 2 minutes,
+// 30 second clock skew, BreakGlass cap 7 days.
+func DefaultConfig() Config {
+	return Config{
+		DefaultTTL:       5 * time.Minute,
+		MaxTTL:           15 * time.Minute,
+		BreakGlassMaxTTL: 7 * 24 * time.Hour,
+		ApprovalWindow:   2 * time.Minute,
+		ClockSkew:        30 * time.Second,
+		IdempotencyTTL:   24 * time.Hour,
+	}
+}
+
+func (c Config) normalize() Config {
+	d := DefaultConfig()
+	if c.DefaultTTL <= 0 {
+		c.DefaultTTL = d.DefaultTTL
+	}
+	if c.MaxTTL <= 0 {
+		c.MaxTTL = d.MaxTTL
+	}
+	if c.BreakGlassMaxTTL <= 0 {
+		c.BreakGlassMaxTTL = d.BreakGlassMaxTTL
+	}
+	if c.ApprovalWindow <= 0 {
+		c.ApprovalWindow = d.ApprovalWindow
+	}
+	if c.ClockSkew < 0 {
+		c.ClockSkew = d.ClockSkew
+	}
+	if c.IdempotencyTTL <= 0 {
+		c.IdempotencyTTL = d.IdempotencyTTL
+	}
+	return c
+}
+
+// Service implements the certificate request / approval state machine. It does
+// not sign certificates and does not expose HTTP; those are S4/S5.
+type Service struct {
+	repo  Repository
+	cfg   Config
+	clock func() time.Time
+	newID func() (string, error)
+}
+
+// NewService wires a Service. Callers may override the clock/ID generator in
+// tests through WithClock and WithIDGenerator.
+func NewService(repo Repository, cfg Config) *Service {
+	return &Service{
+		repo:  repo,
+		cfg:   cfg.normalize(),
+		clock: time.Now,
+		newID: NewUUIDv4,
+	}
+}
+
+// WithClock overrides the clock (tests).
+func (s *Service) WithClock(clock func() time.Time) *Service {
+	s.clock = clock
+	return s
+}
+
+// WithIDGenerator overrides UUID generation (tests).
+func (s *Service) WithIDGenerator(fn func() (string, error)) *Service {
+	s.newID = fn
+	return s
+}
+
+// Config returns the normalized service configuration.
+func (s *Service) Config() Config { return s.cfg }
+
+// GetRequest loads one request aggregate.
+func (s *Service) GetRequest(ctx context.Context, requestID string) (*Request, error) {
+	return s.repo.GetRequest(ctx, requestID)
+}
+
+// ListPendingRequests returns PENDING requests for one Subject. The HTTP layer
+// applies approver routing and readiness filters on top.
+func (s *Service) ListPendingRequests(ctx context.Context, subjectUUID string, after *RequestCursor, limit int) ([]*Request, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	return s.repo.ListPendingRequests(ctx, subjectUUID, after, limit)
+}
+
+// ListApprovals loads the immutable decision rows for one request.
+func (s *Service) ListApprovals(ctx context.Context, requestID string) ([]Approval, error) {
+	return s.repo.ListApprovals(ctx, requestID)
+}
+
+// CreateRequest validates and persists a new request. The caller supplies a
+// canonical request hash and Idempotency-Key; replays return the first stored
+// response and set replayed=true.
+func (s *Service) CreateRequest(ctx context.Context, req *Request, idempotencyKey, requestHash string) (result *Request, replayed bool, err error) {
+	now := s.clock().UTC()
+	if err := s.prepareNewRequest(req, now); err != nil {
+		return nil, false, err
+	}
+
+	statusCode, body, replayed, err := s.idempotent(ctx, "createCertificateRequest", idempotencyKey, requestHash,
+		func(repo Repository) (int, []byte, error) {
+			if err := repo.CreateRequest(ctx, req); err != nil {
+				return 0, nil, err
+			}
+			if err := s.emit(ctx, repo, req, audit.EventTypeRequestReceived, now, Actor{}, nil); err != nil {
+				return 0, nil, err
+			}
+			if req.PolicyDenied {
+				if err := s.emit(ctx, repo, req, audit.EventTypeIssuanceFailed, now, Actor{}, map[string]any{
+					"failure_code": "POLICY_DENIED",
+					"reason":       "policy denied issuance",
+				}); err != nil {
+					return 0, nil, err
+				}
+			}
+			if req.Status == StatusApproved {
+				if err := s.emit(ctx, repo, req, audit.EventTypeApprovalGranted, now, Actor{Account: "system"}, map[string]any{
+					"reason":         "required_approvals=0",
+					"Request_Origin": "SYSTEM",
+				}); err != nil {
+					return 0, nil, err
+				}
+			}
+			encoded, err := json.Marshal(req)
+			if err != nil {
+				return 0, nil, err
+			}
+			return 202, encoded, nil
+		})
+	if err != nil {
+		return nil, false, err
+	}
+	if statusCode != 202 {
+		return nil, false, fmt.Errorf("unexpected create status %d", statusCode)
+	}
+	var stored Request
+	if err := json.Unmarshal(body, &stored); err != nil {
+		return nil, false, err
+	}
+	return &stored, replayed, nil
+}
+
+// Decide records an approval/denial and advances the state machine. It is
+// idempotent per (request, Idempotency-Key).
+func (s *Service) Decide(ctx context.Context, requestID string, expectedRevision int64, actor Actor, decision Decision, reason, idempotencyKey, requestHash string) (result *Request, replayed bool, err error) {
+	if decision != DecisionApprove && decision != DecisionDeny {
+		return nil, false, ErrInvalidRequest
+	}
+	now := s.clock().UTC()
+	scope := "decideApproval:" + requestID
+
+	statusCode, body, replayed, err := s.idempotent(ctx, scope, idempotencyKey, requestHash,
+		func(repo Repository) (int, []byte, error) {
+			req, err := repo.GetRequest(ctx, requestID)
+			if err != nil {
+				return 0, nil, err
+			}
+			existing, err := repo.ListApprovals(ctx, requestID)
+			if err != nil {
+				return 0, nil, err
+			}
+			approvals := make([]Approval, 0, len(existing))
+			for _, a := range existing {
+				if a.Decision == DecisionApprove {
+					approvals = append(approvals, a)
+				}
+			}
+
+			switch decision {
+			case DecisionApprove:
+				if err := req.Approve(now, expectedRevision, actor, approvals); err != nil {
+					return 0, nil, err
+				}
+			case DecisionDeny:
+				if err := req.Deny(now, expectedRevision, actor, reason); err != nil {
+					return 0, nil, err
+				}
+			}
+
+			if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
+				return 0, nil, err
+			}
+			approvalID, err := s.newID()
+			if err != nil {
+				return 0, nil, err
+			}
+			approval := Approval{
+				ID:                  approvalID,
+				RequestID:           requestID,
+				ApproverSubjectUUID: actor.SubjectUUID,
+				ApproverAccount:     actor.Account,
+				ApproverDeviceUUID:  actor.DeviceUUID,
+				Decision:            decision,
+				Reason:              reason,
+				AuthMethod:          actor.AuthMethod,
+				DecidedAt:           now,
+				RequestRevision:     expectedRevision,
+			}
+			if err := repo.CreateApproval(ctx, &approval); err != nil {
+				return 0, nil, err
+			}
+
+			eventType := audit.EventTypeApprovalGranted
+			if decision == DecisionDeny {
+				eventType = audit.EventTypeApprovalDenied
+			}
+			if err := s.emit(ctx, repo, req, eventType, now, actor, map[string]any{
+				"decision": decision,
+				"reason":   reason,
+			}); err != nil {
+				return 0, nil, err
+			}
+			encoded, err := json.Marshal(req)
+			if err != nil {
+				return 0, nil, err
+			}
+			return 200, encoded, nil
+		})
+	if err != nil {
+		return nil, false, err
+	}
+	var stored Request
+	if err := json.Unmarshal(body, &stored); err != nil {
+		return nil, false, err
+	}
+	if statusCode != 200 {
+		return nil, false, fmt.Errorf("unexpected decision status %d", statusCode)
+	}
+	return &stored, replayed, nil
+}
+
+// Cancel moves a PENDING request to CANCELLED.
+func (s *Service) Cancel(ctx context.Context, requestID string, expectedRevision int64) error {
+	now := s.clock().UTC()
+	return s.repo.WithTx(ctx, func(repo Repository) error {
+		req, err := repo.GetRequest(ctx, requestID)
+		if err != nil {
+			return err
+		}
+		if err := req.Cancel(now, expectedRevision); err != nil {
+			return err
+		}
+		if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
+			return err
+		}
+		return s.emit(ctx, repo, req, audit.EventTypeRequestCancelled, now, Actor{}, nil)
+	})
+}
+
+// MarkIssued records a successful signing result.
+func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevision int64, certificateJSON []byte) error {
+	now := s.clock().UTC()
+	return s.repo.WithTx(ctx, func(repo Repository) error {
+		req, err := repo.GetRequest(ctx, requestID)
+		if err != nil {
+			return err
+		}
+		if err := req.MarkIssued(now, expectedRevision, certificateJSON); err != nil {
+			return err
+		}
+		if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
+			return err
+		}
+		return s.emit(ctx, repo, req, audit.EventTypeCertificateIssued, now, Actor{}, nil)
+	})
+}
+
+// MarkFailed records a terminal signing failure.
+func (s *Service) MarkFailed(ctx context.Context, requestID string, expectedRevision int64, failure Failure) error {
+	now := s.clock().UTC()
+	return s.repo.WithTx(ctx, func(repo Repository) error {
+		req, err := repo.GetRequest(ctx, requestID)
+		if err != nil {
+			return err
+		}
+		if err := req.MarkFailed(now, expectedRevision, failure); err != nil {
+			return err
+		}
+		if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
+			return err
+		}
+		return s.emit(ctx, repo, req, audit.EventTypeIssuanceFailed, now, Actor{}, map[string]any{
+			"failure_code": failure.Code,
+		})
+	})
+}
+
+// ExpireDue expires at most limit PENDING requests whose approval deadline has
+// passed. Revision conflicts mean a concurrent decision won and are skipped.
+func (s *Service) ExpireDue(ctx context.Context, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	now := s.clock().UTC()
+	candidates, err := s.repo.ListExpiredRequests(ctx, now, limit)
+	if err != nil {
+		return 0, err
+	}
+	expired := 0
+	for _, candidate := range candidates {
+		err := s.repo.WithTx(ctx, func(repo Repository) error {
+			req, err := repo.GetRequest(ctx, candidate.ID)
+			if err != nil {
+				return err
+			}
+			if req.Status != StatusPending || now.Before(req.ExpiresAt) {
+				return nil
+			}
+			expected := req.Revision
+			if err := req.Expire(now, expected); err != nil {
+				if errors.Is(err, ErrRevisionConflict) || errors.Is(err, ErrRequestExpired) {
+					return nil
+				}
+				return err
+			}
+			if err := repo.UpdateRequest(ctx, req, expected); err != nil {
+				return err
+			}
+			return s.emit(ctx, repo, req, audit.EventTypeRequestExpired, now, Actor{}, nil)
+		})
+		if err != nil && !errors.Is(err, ErrRevisionConflict) {
+			return expired, err
+		}
+		if err == nil {
+			expired++
+		}
+	}
+	return expired, nil
+}
+
+// prepareNewRequest applies server-side defaults, policy clamping and domain
+// invariants. It mutates req and must only be called once per new request.
+func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
+	if req == nil {
+		return ErrInvalidRequest
+	}
+	if req.ID == "" {
+		id, err := s.newID()
+		if err != nil {
+			return err
+		}
+		req.ID = id
+	} else if !IsUUID(req.ID) {
+		return ErrInvalidRequest
+	}
+
+	if req.RequiredApprovals < 0 || req.RequiredApprovals > 2 {
+		return ErrInvalidApprovalCount
+	}
+	if req.SingleDeviceMode && req.RequiredApprovals > 1 {
+		return ErrSingleDeviceMode
+	}
+	if err := ValidatePrincipals(req.Principals); err != nil {
+		return err
+	}
+	if err := ValidateAudit(req.Audit); err != nil {
+		return err
+	}
+
+	req.CertificatePurpose = normalizePurpose(req.CertificatePurpose)
+	ttl := req.RequestedTTLSeconds
+	if ttl == 0 && req.CertificatePurpose == PurposeStandard {
+		ttl = int(s.cfg.DefaultTTL / time.Second)
+	}
+	switch req.CertificatePurpose {
+	case PurposeStandard:
+		if ttl < 60 {
+			return ErrTTLOutOfPolicy
+		}
+		max := int(s.cfg.MaxTTL / time.Second)
+		if ttl > max {
+			ttl = max
+		}
+	case PurposeBreakGlassCache:
+		if !validBreakGlassEntitlement(req.BreakGlassEntitlementID) {
+			return ErrInvalidRequest
+		}
+		if len(req.Principals) > 1 {
+			return ErrInvalidPrincipal
+		}
+		if ttl < 300 {
+			return ErrTTLOutOfPolicy
+		}
+		max := int(s.cfg.BreakGlassMaxTTL / time.Second)
+		if ttl > max {
+			ttl = max
+		}
+	default:
+		return ErrInvalidRequest
+	}
+	// A policy TTL cap is tighter than the process-level maximum and is applied
+	// after it, never widening the contract limit.
+	if req.PolicyTTLCapSeconds > 0 && ttl > req.PolicyTTLCapSeconds {
+		ttl = req.PolicyTTLCapSeconds
+	}
+	req.EffectiveTTLSeconds = ttl
+
+	req.CreatedAt = now
+	req.UpdatedAt = now
+	req.ExpiresAt = now.Add(s.cfg.ApprovalWindow)
+	req.Status = StatusPending
+	req.Revision = 0
+	if req.PolicyDenied {
+		req.Status = StatusDenied
+		req.Revision = 1
+	} else if req.RequiredApprovals == 0 {
+		// No human approval is required: the request moves directly to
+		// APPROVED, but signing still happens later through MarkIssued.
+		req.Status = StatusApproved
+		req.Revision = 1
+	}
+	return nil
+}
+
+// idempotent executes fn at most once per (scope, key). LockIdempotency
+// serializes concurrent callers in the backing store so a replayed request
+// cannot create duplicate side effects.
+func (s *Service) idempotent(ctx context.Context, scope, key, requestHash string, fn func(Repository) (int, []byte, error)) (int, []byte, bool, error) {
+	return runIdempotent(ctx, s.repo, s.clock, s.cfg.IdempotencyTTL, scope, key, requestHash, fn)
+}
+
+func (s *Service) emit(ctx context.Context, repo Repository, req *Request, eventType audit.EventType, at time.Time, actor Actor, extra map[string]any) error {
+	eventID, err := s.newID()
+	if err != nil {
+		return err
+	}
+	payload := map[string]any{
+		"RequestID":       req.ID,
+		"EventType":       eventType,
+		"Status":          req.Status,
+		"Revision":        req.Revision,
+		"Subject_UUID":    req.Audit.SubjectUUID,
+		"Initiator_UUID":  req.Audit.InitiatorUUID,
+		"Target_UUID":     req.Audit.TargetUUID,
+		"ConnectionMode":  req.Audit.ConnectionMode,
+		"Principals":      req.Principals,
+		"TTL_Seconds":     req.EffectiveTTLSeconds,
+		"Request_Origin":  originFor(eventType),
+		"EventTime":       at,
+		"Observed_Source": req.Audit.InitiatorIP,
+	}
+	if actor.SubjectUUID != "" {
+		payload["Approver_UUID"] = actor.SubjectUUID
+	}
+	if actor.Account != "" {
+		payload["Approver_Account"] = actor.Account
+	}
+	if actor.DeviceUUID != "" {
+		payload["Approver_Device_UUID"] = actor.DeviceUUID
+	}
+	if actor.AuthMethod != "" {
+		payload["Approval_Method"] = actor.AuthMethod
+	}
+	if req.PolicyID != "" {
+		payload["Policy_ID"] = req.PolicyID
+	}
+	if req.PolicyDecision != "" {
+		payload["Policy_Decision"] = req.PolicyDecision
+	}
+	if len(req.PolicyReasons) > 0 {
+		payload["Policy_Reasons"] = req.PolicyReasons
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return repo.AppendAudit(ctx, audit.Event{
+		EventID:       eventID,
+		SchemaVersion: audit.SchemaVersion,
+		RequestID:     req.ID,
+		EventType:     eventType,
+		EventTime:     at,
+		RecordedAt:    s.clock().UTC(),
+		Payload:       encoded,
+	})
+}
+
+func originFor(eventType audit.EventType) string {
+	switch eventType {
+	case audit.EventTypeApprovalGranted, audit.EventTypeApprovalDenied:
+		return "WINDOWS_APPROVAL"
+	case audit.EventTypeRequestReceived:
+		return "CLI"
+	default:
+		return "SYSTEM"
+	}
+}

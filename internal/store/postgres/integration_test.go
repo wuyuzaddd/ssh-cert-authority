@@ -1,0 +1,477 @@
+package postgres_test
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/deviceca"
+	"github.com/cloudtools/ssh-cert-authority/internal/devicetoken"
+	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+	"github.com/cloudtools/ssh-cert-authority/internal/store/postgres"
+)
+
+// These tests require a real Postgres. They are skipped unless
+// SSHCA_TEST_DATABASE_URL is set, so `go test ./...` still passes in a clean
+// checkout. Run locally with:
+//
+//	SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
+//	  go test ./internal/store/postgres -run Integration -v
+func integrationStore(t *testing.T) (*postgres.Store, *domain.Service) {
+	t.Helper()
+	dsn := os.Getenv("SSHCA_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("SSHCA_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	store, err := postgres.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open postgres: %v", err)
+	}
+	t.Cleanup(store.Close)
+	if err := postgres.Migrate(ctx, store.Pool()); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if _, err := store.Pool().Exec(ctx, `TRUNCATE audit_events, approvals, idempotency_keys,
+		certificate_requests, devices, subjects, ca_keys, bundles, krl_versions,
+		break_glass_entitlements, enrollment_tokens, device_events, pending_revocations,
+		break_glass_cache RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	svc := domain.NewService(store, domain.DefaultConfig())
+	return store, svc
+}
+
+func integrationRequest() *domain.Request {
+	return &domain.Request{
+		RequestedTTLSeconds: 300,
+		Principals:          []string{"alice"},
+		PublicKey:           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyMaterial alice@host",
+		Audit: domain.AuditContext{
+			ConnectionMode:    domain.ConnectionModeDirect,
+			SubjectUUID:       "11111111-1111-4111-8111-111111111111",
+			SubjectAccount:    "alice@corp.example.com",
+			SubjectType:       domain.SubjectTypeHuman,
+			InitiatorUUID:     "22222222-2222-4222-8222-222222222222",
+			InitiatorHostname: "win-alice-01",
+			InitiatorIP:       "10.10.20.15",
+			InitiatorPlatform: domain.PlatformWindows,
+			TargetUUID:        "33333333-3333-4333-8333-333333333333",
+			TargetHostname:    "prod-db-01",
+			TargetIP:          "10.0.30.8",
+			AppContext:        "ssh",
+			AppContextSource:  domain.AppContextSourceDeclared,
+		},
+		RequiredApprovals: 1,
+	}
+}
+
+func TestIntegrationMigrationsAreRepeatable(t *testing.T) {
+	store, _ := integrationStore(t)
+	ctx := context.Background()
+	if err := postgres.Migrate(ctx, store.Pool()); err != nil {
+		t.Fatalf("second migrate: %v", err)
+	}
+	if err := postgres.Migrate(ctx, store.Pool()); err != nil {
+		t.Fatalf("third migrate: %v", err)
+	}
+	var count int
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 5 {
+		t.Fatalf("schema_migrations rows = %d, want 5", count)
+	}
+	for _, table := range []string{
+		"certificate_requests", "approvals", "devices", "subjects", "idempotency_keys",
+		"audit_events", "ca_keys", "bundles", "krl_versions", "break_glass_entitlements",
+		"enrollment_tokens", "device_events", "pending_revocations", "break_glass_cache",
+	} {
+		var exists bool
+		if err := store.Pool().QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = $1)`, table).Scan(&exists); err != nil {
+			t.Fatal(err)
+		}
+		if !exists {
+			t.Fatalf("table %s missing", table)
+		}
+	}
+}
+
+func TestIntegrationRoundTripPendingRequest(t *testing.T) {
+	_, svc := integrationStore(t)
+	ctx := context.Background()
+	created, _, err := svc.CreateRequest(ctx, integrationRequest(), "create-1", "hash-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.GetRequest(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != domain.StatusPending || got.Revision != 0 {
+		t.Fatalf("got %s/%d, want PENDING/0", got.Status, got.Revision)
+	}
+	if got.Decision != nil || got.Failure != nil || got.Certificate != nil {
+		t.Fatalf("nullable fields should be nil: decision=%+v failure=%+v certificate=%q", got.Decision, got.Failure, got.Certificate)
+	}
+	if len(got.PolicyReasons) != 0 {
+		t.Fatalf("policy reasons = %v, want empty", got.PolicyReasons)
+	}
+	if got.Principals[0] != "alice" || got.Audit.SubjectUUID != "11111111-1111-4111-8111-111111111111" {
+		t.Fatalf("unexpected round trip: %+v", got)
+	}
+}
+
+func TestIntegrationS5RequestOptionsAndPendingList(t *testing.T) {
+	_, svc := integrationStore(t)
+	ctx := context.Background()
+	req := integrationRequest()
+	req.PolicyID = "policy-test"
+	req.PolicyDecision = "ALLOW"
+	req.PolicyReasons = []string{"TARGET_GROUP_MATCHED:test"}
+	req.PolicyTTLCapSeconds = 300
+	req.ApproverFallbackSeconds = 42
+	permitPTY := true
+	req.CertificateOptions = &domain.CertificateOptions{PermitPTY: &permitPTY, SourceAddress: []string{"10.0.0.0/8"}}
+	created, _, err := svc.CreateRequest(ctx, req, "create-s5", "hash-s5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.GetRequest(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PolicyID != "policy-test" || got.PolicyDecision != "ALLOW" || len(got.PolicyReasons) != 1 || got.ApproverFallbackSeconds != 42 {
+		t.Fatalf("policy metadata not persisted: %+v", got)
+	}
+	if got.CertificateOptions == nil || len(got.CertificateOptions.SourceAddress) != 1 || got.CertificateOptions.PermitPTY == nil || !*got.CertificateOptions.PermitPTY {
+		t.Fatalf("certificate options not persisted: %+v", got.CertificateOptions)
+	}
+	page, err := svc.ListPendingRequests(ctx, got.Audit.SubjectUUID, nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page) != 1 || page[0].ID != got.ID {
+		t.Fatalf("unexpected pending page: %+v", page)
+	}
+}
+
+func TestIntegrationConcurrentDecisions(t *testing.T) {
+	_, svc := integrationStore(t)
+	ctx := context.Background()
+	req, _, err := svc.CreateRequest(ctx, integrationRequest(), "create-1", "hash-1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	subjects := []string{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}
+	var wg sync.WaitGroup
+	results := make(chan error, 2)
+	for i, subject := range subjects {
+		wg.Add(1)
+		go func(i int, subject string) {
+			defer wg.Done()
+			_, _, err := svc.Decide(ctx, req.ID, 0,
+				domain.Actor{SubjectUUID: subject, Account: subject, DeviceUUID: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", AuthMethod: "WINDOWS_HELLO"},
+				domain.DecisionApprove, "", fmt.Sprintf("decision-%d", i), fmt.Sprintf("hash-d%d", i))
+			results <- err
+		}(i, subject)
+	}
+	wg.Wait()
+	close(results)
+
+	var ok, conflict int
+	for err := range results {
+		switch {
+		case err == nil:
+			ok++
+		case errors.Is(err, domain.ErrRevisionConflict),
+			// If the loser reads after the winner commits it observes the
+			// already-APPROVED request; both outcomes prove only one decision won.
+			errors.Is(err, domain.ErrRequestNotPending):
+			conflict++
+		default:
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if ok != 1 || conflict != 1 {
+		t.Fatalf("ok=%d conflicts=%d, want 1/1", ok, conflict)
+	}
+}
+
+func TestIntegrationDuplicateApproval(t *testing.T) {
+	_, svc := integrationStore(t)
+	ctx := context.Background()
+	req := integrationRequest()
+	req.RequiredApprovals = 2
+	req, _, err := svc.CreateRequest(ctx, req, "create-1", "hash-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := domain.Actor{SubjectUUID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Account: "alice", DeviceUUID: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", AuthMethod: "WINDOWS_HELLO"}
+	first, _, err := svc.Decide(ctx, req.ID, 0, actor, domain.DecisionApprove, "", "d1", "h1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = svc.Decide(ctx, req.ID, first.Revision, actor, domain.DecisionApprove, "", "d2", "h2")
+	if !errors.Is(err, domain.ErrDuplicateApproval) {
+		t.Fatalf("got %v, want ErrDuplicateApproval", err)
+	}
+}
+
+func TestIntegrationIdempotencyConflict(t *testing.T) {
+	_, svc := integrationStore(t)
+	ctx := context.Background()
+	if _, _, err := svc.CreateRequest(ctx, integrationRequest(), "same-key", "hash-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.CreateRequest(ctx, integrationRequest(), "same-key", "hash-a"); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if _, _, err := svc.CreateRequest(ctx, integrationRequest(), "same-key", "hash-b"); !errors.Is(err, domain.ErrIdempotencyConflict) {
+		t.Fatalf("got %v, want ErrIdempotencyConflict", err)
+	}
+}
+
+func TestIntegrationExpiry(t *testing.T) {
+	store, svc := integrationStore(t)
+	ctx := context.Background()
+	req, _, err := svc.CreateRequest(ctx, integrationRequest(), "create-1", "hash-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pull the approval deadline into the past, then let the S1 expiry worker
+	// transition the request and write the outbox event.
+	if _, err := store.Pool().Exec(ctx,
+		`UPDATE certificate_requests SET expires_at = now() - interval '1 second' WHERE request_id = $1`, req.ID); err != nil {
+		t.Fatal(err)
+	}
+	count, err := svc.ExpireDue(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("expired %d requests, want 1", count)
+	}
+	got, err := svc.GetRequest(ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != domain.StatusExpired || got.Revision != 1 {
+		t.Fatalf("got %s/%d, want EXPIRED/1", got.Status, got.Revision)
+	}
+	var auditCount int
+	if err := store.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM audit_events WHERE request_id = $1 AND event_type = 'REQUEST_EXPIRED'`, req.ID).Scan(&auditCount); err != nil {
+		t.Fatal(err)
+	}
+	if auditCount != 1 {
+		t.Fatalf("expiry audit events = %d, want 1", auditCount)
+	}
+}
+
+// ---------------------------------------------------------------- S2 devices --
+
+func integrationDeviceService(t *testing.T, store *postgres.Store) *domain.DeviceService {
+	t.Helper()
+	ca, err := deviceca.NewEphemeral()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens, err := devicetoken.NewManager([]byte("0123456789abcdef0123456789abcdef"), time.Minute, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return domain.NewDeviceService(store, domain.DefaultDeviceConfig(), ca, tokens)
+}
+
+func integrationCSR(t *testing.T) []byte {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "device"}}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
+}
+
+func TestIntegrationDeviceEnrollmentAndRevocation(t *testing.T) {
+	store, svc := integrationStore(t)
+	deviceSvc := integrationDeviceService(t, store)
+	ctx := context.Background()
+
+	const deviceUUID = "d0000000-0000-4000-8000-000000000101"
+	const subjectUUID = "c0000000-0000-4000-8000-000000000101"
+
+	token, err := deviceSvc.IssueEnrollmentToken(ctx, domain.EnrollmentTokenSpec{
+		DeviceUUID:     deviceUUID,
+		ClientType:     domain.ClientTypeWindowsGUI,
+		SubjectUUID:    subjectUUID,
+		SubjectAccount: "alice@corp.example.com",
+		SubjectType:    domain.SubjectTypeHuman,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrolled, _, err := deviceSvc.Enroll(ctx, domain.EnrollInput{
+		DeviceUUID:     deviceUUID,
+		Hostname:       "win-gui-01",
+		Platform:       domain.PlatformWindows,
+		ClientType:     domain.ClientTypeWindowsGUI,
+		SubjectUUID:    subjectUUID,
+		SubjectAccount: "alice@corp.example.com",
+		CSRPEM:         integrationCSR(t),
+	}, token, "integration-enroll-0001", "integration-hash-0001")
+	if err != nil {
+		t.Fatalf("enroll: %v", err)
+	}
+	if !enrolled.ApprovalCapable {
+		t.Fatal("GUI device should be approval capable")
+	}
+
+	device, err := store.GetDevice(ctx, deviceUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if device.MTLSFingerprintSHA256 == "" || device.MTLSNotAfter == nil {
+		t.Fatalf("device mTLS binding missing: %+v", device)
+	}
+
+	// Create and issue a certificate for this device so revocation has a serial
+	// to queue.
+	req := integrationRequest()
+	req.RequiredApprovals = 0
+	req.Audit.InitiatorUUID = deviceUUID
+	created, _, err := svc.CreateRequest(ctx, req, "integration-cert-0001", "integration-cert-hash-0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	certJSON, _ := json.Marshal(map[string]any{
+		"certificate":        "ssh-ed25519-cert-v01@openssh.com AAAA",
+		"ca_key_id":          "ca-integration-01",
+		"serial":             "12345",
+		"key_id":             "sshca:" + created.ID,
+		"principals":         []string{"alice"},
+		"valid_after":        time.Now().UTC().Format(time.RFC3339),
+		"valid_before":       time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339),
+		"fingerprint_sha256": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+		"certificate_type":   "user",
+		"issued_at":          time.Now().UTC().Format(time.RFC3339),
+	})
+	if err := svc.MarkIssued(ctx, created.ID, created.Revision, certJSON); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.CreateBreakGlassCacheEntry(ctx, &domain.BreakGlassCacheEntry{
+		ID:         "f0000000-0000-4000-8000-000000000101",
+		DeviceUUID: deviceUUID,
+		RequestID:  created.ID,
+		Serial:     "12346",
+		CAKeyID:    "ca-integration-01",
+		ExpiresAt:  time.Now().UTC().Add(24 * time.Hour),
+		CreatedAt:  time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	result, _, err := deviceSvc.Revoke(ctx, deviceUUID, domain.RevokeInput{
+		Reason: "integration revocation",
+		Actor:  "admin@corp.example.com",
+	}, "integration-revoke-0001", "integration-revoke-hash-0001")
+	if err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if result.CertificatesRevoked != 2 || !result.KRLVersionPending {
+		t.Fatalf("unexpected revoke result: %+v", result)
+	}
+
+	var pending int
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM pending_revocations WHERE device_uuid = $1`, deviceUUID).Scan(&pending); err != nil {
+		t.Fatal(err)
+	}
+	if pending != 2 {
+		t.Fatalf("pending_revocations = %d, want 2", pending)
+	}
+
+	var cleared int
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM break_glass_cache WHERE device_uuid = $1 AND cleared_at IS NOT NULL`, deviceUUID).Scan(&cleared); err != nil {
+		t.Fatal(err)
+	}
+	if cleared != 1 {
+		t.Fatalf("cleared break-glass entries = %d, want 1", cleared)
+	}
+
+	var deviceEvents int
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM device_events WHERE device_uuid = $1`, deviceUUID).Scan(&deviceEvents); err != nil {
+		t.Fatal(err)
+	}
+	if deviceEvents < 2 { // enrolled + revoked
+		t.Fatalf("device_events = %d, want >= 2", deviceEvents)
+	}
+}
+
+func TestIntegrationStaleApprovalCapabilitySweep(t *testing.T) {
+	store, _ := integrationStore(t)
+	deviceSvc := integrationDeviceService(t, store)
+	ctx := context.Background()
+
+	const deviceUUID = "d0000000-0000-4000-8000-000000000102"
+	const subjectUUID = "c0000000-0000-4000-8000-000000000102"
+	token, err := deviceSvc.IssueEnrollmentToken(ctx, domain.EnrollmentTokenSpec{
+		DeviceUUID:     deviceUUID,
+		ClientType:     domain.ClientTypeWindowsGUI,
+		SubjectUUID:    subjectUUID,
+		SubjectAccount: "alice@corp.example.com",
+		SubjectType:    domain.SubjectTypeHuman,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := deviceSvc.Enroll(ctx, domain.EnrollInput{
+		DeviceUUID:     deviceUUID,
+		Hostname:       "win-gui-02",
+		Platform:       domain.PlatformWindows,
+		ClientType:     domain.ClientTypeWindowsGUI,
+		SubjectUUID:    subjectUUID,
+		SubjectAccount: "alice@corp.example.com",
+		CSRPEM:         integrationCSR(t),
+	}, token, "integration-enroll-0002", "integration-hash-0002"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Make the device look 31 days stale on heartbeat and keep it approval
+	// capable, then run the sweep.
+	if _, err := store.Pool().Exec(ctx,
+		`UPDATE devices SET created_at = now() - interval '31 days', last_seen_at = NULL, last_approval_at = NULL WHERE device_uuid = $1`,
+		deviceUUID); err != nil {
+		t.Fatal(err)
+	}
+	count, err := deviceSvc.RevokeStaleApprovalCapability(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("swept %d devices, want 1", count)
+	}
+	device, err := store.GetDevice(ctx, deviceUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if device.ApprovalCapable || device.ApprovalRevokedAt == nil {
+		t.Fatalf("device should have lost approval capability: %+v", device)
+	}
+}

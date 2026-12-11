@@ -1,0 +1,80 @@
+package domain
+
+import (
+	"context"
+	"time"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/audit"
+)
+
+// Repository is the persistence boundary for the request aggregate. All state
+// transitions in Service run inside WithTx, so the request update, approval row
+// and audit outbox row commit atomically.
+//
+// UpdateRequest uses optimistic concurrency: it must only apply the write when
+// the stored revision still equals expectedRevision, otherwise it returns
+// ErrRevisionConflict. This is what makes concurrent approvals deterministic.
+type Repository interface {
+	WithTx(ctx context.Context, fn func(Repository) error) error
+
+	Ping(ctx context.Context) error
+
+	CreateRequest(ctx context.Context, r *Request) error
+	GetRequest(ctx context.Context, id string) (*Request, error)
+	UpdateRequest(ctx context.Context, r *Request, expectedRevision int64) error
+	ListExpiredRequests(ctx context.Context, now time.Time, limit int) ([]*Request, error)
+	// ListPendingRequests returns PENDING requests for one Subject ordered by
+	// (created_at, request_id). A non-nil after cursor starts strictly after
+	// that position. S5 uses it for the approval inbox.
+	ListPendingRequests(ctx context.Context, subjectUUID string, after *RequestCursor, limit int) ([]*Request, error)
+
+	ListApprovals(ctx context.Context, requestID string) ([]Approval, error)
+	CreateApproval(ctx context.Context, a *Approval) error
+
+	// LockIdempotency serializes concurrent executions of the same scope/key
+	// inside the current transaction. Postgres uses a transaction-scoped
+	// advisory lock; the in-memory repository relies on its mutex.
+	LockIdempotency(ctx context.Context, scope, key string) error
+	GetIdempotency(ctx context.Context, scope, key string) (*IdempotencyRecord, error)
+	PutIdempotency(ctx context.Context, rec *IdempotencyRecord) error
+
+	// AppendAudit writes to the audit outbox in the current transaction. S1
+	// does not forward to WORM/SIEM.
+	AppendAudit(ctx context.Context, event audit.Event) error
+
+	// ------------------------------------------------------------ devices ---
+	// S2 device identity, enrolment and revocation. All methods participate in
+	// the current transaction so enrolment/revocation and their audit records
+	// commit atomically.
+
+	UpsertSubject(ctx context.Context, s *Subject) error
+	GetSubject(ctx context.Context, subjectUUID string) (*Subject, error)
+
+	CreateDevice(ctx context.Context, d *Device) error
+	GetDevice(ctx context.Context, deviceUUID string) (*Device, error)
+	// UpdateDevice applies an optimistic update. expectedRevision must match the
+	// stored devices.revision.
+	UpdateDevice(ctx context.Context, d *Device, expectedRevision int64) error
+	TouchDevice(ctx context.Context, deviceUUID string, at time.Time) error
+	RecordApprovalActivity(ctx context.Context, deviceUUID string, at time.Time) error
+	ListStaleApprovalDevices(ctx context.Context, approvalCutoff, heartbeatCutoff time.Time, limit int) ([]*Device, error)
+
+	CreateEnrollmentToken(ctx context.Context, t *EnrollmentToken) error
+	// ConsumeEnrollmentToken atomically marks the token used. It returns
+	// ErrEnrollmentTokenInvalid if the token is unknown, expired, already used
+	// or bound to a different device.
+	ConsumeEnrollmentToken(ctx context.Context, tokenHash, deviceUUID string, now time.Time) (*EnrollmentToken, error)
+
+	CreateDeviceEvent(ctx context.Context, e *DeviceEvent) error
+
+	// CreatePendingRevocation inserts a serial into the next-KRL queue. It
+	// returns false when the (ca_key_id, serial) pair was already queued.
+	CreatePendingRevocation(ctx context.Context, r *PendingRevocation) (bool, error)
+	ListPendingRevocations(ctx context.Context, limit int) ([]PendingRevocation, error)
+
+	ListIssuedCertificatesForDevice(ctx context.Context, deviceUUID string, now time.Time) ([]IssuedCertificateRef, error)
+
+	CreateBreakGlassCacheEntry(ctx context.Context, e *BreakGlassCacheEntry) error
+	ListBreakGlassCacheForDevice(ctx context.Context, deviceUUID string, now time.Time) ([]BreakGlassCacheEntry, error)
+	ClearBreakGlassCacheForDevice(ctx context.Context, deviceUUID string, at time.Time, reason string) (int, error)
+}

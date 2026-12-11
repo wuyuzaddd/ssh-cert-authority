@@ -1,0 +1,265 @@
+// Package memory provides an in-memory implementation of domain.Repository.
+//
+// It exists for fast unit tests of the state machine and for local demos. It
+// mirrors the transactional and optimistic-concurrency behaviour of the
+// Postgres store but is not a production persistence backend.
+package memory
+
+import (
+	"context"
+	"encoding/json"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/audit"
+	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+)
+
+type state struct {
+	requests  map[string]*domain.Request
+	approvals map[string][]domain.Approval
+	idem      map[string]domain.IdempotencyRecord
+	events    []audit.Event
+
+	subjects           map[string]*domain.Subject
+	devices            map[string]*domain.Device
+	enrollmentTokens   map[string]*domain.EnrollmentToken
+	deviceEvents       []domain.DeviceEvent
+	pendingRevocations map[string]*domain.PendingRevocation
+	breakGlassCache    map[string]*domain.BreakGlassCacheEntry
+}
+
+// Store is a concurrency-safe in-memory repository.
+type Store struct {
+	mu    *sync.Mutex
+	state *state
+	inTx  bool
+}
+
+var _ domain.Repository = (*Store)(nil)
+
+// New returns an empty in-memory store.
+func New() *Store {
+	return &Store{
+		mu: &sync.Mutex{},
+		state: &state{
+			requests:           make(map[string]*domain.Request),
+			approvals:          make(map[string][]domain.Approval),
+			idem:               make(map[string]domain.IdempotencyRecord),
+			subjects:           make(map[string]*domain.Subject),
+			devices:            make(map[string]*domain.Device),
+			enrollmentTokens:   make(map[string]*domain.EnrollmentToken),
+			pendingRevocations: make(map[string]*domain.PendingRevocation),
+			breakGlassCache:    make(map[string]*domain.BreakGlassCacheEntry),
+		},
+	}
+}
+
+func (s *Store) WithTx(ctx context.Context, fn func(domain.Repository) error) error {
+	if s.inTx {
+		return fn(s)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Snapshot and restore on error so unit tests exercise the same rollback
+	// semantics as the Postgres store.
+	snapshot := cloneState(s.state)
+	tx := &Store{mu: s.mu, state: snapshot, inTx: true}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	s.state = snapshot
+	return nil
+}
+
+func cloneState(in *state) *state {
+	out := &state{
+		requests:           make(map[string]*domain.Request, len(in.requests)),
+		approvals:          make(map[string][]domain.Approval, len(in.approvals)),
+		idem:               make(map[string]domain.IdempotencyRecord, len(in.idem)),
+		events:             append([]audit.Event(nil), in.events...),
+		subjects:           make(map[string]*domain.Subject, len(in.subjects)),
+		devices:            make(map[string]*domain.Device, len(in.devices)),
+		enrollmentTokens:   make(map[string]*domain.EnrollmentToken, len(in.enrollmentTokens)),
+		deviceEvents:       append([]domain.DeviceEvent(nil), in.deviceEvents...),
+		pendingRevocations: make(map[string]*domain.PendingRevocation, len(in.pendingRevocations)),
+		breakGlassCache:    make(map[string]*domain.BreakGlassCacheEntry, len(in.breakGlassCache)),
+	}
+	for k, v := range in.requests {
+		out.requests[k] = cloneRequest(v)
+	}
+	for k, v := range in.approvals {
+		out.approvals[k] = append([]domain.Approval(nil), v...)
+	}
+	for k, v := range in.idem {
+		out.idem[k] = v
+	}
+	for k, v := range in.subjects {
+		out.subjects[k] = clone(v)
+	}
+	for k, v := range in.devices {
+		out.devices[k] = clone(v)
+	}
+	for k, v := range in.enrollmentTokens {
+		out.enrollmentTokens[k] = clone(v)
+	}
+	for k, v := range in.pendingRevocations {
+		out.pendingRevocations[k] = clone(v)
+	}
+	for k, v := range in.breakGlassCache {
+		out.breakGlassCache[k] = clone(v)
+	}
+	return out
+}
+
+func (s *Store) lock() func() {
+	if s.inTx {
+		return func() {}
+	}
+	s.mu.Lock()
+	return s.mu.Unlock
+}
+
+func (s *Store) Ping(context.Context) error { return nil }
+
+func (s *Store) CreateRequest(_ context.Context, r *domain.Request) error {
+	defer s.lock()()
+	if _, exists := s.state.requests[r.ID]; exists {
+		return domain.ErrInvalidRequest
+	}
+	s.state.requests[r.ID] = cloneRequest(r)
+	return nil
+}
+
+func (s *Store) GetRequest(_ context.Context, id string) (*domain.Request, error) {
+	defer s.lock()()
+	r, ok := s.state.requests[id]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	return cloneRequest(r), nil
+}
+
+func (s *Store) UpdateRequest(_ context.Context, r *domain.Request, expectedRevision int64) error {
+	defer s.lock()()
+	stored, ok := s.state.requests[r.ID]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	if stored.Revision != expectedRevision {
+		return domain.ErrRevisionConflict
+	}
+	s.state.requests[r.ID] = cloneRequest(r)
+	return nil
+}
+
+func (s *Store) ListExpiredRequests(_ context.Context, now time.Time, limit int) ([]*domain.Request, error) {
+	defer s.lock()()
+	var out []*domain.Request
+	for _, r := range s.state.requests {
+		if len(out) >= limit {
+			break
+		}
+		if r.Status == domain.StatusPending && !now.Before(r.ExpiresAt) {
+			out = append(out, cloneRequest(r))
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) ListPendingRequests(_ context.Context, subjectUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
+	defer s.lock()()
+	var out []*domain.Request
+	for _, r := range s.state.requests {
+		if r.Status != domain.StatusPending || r.Audit.SubjectUUID != subjectUUID {
+			continue
+		}
+		if after != nil {
+			if r.CreatedAt.Before(after.CreatedAt) ||
+				(r.CreatedAt.Equal(after.CreatedAt) && r.ID <= after.RequestID) {
+				continue
+			}
+		}
+		out = append(out, cloneRequest(r))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *Store) ListApprovals(_ context.Context, requestID string) ([]domain.Approval, error) {
+	defer s.lock()()
+	stored := s.state.approvals[requestID]
+	out := make([]domain.Approval, len(stored))
+	copy(out, stored)
+	return out, nil
+}
+
+func (s *Store) CreateApproval(_ context.Context, a *domain.Approval) error {
+	defer s.lock()()
+	for _, existing := range s.state.approvals[a.RequestID] {
+		if existing.ApproverSubjectUUID == a.ApproverSubjectUUID {
+			return domain.ErrDuplicateApproval
+		}
+	}
+	s.state.approvals[a.RequestID] = append(s.state.approvals[a.RequestID], *a)
+	return nil
+}
+
+func (s *Store) LockIdempotency(context.Context, string, string) error { return nil }
+
+func (s *Store) GetIdempotency(_ context.Context, scope, key string) (*domain.IdempotencyRecord, error) {
+	defer s.lock()()
+	rec, ok := s.state.idem[scope+"\x00"+key]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	return &rec, nil
+}
+
+func (s *Store) PutIdempotency(_ context.Context, rec *domain.IdempotencyRecord) error {
+	defer s.lock()()
+	k := rec.Scope + "\x00" + rec.Key
+	if existing, ok := s.state.idem[k]; ok {
+		if existing.RequestHash != rec.RequestHash {
+			return domain.ErrIdempotencyConflict
+		}
+		return nil
+	}
+	s.state.idem[k] = *rec
+	return nil
+}
+
+func (s *Store) AppendAudit(_ context.Context, e audit.Event) error {
+	defer s.lock()()
+	s.state.events = append(s.state.events, e)
+	return nil
+}
+
+// Events returns a copy of the audit outbox for assertions.
+func (s *Store) Events() []audit.Event {
+	defer s.lock()()
+	out := make([]audit.Event, len(s.state.events))
+	copy(out, s.state.events)
+	return out
+}
+
+func cloneRequest(r *domain.Request) *domain.Request {
+	encoded, err := json.Marshal(r)
+	if err != nil {
+		panic(err)
+	}
+	var out domain.Request
+	if err := json.Unmarshal(encoded, &out); err != nil {
+		panic(err)
+	}
+	return &out
+}

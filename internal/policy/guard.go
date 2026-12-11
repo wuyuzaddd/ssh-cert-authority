@@ -1,0 +1,55 @@
+package policy
+
+import (
+	"context"
+	"fmt"
+)
+
+// GuardedProvider evaluates a primary provider (the built-in YAML policy) and
+// then one or more guards (for example OPA). A guard can only restrict the
+// primary decision:
+//   - any guard error returns the primary denial plus a fail-closed error;
+//   - any guard DENY denies the request;
+//   - a guard cannot raise TTL caps, lower approval counts or enable auto-sign.
+//
+// This is how OPA is enabled at runtime without replacing the YAML defaults.
+type GuardedProvider struct {
+	Primary Provider
+	Guards  []Provider
+}
+
+// NewGuardedProvider returns a fail-closed composite provider.
+func NewGuardedProvider(primary Provider, guards ...Provider) *GuardedProvider {
+	return &GuardedProvider{Primary: primary, Guards: guards}
+}
+
+// Evaluate implements Provider.
+func (g *GuardedProvider) Evaluate(ctx context.Context, input Input) (Decision, error) {
+	if g == nil || g.Primary == nil {
+		return Denied("", ReasonProviderUnavailable), fmt.Errorf("%w: guarded provider has no primary", ErrProviderError)
+	}
+	decision, err := g.Primary.Evaluate(ctx, input)
+	if err != nil {
+		return decision, err
+	}
+	if !decision.Allowed() {
+		return decision, nil
+	}
+	for _, guard := range g.Guards {
+		if guard == nil {
+			return Denied(decision.PolicyID, ReasonProviderUnavailable), fmt.Errorf("%w: nil policy guard", ErrProviderError)
+		}
+		guardDecision, guardErr := guard.Evaluate(ctx, input)
+		if guardErr != nil {
+			reasons := append([]string{}, decision.Reasons...)
+			reasons = append(reasons, guardDecision.Reasons...)
+			return Denied(decision.PolicyID, reasons...), guardErr
+		}
+		if !guardDecision.Allowed() {
+			reasons := append([]string{}, guardDecision.Reasons...)
+			reasons = append(reasons, decision.Reasons...)
+			return Denied(guardDecision.PolicyID, reasons...), nil
+		}
+	}
+	return decision, nil
+}

@@ -1,0 +1,325 @@
+# /v1 CA service (S1 foundation + S2 devices + S5 certificate/approval API)
+
+This fork keeps the upstream `ssh-cert-authority` code for signer/certificate
+encoding reuse, and adds a separate `/v1` service under `cmd/` and `internal/`.
+The legacy `/cert/requests` API is **not** restored.
+
+S2 is implemented: `POST /v1/devices/enroll` and
+`POST /v1/devices/{device_uuid}/revoke`, one-time enrolment tokens, the internal
+device mTLS CA, short-lived device tokens, approval-capability lifecycle and
+revocation-to-KRL bookkeeping.
+
+S5 is implemented: `POST /v1/certificates`, `GET /v1/certificates/{id}`,
+`GET /v1/approvals/pending`, `GET /v1/approvals/{id}` and
+`POST /v1/approvals/{id}/decision`, including policy evaluation, TTL clamping,
+approver routing/fallback, optimistic-concurrency decisions, ETag/long-poll
+status, and online signing through the S4 issuer.
+
+## Layout
+
+```text
+cmd/ca-service        process entrypoint: migrate, HTTP/TLS server, expiry/device workers
+cmd/ca-migrate        apply embedded migrations and exit
+internal/api          contract-shaped HTTP routing; S2 device + S5 certificate/approval handlers
+internal/audit        audit event model + WORM/SIEM hook boundary
+internal/config       environment configuration
+internal/deviceca     internal X.509 device CA for mTLS client certificates
+internal/devicetoken  HMAC-SHA256 device/admin JWTs bound to the mTLS fingerprint
+internal/domain       request aggregate, state machine, approvals, devices, idempotency
+internal/policy       PolicyProvider: YAML rules, optional OPA, IdP/CMDB attributes
+internal/signer       Signer interface (S4)
+internal/store/postgres  Postgres repository + embedded migrations
+internal/store/memory    in-memory repository for unit tests
+```
+
+Device wire DTOs are imported from the frozen contract module
+`sshca.local/contract` (local `replace` to `../sshCA-center/models/go`). Do not
+add a second hand-written set of device transport structs; see
+`sshCA-center/docs/CONTRACT-VERSION.md`.
+
+## Signer (S4)
+
+`internal/signer` implements the CA signing boundary and OpenSSH user
+certificate assembly. It does not expose HTTP and is not wired into
+`cmd/ca-service` until S5.
+
+| Backend | Use | Notes |
+|---|---|---|
+| `file` | development only | OpenSSH/PEM private key on disk; requires `DevMode` |
+| `ssh-agent` | development only | Select a key by SHA256 fingerprint or comment; requires `DevMode` |
+| `openbao-transit` | production (preferred) | Fetches the public key at startup; signs via Transit |
+| `gcp-kms` | production (retained) | Wraps the upstream GCP KMS signer |
+
+PKCS#11 is intentionally **not** exposed as a backend value until a real
+implementation exists; `Backend("pkcs11")` is rejected as an unknown backend.
+
+`signer.Open` fails closed for `file`/`ssh-agent` unless `Config.DevMode` is
+explicitly true. Signing failures are classified as `KMS_UNAVAILABLE`,
+`KMS_POLICY_DENIED`, `SIGNING_TIMEOUT`, `INVALID_PUBLIC_KEY` or
+`INTERNAL_ERROR` so S5 can map them to the contract failure/problem codes.
+
+`signer.Issuer` enforces `KeyID=sshca:<RequestID>`, ValidAfter=`now-30s`,
+ValidBefore=`now+TTL`, standard TTL ≤15 minutes, BreakGlass TTL ≤7 days,
+BreakGlass single-principal/no-forwarding, and rejects UUID principals. Tests
+include `ssh-keygen -L` parsing for Ed25519 and ECDSA P-256.
+
+## Devices (S2)
+
+`POST /v1/devices/enroll` accepts a one-time opaque enrolment token plus a
+PKCS#10 CSR. Only the token's SHA-256 hash is stored; consumption is a single
+atomic `UPDATE ... WHERE used_at IS NULL AND expires_at > now`. A replay is
+rejected. The CSR's requested subject is ignored: the internal device CA fixes
+the certificate CN to the server-supplied device UUID and binds the device token
+to the SHA-256 of the DER certificate.
+
+- Subject binding (`HUMAN`/`SERVICE`, owner rule) and `client_type` come from
+  the enrolment token (the MDM/CMDB pre-provision record), not from the client
+  request. The body values may only confirm them; any mismatch is
+  `DEVICE_MISMATCH`. A client cannot enrol as another Subject or upgrade a
+  headless token to a GUI device.
+- `approval_capable` is computed server-side from the token's `client_type`
+  (and later policy restrictions): only `WINDOWS_GUI`, `LINUX_GUI` and
+  `ANDROID_GUI` may be true; `LINUX_HEADLESS` is always false. The request body
+  cannot set it.
+- `POST /v1/devices/{uuid}/revoke` requires `adminToken` and, when TLS is
+  configured, a peer device certificate. It clears approval capability, marks
+  the device revoked, queues every unexpired certificate serial (including
+  BreakGlass cache entries) into `pending_revocations`, clears the cache and
+  writes a `CERTIFICATE_REVOKED` audit event per newly queued serial plus an
+  internal `device_events` management record.
+- Revoked devices are rejected by `AuthenticateDevice` (token + fingerprint)
+  and by the TLS `VerifyConnection` hook, so both the device token and the mTLS
+  certificate stop working.
+- A sweeper drops approval capability after 60 days without an approval or
+  30 days without a heartbeat. `last_seen_at` / `last_approval_at` are updated by
+  S5 via `AuthenticateDevice` / `RecordApprovalActivity`.
+- S2 only records KRL intent; S6 generates the OpenSSH KRL binary. S12 owns
+  populating `break_glass_cache`; S2 only clears it.
+
+Device-management audit events (`DEVICE_ENROLLED`, `DEVICE_REVOKED`,
+`APPROVAL_CAPABILITY_REVOKED`) are stored in `device_events`, not in the frozen
+`AuditEvent` enum. See `TODO.md` for the contract gap.
+
+## State machine
+
+```text
+PENDING ──approve──▶ APPROVED ──MarkIssued──▶ ISSUED
+   │                     └────MarkFailed──▶ FAILED
+   ├──deny──────────────▶ DENIED
+   ├──approval deadline─▶ EXPIRED
+   └──cancel────────────▶ CANCELLED
+```
+
+`revision` increments on every accepted mutation and drives optimistic
+concurrency. `required_approvals` may be 0/1/2; two-person approval requires two
+distinct Subject UUIDs and denies `SINGLE_DEVICE` mode. `required_approvals=0`
+goes straight to `APPROVED` but still requires a separate signing step.
+
+## Run
+
+```bash
+export SSHCA_DATABASE_URL='postgres://user:pass@127.0.0.1:5432/sshca?sslmode=disable'
+export SSHCA_POLICY_FILE='./policy.yaml'
+export SSHCA_SIGNER_BACKEND='file'
+export SSHCA_SIGNER_FILE='./ca_ed25519'
+export SSHCA_SIGNER_DEV_MODE='true'
+go run ./cmd/ca-migrate
+go run ./cmd/ca-service
+```
+
+`SSHCA_POLICY_FILE` and a valid S4 signer configuration are required; the
+service refuses to start without them. Environment variables:
+
+| Variable | Default |
+|---|---|
+| `SSHCA_LISTEN_ADDR` | `127.0.0.1:8443` |
+| `SSHCA_DEFAULT_TTL_SECONDS` | `300` |
+| `SSHCA_MAX_TTL_SECONDS` | `900` |
+| `SSHCA_BREAK_GLASS_MAX_TTL_SECONDS` | `604800` |
+| `SSHCA_APPROVAL_WINDOW_SECONDS` | `120` |
+| `SSHCA_CLOCK_SKEW_SECONDS` | `30` |
+| `SSHCA_EXPIRY_INTERVAL_SECONDS` | `15` |
+| `SSHCA_IDEMPOTENCY_TTL_SECONDS` | `86400` |
+| `SSHCA_DEVICE_CA_CERT_FILE` / `SSHCA_DEVICE_CA_KEY_FILE` | empty: ephemeral dev CA |
+| `SSHCA_TLS_CERT_FILE` / `SSHCA_TLS_KEY_FILE` | empty: plain HTTP (dev only) |
+| `SSHCA_TOKEN_HMAC_SECRET` | empty: ephemeral dev secret |
+| `SSHCA_DEVICE_CERT_TTL_SECONDS` | `7776000` (90d) |
+| `SSHCA_DEVICE_TOKEN_TTL_SECONDS` | `900` |
+| `SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS` | `86400` |
+| `SSHCA_APPROVAL_IDLE_REVOKE_SECONDS` | `5184000` (60d) |
+| `SSHCA_HEARTBEAT_IDLE_REVOKE_SECONDS` | `2592000` (30d) |
+| `SSHCA_DEVICE_SWEEP_INTERVAL_SECONDS` | `3600` |
+| `SSHCA_POLICY_FILE` | required: YAML policy file |
+| `SSHCA_POLICY_ATTRIBUTE_URL` | empty: no IdP/CMDB HTTP adapter (empty static attributes) |
+| `SSHCA_POLICY_ATTRIBUTE_TIMEOUT_SECONDS` | `2` |
+| `SSHCA_POLICY_ATTRIBUTE_TOKEN` | empty: no `Authorization` header |
+| `SSHCA_POLICY_OPA_URL` | empty: OPA guard disabled |
+| `SSHCA_POLICY_OPA_TIMEOUT_SECONDS` | `2` |
+| `SSHCA_POLICY_OPA_TOKEN` | empty: no `Authorization` header |
+| `SSHCA_APPROVER_FALLBACK_SECONDS` | `15` (service default; per-request policy value overrides) |
+| `SSHCA_APPROVER_FALLBACK_SECONDS` | `15` |
+| `SSHCA_POLL_AFTER_SECONDS` | `2` |
+| `SSHCA_SIGNER_BACKEND` | required: `file`, `ssh-agent`, `openbao-transit`, `gcp-kms` |
+| `SSHCA_SIGNER_KEY_ID` | `ca-v1` |
+| `SSHCA_SIGNER_DEV_MODE` | `false` (must be true for file/ssh-agent) |
+| `SSHCA_SIGNER_FILE` / `SSHCA_SIGNER_AGENT_SOCKET` / `SSHCA_SIGNER_AGENT_KEY` | signer backend inputs |
+| `SSHCA_OPENBAO_ADDRESS` / `SSHCA_OPENBAO_TOKEN` / `SSHCA_OPENBAO_MOUNT` / `SSHCA_OPENBAO_KEY_NAME` / `SSHCA_OPENBAO_NAMESPACE` | OpenBao Transit inputs |
+| `SSHCA_GCP_KMS_KEY_NAME` | GCP KMS key resource |
+
+`/healthz` is liveness; `/readyz` checks Postgres. S2 device and S5
+certificate/approval routes are implemented; S6 trust/KRL and S7 audit upload
+remain contract-shaped `501` stubs until their owning sessions.
+
+When TLS is configured, the server presents `SSHCA_TLS_*`, requests a client
+certificate if one is supplied (`VerifyClientCertIfGiven`, so enrolment can use
+its one-time token without mTLS) and rejects revoked device certificates during
+the handshake. Revocation additionally requires a peer certificate. Production
+must terminate TLS at a proxy only if that proxy forwards and verifies the
+client certificate; see `TODO.md`.
+
+## Tests
+
+```bash
+go test ./...
+go vet ./...
+
+# S5 HTTP tests: create/poll/issue, ETag 304, long poll, concurrent decision,
+# headless 403, revision conflict 409, two-person approval, policy-deny audit.
+go test ./internal/api -run 'TestCreate|TestStatus|TestConcurrent|TestHeadless|TestRevision|TestLongPoll|TestTwoPerson|TestPolicyDeny' -v
+
+# Postgres integration tests (migrations, concurrent revision, duplicate
+# approval, idempotency conflict, expiry outbox, request options, pending
+# inbox, device enrolment/revocation, stale-approval sweep)
+SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
+  go test ./internal/store/postgres -run Integration -v
+```
+
+## Policy provider (S3)
+
+`internal/policy` exposes a pluggable `Provider` with three implementations:
+
+| Implementation | Purpose |
+|---|---|
+| `YAMLProvider` | Built-in default policy: principal allowlist, target groups, TTL caps, required approvals, BreakGlass, single-device mode, approver routing |
+| `OPAProvider` | Optional OPA/Rego HTTP decision endpoint; timeout, non-2xx, malformed or ambiguous results fail closed |
+| `GuardedProvider` | Runs YAML as the base and OPA as a deny/tighten-only guard |
+| `AttributeProvider` | Read-only IdP/CMDB attribute adapter (`HTTPAttributeProvider`, `StaticAttributeProvider`); it supplies group attributes and never returns ALLOW/DENY |
+
+Evaluation never signs a certificate. The S5 API layer applies the returned
+`TTLCap`, `RequiredApprovals`, `AutoSignAllowed`, `ApproverDeviceUUID`,
+`ApproverFallback` and `SingleDeviceMode`, then stores `PolicyID` /
+`PolicyReasons` on the request. The audit outbox writes `Policy_ID`,
+`Policy_Decision` and `Policy_Reasons` with `REQUEST_RECEIVED`.
+
+YAML fields (top level unless noted):
+
+| Field | Meaning |
+|---|---|
+| `single_device_mode` | Deployment is single-GUI-device; approvals are capped at 1 and the decision echoes the flag |
+| `required_approvals` | `0/1/2`, default 1; target groups may raise it |
+| `auto_sign_allowed` | Policy permits the LocalGrant fast path; final auto-sign also requires a verified LocalGrant assertion |
+| `break_glass_allowed` | Policy permits pre-issued BreakGlass cache certificates |
+| `approver_routing.default_self` | GUI initiator is its own default approver |
+| `approver_routing.designated` / `designated_device_uuid` | Fallback GUI device when self-approval/rules do not resolve |
+| `approver_routing.fallback_after_seconds` | Policy-controlled fallback window, `1–300`; returned as `Decision.ApproverFallback` (no hard-coded 15s in S5) |
+| `approver_routing.rules[]` | Ordered routing rules; match `target_groups`, `cmdb_groups`, `idp_groups`, platform, client type, app context, connection mode, principals |
+| `target_groups[].cmdb_groups` | Match CMDB target attributes |
+| `target_groups[].idp_groups` | Additionally require an IdP subject group |
+
+IdP/CMDB HTTP adapters receive the policy input and return
+`{"idp_groups": [...], "cmdb_groups": [...], "values": {...}}`. The endpoint is
+configured with `SSHCA_POLICY_ATTRIBUTE_URL`; without it, a non-nil empty
+`StaticAttributeProvider` is installed and the service logs that group rules
+cannot match. `SSHCA_POLICY_OPA_URL` enables OPA as an additional guard: YAML
+remains the base policy, OPA can only deny/tighten, and every OPA timeout or
+error fails closed. OPA receives the same IdP/CMDB groups as the YAML provider. `SSHCA_POLICY_OPA_TOKEN` / `SSHCA_POLICY_ATTRIBUTE_TOKEN`
+set a Bearer token; timeouts are configured in seconds.
+
+Fail-closed rules:
+
+- Invalid input, unknown target, principal outside the allowlist, disallowed
+  BreakGlass, TTL below the contract minimum, an invalid LocalGrant assertion,
+  or unresolved approver returns a DENY decision. Provider/attribute transport
+  errors return a DENY decision **and** an error; the caller must not issue.
+- Auto-sign is only reported when both the policy allows it and a verified
+  LocalGrant assertion is present; otherwise the request follows the normal
+  approval count. The CA never signs offline.
+- A `LINUX_HEADLESS` initiator is never approval-capable. It must carry
+  `Approver_Device_UUID` or match an approver rule; GUI self-approval is only
+  applied when the registered client type is a GUI and approval-capable.
+- Two-person approval (`required_approvals=2`) disables auto-sign; single-device
+  mode caps approvals at one and records the exception reason.
+- BreakGlass must be explicitly enabled by defaults or a matching target group;
+  cache TTL is capped at 7 days and standard certificates at 15 minutes.
+
+YAML test vectors live in `internal/policy/testdata/` and run in CI:
+
+```bash
+go test ./internal/policy -run 'TestPolicyVectors|TestEvaluate|TestOPA|TestHTTPAttribute'
+go test ./...
+go vet ./...
+```
+
+The YAML schema is strict: unknown keys, a target group that matches every
+target (no `target_uuids`/`cmdb_groups`), invalid UUIDs, TTL caps outside the
+contract range and `required_approvals` outside 0–2 are rejected at load time.
+
+## Certificate and approval API (S5)
+
+`internal/api/certificates.go` implements the frozen contract routes and maps
+every response into the generated `sshca.local/contract` types. The handlers
+never hand-write a parallel wire DTO.
+
+- `POST /v1/certificates` requires a device token plus mTLS. The authenticated
+  device must equal `Initiator_UUID` or `TransportHop_UUID`. The public key is
+  parsed and, when supplied, its SHA-256 fingerprint is recomputed. `Idempotency-Key`
+  is mandatory and scoped to the device.
+- Policy is evaluated before persistence. A provider error or `DENY` is
+  fail-closed: the request is persisted as `DENIED` with
+  `Policy_ID`/`Policy_Decision`/`Policy_Reasons` (so the audit outbox records
+  the denial) and the caller receives an RFC 9457 problem.
+- On `ALLOW`, S5 applies `Decision.EffectiveTTL`, `RequiredApprovals`,
+  `SingleDeviceMode`, `ApproverFallback` and `ApproverDeviceUUID`; the routed
+  approver is re-checked against the S2 device table for GUI +
+  `approval_capable` + Subject ownership. `required_approvals=0` auto-approves
+  and signs online; the CA never signs offline.
+- `GET /v1/certificates/{id}` returns the current status, supports
+  `If-None-Match`/`ETag` 304 and `wait_seconds` long polling up to 25 seconds.
+  A certificate is returned only for `ISSUED`.
+- `GET /v1/approvals/pending` and `GET /v1/approvals/{id}` authenticate the
+  approver token and call `DeviceService.AuthorizeApprover` before reading.
+  Headless devices are rejected with 403. The routed GUI has a
+  policy-controlled exclusive window (`Decision.ApproverFallback`), after which
+  same-Subject GUI devices may see the request. The inbox is ordered by
+  `(created_at, request_id)` with an opaque cursor.
+- `POST /v1/approvals/{id}/decision` requires `expected_revision`, matches the
+  body device UUID to the authenticated approver device, records the decision
+  through the S1 state machine, then signs on `APPROVED`. `RecordApprovalActivity`
+  runs after a successful decision. Two-person approval uses the S1 invariant of
+  two distinct Subject UUIDs with at least one non-initiator.
+- Signing uses `signer.Issuer`; failures are stored as terminal `FAILED` with a
+  contract failure code (`KMS_UNAVAILABLE`, `KMS_POLICY_DENIED`,
+  `SIGNING_TIMEOUT`, `INVALID_PUBLIC_KEY`, `INTERNAL_ERROR`). The issued
+  certificate is stored as the contract `IssuedCertificate` JSON so S6/S12 can
+  parse serials for revocation.
+- Requested `certificate_options` and policy metadata are persisted
+  (`certificate_options`, `policy_decision`, `policy_denied` columns in
+  migration `0003_s5_requests.sql`).
+
+Approver tokens are verified through `ApproverAuthenticator`. `cmd/ca-service`
+wires the internal HMAC manager as the development/local verifier; production
+IdP federation and assertion verification remain follow-ups in `TODO.md`.
+
+## Security invariants
+
+- Device UUIDs never enter certificate Principals, KeyID or Comment. Principals
+  are validated as account names and UUIDs are rejected.
+- Only GUI clients are approval-capable; `LINUX_HEADLESS` is always false and
+  S5 must call `DeviceService.AuthorizeApprover` before listing or deciding.
+- Device enrolment tokens are stored as SHA-256 hashes only and are single-use.
+  The client cannot set `approval_capable` or choose its subject binding.
+- Device revocation invalidates both the device token (DB state check) and the
+  mTLS certificate (TLS `VerifyConnection`), and queues unexpired certificate
+  serials for the next KRL.
+- Offline issuance remains forbidden. `BREAK_GLASS_CACHE` requests still create
+  a normal request that needs an online approval and signing path.
