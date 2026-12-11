@@ -89,7 +89,7 @@ func (s *SourceIPResolver) Reconcile(declared, observed string) IPReconciliation
 	observedClass := s.classify(observed)
 	result := IPReconciliation{DeclaredClass: declaredClass, ObservedClass: observedClass}
 
-	if observed == "" || observedClass == domain.IPClassUnknown && declaredClass != domain.IPClassUnknown {
+	if observed == "" || (observedClass == domain.IPClassUnknown && declaredClass != domain.IPClassUnknown) {
 		result.Resolution = domain.IPResolutionDeclaredOnly
 		if declaredClass == domain.IPClassPublic {
 			result.EffectivePublicIP = declared

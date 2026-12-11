@@ -148,6 +148,45 @@ func TestObservedSourceIPTrustsOnlyProxyAndBecomesAuditFact(t *testing.T) {
 	})
 }
 
+// TestObservedIPReconcilesTransportHopEndpoint locks data dictionary §3.5
+// rule 5: the observed transport source calibrates the hop, not the Windows
+// initiator IP.
+func TestObservedIPReconcilesTransportHopEndpoint(t *testing.T) {
+	resolver, err := NewSourceIPResolver([]string{"127.0.0.1/32"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newS5HarnessWithOptions(t, 1, func(opts *CertificateOptions) {
+		opts.SourceIP = resolver
+	})
+	body := createBody(s5Approver1)
+	body.Audit.ConnectionMode = "VIA_TRANSPORT_HOP"
+	body.Audit.InitiatorIP = "198.51.100.5"
+	hop := contract.UUID(s5Headless)
+	body.Audit.TransportHopUUID = &hop
+	body.Audit.TransportHopHostname = "linux-01"
+	body.Audit.TransportHopIP = "10.10.20.99"
+	resp, payload := h.request(http.MethodPost, "/v1/certificates", "dev:"+s5Initiator, body, map[string]string{
+		"Idempotency-Key": "hop-observed-ip-01",
+		"X-Forwarded-For": "203.0.113.10",
+	})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, payload)
+	}
+
+	event := firstEvent(t, h, audit.EventTypeRequestReceived)
+	assertAuditIP(t, event, "Declared_Initiator_IP", "198.51.100.5")
+	assertAuditIP(t, event, "Declared_TransportHop_IP", "10.10.20.99")
+	assertAuditIP(t, event, "Observed_Source_IP", "203.0.113.10")
+	assertAuditIP(t, event, "Effective_Public_IP", "203.0.113.10")
+	if event["IP_Resolution"] != string(domain.IPResolutionObservedPublicOverPrivate) {
+		t.Fatalf("IP_Resolution = %v", event["IP_Resolution"])
+	}
+	if event["Declared_IP_Class"] != string(domain.IPClassPrivate) || event["Observed_IP_Class"] != string(domain.IPClassPublic) {
+		t.Fatalf("IP classes = %v/%v", event["Declared_IP_Class"], event["Observed_IP_Class"])
+	}
+}
+
 // TestAuditCarriesPolicyApproverAndPurpose checks the reconstructable audit
 // fields required by T13 on every event type.
 func TestAuditCarriesPolicyApproverAndPurpose(t *testing.T) {
