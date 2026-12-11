@@ -50,6 +50,45 @@ func (g *GuardedProvider) Evaluate(ctx context.Context, input Input) (Decision, 
 			reasons = append(reasons, decision.Reasons...)
 			return Denied(guardDecision.PolicyID, reasons...), nil
 		}
+		var tightenErr error
+		decision, tightenErr = tighten(decision, guardDecision)
+		if tightenErr != nil {
+			return decision, tightenErr
+		}
 	}
 	return decision, nil
+}
+
+// tighten merges an ALLOW guard into the primary decision. Only stricter values
+// are accepted: a guard may lower the TTL cap, raise the approval count, supply
+// the approver for the raised count, or disable auto-sign. A guard can never
+// raise the cap, lower approvals, or re-enable auto-sign.
+func tighten(primary, guard Decision) (Decision, error) {
+	merged := primary
+	for _, reason := range guard.Reasons {
+		merged.Reasons = appendReason(merged.Reasons, reason)
+	}
+	if guard.TTLCap > 0 && (merged.TTLCap <= 0 || guard.TTLCap < merged.TTLCap) {
+		merged.TTLCap = guard.TTLCap
+	}
+	if guard.RequiredApprovals > merged.RequiredApprovals {
+		if guard.RequiredApprovals > 0 && guard.ApproverDeviceUUID == "" {
+			return Denied(primary.PolicyID, appendReason(merged.Reasons, ReasonApproverNotResolved)...),
+				fmt.Errorf("%w: guard raised approvals without an approver", ErrProviderError)
+		}
+		merged.RequiredApprovals = guard.RequiredApprovals
+		if guard.ApproverDeviceUUID != "" {
+			merged.ApproverDeviceUUID = guard.ApproverDeviceUUID
+		}
+	}
+	if !guard.AutoSignAllowed {
+		merged.AutoSignAllowed = false
+	}
+	if guard.SingleDeviceMode {
+		merged.SingleDeviceMode = true
+	}
+	if merged.SingleDeviceMode && merged.RequiredApprovals != 1 {
+		return Denied(primary.PolicyID, ReasonSingleDeviceRequiresOne), nil
+	}
+	return merged, nil
 }

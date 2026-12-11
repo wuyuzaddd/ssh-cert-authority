@@ -99,10 +99,14 @@ func contextError(ctx context.Context) error {
 // mapTransportError classifies HTTP/network failures for remote signers. A
 // timeout is SIGNING_TIMEOUT; other transport failures are retryable
 // KMS_UNAVAILABLE. Policy/auth failures are mapped by the caller from the HTTP
-// status.
+// status. Errors that a backend already classified keep their code.
 func mapTransportError(err error) error {
 	if err == nil {
 		return nil
+	}
+	var existing *Error
+	if errors.As(err, &existing) {
+		return err
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return &Error{Code: CodeSigningTimeout, Retryable: true, Err: err}

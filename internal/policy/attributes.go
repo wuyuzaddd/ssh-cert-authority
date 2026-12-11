@@ -58,8 +58,8 @@ type StaticAttributeProvider struct {
 func (s StaticAttributeProvider) Lookup(_ context.Context, input Input) (Attributes, error) {
 	var out Attributes
 	merge := func(attrs Attributes) {
-		out.IDPGroups = uniqueSorted(append(out.IDPGroups, attrs.IDPGroups...))
-		out.CMDBGroups = uniqueSorted(append(out.CMDBGroups, attrs.CMDBGroups...))
+		out.IDPGroups = dedupePreserveOrder(append(out.IDPGroups, attrs.IDPGroups...))
+		out.CMDBGroups = dedupePreserveOrder(append(out.CMDBGroups, attrs.CMDBGroups...))
 		if len(attrs.Values) > 0 {
 			if out.Values == nil {
 				out.Values = make(map[string]string, len(attrs.Values))
