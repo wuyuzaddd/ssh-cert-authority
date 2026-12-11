@@ -53,37 +53,62 @@ type header struct {
 	Typ string `json:"typ"`
 }
 
+// TTLs are the role-specific token lifetimes. Admin, device and approver
+// tokens share claim construction but never share a lifetime: an approver
+// token that borrowed the admin TTL would silently extend approval sessions.
+type TTLs struct {
+	Device   time.Duration
+	Admin    time.Duration
+	Approver time.Duration
+}
+
+const (
+	defaultDeviceTTL   = 15 * time.Minute
+	defaultAdminTTL    = 15 * time.Minute
+	defaultApproverTTL = 5 * time.Minute
+)
+
+func (t TTLs) normalized() TTLs {
+	if t.Device <= 0 {
+		t.Device = defaultDeviceTTL
+	}
+	if t.Admin <= 0 {
+		t.Admin = defaultAdminTTL
+	}
+	if t.Approver <= 0 {
+		t.Approver = defaultApproverTTL
+	}
+	return t
+}
+
 // Manager signs and verifies tokens.
 type Manager struct {
-	secret    []byte
-	issuer    string
-	deviceTTL time.Duration
-	adminTTL  time.Duration
-	now       func() time.Time
-	skew      time.Duration
+	secret []byte
+	issuer string
+	ttls   TTLs
+	now    func() time.Time
+	skew   time.Duration
 }
 
 // NewManager returns a token manager. secret must be non-empty; production
 // deployments should supply at least 32 random bytes.
-func NewManager(secret []byte, deviceTTL, adminTTL time.Duration) (*Manager, error) {
+func NewManager(secret []byte, ttls TTLs) (*Manager, error) {
 	if len(secret) == 0 {
 		return nil, errors.New("token HMAC secret is required")
 	}
-	if deviceTTL <= 0 {
-		deviceTTL = 15 * time.Minute
-	}
-	if adminTTL <= 0 {
-		adminTTL = 15 * time.Minute
-	}
 	return &Manager{
-		secret:    append([]byte(nil), secret...),
-		issuer:    "sshca",
-		deviceTTL: deviceTTL,
-		adminTTL:  adminTTL,
-		now:       time.Now,
-		skew:      30 * time.Second,
+		secret: append([]byte(nil), secret...),
+		issuer: "sshca",
+		ttls:   ttls.normalized(),
+		now:    time.Now,
+		skew:   30 * time.Second,
 	}, nil
 }
+
+// TTLs returns the effective role-specific lifetimes. It is exposed so the
+// device audit trail can record the approver token lifetime that applies to a
+// capability change without duplicating configuration.
+func (m *Manager) TTLs() TTLs { return m.ttls }
 
 // WithClock overrides the clock (tests).
 func (m *Manager) WithClock(now func() time.Time) *Manager {
@@ -99,28 +124,31 @@ func (m *Manager) WithIssuer(issuer string) *Manager {
 	return m
 }
 
+// tokenSpec is the shared shape of every token this manager issues. Lifetimes
+// are chosen by the caller, never by the claim builder.
+type tokenSpec struct {
+	subject     string
+	audience    string
+	role        string
+	deviceUUID  string
+	amr         string
+	fingerprint string
+	ttl         time.Duration
+}
+
 // IssueDeviceToken returns a device token bound to deviceUUID and the mTLS
 // certificate fingerprint.
 func (m *Manager) IssueDeviceToken(deviceUUID, mtlsFingerprint string) (string, time.Time, error) {
 	if deviceUUID == "" || mtlsFingerprint == "" {
 		return "", time.Time{}, errors.New("device uuid and mTLS fingerprint are required")
 	}
-	now := m.now().UTC()
-	expiresAt := now.Add(m.deviceTTL)
-	token, err := m.sign(Claims{
-		Subject:               deviceUUID,
-		Audience:              audienceDevice,
-		Role:                  roleDevice,
-		MTLSFingerprintSHA256: strings.ToLower(mtlsFingerprint),
-		Issuer:                m.issuer,
-		IssuedAt:              now.Unix(),
-		ExpiresAt:             expiresAt.Unix(),
-		JTI:                   randomID(),
+	return m.issue(tokenSpec{
+		subject:     deviceUUID,
+		audience:    audienceDevice,
+		role:        roleDevice,
+		fingerprint: mtlsFingerprint,
+		ttl:         m.ttls.Device,
 	})
-	if err != nil {
-		return "", time.Time{}, err
-	}
-	return token, expiresAt, nil
 }
 
 // VerifyDeviceToken verifies signature, expiry, audience, role and the mTLS
@@ -130,11 +158,11 @@ func (m *Manager) VerifyDeviceToken(token, mtlsFingerprint string) (string, erro
 	if err != nil {
 		return "", err
 	}
-	if claims.Subject == "" || claims.MTLSFingerprintSHA256 == "" {
+	if claims.Subject == "" {
 		return "", ErrInvalidToken
 	}
-	if !securecompare.FingerprintEqual(claims.MTLSFingerprintSHA256, mtlsFingerprint) {
-		return "", ErrInvalidToken
+	if err := verifyFingerprint(claims, mtlsFingerprint); err != nil {
+		return "", err
 	}
 	return claims.Subject, nil
 }
@@ -145,21 +173,12 @@ func (m *Manager) IssueAdminToken(account string) (string, time.Time, error) {
 	if account == "" {
 		return "", time.Time{}, errors.New("admin account is required")
 	}
-	now := m.now().UTC()
-	expiresAt := now.Add(m.adminTTL)
-	token, err := m.sign(Claims{
-		Subject:   account,
-		Audience:  audienceAdmin,
-		Role:      roleAdmin,
-		Issuer:    m.issuer,
-		IssuedAt:  now.Unix(),
-		ExpiresAt: expiresAt.Unix(),
-		JTI:       randomID(),
+	return m.issue(tokenSpec{
+		subject:  account,
+		audience: audienceAdmin,
+		role:     roleAdmin,
+		ttl:      m.ttls.Admin,
 	})
-	if err != nil {
-		return "", time.Time{}, err
-	}
-	return token, expiresAt, nil
 }
 
 // VerifyAdminToken verifies an administrator token.
@@ -179,24 +198,15 @@ func (m *Manager) IssueApproverToken(account, deviceUUID, authMethod, mtlsFinger
 	if account == "" || deviceUUID == "" || authMethod == "" || mtlsFingerprint == "" {
 		return "", time.Time{}, errors.New("approver account, device uuid, auth method and mTLS fingerprint are required")
 	}
-	now := m.now().UTC()
-	expiresAt := now.Add(m.adminTTL)
-	token, err := m.sign(Claims{
-		Subject:               account,
-		Audience:              audienceApprover,
-		Role:                  roleApprover,
-		DeviceUUID:            deviceUUID,
-		AMR:                   authMethod,
-		MTLSFingerprintSHA256: strings.ToLower(mtlsFingerprint),
-		Issuer:                m.issuer,
-		IssuedAt:              now.Unix(),
-		ExpiresAt:             expiresAt.Unix(),
-		JTI:                   randomID(),
+	return m.issue(tokenSpec{
+		subject:     account,
+		audience:    audienceApprover,
+		role:        roleApprover,
+		deviceUUID:  deviceUUID,
+		amr:         authMethod,
+		fingerprint: mtlsFingerprint,
+		ttl:         m.ttls.Approver,
 	})
-	if err != nil {
-		return "", time.Time{}, err
-	}
-	return token, expiresAt, nil
 }
 
 // VerifyApproverToken verifies signature, expiry, audience, role and the mTLS
@@ -206,13 +216,44 @@ func (m *Manager) VerifyApproverToken(token, mtlsFingerprint string) (Claims, er
 	if err != nil {
 		return Claims{}, err
 	}
-	if claims.Subject == "" || claims.DeviceUUID == "" || claims.AMR == "" || claims.MTLSFingerprintSHA256 == "" {
+	if claims.Subject == "" || claims.DeviceUUID == "" || claims.AMR == "" {
 		return Claims{}, ErrInvalidToken
 	}
-	if !securecompare.FingerprintEqual(claims.MTLSFingerprintSHA256, mtlsFingerprint) {
-		return Claims{}, ErrInvalidToken
+	if err := verifyFingerprint(claims, mtlsFingerprint); err != nil {
+		return Claims{}, err
 	}
 	return *claims, nil
+}
+
+// verifyFingerprint is the single fingerprint binding check shared by device
+// and approver tokens. It compares in constant time and normalizes case and
+// surrounding whitespace through securecompare.
+func verifyFingerprint(claims *Claims, presented string) error {
+	if !securecompare.FingerprintEqual(claims.MTLSFingerprintSHA256, presented) {
+		return ErrInvalidToken
+	}
+	return nil
+}
+
+func (m *Manager) issue(spec tokenSpec) (string, time.Time, error) {
+	now := m.now().UTC()
+	expiresAt := now.Add(spec.ttl)
+	token, err := m.sign(Claims{
+		Subject:               spec.subject,
+		Audience:              spec.audience,
+		Role:                  spec.role,
+		DeviceUUID:            spec.deviceUUID,
+		AMR:                   spec.amr,
+		MTLSFingerprintSHA256: strings.ToLower(spec.fingerprint),
+		Issuer:                m.issuer,
+		IssuedAt:              now.Unix(),
+		ExpiresAt:             expiresAt.Unix(),
+		JTI:                   randomID(),
+	})
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return token, expiresAt, nil
 }
 
 func (m *Manager) verify(token, role, audience string) (*Claims, error) {
