@@ -505,6 +505,17 @@ func (s *DeviceService) Revoke(ctx context.Context, deviceUUID string, in Revoke
 	return &result, replayed, nil
 }
 
+// GetSubject loads the stored Subject bound to a device. Certificate creation
+// uses it to compare the caller's Subject_UUID/Subject_Account against the
+// authoritative identity established at enrolment instead of trusting the
+// request body.
+func (s *DeviceService) GetSubject(ctx context.Context, subjectUUID string) (*Subject, error) {
+	if !IsUUID(subjectUUID) {
+		return nil, ErrSubjectInvalid
+	}
+	return s.repo.GetSubject(ctx, subjectUUID)
+}
+
 // AuthenticateDevice verifies a device token and its mTLS fingerprint, then
 // checks that the device is not revoked. It also records a best-effort
 // heartbeat. S5/S8 use this for every authenticated request.

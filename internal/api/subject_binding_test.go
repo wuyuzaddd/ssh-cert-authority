@@ -1,0 +1,188 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"testing"
+
+	contract "sshca.local/contract"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/audit"
+)
+
+const (
+	s5Subject1Account = "alice@corp.example.com"
+	s5Subject2Account = "bob@corp.example.com"
+)
+
+// createBodyForDevice builds a certificate request whose Subject and Initiator
+// are supplied explicitly so a test can forge either one.
+func createBodyForDevice(initiator, subject, subjectAccount string) contract.CertificateRequest {
+	body := createBody(s5Approver1)
+	body.Audit.InitiatorUUID = contract.UUID(initiator)
+	body.Audit.SubjectUUID = contract.UUID(subject)
+	body.Audit.SubjectAccount = subjectAccount
+	return body
+}
+
+func (h *s5Harness) postCertificate(key string, body contract.CertificateRequest, token string) (*http.Response, []byte) {
+	h.t.Helper()
+	return h.request(http.MethodPost, "/v1/certificates", token, body, map[string]string{"Idempotency-Key": key})
+}
+
+func requireDeviceMismatch(t *testing.T, resp *http.Response, payload []byte) {
+	t.Helper()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status=%d body=%s, want 403", resp.StatusCode, payload)
+	}
+	var problem Problem
+	if err := json.Unmarshal(payload, &problem); err != nil {
+		t.Fatalf("decode problem: %v (%s)", err, payload)
+	}
+	if problem.Code != "DEVICE_MISMATCH" {
+		t.Fatalf("problem code = %s, want DEVICE_MISMATCH (%s)", problem.Code, payload)
+	}
+}
+
+func TestCreateRejectsForgedSubjectUUID(t *testing.T) {
+	h := newS5Harness(t, 1)
+	// Route the approval to Subject 2 so only the Subject binding check can
+	// reject the forged Subject, not the approver-ownership check.
+	h.policy.decision.ApproverDeviceUUID = s5Approver2
+	// The authenticated device belongs to Subject 1, but the body claims
+	// Subject 2 (another human's subject).
+	body := createBodyForDevice(s5Initiator, s5Subject2, s5Subject2Account)
+
+	resp, payload := h.postCertificate("forged-subject-uuid-1", body, "dev:"+s5Initiator)
+	requireDeviceMismatch(t, resp, payload)
+}
+
+func TestCreateRejectsForgedSubjectAccount(t *testing.T) {
+	h := newS5Harness(t, 1)
+	// Subject UUID matches the authenticated device, but the account is another
+	// Subject's account.
+	body := createBodyForDevice(s5Initiator, s5Subject1, s5Subject2Account)
+
+	resp, payload := h.postCertificate("forged-subject-acct-1", body, "dev:"+s5Initiator)
+	requireDeviceMismatch(t, resp, payload)
+}
+
+func TestCreateRejectsForgedInitiator(t *testing.T) {
+	h := newS5Harness(t, 1)
+	// The device token authenticates Subject 1's initiator, but the body claims
+	// another registered device as the Initiator.
+	body := createBodyForDevice(s5Approver1, s5Subject1, s5Subject1Account)
+
+	resp, payload := h.postCertificate("forged-initiator-01", body, "dev:"+s5Initiator)
+	requireDeviceMismatch(t, resp, payload)
+}
+
+func TestCreateRejectsTransportHopStandingInForInitiator(t *testing.T) {
+	h := newS5Harness(t, 1)
+	body := createBodyForDevice(s5Initiator, s5Subject1, s5Subject1Account)
+	// The old code accepted the TransportHop UUID as a substitute for the
+	// authenticated Initiator. A hop is a declaration, never the requester.
+	body.Audit.ConnectionMode = "VIA_TRANSPORT_HOP"
+	hop := contract.UUID(s5Headless)
+	body.Audit.TransportHopUUID = &hop
+	body.Audit.TransportHopHostname = "linux-01"
+	body.Audit.TransportHopIP = "10.10.20.99"
+
+	resp, payload := h.postCertificate("hop-as-initiator-001", body, "dev:"+s5Headless)
+	requireDeviceMismatch(t, resp, payload)
+}
+
+func TestCreateAllowsAuthenticatedGUIAndAuditsAuthenticatedIdentity(t *testing.T) {
+	h := newS5Harness(t, 1)
+	body := createBodyForDevice(s5Initiator, s5Subject1, s5Subject1Account)
+	// The body cannot choose the audit identity; the CA records the
+	// authenticated device's observed hostname and platform instead.
+	body.Audit.InitiatorHostname = "forged-host"
+
+	resp, payload := h.postCertificate("gui-normal-binding-1", body, "dev:"+s5Initiator)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, payload)
+	}
+
+	event := firstEvent(t, h, audit.EventTypeRequestReceived)
+	if event["Subject_UUID"] != s5Subject1 {
+		t.Fatalf("Subject_UUID = %v, want %s", event["Subject_UUID"], s5Subject1)
+	}
+	if event["Subject_Account"] != s5Subject1Account {
+		t.Fatalf("Subject_Account = %v, want %s", event["Subject_Account"], s5Subject1Account)
+	}
+	if event["Initiator_UUID"] != s5Initiator {
+		t.Fatalf("Initiator_UUID = %v, want %s", event["Initiator_UUID"], s5Initiator)
+	}
+	if event["Initiator_Hostname"] != "win-alice-01" {
+		t.Fatalf("Initiator_Hostname = %v, want authenticated device hostname", event["Initiator_Hostname"])
+	}
+	if event["Initiator_Platform"] != "WINDOWS" {
+		t.Fatalf("Initiator_Platform = %v, want authenticated device platform", event["Initiator_Platform"])
+	}
+}
+
+func TestCreateAllowsAuthenticatedHeadlessDevice(t *testing.T) {
+	h := newS5Harness(t, 1)
+	body := createBodyForDevice(s5Headless, s5Subject1, s5Subject1Account)
+	body.Audit.InitiatorHostname = "linux-01"
+	body.Audit.InitiatorPlatform = "LINUX"
+
+	resp, payload := h.postCertificate("headless-normal-01", body, "dev:"+s5Headless)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, payload)
+	}
+}
+
+func TestCreateValidatesTransportHopDeclarationSeparately(t *testing.T) {
+	h := newS5Harness(t, 1)
+	body := createBodyForDevice(s5Initiator, s5Subject1, s5Subject1Account)
+	body.Audit.ConnectionMode = "VIA_TRANSPORT_HOP"
+	// A authenticated Initiator still has to supply a complete TransportHop
+	// declaration; the hop is never inferred from the token.
+	hop := contract.UUID(s5Headless)
+	body.Audit.TransportHopUUID = &hop
+
+	resp, payload := h.postCertificate("incomplete-hop-0001", body, "dev:"+s5Initiator)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("status=%d body=%s, want 422", resp.StatusCode, payload)
+	}
+	var problem Problem
+	if err := json.Unmarshal(payload, &problem); err != nil {
+		t.Fatalf("decode problem: %v (%s)", err, payload)
+	}
+	if problem.Code != "VALIDATION_FAILED" {
+		t.Fatalf("problem code = %s, want VALIDATION_FAILED", problem.Code)
+	}
+}
+
+func TestCreateAllowsGUIDeclaredTransportHop(t *testing.T) {
+	h := newS5Harness(t, 1)
+	body := createBodyForDevice(s5Initiator, s5Subject1, s5Subject1Account)
+	body.Audit.ConnectionMode = "VIA_TRANSPORT_HOP"
+	hop := contract.UUID(s5Headless)
+	body.Audit.TransportHopUUID = &hop
+	body.Audit.TransportHopHostname = "linux-01"
+	body.Audit.TransportHopIP = "10.10.20.99"
+
+	resp, payload := h.postCertificate("gui-declared-hop-01", body, "dev:"+s5Initiator)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, payload)
+	}
+}
+
+func firstEvent(t *testing.T, h *s5Harness, eventType audit.EventType) map[string]any {
+	t.Helper()
+	for _, event := range h.store.Events() {
+		if event.EventType != eventType {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatalf("decode audit payload: %v", err)
+		}
+		return payload
+	}
+	t.Fatalf("no %s audit event", eventType)
+	return nil
+}

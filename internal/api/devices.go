@@ -27,6 +27,7 @@ type DeviceService interface {
 	Enroll(ctx context.Context, in domain.EnrollInput, enrollmentToken, idempotencyKey, requestHash string) (*domain.EnrollResult, bool, error)
 	Revoke(ctx context.Context, deviceUUID string, in domain.RevokeInput, idempotencyKey, requestHash string) (*domain.RevokeResult, bool, error)
 	AuthenticateDevice(ctx context.Context, token, mtlsFingerprint string) (*domain.Device, error)
+	GetSubject(ctx context.Context, subjectUUID string) (*domain.Subject, error)
 	AuthorizeApprover(ctx context.Context, deviceUUID string) (*domain.Device, error)
 	RecordApprovalActivity(ctx context.Context, deviceUUID string) error
 }
