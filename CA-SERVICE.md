@@ -155,10 +155,14 @@ device-signed assertion; a stolen approver token alone cannot decide.
   ECDSA P-256/384/521 with SHA-256, or RSA PKCS#1 v1.5 with SHA-256, key size
   2048+), verified with the PKIX public key the device enrolled through its CSR
   (`devices.signing_public_key_pem`).
-- Missing or invalid assertions return `403 ASSERTION_REQUIRED` /
-  `ASSERTION_INVALID`; a stale/future `approver.authenticated_at` (5 minute
-  window, 30 second skew) returns `403 ASSERTION_EXPIRED`. A stale body
-  `expected_revision` still returns `409 REVISION_CONFLICT`.
+- Missing or invalid assertions return `403 FORBIDDEN` with
+  `errors[].code=ASSERTION_REQUIRED` / `ASSERTION_INVALID`; a stale/future
+  `approver.authenticated_at` (5 minute window, 30 second skew) returns
+  `403 FORBIDDEN` with `errors[].code=ASSERTION_EXPIRED`. The frozen
+  `problem.schema.json` enum has no `ASSERTION_*` top-level codes, so the
+  stable contract code stays `FORBIDDEN` and the precise code is carried in the
+  standard field-error array. A stale body `expected_revision` still returns
+  `409 REVISION_CONFLICT`.
 - `APPROVAL_GRANTED`/`APPROVAL_DENIED` audit records `Approver_UUID`,
   `Approver_Account`, `Approver_Device_UUID`, `Approval_Method`, `reason`,
   `Approval_Assertion_Verified` and `Approval_Authenticated_At`.
@@ -412,9 +416,21 @@ contract range, `required_approvals` outside 0–2, `required_approvals=0` witho
 
 ## Certificate and approval API (S5)
 
-`internal/api/certificates.go` implements the frozen contract routes and maps
-every response into the generated `sshca.local/contract` types. The handlers
+`internal/api/certificates.go` owns the S5 route registration and options;
+handlers are split by use case: `certificate_create.go`, `certificate_status.go`,
+`certificate_pending.go`, `certificate_decision.go`, with wire mapping in
+`certificate_mapping.go`, approval routing in `certificate_routing.go`, cursor
+encoding in `certificate_cursor.go`, and error mapping in `problem.go`. Every
+response is mapped into the generated `sshca.local/contract` types. The handlers
 never hand-write a parallel wire DTO.
+
+Contract tests in `internal/api/contract_*_test.go` load the real
+`api/openapi.yaml` and `schemas/*.schema.json` from the contract checkout
+(`SSHCA_CONTRACT_DIR`, or the sibling `../sshCA-center` layout). They validate
+every request fixture, every implemented success/error response, and the
+`problem.schema.json` code enum. `contract_examples_test.go` also validates the
+contract's own valid and invalid examples, so the schema evaluator cannot pass
+by being too permissive.
 
 - `POST /v1/certificates` requires a device token plus mTLS. The authenticated
   device must equal `Initiator_UUID` or `TransportHop_UUID`. The public key is
