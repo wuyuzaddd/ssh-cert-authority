@@ -8,9 +8,10 @@
 //
 // The signature is base64 (standard, padded) over those exact bytes and is
 // verified with the signing public key registered for the authenticated
-// device at enrolment. A stolen approver token therefore cannot approve
-// without the device private key, and a signature cannot be replayed for a
-// different request, revision or decision.
+// device at enrolment. Supported keys are Ed25519, ECDSA P-256/384/521
+// (ASN.1 DER signature over SHA-256) and RSA PKCS#1 v1.5 over SHA-256. A stolen
+// approver token therefore cannot approve without the device private key, and a
+// signature cannot be replayed for a different request, revision or decision.
 package approvalassert
 
 import (

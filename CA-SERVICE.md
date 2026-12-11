@@ -152,8 +152,9 @@ device-signed assertion; a stolen approver token alone cannot decide.
 - The canonical signed payload is UTF-8
   `request_id + "\n" + decimal(expected_revision) + "\n" + decision`.
   `approver.assertion` is standard base64 of the detached signature (Ed25519,
-  ECDSA P-256/384/521 or RSA-2048+), verified with the PKIX public key the
-  device enrolled through its CSR (`devices.signing_public_key_pem`).
+  ECDSA P-256/384/521 with SHA-256, or RSA PKCS#1 v1.5 with SHA-256, key size
+  2048+), verified with the PKIX public key the device enrolled through its CSR
+  (`devices.signing_public_key_pem`).
 - Missing or invalid assertions return `403 ASSERTION_REQUIRED` /
   `ASSERTION_INVALID`; a stale/future `approver.authenticated_at` (5 minute
   window, 30 second skew) returns `403 ASSERTION_EXPIRED`. A stale body
