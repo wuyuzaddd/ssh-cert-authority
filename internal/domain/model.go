@@ -66,6 +66,16 @@ const (
 	SubjectTypeService SubjectType = "SERVICE"
 )
 
+// Valid reports whether the value is one of the contract subject types.
+func (t SubjectType) Valid() bool {
+	switch t {
+	case SubjectTypeHuman, SubjectTypeService:
+		return true
+	default:
+		return false
+	}
+}
+
 // Platform mirrors the contract enum.
 type Platform string
 

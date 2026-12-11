@@ -32,6 +32,7 @@ type Config struct {
 	TokenHMACSecret     string
 	DeviceCertTTL       time.Duration
 	DeviceTokenTTL      time.Duration
+	ApproverTokenTTL    time.Duration
 	EnrollmentTokenTTL  time.Duration
 	ApprovalIdleRevoke  time.Duration
 	HeartbeatIdleRevoke time.Duration
@@ -94,6 +95,7 @@ var intKeys = []intKey{
 
 	{"SSHCA_DEVICE_CERT_TTL_SECONDS", 7776000, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.DeviceCertTTL })},
 	{"SSHCA_DEVICE_TOKEN_TTL_SECONDS", 900, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.DeviceTokenTTL })},
+	{"SSHCA_APPROVER_TOKEN_TTL_SECONDS", 300, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.ApproverTokenTTL })},
 	{"SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS", 86400, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.EnrollmentTokenTTL })},
 	{"SSHCA_APPROVAL_IDLE_REVOKE_SECONDS", 5184000, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.ApprovalIdleRevoke })},
 	{"SSHCA_HEARTBEAT_IDLE_REVOKE_SECONDS", 2592000, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.HeartbeatIdleRevoke })},

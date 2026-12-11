@@ -171,25 +171,25 @@ func ValidateHostname(s string) bool {
 }
 
 // ValidateSubjectBinding enforces rule 17: SERVICE subjects must have an owner
-// subject UUID; HUMAN subjects must not.
+// subject UUID; HUMAN subjects must not. Exactly one rule applies per type,
+// after the shared identity/type guard, so there is no catch-all branch with
+// unreachable outcomes.
 func ValidateSubjectBinding(s Subject) error {
-	if !IsUUID(s.UUID) || strings.TrimSpace(s.Account) == "" {
+	if !IsUUID(s.UUID) || strings.TrimSpace(s.Account) == "" || !s.Type.Valid() {
 		return ErrSubjectInvalid
 	}
 	switch s.Type {
+	case SubjectTypeHuman:
+		// Humans must not carry an owner binding.
+		if s.OwnerSubjectUUID != "" {
+			return ErrSubjectInvalid
+		}
 	case SubjectTypeService:
 		// A workload must have an accountable human owner, and that owner can
 		// never be the workload itself.
 		if !IsUUID(s.OwnerSubjectUUID) || s.OwnerSubjectUUID == s.UUID {
 			return ErrSubjectInvalid
 		}
-	case SubjectTypeHuman:
-		// Humans must not carry an owner binding.
-		if s.OwnerSubjectUUID != "" {
-			return ErrSubjectInvalid
-		}
-	default:
-		return ErrSubjectInvalid
 	}
 	return nil
 }

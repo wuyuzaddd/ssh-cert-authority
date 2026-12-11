@@ -35,6 +35,11 @@ type DeviceConfig struct {
 	DeviceTokenTTL     time.Duration
 	DeviceCertTTL      time.Duration
 	EnrollmentTokenTTL time.Duration
+	// ApproverTokenTTL mirrors the token manager's effective approver lifetime
+	// so device lifecycle audit can record it alongside approval-capability
+	// changes. The manager remains the authority; derive this value from
+	// Manager.TTLs() rather than duplicating the configuration.
+	ApproverTokenTTL time.Duration
 	// ApprovalIdleRevoke is the maximum time a GUI device may go without an
 	// approval action before losing approval capability (contract: 60 days).
 	ApprovalIdleRevoke time.Duration
@@ -51,6 +56,7 @@ func DefaultDeviceConfig() DeviceConfig {
 		DeviceTokenTTL:      15 * time.Minute,
 		DeviceCertTTL:       90 * 24 * time.Hour,
 		EnrollmentTokenTTL:  24 * time.Hour,
+		ApproverTokenTTL:    5 * time.Minute,
 		ApprovalIdleRevoke:  60 * 24 * time.Hour,
 		HeartbeatIdleRevoke: 30 * 24 * time.Hour,
 		ClockSkew:           30 * time.Second,
@@ -63,6 +69,7 @@ func (c DeviceConfig) normalize() DeviceConfig {
 	c.DeviceTokenTTL = positiveDuration(c.DeviceTokenTTL, d.DeviceTokenTTL)
 	c.DeviceCertTTL = positiveDuration(c.DeviceCertTTL, d.DeviceCertTTL)
 	c.EnrollmentTokenTTL = positiveDuration(c.EnrollmentTokenTTL, d.EnrollmentTokenTTL)
+	c.ApproverTokenTTL = positiveDuration(c.ApproverTokenTTL, d.ApproverTokenTTL)
 	c.ApprovalIdleRevoke = positiveDuration(c.ApprovalIdleRevoke, d.ApprovalIdleRevoke)
 	c.HeartbeatIdleRevoke = positiveDuration(c.HeartbeatIdleRevoke, d.HeartbeatIdleRevoke)
 	c.ClockSkew = nonNegativeDuration(c.ClockSkew, d.ClockSkew)
@@ -317,6 +324,7 @@ func (s *DeviceService) Enroll(ctx context.Context, in EnrollInput, enrollmentTo
 					"platform":                      device.Platform,
 					"hostname":                      device.Hostname,
 					"approval_capable":              device.ApprovalCapable,
+					"approver_token_ttl_seconds":    int(s.cfg.ApproverTokenTTL / time.Second),
 					"approval_capability_policy_id": approvalPolicyID,
 					"approval_capability_reasons":   approvalReasons,
 				},
@@ -454,9 +462,11 @@ func (s *DeviceService) Revoke(ctx context.Context, deviceUUID string, in Revoke
 				return 0, nil, err
 			}
 			details := map[string]any{
-				"subject_uuid":         device.SubjectUUID,
-				"certificates_revoked": certificatesRevoked,
-				"krl_version_pending":  krlPending,
+				"subject_uuid":               device.SubjectUUID,
+				"approval_capable":           false,
+				"approver_token_ttl_seconds": int(s.cfg.ApproverTokenTTL / time.Second),
+				"certificates_revoked":       certificatesRevoked,
+				"krl_version_pending":        krlPending,
 			}
 			if subject, subjErr := repo.GetSubject(ctx, device.SubjectUUID); subjErr == nil {
 				details["subject_account"] = subject.Account
@@ -596,8 +606,11 @@ func (s *DeviceService) RevokeStaleApprovalCapability(ctx context.Context, limit
 				Actor:      "SYSTEM",
 				Reason:     "60d without approval or 30d without heartbeat",
 				Details: map[string]any{
-					"last_approval_at": device.LastApprovalAt,
-					"last_seen_at":     device.LastSeenAt,
+					"subject_uuid":               device.SubjectUUID,
+					"approval_capable":           false,
+					"approver_token_ttl_seconds": int(s.cfg.ApproverTokenTTL / time.Second),
+					"last_approval_at":           device.LastApprovalAt,
+					"last_seen_at":               device.LastSeenAt,
 				},
 				CreatedAt: now,
 			}); err != nil {
