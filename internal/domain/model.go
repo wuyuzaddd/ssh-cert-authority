@@ -193,6 +193,13 @@ type Request struct {
 	// verified a LocalGrant assertion. It is the sole gate that lets a
 	// RequiredApprovals==0 request move to APPROVED without human approval.
 	AutoSignAuthorized bool
+	// LocalGrantID is the verified (or rejected) grant identifier. It is audit
+	// metadata, never an authorization input on its own. LocalGrantVerified and
+	// LocalGrantFailure record the verifier outcome so the audit outbox can
+	// distinguish AUTO_SIGN from a rejected LOCAL_GRANT.
+	LocalGrantID       string
+	LocalGrantVerified bool
+	LocalGrantFailure  string
 	// PolicyTTLCapSeconds is the TTL cap returned by the policy provider. S5
 	// sets it before CreateRequest so prepareNewRequest can clamp the effective
 	// TTL to the policy cap in addition to the process-level maximum.

@@ -101,7 +101,7 @@ func TestRouteOwnersRegisterImplementedRoutes(t *testing.T) {
 	certHandler := NewHandlerWithServices(nil, nil, DeviceOptions{}, CertificateOptions{
 		Requests:     &domain.Service{},
 		Devices:      &fakeDevices{},
-		Policy:       fakePolicy{},
+		Policy:       &fakePolicy{},
 		Issuer:       &fakeIssuer{},
 		ApproverAuth: func(string, string) (ApproverPrincipal, error) { return ApproverPrincipal{}, nil },
 	})

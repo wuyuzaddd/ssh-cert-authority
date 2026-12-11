@@ -73,7 +73,7 @@ func TestCreateRejectsZeroApprovalsWithoutAutoSign(t *testing.T) {
 	assertNoIssuance(t, h)
 }
 
-func TestCreateRejectsZeroApprovalsUntilLocalGrantVerification(t *testing.T) {
+func TestCreateRejectsZeroApprovalsWithoutLocalGrant(t *testing.T) {
 	h := newS5Harness(t, 0)
 	h.policy.decision.AutoSignAllowed = true
 
@@ -82,7 +82,7 @@ func TestCreateRejectsZeroApprovalsUntilLocalGrantVerification(t *testing.T) {
 		t.Fatalf("status=%d body=%s", resp.StatusCode, payload)
 	}
 	problem := decodeProblem(t, payload)
-	if problem.Code != "FORBIDDEN" || !strings.Contains(problem.Detail, policy.ReasonAutoSignUnavailable) {
+	if problem.Code != "FORBIDDEN" || !strings.Contains(problem.Detail, policy.ReasonLocalGrantRequired) {
 		t.Fatalf("problem = %+v", problem)
 	}
 	assertNoIssuance(t, h)

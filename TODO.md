@@ -117,13 +117,13 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
 
 ## S5 follow-ups
 
-- [ ] **LocalGrant / auto-sign verification** — the v1.1.0 contract carries
-      `local_grant`, but S5 does not yet verify the assertion. Zero-approval
-      requests are therefore rejected (`AUTO_SIGN_UNAVAILABLE_LOCAL_GRANT_UNVERIFIED`)
-      even when policy returns `AutoSignAllowed=true`; the domain only accepts
-      `required_approvals=0` when a future verifier sets `AutoSignAuthorized`.
-      Implement the LocalGrant signature/scope/expiry check in T11 before
-      enabling the fast path.
+- [x] **LocalGrant / auto-sign verification** — T11 verifies the signed
+      `local_grant` scope (device, process identity, target, principal, public
+      key fingerprint), lifetime and device signature before allowing a
+      `required_approvals=0` request to auto-sign. A policy `auto_sign_allowed`
+      alone is not sufficient; invalid/missing grants fail closed and are
+      audited with `Grant_ID`/`Local_Grant_Status`. Certificate TTL is still
+      clamped by policy.
 - [ ] **Attestation persistence and verification** — S5 validates public keys
       and records the response, but does not persist the optional
       `attestation` payload or its verification result. Pending approvals

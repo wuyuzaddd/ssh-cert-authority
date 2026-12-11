@@ -569,3 +569,44 @@ func TestIntegrationStaleApprovalCapabilitySweep(t *testing.T) {
 		t.Fatalf("device should have lost approval capability: %+v", device)
 	}
 }
+
+// TestIntegrationAutoSignAuditRecordsGrant verifies the T11 audit evidence is
+// durable: a zero-approval request authorized by a verified LocalGrant records
+// the grant id, grant type and auto-sign flag in the same outbox transaction.
+func TestIntegrationAutoSignAuditRecordsGrant(t *testing.T) {
+	store, svc := integrationStore(t)
+	ctx := context.Background()
+
+	req := integrationRequest()
+	req.RequiredApprovals = 0
+	req.AutoSignAuthorized = true
+	req.LocalGrantID = "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b"
+	req.LocalGrantVerified = true
+	created, _, err := svc.CreateRequest(ctx, req, "integration-auto-sign-0001", "integration-auto-sign-hash-0001")
+	if err != nil {
+		t.Fatalf("create auto-sign request: %v", err)
+	}
+	if created.Status != domain.StatusApproved {
+		t.Fatalf("status = %s, want APPROVED", created.Status)
+	}
+
+	var payload []byte
+	if err := store.Pool().QueryRow(ctx,
+		`SELECT payload FROM audit_events WHERE request_id = $1 AND event_type = 'APPROVAL_GRANTED'`,
+		created.ID).Scan(&payload); err != nil {
+		t.Fatalf("load approval audit: %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(payload, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["Grant_ID"] != req.LocalGrantID {
+		t.Fatalf("Grant_ID = %v, want %s", body["Grant_ID"], req.LocalGrantID)
+	}
+	if body["Grant_Type"] != "LOCAL_GRANT" || body["Auto_Sign"] != true {
+		t.Fatalf("grant audit fields = %#v", body)
+	}
+	if body["Local_Grant_Status"] != "VERIFIED" {
+		t.Fatalf("Local_Grant_Status = %v, want VERIFIED", body["Local_Grant_Status"])
+	}
+}

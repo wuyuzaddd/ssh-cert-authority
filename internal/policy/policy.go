@@ -55,10 +55,6 @@ const (
 	// ReasonZeroApprovalsRequiresAutoSign means zero approvals were configured
 	// without an explicit auto-sign allowance, which is a policy contradiction.
 	ReasonZeroApprovalsRequiresAutoSign = "ZERO_APPROVALS_REQUIRES_AUTO_SIGN"
-	// ReasonAutoSignUnavailable is returned by S5 while LocalGrant assertion
-	// verification (T11) is not implemented. The request is rejected;
-	// zero-approval issuance stays fail-closed.
-	ReasonAutoSignUnavailable = "AUTO_SIGN_UNAVAILABLE_LOCAL_GRANT_UNVERIFIED"
 
 	ReasonApprovalCapabilityDenied = "APPROVAL_CAPABILITY_DENIED_BY_POLICY"
 )
