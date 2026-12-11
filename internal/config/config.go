@@ -62,45 +62,67 @@ type Config struct {
 	GCPKeyName        string
 }
 
-// intKey is one integer environment variable. The same entry drives both
-// parsing and bounds validation, so adding a key does not require editing a
-// second validation list.
+// intKey is one integer environment variable. The same entry drives parsing,
+// bounds validation and application to Config. Adding a key therefore means
+// adding one row here (plus the Config field consumed by the rest of the
+// program); there is no second literal mapping in LoadFromEnv.
 type intKey struct {
-	name string
-	def  int
-	min  int
-	max  int
+	name  string
+	def   int
+	min   int
+	max   int
+	apply func(*Config, int)
 }
 
-// noUpperBound marks keys whose acceptable range is only lower-bounded.
-const noUpperBound = int(^uint(0) >> 1)
+// noUpperBound/noLowerBound mark keys whose acceptable range is only bounded on
+// one side.
+const (
+	noUpperBound = int(^uint(0) >> 1)
+	noLowerBound = -noUpperBound - 1
+
+	defaultClockSkewSeconds = 30
+)
 
 // intKeys is the single registry of integer environment variables. Values are
 // in the unit named by the variable (all of these use seconds except
 // SSHCA_POLL_AFTER_SECONDS).
 var intKeys = []intKey{
-	{"SSHCA_DEFAULT_TTL_SECONDS", seconds(ttl.StandardDefault), seconds(ttl.StandardMin), seconds(ttl.StandardMax)},
-	{"SSHCA_MAX_TTL_SECONDS", seconds(ttl.StandardMax), seconds(ttl.StandardMin), seconds(ttl.StandardMax)},
-	{"SSHCA_BREAK_GLASS_MAX_TTL_SECONDS", seconds(ttl.BreakGlassMax), seconds(ttl.BreakGlassMin), seconds(ttl.BreakGlassMax)},
-	{"SSHCA_APPROVAL_WINDOW_SECONDS", 120, 1, noUpperBound},
-	{"SSHCA_CLOCK_SKEW_SECONDS", 30, 0, noUpperBound},
-	{"SSHCA_EXPIRY_INTERVAL_SECONDS", 15, 1, noUpperBound},
-	{"SSHCA_IDEMPOTENCY_TTL_SECONDS", 86400, 1, noUpperBound},
+	{"SSHCA_DEFAULT_TTL_SECONDS", seconds(ttl.StandardDefault), seconds(ttl.StandardMin), seconds(ttl.StandardMax), durationField(func(c *Config) *time.Duration { return &c.DefaultTTL })},
+	{"SSHCA_MAX_TTL_SECONDS", seconds(ttl.StandardMax), seconds(ttl.StandardMin), seconds(ttl.StandardMax), durationField(func(c *Config) *time.Duration { return &c.MaxTTL })},
+	{"SSHCA_BREAK_GLASS_MAX_TTL_SECONDS", seconds(ttl.BreakGlassMax), seconds(ttl.BreakGlassMin), seconds(ttl.BreakGlassMax), durationField(func(c *Config) *time.Duration { return &c.BreakGlassMaxTTL })},
+	{"SSHCA_APPROVAL_WINDOW_SECONDS", 120, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.ApprovalWindow })},
+	// Negative clock skew is normalised to the default rather than failing
+	// startup.
+	{"SSHCA_CLOCK_SKEW_SECONDS", defaultClockSkewSeconds, noLowerBound, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.ClockSkew })},
+	{"SSHCA_EXPIRY_INTERVAL_SECONDS", 15, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.ExpiryInterval })},
+	{"SSHCA_IDEMPOTENCY_TTL_SECONDS", 86400, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.IdempotencyTTL })},
 
-	{"SSHCA_DEVICE_CERT_TTL_SECONDS", 7776000, 1, noUpperBound},
-	{"SSHCA_DEVICE_TOKEN_TTL_SECONDS", 900, 1, noUpperBound},
-	{"SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS", 86400, 1, noUpperBound},
-	{"SSHCA_APPROVAL_IDLE_REVOKE_SECONDS", 5184000, 1, noUpperBound},
-	{"SSHCA_HEARTBEAT_IDLE_REVOKE_SECONDS", 2592000, 1, noUpperBound},
-	{"SSHCA_DEVICE_SWEEP_INTERVAL_SECONDS", 3600, 1, noUpperBound},
+	{"SSHCA_DEVICE_CERT_TTL_SECONDS", 7776000, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.DeviceCertTTL })},
+	{"SSHCA_DEVICE_TOKEN_TTL_SECONDS", 900, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.DeviceTokenTTL })},
+	{"SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS", 86400, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.EnrollmentTokenTTL })},
+	{"SSHCA_APPROVAL_IDLE_REVOKE_SECONDS", 5184000, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.ApprovalIdleRevoke })},
+	{"SSHCA_HEARTBEAT_IDLE_REVOKE_SECONDS", 2592000, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.HeartbeatIdleRevoke })},
+	{"SSHCA_DEVICE_SWEEP_INTERVAL_SECONDS", 3600, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.DeviceSweepInterval })},
 
-	{"SSHCA_APPROVER_FALLBACK_SECONDS", 15, 0, noUpperBound},
-	{"SSHCA_POLL_AFTER_SECONDS", 2, 0, 300},
-	{"SSHCA_POLICY_ATTRIBUTE_TIMEOUT_SECONDS", 2, 1, noUpperBound},
-	{"SSHCA_POLICY_OPA_TIMEOUT_SECONDS", 2, 1, noUpperBound},
+	{"SSHCA_APPROVER_FALLBACK_SECONDS", 15, 0, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.ApproverFallback })},
+	{"SSHCA_POLL_AFTER_SECONDS", 2, 0, noUpperBound, intField(func(c *Config) *int { return &c.PollAfterSeconds })},
+	{"SSHCA_POLICY_ATTRIBUTE_TIMEOUT_SECONDS", 2, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.PolicyAttributeTimeout })},
+	{"SSHCA_POLICY_OPA_TIMEOUT_SECONDS", 2, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.PolicyOPATimeout })},
 }
 
 func seconds(d time.Duration) int { return int(d / time.Second) }
+
+func durationField(field func(*Config) *time.Duration) func(*Config, int) {
+	return func(c *Config, value int) {
+		*field(c) = time.Duration(value) * time.Second
+	}
+}
+
+func intField(field func(*Config) *int) func(*Config, int) {
+	return func(c *Config, value int) {
+		*field(c) = value
+	}
+}
 
 // Load reads configuration from the process environment.
 func Load() (Config, error) {
@@ -109,42 +131,21 @@ func Load() (Config, error) {
 
 // LoadFromEnv is the testable loader; getenv is usually os.Getenv.
 func LoadFromEnv(getenv func(string) string) (Config, error) {
-	ints, err := parseIntKeys(getenv)
-	if err != nil {
-		return Config{}, err
-	}
 	cfg := Config{
-		ListenAddr:       envString(getenv, "SSHCA_LISTEN_ADDR", "127.0.0.1:8443"),
-		DatabaseURL:      envString(getenv, "SSHCA_DATABASE_URL", ""),
-		DefaultTTL:       durationFromInts(ints, "SSHCA_DEFAULT_TTL_SECONDS"),
-		MaxTTL:           durationFromInts(ints, "SSHCA_MAX_TTL_SECONDS"),
-		BreakGlassMaxTTL: durationFromInts(ints, "SSHCA_BREAK_GLASS_MAX_TTL_SECONDS"),
-		ApprovalWindow:   durationFromInts(ints, "SSHCA_APPROVAL_WINDOW_SECONDS"),
-		ClockSkew:        durationFromInts(ints, "SSHCA_CLOCK_SKEW_SECONDS"),
-		ExpiryInterval:   durationFromInts(ints, "SSHCA_EXPIRY_INTERVAL_SECONDS"),
-		IdempotencyTTL:   durationFromInts(ints, "SSHCA_IDEMPOTENCY_TTL_SECONDS"),
+		ListenAddr:  envString(getenv, "SSHCA_LISTEN_ADDR", "127.0.0.1:8443"),
+		DatabaseURL: envString(getenv, "SSHCA_DATABASE_URL", ""),
 
-		DeviceCACertFile:    envString(getenv, "SSHCA_DEVICE_CA_CERT_FILE", ""),
-		DeviceCAKeyFile:     envString(getenv, "SSHCA_DEVICE_CA_KEY_FILE", ""),
-		TLSCertFile:         envString(getenv, "SSHCA_TLS_CERT_FILE", ""),
-		TLSKeyFile:          envString(getenv, "SSHCA_TLS_KEY_FILE", ""),
-		TokenHMACSecret:     envString(getenv, "SSHCA_TOKEN_HMAC_SECRET", ""),
-		DeviceCertTTL:       durationFromInts(ints, "SSHCA_DEVICE_CERT_TTL_SECONDS"),
-		DeviceTokenTTL:      durationFromInts(ints, "SSHCA_DEVICE_TOKEN_TTL_SECONDS"),
-		EnrollmentTokenTTL:  durationFromInts(ints, "SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS"),
-		ApprovalIdleRevoke:  durationFromInts(ints, "SSHCA_APPROVAL_IDLE_REVOKE_SECONDS"),
-		HeartbeatIdleRevoke: durationFromInts(ints, "SSHCA_HEARTBEAT_IDLE_REVOKE_SECONDS"),
-		DeviceSweepInterval: durationFromInts(ints, "SSHCA_DEVICE_SWEEP_INTERVAL_SECONDS"),
+		DeviceCACertFile: envString(getenv, "SSHCA_DEVICE_CA_CERT_FILE", ""),
+		DeviceCAKeyFile:  envString(getenv, "SSHCA_DEVICE_CA_KEY_FILE", ""),
+		TLSCertFile:      envString(getenv, "SSHCA_TLS_CERT_FILE", ""),
+		TLSKeyFile:       envString(getenv, "SSHCA_TLS_KEY_FILE", ""),
+		TokenHMACSecret:  envString(getenv, "SSHCA_TOKEN_HMAC_SECRET", ""),
 
-		PolicyFile:             envString(getenv, "SSHCA_POLICY_FILE", ""),
-		PolicyAttributeURL:     envString(getenv, "SSHCA_POLICY_ATTRIBUTE_URL", ""),
-		PolicyAttributeTimeout: durationFromInts(ints, "SSHCA_POLICY_ATTRIBUTE_TIMEOUT_SECONDS"),
-		PolicyAttributeToken:   envString(getenv, "SSHCA_POLICY_ATTRIBUTE_TOKEN", ""),
-		PolicyOPAURL:           envString(getenv, "SSHCA_POLICY_OPA_URL", ""),
-		PolicyOPATimeout:       durationFromInts(ints, "SSHCA_POLICY_OPA_TIMEOUT_SECONDS"),
-		PolicyOPAToken:         envString(getenv, "SSHCA_POLICY_OPA_TOKEN", ""),
-		ApproverFallback:       durationFromInts(ints, "SSHCA_APPROVER_FALLBACK_SECONDS"),
-		PollAfterSeconds:       ints["SSHCA_POLL_AFTER_SECONDS"],
+		PolicyFile:           envString(getenv, "SSHCA_POLICY_FILE", ""),
+		PolicyAttributeURL:   envString(getenv, "SSHCA_POLICY_ATTRIBUTE_URL", ""),
+		PolicyAttributeToken: envString(getenv, "SSHCA_POLICY_ATTRIBUTE_TOKEN", ""),
+		PolicyOPAURL:         envString(getenv, "SSHCA_POLICY_OPA_URL", ""),
+		PolicyOPAToken:       envString(getenv, "SSHCA_POLICY_OPA_TOKEN", ""),
 
 		SignerBackend:     envString(getenv, "SSHCA_SIGNER_BACKEND", ""),
 		SignerKeyID:       envString(getenv, "SSHCA_SIGNER_KEY_ID", "ca-v1"),
@@ -159,62 +160,30 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		OpenBaoNamespace:  envString(getenv, "SSHCA_OPENBAO_NAMESPACE", ""),
 		GCPKeyName:        envString(getenv, "SSHCA_GCP_KMS_KEY_NAME", ""),
 	}
+	if err := applyIntKeys(&cfg, getenv); err != nil {
+		return Config{}, err
+	}
+	cfg.normalize()
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
 }
 
-// Validate rejects nonsensical settings instead of silently defaulting, so a
-// bad deployment fails at startup.
+func (c *Config) normalize() {
+	if c.ClockSkew < 0 {
+		c.ClockSkew = time.Duration(defaultClockSkewSeconds) * time.Second
+	}
+}
+
+// Validate checks only cross-field rules. Per-key defaults and bounds live in
+// intKeys, the single source of truth used by applyIntKeys.
 func (c Config) Validate() error {
 	if c.ListenAddr == "" {
 		return fmt.Errorf("listen address is required")
 	}
-	if c.DefaultTTL <= 0 || c.MaxTTL <= 0 {
-		return fmt.Errorf("TTL values must be positive")
-	}
-	if c.DefaultTTL < ttl.StandardMin {
-		return fmt.Errorf("default TTL must be at least %s", ttl.StandardMin)
-	}
-	if c.MaxTTL > ttl.StandardMax {
-		return fmt.Errorf("max TTL must not exceed %s", ttl.StandardMax)
-	}
 	if c.DefaultTTL > c.MaxTTL {
 		return fmt.Errorf("default TTL must not exceed max TTL")
-	}
-	if c.BreakGlassMaxTTL < ttl.BreakGlassMin || c.BreakGlassMaxTTL > ttl.BreakGlassMax {
-		return fmt.Errorf("break-glass max TTL must be between %s and %s", ttl.BreakGlassMin, ttl.BreakGlassMax)
-	}
-	if c.ApprovalWindow <= 0 {
-		return fmt.Errorf("approval window must be positive")
-	}
-	if c.ClockSkew < 0 {
-		return fmt.Errorf("clock skew must not be negative")
-	}
-	if c.ExpiryInterval <= 0 {
-		return fmt.Errorf("expiry interval must be positive")
-	}
-	if c.IdempotencyTTL <= 0 {
-		return fmt.Errorf("idempotency TTL must be positive")
-	}
-	if c.DeviceCertTTL <= 0 || c.DeviceTokenTTL <= 0 || c.EnrollmentTokenTTL <= 0 {
-		return fmt.Errorf("device certificate/token TTL values must be positive")
-	}
-	if c.ApprovalIdleRevoke <= 0 || c.HeartbeatIdleRevoke <= 0 {
-		return fmt.Errorf("device lifecycle intervals must be positive")
-	}
-	if c.DeviceSweepInterval <= 0 {
-		return fmt.Errorf("device sweep interval must be positive")
-	}
-	if c.ApproverFallback < 0 {
-		return fmt.Errorf("approver fallback must not be negative")
-	}
-	if c.PolicyAttributeTimeout <= 0 || c.PolicyOPATimeout <= 0 {
-		return fmt.Errorf("policy attribute/OPA timeouts must be positive")
-	}
-	if c.PollAfterSeconds < 0 || c.PollAfterSeconds > 300 {
-		return fmt.Errorf("poll-after seconds must be between 0 and 300")
 	}
 	if (c.DeviceCACertFile == "") != (c.DeviceCAKeyFile == "") {
 		return fmt.Errorf("SSHCA_DEVICE_CA_CERT_FILE and SSHCA_DEVICE_CA_KEY_FILE must be set together")
@@ -225,30 +194,28 @@ func (c Config) Validate() error {
 	return nil
 }
 
-func parseIntKeys(getenv func(string) string) (map[string]int, error) {
-	values := make(map[string]int, len(intKeys))
+// applyIntKeys parses every integer environment variable, enforces the bounds
+// declared in intKeys and applies the value to Config. There is deliberately no
+// second per-field mapping in LoadFromEnv.
+func applyIntKeys(cfg *Config, getenv func(string) string) error {
 	for _, spec := range intKeys {
 		value := spec.def
 		if raw := getenv(spec.name); raw != "" {
 			parsed, err := strconv.Atoi(raw)
 			if err != nil {
-				return nil, fmt.Errorf("%s must be an integer: %w", spec.name, err)
+				return fmt.Errorf("%s must be an integer: %w", spec.name, err)
 			}
 			value = parsed
 		}
 		if value < spec.min {
-			return nil, fmt.Errorf("%s must be at least %d", spec.name, spec.min)
+			return fmt.Errorf("%s must be at least %d", spec.name, spec.min)
 		}
 		if spec.max != noUpperBound && value > spec.max {
-			return nil, fmt.Errorf("%s must be at most %d", spec.name, spec.max)
+			return fmt.Errorf("%s must be at most %d", spec.name, spec.max)
 		}
-		values[spec.name] = value
+		spec.apply(cfg, value)
 	}
-	return values, nil
-}
-
-func durationFromInts(values map[string]int, key string) time.Duration {
-	return time.Duration(values[key]) * time.Second
+	return nil
 }
 
 func envString(getenv func(string) string, key, fallback string) string {

@@ -77,6 +77,9 @@ func TestIntegerKeyTableIsConsistent(t *testing.T) {
 			t.Fatalf("duplicate integer key %s", spec.name)
 		}
 		seen[spec.name] = struct{}{}
+		if spec.apply == nil {
+			t.Fatalf("%s: apply func is nil", spec.name)
+		}
 		if spec.min > spec.max {
 			t.Fatalf("%s: min %d > max %d", spec.name, spec.min, spec.max)
 		}
@@ -136,18 +139,59 @@ func TestLoadAcceptsTTLHardMax(t *testing.T) {
 	}
 }
 
-func TestValidateRejectsMaxTTLAboveHardMax(t *testing.T) {
-	cfg := Config{
-		ListenAddr:       "127.0.0.1:8443",
-		DefaultTTL:       5 * time.Minute,
-		MaxTTL:           30 * time.Minute,
-		BreakGlassMaxTTL: 7 * 24 * time.Hour,
-		ApprovalWindow:   2 * time.Minute,
-		ExpiryInterval:   15 * time.Second,
-		IdempotencyTTL:   time.Hour,
+func TestLoadPreservesPollAfterAbove300(t *testing.T) {
+	cfg, err := LoadFromEnv(func(k string) string {
+		if k == "SSHCA_POLL_AFTER_SECONDS" {
+			return "301"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	if cfg.PollAfterSeconds != 301 {
+		t.Fatalf("poll after = %d, want 301", cfg.PollAfterSeconds)
+	}
+}
+
+func TestLoadRejectsNegativePollAfter(t *testing.T) {
+	_, err := LoadFromEnv(func(k string) string {
+		if k == "SSHCA_POLL_AFTER_SECONDS" {
+			return "-1"
+		}
+		return ""
+	})
+	if err == nil {
+		t.Fatal("expected negative poll-after seconds to be rejected")
+	}
+}
+
+func TestLoadNormalizesNegativeClockSkew(t *testing.T) {
+	cfg, err := LoadFromEnv(func(k string) string {
+		if k == "SSHCA_CLOCK_SKEW_SECONDS" {
+			return "-5"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ClockSkew != 30*time.Second {
+		t.Fatalf("clock skew = %s, want default 30s", cfg.ClockSkew)
+	}
+}
+
+func TestValidateRejectsUnpairedTLSFiles(t *testing.T) {
+	cfg := Config{ListenAddr: "127.0.0.1:8443", DefaultTTL: 5 * time.Minute, MaxTTL: 15 * time.Minute, TLSCertFile: "server.pem"}
 	if err := cfg.Validate(); err == nil {
-		t.Fatal("expected max TTL above 15 minutes to be rejected")
+		t.Fatal("expected unpaired TLS certificate/key to be rejected")
+	}
+}
+
+func TestValidateRejectsUnpairedDeviceCAFiles(t *testing.T) {
+	cfg := Config{ListenAddr: "127.0.0.1:8443", DefaultTTL: 5 * time.Minute, MaxTTL: 15 * time.Minute, DeviceCACertFile: "ca.pem"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected unpaired device CA certificate/key to be rejected")
 	}
 }
 

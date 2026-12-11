@@ -252,6 +252,17 @@ func TestStandardTTLHardMaxIndependentOfConfig(t *testing.T) {
 	}
 }
 
+func TestNegativeClockSkewNormalizesToDefault(t *testing.T) {
+	svc := domain.NewService(memory.New(), domain.Config{ClockSkew: -5 * time.Second})
+	if got := svc.Config().ClockSkew; got != 30*time.Second {
+		t.Fatalf("service clock skew = %s, want 30s", got)
+	}
+	dev := domain.NewDeviceService(memory.New(), domain.DeviceConfig{ClockSkew: -5 * time.Second}, nil, nil)
+	if got := dev.Config().ClockSkew; got != 30*time.Second {
+		t.Fatalf("device clock skew = %s, want 30s", got)
+	}
+}
+
 func TestPrincipalCannotBeDeviceUUID(t *testing.T) {
 	h := newHarness(t)
 	req := baseRequest()
