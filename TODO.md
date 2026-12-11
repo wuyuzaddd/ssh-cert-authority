@@ -151,9 +151,9 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       filters by routing/risk/approval state. If many filtered items are
       skipped, the page can be short before the next cursor. Add a loop or a
       store-level approver query for large deployments.
-- [ ] **410 Gone retention** — S5 returns 404 for unknown requests and terminal
-      status for expired requests; there is no cleanup job that deletes records
-      and returns `410 REQUEST_EXPIRED`. Add retention/cleanup semantics.
+- [x] **410 Gone retention** — S5 keeps `EXPIRED` requests queryable through
+      a configurable retention window, then the cleanup worker sets a purge
+      tombstone so polling returns `410 REQUEST_EXPIRED`; unknown ids stay 404.
 - [ ] **BreakGlass entitlement enforcement** — S4 enforces TTL/single
       principal/no forwarding for `BREAK_GLASS_CACHE`, but S5 does not validate
       `break_glass_entitlement_id` against the entitlements table. S12 owns
