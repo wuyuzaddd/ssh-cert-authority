@@ -21,6 +21,9 @@ import (
 // internal/deviceca in production and by a fake in tests.
 type DeviceCertificateIssuer interface {
 	IssueClientCertificate(csrPEM []byte, deviceUUID, hostname string, ttl time.Duration) (certPEM string, chainPEM []string, fingerprint string, notAfter time.Time, err error)
+	// SigningPublicKeyPEM returns the PKIX PEM public key carried by a valid
+	// CSR. It is registered as the device signing key for approval assertions.
+	SigningPublicKeyPEM(csrPEM []byte) (string, error)
 }
 
 // DeviceTokenIssuer issues and verifies short-lived bearer tokens bound to a
@@ -281,6 +284,10 @@ func (s *DeviceService) Enroll(ctx context.Context, in EnrollInput, enrollmentTo
 			if err != nil {
 				return 0, nil, err
 			}
+			signingKeyPEM, err := s.certs.SigningPublicKeyPEM(in.CSRPEM)
+			if err != nil {
+				return 0, nil, err
+			}
 			approvalCapable, approvalPolicyID, approvalReasons := s.evaluateApprovalCapability(ctx, token)
 			device := &Device{
 				UUID:                  in.DeviceUUID,
@@ -291,6 +298,7 @@ func (s *DeviceService) Enroll(ctx context.Context, in EnrollInput, enrollmentTo
 				SubjectUUID:           token.SubjectUUID,
 				MTLSFingerprintSHA256: fingerprint,
 				MTLSNotAfter:          &notAfter,
+				SigningPublicKeyPEM:   signingKeyPEM,
 				Revision:              0,
 				CreatedAt:             now,
 				UpdatedAt:             now,

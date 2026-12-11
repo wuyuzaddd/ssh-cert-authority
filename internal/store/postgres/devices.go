@@ -16,7 +16,7 @@ import (
 const deviceColumns = `
 	device_uuid, hostname, platform, client_type, approval_capable, subject_uuid,
 	last_seen_at, last_approval_at, approval_revoked_at, revoked_at, revocation_reason, revoked_by,
-	mtls_fingerprint_sha256, mtls_not_after, revision, created_at, updated_at`
+	mtls_fingerprint_sha256, mtls_not_after, signing_public_key_pem, revision, created_at, updated_at`
 
 const subjectColumns = `
 	subject_uuid, subject_account, subject_type, owner_subject_uuid, display_name, created_at, updated_at`
@@ -68,10 +68,10 @@ func (b *baseRepo) GetSubject(ctx context.Context, subjectUUID string) (*domain.
 func (b *baseRepo) CreateDevice(ctx context.Context, d *domain.Device) error {
 	_, err := b.q.Exec(ctx, `
 		INSERT INTO devices (`+deviceColumns+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
 		d.UUID, d.Hostname, string(d.Platform), string(d.ClientType), d.ApprovalCapable, d.SubjectUUID,
 		d.LastSeenAt, d.LastApprovalAt, d.ApprovalRevokedAt, d.RevokedAt, d.RevocationReason, d.RevokedBy,
-		d.MTLSFingerprintSHA256, d.MTLSNotAfter, d.Revision, d.CreatedAt, d.UpdatedAt)
+		d.MTLSFingerprintSHA256, d.MTLSNotAfter, d.SigningPublicKeyPEM, d.Revision, d.CreatedAt, d.UpdatedAt)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -98,12 +98,12 @@ func (b *baseRepo) UpdateDevice(ctx context.Context, d *domain.Device, expectedR
 		    subject_uuid = $6, last_seen_at = $7, last_approval_at = $8,
 		    approval_revoked_at = $9, revoked_at = $10, revocation_reason = $11,
 		    revoked_by = $12, mtls_fingerprint_sha256 = $13, mtls_not_after = $14,
-		    revision = revision + 1, updated_at = $15
-		WHERE device_uuid = $1 AND revision = $16`,
+		    signing_public_key_pem = $15, revision = revision + 1, updated_at = $16
+		WHERE device_uuid = $1 AND revision = $17`,
 		d.UUID, d.Hostname, string(d.Platform), string(d.ClientType), d.ApprovalCapable,
 		d.SubjectUUID, d.LastSeenAt, d.LastApprovalAt, d.ApprovalRevokedAt, d.RevokedAt,
 		d.RevocationReason, d.RevokedBy, d.MTLSFingerprintSHA256, d.MTLSNotAfter,
-		d.UpdatedAt, expectedRevision)
+		d.SigningPublicKeyPEM, d.UpdatedAt, expectedRevision)
 	if err != nil {
 		return fmt.Errorf("update device: %w", err)
 	}
@@ -366,7 +366,7 @@ func scanDevice(row pgx.Row) (*domain.Device, error) {
 	err := row.Scan(
 		&d.UUID, &d.Hostname, &platform, &clientType, &d.ApprovalCapable, &d.SubjectUUID,
 		&lastSeen, &lastApproval, &approvalRevoked, &revokedAt, &d.RevocationReason, &d.RevokedBy,
-		&d.MTLSFingerprintSHA256, &notAfter, &d.Revision, &d.CreatedAt, &d.UpdatedAt,
+		&d.MTLSFingerprintSHA256, &notAfter, &d.SigningPublicKeyPEM, &d.Revision, &d.CreatedAt, &d.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err

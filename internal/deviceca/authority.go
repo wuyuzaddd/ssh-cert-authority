@@ -175,6 +175,21 @@ func (a *Authority) IssueClientCertificate(csrPEM []byte, deviceUUID, hostname s
 	return certPEM, a.ChainPEM(), hex.EncodeToString(digest[:]), notAfter, nil
 }
 
+// SigningPublicKeyPEM returns the PKIX PEM public key carried by a valid CSR.
+// It is registered as the device signing key so approval assertions are bound
+// to the same key that the device enrolled for mTLS.
+func (a *Authority) SigningPublicKeyPEM(csrPEM []byte) (string, error) {
+	csr, err := parseCSR(csrPEM)
+	if err != nil {
+		return "", err
+	}
+	der, err := x509.MarshalPKIXPublicKey(csr.PublicKey)
+	if err != nil {
+		return "", fmt.Errorf("marshal device public key: %w", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})), nil
+}
+
 // FingerprintPEM returns the lowercase hex SHA-256 of the DER certificate in a
 // PEM block. It is the same value bound into the device token.
 func FingerprintPEM(certPEM []byte) (string, error) {
