@@ -213,8 +213,13 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	}
 
 	req := requestFromContract(body)
-	req.LocalGrantID = grantID
-	req.LocalGrantFailure = grantFailure
+	if grantPresented && !grantValid {
+		// Keep the rejected grant id on the request so the denial audit can
+		// correlate it. Valid grants are only attached when they actually
+		// authorize auto-sign, so a human approval never inherits a grant id.
+		req.LocalGrantID = grantID
+		req.LocalGrantFailure = grantFailure
+	}
 	applyObservedIP(&req.Audit, opts.SourceIP.ObservedSourceIP(r), opts.SourceIP)
 	decision, policyErr := opts.Policy.Evaluate(r.Context(), policy.Input{
 		SubjectUUID:              req.Audit.SubjectUUID,
@@ -283,6 +288,7 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		// an explicit policy allowance and a verified LocalGrant. Without it the
 		// domain refuses to issue (fail closed).
 		req.AutoSignAuthorized = true
+		req.LocalGrantID = grantID
 		req.LocalGrantVerified = true
 	}
 	if req.RequiredApprovals > 0 {
