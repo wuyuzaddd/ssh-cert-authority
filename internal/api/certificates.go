@@ -66,8 +66,12 @@ type CertificateOptions struct {
 	// GUI. A request-level policy value (Request.ApproverFallbackSeconds)
 	// overrides it.
 	ApproverFallback time.Duration
-	Now              func() time.Time
-	Logger           *slog.Logger
+	// SourceIP resolves the observed transport address and reconciles it with
+	// the declared endpoint IP. Nil means "transport peer only, no trusted
+	// proxy headers and no VPN CIDRs".
+	SourceIP *SourceIPResolver
+	Now      func() time.Time
+	Logger   *slog.Logger
 }
 
 func (o CertificateOptions) now() time.Time {
@@ -172,6 +176,7 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	}
 
 	req := requestFromContract(body)
+	applyObservedIP(&req.Audit, opts.SourceIP.ObservedSourceIP(r), opts.SourceIP)
 	decision, policyErr := opts.Policy.Evaluate(r.Context(), policy.Input{
 		SubjectUUID:              req.Audit.SubjectUUID,
 		SubjectType:              string(req.Audit.SubjectType),

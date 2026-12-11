@@ -89,8 +89,12 @@ func TestIntegrationMigrationsAreRepeatable(t *testing.T) {
 	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 5 {
-		t.Fatalf("schema_migrations rows = %d, want 5", count)
+	migrations, err := os.ReadDir("migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != len(migrations) {
+		t.Fatalf("schema_migrations rows = %d, want %d", count, len(migrations))
 	}
 	for _, table := range []string{
 		"certificate_requests", "approvals", "devices", "subjects", "idempotency_keys",
@@ -278,6 +282,106 @@ func TestIntegrationExpiry(t *testing.T) {
 	}
 	if auditCount != 1 {
 		t.Fatalf("expiry audit events = %d, want 1", auditCount)
+	}
+}
+
+func TestIntegrationRetentionPurgeAndGone(t *testing.T) {
+	store, svc := integrationStore(t)
+	ctx := context.Background()
+	req, _, err := svc.CreateRequest(ctx, integrationRequest(), "create-purge-1", "hash-purge-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Pool().Exec(ctx,
+		`UPDATE certificate_requests SET expires_at = now() - interval '1 second' WHERE request_id = $1`, req.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := svc.ExpireDue(ctx, 10); err != nil || n != 1 {
+		t.Fatalf("ExpireDue = %d, %v; want 1, nil", n, err)
+	}
+
+	// Inside retention the expired request is still readable (EXPIRED, not 410).
+	if n, err := svc.PurgeExpired(ctx, time.Hour, 10); err != nil || n != 0 {
+		t.Fatalf("purge inside retention = %d, %v; want 0, nil", n, err)
+	}
+	got, err := svc.GetRequest(ctx, req.ID)
+	if err != nil {
+		t.Fatalf("expired request should be readable before purge: %v", err)
+	}
+	if got.Status != domain.StatusExpired || got.PurgedAt != nil {
+		t.Fatalf("request before purge = %s/%v, want EXPIRED/nil", got.Status, got.PurgedAt)
+	}
+	if _, err := svc.GetRequest(ctx, "99999999-9999-4999-8999-999999999999"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("unknown request error = %v, want ErrNotFound", err)
+	}
+
+	// Once the retention window elapsed, the tombstone makes polling Gone.
+	if _, err := store.Pool().Exec(ctx,
+		`UPDATE certificate_requests SET updated_at = now() - interval '2 hours' WHERE request_id = $1`, req.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := svc.PurgeExpired(ctx, time.Hour, 10); err != nil || n != 1 {
+		t.Fatalf("PurgeExpired = %d, %v; want 1, nil", n, err)
+	}
+	if _, err := svc.GetRequest(ctx, req.ID); !errors.Is(err, domain.ErrRequestExpired) {
+		t.Fatalf("purged request error = %v, want ErrRequestExpired", err)
+	}
+	var purged bool
+	if err := store.Pool().QueryRow(ctx,
+		`SELECT purged_at IS NOT NULL FROM certificate_requests WHERE request_id = $1`, req.ID).Scan(&purged); err != nil {
+		t.Fatal(err)
+	}
+	if !purged {
+		t.Fatal("purged_at was not persisted")
+	}
+}
+
+func TestIntegrationAuditPersistsObservedIP(t *testing.T) {
+	store, svc := integrationStore(t)
+	ctx := context.Background()
+	req := integrationRequest()
+	req.Audit.ObservedSourceIP = "203.0.113.10"
+	req.Audit.EffectivePublicIP = "203.0.113.10"
+	req.Audit.IPResolution = domain.IPResolutionObservedPublicOverPrivate
+	req.Audit.DeclaredIPClass = domain.IPClassPrivate
+	req.Audit.ObservedIPClass = domain.IPClassPublic
+	req.PolicyID = "integration-policy"
+	req.PolicyDecision = "ALLOW"
+	req.PolicyReasons = []string{"TARGET_GROUP_MATCHED:integration"}
+	req.CertificatePurpose = domain.PurposeStandard
+	created, _, err := svc.CreateRequest(ctx, req, "create-ip-1", "hash-ip-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Audit.ObservedSourceIP != "203.0.113.10" || created.Audit.EffectivePublicIP != "203.0.113.10" {
+		t.Fatalf("round-trip audit IP = %+v", created.Audit)
+	}
+
+	var observed, declared, effective, resolution, declaredClass, observedClass, purpose string
+	if err := store.Pool().QueryRow(ctx, `
+		SELECT payload->>'Observed_Source_IP', payload->>'Declared_Initiator_IP',
+		       payload->>'Effective_Public_IP', payload->>'IP_Resolution',
+		       payload->>'Declared_IP_Class', payload->>'Observed_IP_Class',
+		       payload->>'Certificate_Purpose'
+		FROM audit_events
+		WHERE request_id = $1 AND event_type = 'REQUEST_RECEIVED'`, created.ID).
+		Scan(&observed, &declared, &effective, &resolution, &declaredClass, &observedClass, &purpose); err != nil {
+		t.Fatal(err)
+	}
+	if observed != "203.0.113.10" {
+		t.Fatalf("Observed_Source_IP = %q, want observed transport fact", observed)
+	}
+	if declared != "10.10.20.15" {
+		t.Fatalf("Declared_Initiator_IP = %q, want body value preserved", declared)
+	}
+	if effective != "203.0.113.10" || resolution != string(domain.IPResolutionObservedPublicOverPrivate) {
+		t.Fatalf("effective/resolution = %q/%q", effective, resolution)
+	}
+	if declaredClass != "PRIVATE" || observedClass != "PUBLIC" {
+		t.Fatalf("classes = %q/%q", declaredClass, observedClass)
+	}
+	if purpose != "STANDARD" {
+		t.Fatalf("Certificate_Purpose = %q", purpose)
 	}
 }
 

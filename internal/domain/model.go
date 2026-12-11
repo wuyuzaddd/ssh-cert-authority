@@ -91,6 +91,28 @@ const (
 // searchable in WORM/SIEM storage without a new contract field.
 const PolicyReasonSingleDeviceException = "SINGLE_DEVICE_EXCEPTION"
 
+// IPResolution mirrors the contract enum for §3.5 reconciliation.
+type IPResolution string
+
+const (
+	IPResolutionMatch                             IPResolution = "MATCH"
+	IPResolutionObservedPublicOverPrivate         IPResolution = "OBSERVED_PUBLIC_OVER_PRIVATE"
+	IPResolutionDeclaredPublicOverObservedPrivate IPResolution = "DECLARED_PUBLIC_OVER_OBSERVED_PRIVATE"
+	IPResolutionVPNEGressResolved                 IPResolution = "VPN_EGRESS_RESOLVED"
+	IPResolutionAmbiguous                         IPResolution = "AMBIGUOUS"
+	IPResolutionDeclaredOnly                      IPResolution = "DECLARED_ONLY"
+)
+
+// IPClass mirrors the contract private/public/VPN classification.
+type IPClass string
+
+const (
+	IPClassPrivate IPClass = "PRIVATE"
+	IPClassPublic  IPClass = "PUBLIC"
+	IPClassVPN     IPClass = "VPN"
+	IPClassUnknown IPClass = "UNKNOWN"
+)
+
 // AuditContext is the internal representation of the contract audit object.
 // All values are untrusted caller input until reconciled by the API layer.
 type AuditContext struct {
@@ -119,6 +141,14 @@ type AuditContext struct {
 	TransportHopHostname  string
 	TransportHopIP        string
 	TransportHopSessionID string
+
+	// IP reconciliation values are server observations/derivations, never
+	// caller input. InitiatorIP and TransportHopIP keep the declared values.
+	ObservedSourceIP  string
+	EffectivePublicIP string
+	IPResolution      IPResolution
+	DeclaredIPClass   IPClass
+	ObservedIPClass   IPClass
 }
 
 // DecisionSummary records the human decision surfaced in status responses.
@@ -209,6 +239,10 @@ type Request struct {
 	// Certificate is the JSON form of the issued certificate (S4/S5). S1 never
 	// populates it.
 	Certificate []byte
+	// PurgedAt marks an EXPIRED request whose retention window elapsed. The
+	// tombstone stays in place so status polling returns 410 REQUEST_EXPIRED
+	// instead of 404 REQUEST_NOT_FOUND.
+	PurgedAt *time.Time
 }
 
 // Approval is one immutable human decision record. A two-person approval is

@@ -111,6 +111,29 @@ func run(logger *slog.Logger) error {
 		}
 	}()
 
+	// Retention worker: EXPIRED requests stay readable for the configured
+	// retention window, then receive a 410 tombstone. The row itself is kept so
+	// polling clients can distinguish purge from an unknown request id.
+	go func() {
+		ticker := time.NewTicker(cfg.CleanupInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				count, err := svc.PurgeExpired(ctx, cfg.RequestRetention, 100)
+				if err != nil {
+					logger.Error("purge expired requests", "error", err)
+					continue
+				}
+				if count > 0 {
+					logger.Info("purged expired certificate requests", "count", count)
+				}
+			}
+		}
+	}()
+
 	// Device lifecycle worker: drops approval capability after 60 days without
 	// an approval or 30 days without a heartbeat.
 	go func() {
@@ -208,6 +231,11 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
+	sourceIPResolver, err := api.NewSourceIPResolver(cfg.TrustedProxyCIDRs, cfg.VPNCIDRs)
+	if err != nil {
+		return fmt.Errorf("configure source IP resolver: %w", err)
+	}
+
 	handler := api.NewHandlerWithServices(store.Ping, logger, api.DeviceOptions{
 		Service: deviceSvc,
 		Admin: func(token string) (string, error) {
@@ -237,6 +265,7 @@ func run(logger *slog.Logger) error {
 		RequirePeerCert:  cfg.TLSCertFile != "",
 		PollAfterSeconds: cfg.PollAfterSeconds,
 		ApproverFallback: cfg.ApproverFallback,
+		SourceIP:         sourceIPResolver,
 		Logger:           logger,
 	})
 	srv := api.NewServerWithHandler(cfg.ListenAddr, handler)

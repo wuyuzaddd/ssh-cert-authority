@@ -168,6 +168,34 @@ func (s *Store) ListExpiredRequests(_ context.Context, now time.Time, limit int)
 	return out, nil
 }
 
+func (s *Store) ListExpiredRequestsForPurge(_ context.Context, expiredBefore time.Time, limit int) ([]*domain.Request, error) {
+	defer s.lock()()
+	var out []*domain.Request
+	for _, r := range s.state.requests {
+		if len(out) >= limit {
+			break
+		}
+		if r.Status == domain.StatusExpired && r.PurgedAt == nil && !r.UpdatedAt.After(expiredBefore) {
+			out = append(out, cloneRequest(r))
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) MarkRequestPurged(_ context.Context, id string, at time.Time) (bool, error) {
+	defer s.lock()()
+	r, ok := s.state.requests[id]
+	if !ok {
+		return false, domain.ErrNotFound
+	}
+	if r.Status != domain.StatusExpired || r.PurgedAt != nil {
+		return false, nil
+	}
+	purgedAt := at
+	r.PurgedAt = &purgedAt
+	return true, nil
+}
+
 func (s *Store) ListPendingRequests(_ context.Context, subjectUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
 	defer s.lock()()
 	var out []*domain.Request
