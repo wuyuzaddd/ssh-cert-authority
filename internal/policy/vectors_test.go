@@ -3,15 +3,27 @@ package policy
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
 )
 
 type vectorFile struct {
-	Name  string      `json:"name"`
-	Input vectorInput `json:"input"`
-	Want  vectorWant  `json:"want"`
+	Name   string      `json:"name"`
+	Policy string      `json:"policy,omitempty"`
+	OPA    *vectorOPA  `json:"opa,omitempty"`
+	Input  vectorInput `json:"input"`
+	Want   vectorWant  `json:"want"`
+}
+
+// vectorOPA selects a deterministic OPA guard response. Modes are data so the
+// vector file can describe fail-closed cases without embedding Go handlers.
+type vectorOPA struct {
+	Mode          string `json:"mode"`
+	TTLCapSeconds *int64 `json:"ttl_cap_seconds,omitempty"`
 }
 
 type vectorInput struct {
@@ -44,6 +56,7 @@ type vectorWant struct {
 	ApproverFallback   int64  `json:"approver_fallback_seconds"`
 	SingleDeviceMode   bool   `json:"single_device_mode"`
 	Reason             string `json:"reason"`
+	Error              bool   `json:"error"`
 }
 
 func (v vectorInput) toInput() Input {
@@ -82,11 +95,15 @@ func TestPolicyVectors(t *testing.T) {
 	if len(vectors) == 0 {
 		t.Fatal("no policy vectors")
 	}
-	provider := loadDefaultPolicy(t, nil)
 	for _, vector := range vectors {
 		t.Run(vector.Name, func(t *testing.T) {
+			provider := vectorProvider(t, vector)
 			decision, err := provider.Evaluate(context.Background(), vector.Input.toInput())
-			if err != nil {
+			if vector.Want.Error {
+				if err == nil {
+					t.Fatal("expected a fail-closed error")
+				}
+			} else if err != nil {
 				t.Fatalf("evaluate: %v", err)
 			}
 			if string(decision.Effect) != vector.Want.Effect {
@@ -121,4 +138,64 @@ func TestPolicyVectors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func vectorProvider(t *testing.T, vector vectorFile) Provider {
+	t.Helper()
+	var yamlProvider *YAMLProvider
+	var err error
+	if vector.Policy != "" {
+		yamlProvider, err = ParseYAML([]byte(vector.Policy), nil)
+	} else {
+		yamlProvider, err = LoadYAMLFile("testdata/default-policy.yaml", nil)
+	}
+	if err != nil {
+		t.Fatalf("load policy: %v", err)
+	}
+	if vector.OPA == nil {
+		return yamlProvider
+	}
+	return NewGuardedProvider(yamlProvider, newVectorOPA(t, *vector.OPA))
+}
+
+func newVectorOPA(t *testing.T, spec vectorOPA) *OPAProvider {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch spec.Mode {
+		case "http_500":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "malformed":
+			_, _ = io.WriteString(w, `{"result":`)
+		case "timeout":
+			time.Sleep(200 * time.Millisecond)
+			_, _ = io.WriteString(w, `{"result":{"effect":"ALLOW","policy_id":"opa"}}`)
+		case "allow":
+			ttl := int64(300)
+			if spec.TTLCapSeconds != nil {
+				ttl = *spec.TTLCapSeconds
+			}
+			body, _ := json.Marshal(map[string]any{
+				"result": map[string]any{
+					"effect":                          "ALLOW",
+					"policy_id":                       "opa-vector",
+					"reasons":                         []string{"OPA_ALLOW"},
+					"ttl_cap_seconds":                 ttl,
+					"required_approvals":              1,
+					"auto_sign_allowed":               false,
+					"approver_device_uuid":            approver1,
+					"approver_fallback_after_seconds": 15,
+					"single_device_mode":              false,
+				},
+			})
+			_, _ = w.Write(body)
+		default:
+			t.Errorf("unknown OPA vector mode %q", spec.Mode)
+		}
+	}))
+	t.Cleanup(server.Close)
+	provider, err := NewOPAProvider(OPAConfig{URL: server.URL, Timeout: 30 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("OPA provider: %v", err)
+	}
+	return provider
 }
