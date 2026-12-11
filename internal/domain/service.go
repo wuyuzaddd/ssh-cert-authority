@@ -82,9 +82,17 @@ func (s *Service) WithIDGenerator(fn func() (string, error)) *Service {
 // Config returns the normalized service configuration.
 func (s *Service) Config() Config { return s.cfg }
 
-// GetRequest loads one request aggregate.
+// GetRequest loads one request aggregate. A purged EXPIRED request is gone for
+// polling purposes: callers receive ErrRequestExpired (410), not ErrNotFound.
 func (s *Service) GetRequest(ctx context.Context, requestID string) (*Request, error) {
-	return s.repo.GetRequest(ctx, requestID)
+	req, err := s.repo.GetRequest(ctx, requestID)
+	if err != nil {
+		return nil, err
+	}
+	if req.PurgedAt != nil {
+		return nil, ErrRequestExpired
+	}
+	return req, nil
 }
 
 // ListPendingRequests returns PENDING requests for one Subject. It is kept for
@@ -350,6 +358,37 @@ func (s *Service) ExpireDue(ctx context.Context, limit int) (int, error) {
 	return expired, nil
 }
 
+// PurgeExpired installs 410 tombstones for EXPIRED requests whose retention
+// window elapsed. Rows are not deleted: a client that polls after cleanup must
+// be able to distinguish "expired and purged" (410 REQUEST_EXPIRED) from an
+// unknown request (404). A non-positive retention purges as soon as a request
+// is EXPIRED.
+func (s *Service) PurgeExpired(ctx context.Context, retention time.Duration, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	if retention < 0 {
+		retention = 0
+	}
+	now := s.clock().UTC()
+	cutoff := now.Add(-retention)
+	candidates, err := s.repo.ListExpiredRequestsForPurge(ctx, cutoff, limit)
+	if err != nil {
+		return 0, err
+	}
+	purged := 0
+	for _, candidate := range candidates {
+		ok, err := s.repo.MarkRequestPurged(ctx, candidate.ID, now)
+		if err != nil {
+			return purged, err
+		}
+		if ok {
+			purged++
+		}
+	}
+	return purged, nil
+}
+
 // prepareNewRequest applies server-side defaults, policy clamping and domain
 // invariants. It mutates req and must only be called once per new request.
 func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
@@ -466,25 +505,63 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 		return err
 	}
 	payload := map[string]any{
-		"RequestID":          req.ID,
-		"EventType":          eventType,
-		"Status":             req.Status,
-		"Revision":           req.Revision,
-		"Subject_UUID":       req.Audit.SubjectUUID,
-		"Subject_Account":    req.Audit.SubjectAccount,
-		"Subject_Type":       req.Audit.SubjectType,
-		"Initiator_UUID":     req.Audit.InitiatorUUID,
-		"Initiator_Hostname": req.Audit.InitiatorHostname,
-		"Initiator_IP":       req.Audit.InitiatorIP,
-		"Initiator_Platform": req.Audit.InitiatorPlatform,
-		"Initiator_Account":  req.Audit.InitiatorAccount,
-		"Target_UUID":        req.Audit.TargetUUID,
-		"ConnectionMode":     req.Audit.ConnectionMode,
-		"Principals":         req.Principals,
-		"TTL_Seconds":        req.EffectiveTTLSeconds,
-		"Request_Origin":     originFor(eventType),
-		"EventTime":          at,
-		"Observed_Source":    req.Audit.InitiatorIP,
+		"RequestID":           req.ID,
+		"EventType":           eventType,
+		"Status":              req.Status,
+		"Revision":            req.Revision,
+		"Subject_UUID":        req.Audit.SubjectUUID,
+		"Subject_Account":     req.Audit.SubjectAccount,
+		"Subject_Type":        req.Audit.SubjectType,
+		"Initiator_UUID":      req.Audit.InitiatorUUID,
+		"Initiator_Hostname":  req.Audit.InitiatorHostname,
+		"Initiator_IP":        req.Audit.InitiatorIP,
+		"Initiator_Platform":  req.Audit.InitiatorPlatform,
+		"Initiator_Account":   req.Audit.InitiatorAccount,
+		"Target_UUID":         req.Audit.TargetUUID,
+		"Target_Hostname":     req.Audit.TargetHostname,
+		"Target_IP":           req.Audit.TargetIP,
+		"ConnectionMode":      req.Audit.ConnectionMode,
+		"App_Context":         req.Audit.AppContext,
+		"App_Context_Source":  req.Audit.AppContextSource,
+		"Principals":          req.Principals,
+		"TTL_Seconds":         req.EffectiveTTLSeconds,
+		"Certificate_Purpose": req.CertificatePurpose,
+		"Request_Origin":      originFor(eventType),
+		"EventTime":           at,
+		// Declared values are preserved verbatim; observed/effective values are
+		// server facts produced by the API IP resolver.
+		"Declared_Initiator_IP": req.Audit.InitiatorIP,
+	}
+	if req.Audit.SubjectOwnerUUID != "" {
+		payload["Subject_Owner_UUID"] = req.Audit.SubjectOwnerUUID
+	}
+	if req.Audit.TransportHopUUID != "" {
+		payload["TransportHop_UUID"] = req.Audit.TransportHopUUID
+	}
+	if req.Audit.TransportHopHostname != "" {
+		payload["TransportHop_Hostname"] = req.Audit.TransportHopHostname
+	}
+	if req.Audit.TransportHopIP != "" {
+		payload["TransportHop_IP"] = req.Audit.TransportHopIP
+		payload["Declared_TransportHop_IP"] = req.Audit.TransportHopIP
+	}
+	if req.Audit.TransportHopSessionID != "" {
+		payload["TransportHop_Session_ID"] = req.Audit.TransportHopSessionID
+	}
+	if req.Audit.ObservedSourceIP != "" {
+		payload["Observed_Source_IP"] = req.Audit.ObservedSourceIP
+	}
+	if req.Audit.EffectivePublicIP != "" {
+		payload["Effective_Public_IP"] = req.Audit.EffectivePublicIP
+	}
+	if req.Audit.IPResolution != "" {
+		payload["IP_Resolution"] = req.Audit.IPResolution
+	}
+	if req.Audit.DeclaredIPClass != "" {
+		payload["Declared_IP_Class"] = req.Audit.DeclaredIPClass
+	}
+	if req.Audit.ObservedIPClass != "" {
+		payload["Observed_IP_Class"] = req.Audit.ObservedIPClass
 	}
 	if actor.SubjectUUID != "" {
 		payload["Approver_UUID"] = actor.SubjectUUID
@@ -497,6 +574,9 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 	}
 	if actor.AuthMethod != "" {
 		payload["Approval_Method"] = actor.AuthMethod
+	}
+	if _, ok := payload["Approver_Device_UUID"]; !ok && req.Audit.ApproverDeviceUUID != "" {
+		payload["Approver_Device_UUID"] = req.Audit.ApproverDeviceUUID
 	}
 	if actor.AssertionVerified {
 		payload["Approval_Assertion_Verified"] = true
