@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
@@ -40,11 +39,11 @@ type ProblemField struct {
 
 // NewServer builds the HTTP server. ready is used by /readyz to check Postgres.
 func NewServer(addr string, ready func(context.Context) error, logger *slog.Logger) *http.Server {
-	return NewServerWithHandler(addr, NewHandler(ready, logger), logger)
+	return NewServerWithHandler(addr, NewHandler(ready, logger))
 }
 
 // NewServerWithHandler builds the HTTP server around a pre-built handler.
-func NewServerWithHandler(addr string, handler http.Handler, _ *slog.Logger) *http.Server {
+func NewServerWithHandler(addr string, handler http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           handler,
@@ -90,44 +89,13 @@ func NewHandlerWithServices(ready func(context.Context) error, logger *slog.Logg
 		_, _ = w.Write([]byte("ready\n"))
 	})
 
-	// S2 device endpoints. When not wired, they fall through to the same
-	// contract-shaped 501 stubs as the remaining sessions.
-	devicesWired := registerDeviceRoutes(mux, devices, logger)
-	certWired := registerCertificateRoutes(mux, certs)
-
-	// Contract route surface. Every remaining business handler is S6/S7.
-	routes := []struct {
-		method string
-		path   string
-	}{
-		{http.MethodPost, "/v1/certificates"},
-		{http.MethodGet, "/v1/certificates/{request_id}"},
-		{http.MethodGet, "/v1/approvals/pending"},
-		{http.MethodGet, "/v1/approvals/{request_id}"},
-		{http.MethodPost, "/v1/approvals/{request_id}/decision"},
-		{http.MethodGet, "/v1/ca/public-keys"},
-		{http.MethodGet, "/v1/revocations/krl"},
-		{http.MethodPost, "/v1/devices/enroll"},
-		{http.MethodPost, "/v1/devices/{device_uuid}/revoke"},
-		{http.MethodPost, "/v1/audit/events"},
-	}
-	for _, route := range routes {
-		if devicesWired && (route.path == "/v1/devices/enroll" || route.path == "/v1/devices/{device_uuid}/revoke") {
-			continue
-		}
-		if certWired && strings.HasPrefix(route.path, "/v1/certificates") {
-			continue
-		}
-		if certWired && certs.Devices != nil && certs.ApproverAuth != nil && strings.HasPrefix(route.path, "/v1/approvals") {
-			continue
-		}
-		method, path := route.method, route.path
-		mux.HandleFunc(method+" "+path, func(w http.ResponseWriter, r *http.Request) {
-			logger.Debug("v1 handler not implemented yet", "method", method, "path", r.URL.Path)
-			writeProblem(w, r, http.StatusNotImplemented, "INTERNAL_ERROR",
-				"endpoint is part of the frozen contract but its business handler lands in a later session")
-		})
-	}
+	// Each route owner registers its own endpoints. The central server only
+	// composes owners and the health/readiness endpoints; it does not keep a
+	// duplicate contract stub list or filter registered paths.
+	registerDeviceRoutes(mux, devices, logger)
+	registerCertificateRoutes(mux, certs)
+	registerTrustRoutes(mux)
+	registerAuditRoutes(mux)
 
 	return requestIDMiddleware(mux)
 }

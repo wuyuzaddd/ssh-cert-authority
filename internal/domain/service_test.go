@@ -334,6 +334,21 @@ func TestDecisionIdempotencyReplayDoesNotDoubleApprove(t *testing.T) {
 	}
 }
 
+func TestDecisionIdempotencyConflict(t *testing.T) {
+	h := newHarness(t)
+	req := baseRequest()
+	req.RequiredApprovals = 2
+	req = h.create(req)
+
+	if _, _, err := h.svc.Decide(context.Background(), req.ID, 0, actor(approver1UUID, "alice"), domain.DecisionApprove, "", "idem", "hash"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := h.svc.Decide(context.Background(), req.ID, 0, actor(approver1UUID, "alice"), domain.DecisionApprove, "", "idem", "different-hash")
+	if !errors.Is(err, domain.ErrIdempotencyConflict) {
+		t.Fatalf("got %v, want ErrIdempotencyConflict", err)
+	}
+}
+
 func TestConcurrentApprovalsOnlyOneWins(t *testing.T) {
 	h := newHarness(t)
 	req := baseRequest()

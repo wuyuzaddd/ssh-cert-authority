@@ -227,7 +227,7 @@ func run(logger *slog.Logger) error {
 		ApproverFallback: cfg.ApproverFallback,
 		Logger:           logger,
 	})
-	srv := api.NewServerWithHandler(cfg.ListenAddr, handler, logger)
+	srv := api.NewServerWithHandler(cfg.ListenAddr, handler)
 	if cfg.TLSCertFile != "" {
 		tlsConfig, err := buildTLSConfig(cfg, deviceCA, store)
 		if err != nil {

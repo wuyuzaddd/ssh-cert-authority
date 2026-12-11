@@ -110,7 +110,7 @@ func (s *Service) CreateRequest(ctx context.Context, req *Request, idempotencyKe
 		return nil, false, err
 	}
 
-	statusCode, body, replayed, err := s.idempotent(ctx, "createCertificateRequest", idempotencyKey, requestHash,
+	statusCode, body, replayed, err := runIdempotent(ctx, s.repo, s.clock, s.cfg.IdempotencyTTL, "createCertificateRequest", idempotencyKey, requestHash,
 		func(repo Repository) (int, []byte, error) {
 			if err := repo.CreateRequest(ctx, req); err != nil {
 				return 0, nil, err
@@ -162,7 +162,7 @@ func (s *Service) Decide(ctx context.Context, requestID string, expectedRevision
 	now := s.clock().UTC()
 	scope := "decideApproval:" + requestID
 
-	statusCode, body, replayed, err := s.idempotent(ctx, scope, idempotencyKey, requestHash,
+	statusCode, body, replayed, err := runIdempotent(ctx, s.repo, s.clock, s.cfg.IdempotencyTTL, scope, idempotencyKey, requestHash,
 		func(repo Repository) (int, []byte, error) {
 			req, err := repo.GetRequest(ctx, requestID)
 			if err != nil {
@@ -429,13 +429,6 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 		req.Revision = 1
 	}
 	return nil
-}
-
-// idempotent executes fn at most once per (scope, key). LockIdempotency
-// serializes concurrent callers in the backing store so a replayed request
-// cannot create duplicate side effects.
-func (s *Service) idempotent(ctx context.Context, scope, key, requestHash string, fn func(Repository) (int, []byte, error)) (int, []byte, bool, error) {
-	return runIdempotent(ctx, s.repo, s.clock, s.cfg.IdempotencyTTL, scope, key, requestHash, fn)
 }
 
 func (s *Service) emit(ctx context.Context, repo Repository, req *Request, eventType audit.EventType, at time.Time, actor Actor, extra map[string]any) error {
