@@ -3,15 +3,13 @@ name: S3 policy CI
 on:
   push:
     paths:
-      - "internal/policy/**"
-      - "internal/domain/**"
+      - "**/*.go"
       - "go.mod"
       - "go.sum"
       - ".github/workflows/policy-ci.yml"
   pull_request:
     paths:
-      - "internal/policy/**"
-      - "internal/domain/**"
+      - "**/*.go"
       - "go.mod"
       - "go.sum"
       - ".github/workflows/policy-ci.yml"
