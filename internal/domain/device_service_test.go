@@ -593,7 +593,8 @@ func (h *deviceHarness) issueCertificateForDevice(deviceUUID, serial string) *do
 			AppContext:        "ssh",
 			AppContextSource:  domain.AppContextSourceDeclared,
 		},
-		RequiredApprovals: 0,
+		RequiredApprovals:  0,
+		AutoSignAuthorized: true, // fixture: exercise issuance without a human approval row
 	}
 	created, _, err := h.req.CreateRequest(context.Background(), req, "cert-create-"+serial, "cert-hash-"+serial)
 	if err != nil {
