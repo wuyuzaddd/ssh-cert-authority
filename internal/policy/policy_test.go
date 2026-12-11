@@ -3,6 +3,7 @@ package policy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -283,6 +284,12 @@ func TestEvaluateSingleDeviceModeFromPolicy(t *testing.T) {
 	provider := loadDefaultPolicy(t, nil)
 	doc := copyDocument(t, provider)
 	doc.SingleDeviceMode = true
+	one := 1
+	for i := range doc.TargetGroups {
+		if doc.TargetGroups[i].Name == "prod-db" {
+			doc.TargetGroups[i].RequiredApprovals = &one
+		}
+	}
 	provider2, err := NewYAMLProvider(doc, nil)
 	if err != nil {
 		t.Fatalf("provider: %v", err)
@@ -301,9 +308,112 @@ func TestEvaluateSingleDeviceModeFromPolicy(t *testing.T) {
 	if decision.RequiredApprovals != 1 {
 		t.Fatalf("required approvals = %d, want 1", decision.RequiredApprovals)
 	}
-	if !contains(decision.Reasons, ReasonSingleDeviceCapped) {
-		t.Fatalf("reasons = %v, want %s", decision.Reasons, ReasonSingleDeviceCapped)
+	if contains(decision.Reasons, "SINGLE_DEVICE_APPROVALS_CAPPED") {
+		t.Fatalf("single-device mode must not silently cap a configured count: %v", decision.Reasons)
 	}
+}
+
+func singleDeviceYAML(requiredApprovals int, groupOverrides string) string {
+	return fmt.Sprintf(`version: "1"
+policy_id: single-device
+single_device_mode: true
+required_approvals: %d
+auto_sign_allowed: true
+target_groups:
+  - name: prod
+    target_uuids: ["33333333-3333-4333-8333-333333333333"]
+%s`, requiredApprovals, groupOverrides)
+}
+
+func TestSingleDeviceModeRejectsInvalidApprovalCountsAtLoad(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+	}{
+		{name: "zero approvals", yaml: singleDeviceYAML(0, "")},
+		{name: "two approvals", yaml: singleDeviceYAML(2, "")},
+		{name: "group two approvals", yaml: singleDeviceYAML(1, "    required_approvals: 2\n")},
+		{name: "group zero approvals", yaml: singleDeviceYAML(1, "    required_approvals: 0\n    auto_sign_allowed: true\n")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseYAML([]byte(tc.yaml), nil); err == nil {
+				t.Fatalf("single_device_mode accepted an invalid required_approvals value")
+			}
+		})
+	}
+}
+
+func TestSingleDeviceModeLoadsWithExactlyOneApproval(t *testing.T) {
+	provider, err := ParseYAML([]byte(singleDeviceYAML(1, "")), nil)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	decision, err := provider.Evaluate(context.Background(), baseInput())
+	if err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	if !decision.Allowed() || decision.RequiredApprovals != 1 || !decision.SingleDeviceMode {
+		t.Fatalf("decision = %+v", decision)
+	}
+}
+
+func TestZeroApprovalsRequireAutoSignAtLoad(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "global zero without auto sign",
+			yaml: `version: "1"
+policy_id: zero
+required_approvals: 0
+auto_sign_allowed: false
+target_groups:
+  - name: prod
+    target_uuids: ["33333333-3333-4333-8333-333333333333"]
+`,
+		},
+		{
+			name: "group zero with auto sign disabled",
+			yaml: `version: "1"
+policy_id: zero
+auto_sign_allowed: true
+target_groups:
+  - name: prod
+    target_uuids: ["33333333-3333-4333-8333-333333333333"]
+    required_approvals: 0
+    auto_sign_allowed: false
+`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseYAML([]byte(tc.yaml), nil); err == nil {
+				t.Fatalf("required_approvals=0 was accepted without auto_sign_allowed=true")
+			}
+		})
+	}
+}
+
+func TestEvaluateZeroApprovalsWithAutoSignDisabledDenies(t *testing.T) {
+	provider, err := ParseYAML([]byte(`version: "1"
+policy_id: zero
+required_approvals: 0
+auto_sign_allowed: true
+target_groups:
+  - name: prod
+    target_uuids: ["33333333-3333-4333-8333-333333333333"]
+    auto_sign_allowed: false
+`), nil)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	decision, err := provider.Evaluate(context.Background(), baseInput())
+	if err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	assertDenied(t, decision, ReasonZeroApprovalsRequiresAutoSign)
 }
 
 func TestEvaluateExplicitApprover(t *testing.T) {
@@ -458,7 +568,7 @@ func TestEvaluateLocalGrantCombination(t *testing.T) {
 	})
 }
 
-func TestEvaluateZeroApprovalsStillAllowsOnlineSigning(t *testing.T) {
+func TestEvaluateZeroApprovalsAutoSignRequiresGrant(t *testing.T) {
 	provider := loadDefaultPolicy(t, nil)
 	doc := copyDocument(t, provider)
 	zero := 0
@@ -468,24 +578,38 @@ func TestEvaluateZeroApprovalsStillAllowsOnlineSigning(t *testing.T) {
 		t.Fatalf("provider: %v", err)
 	}
 
-	in := baseInput()
-	in.InitiatorPlatform = "LINUX"
-	in.InitiatorClientType = "LINUX_HEADLESS"
-	in.InitiatorApprovalCapable = false
-	in.TargetUUID = noBreakGlass
-	decision, err := provider2.Evaluate(context.Background(), in)
-	if err != nil {
-		t.Fatalf("evaluate: %v", err)
+	zeroInput := func() Input {
+		in := baseInput()
+		in.InitiatorPlatform = "LINUX"
+		in.InitiatorClientType = "LINUX_HEADLESS"
+		in.InitiatorApprovalCapable = false
+		in.TargetUUID = noBreakGlass
+		return in
 	}
-	if !decision.Allowed() {
-		t.Fatalf("effect = %s, reasons=%v", decision.Effect, decision.Reasons)
-	}
-	if decision.RequiredApprovals != 0 {
-		t.Fatalf("required approvals = %d, want 0", decision.RequiredApprovals)
-	}
-	if decision.ApproverDeviceUUID != "" {
-		t.Fatalf("approver = %q, want empty", decision.ApproverDeviceUUID)
-	}
+
+	t.Run("without a grant the request is denied", func(t *testing.T) {
+		decision, err := provider2.Evaluate(context.Background(), zeroInput())
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		assertDenied(t, decision, ReasonLocalGrantRequired)
+		if decision.RequiredApprovals != 0 || decision.AutoSignAllowed {
+			t.Fatalf("denied zero-approval decision must not expose auto-sign: %+v", decision)
+		}
+	})
+
+	t.Run("with a valid grant auto-sign is a candidate", func(t *testing.T) {
+		in := zeroInput()
+		in.LocalGrantPresented = true
+		in.LocalGrantValid = true
+		decision, err := provider2.Evaluate(context.Background(), in)
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if !decision.Allowed() || !decision.AutoSignAllowed || decision.RequiredApprovals != 0 {
+			t.Fatalf("decision = %+v", decision)
+		}
+	})
 }
 
 func TestEvaluateUsesCMDBAndIDPAttributes(t *testing.T) {

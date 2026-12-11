@@ -128,7 +128,7 @@ func (s *Service) CreateRequest(ctx context.Context, req *Request, idempotencyKe
 			}
 			if req.Status == StatusApproved {
 				if err := s.emit(ctx, repo, req, audit.EventTypeApprovalGranted, now, Actor{Account: "system"}, map[string]any{
-					"reason":         "required_approvals=0",
+					"reason":         "AUTO_SIGN_AUTHORIZED",
 					"Request_Origin": "SYSTEM",
 				}); err != nil {
 					return 0, nil, err
@@ -360,7 +360,9 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 	if req.RequiredApprovals < 0 || req.RequiredApprovals > 2 {
 		return ErrInvalidApprovalCount
 	}
-	if req.SingleDeviceMode && req.RequiredApprovals > 1 {
+	// A policy denial is persisted for audit even when the counts that caused
+	// the denial would otherwise be invalid for an issuable request.
+	if !req.PolicyDenied && req.SingleDeviceMode && req.RequiredApprovals != 1 {
 		return ErrSingleDeviceMode
 	}
 	if err := ValidatePrincipals(req.Principals); err != nil {
@@ -423,12 +425,30 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 		req.Status = StatusDenied
 		req.Revision = 1
 	} else if req.RequiredApprovals == 0 {
-		// No human approval is required: the request moves directly to
-		// APPROVED, but signing still happens later through MarkIssued.
+		// Zero approvals are an auto-sign candidate only. Until S5 verifies a
+		// LocalGrant assertion and sets AutoSignAuthorized, fail closed instead
+		// of issuing without any human approval.
+		if !req.AutoSignAuthorized {
+			return ErrAutoSignNotAuthorized
+		}
+		// Authorized auto-sign: the request moves directly to APPROVED, but
+		// signing still happens later through MarkIssued.
 		req.Status = StatusApproved
 		req.Revision = 1
 	}
+	if !req.PolicyDenied && req.SingleDeviceMode {
+		req.PolicyReasons = appendUnique(req.PolicyReasons, PolicyReasonSingleDeviceException)
+	}
 	return nil
+}
+
+func appendUnique(values []string, value string) []string {
+	for _, existing := range values {
+		if existing == value {
+			return values
+		}
+	}
+	return append(values, value)
 }
 
 func (s *Service) emit(ctx context.Context, repo Repository, req *Request, eventType audit.EventType, at time.Time, actor Actor, extra map[string]any) error {

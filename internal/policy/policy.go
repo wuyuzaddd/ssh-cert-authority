@@ -44,12 +44,22 @@ const (
 	ReasonTTLCapped             = "TTL_CAPPED"
 	ReasonBreakGlassNotAllowed  = "BREAK_GLASS_NOT_ALLOWED"
 	ReasonApproverNotResolved   = "APPROVER_NOT_RESOLVED"
-	ReasonSingleDeviceCapped    = "SINGLE_DEVICE_APPROVALS_CAPPED"
 	ReasonTwoPersonAutoSignDeny = "AUTO_SIGN_DISABLED_FOR_TWO_PERSON"
 	ReasonProviderUnavailable   = "POLICY_PROVIDER_UNAVAILABLE"
 	ReasonAttributesUnavailable = "POLICY_ATTRIBUTES_UNAVAILABLE"
 	ReasonLocalGrantRequired    = "AUTO_SIGN_REQUIRES_LOCAL_GRANT"
 	ReasonLocalGrantInvalid     = "LOCAL_GRANT_INVALID"
+
+	// ReasonSingleDeviceRequiresOne means the policy decision contradicts
+	// single-device mode. The request must be rejected, never issued.
+	ReasonSingleDeviceRequiresOne = "SINGLE_DEVICE_REQUIRES_EXACTLY_ONE_APPROVAL"
+	// ReasonZeroApprovalsRequiresAutoSign means zero approvals were configured
+	// without an explicit auto-sign allowance, which is a policy contradiction.
+	ReasonZeroApprovalsRequiresAutoSign = "ZERO_APPROVALS_REQUIRES_AUTO_SIGN"
+	// ReasonAutoSignUnavailable is returned by S5 while LocalGrant assertion
+	// verification (T11) is not implemented. The request is rejected;
+	// zero-approval issuance stays fail-closed.
+	ReasonAutoSignUnavailable = "AUTO_SIGN_UNAVAILABLE_LOCAL_GRANT_UNVERIFIED"
 
 	ReasonApprovalCapabilityDenied = "APPROVAL_CAPABILITY_DENIED_BY_POLICY"
 )

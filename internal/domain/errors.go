@@ -16,8 +16,12 @@ var (
 	ErrNonInitiatorRequired   = errors.New("two-person approval requires at least one non-initiator")
 	ErrDenyReasonRequired     = errors.New("deny requires a non-empty reason")
 
-	ErrSingleDeviceMode     = errors.New("single-device mode allows only one approver")
+	ErrSingleDeviceMode     = errors.New("single-device mode requires exactly one approver")
 	ErrInvalidApprovalCount = errors.New("required_approvals must be 0, 1 or 2")
+	// ErrAutoSignNotAuthorized fails closed when a zero-approval request has no
+	// verified auto-sign authorization (policy allows auto-sign AND a LocalGrant
+	// assertion was verified by S5).
+	ErrAutoSignNotAuthorized = errors.New("zero approvals require authorized auto-sign")
 
 	ErrInvalidPrincipal = errors.New("invalid principal")
 	ErrTTLOutOfPolicy   = errors.New("ttl out of policy")

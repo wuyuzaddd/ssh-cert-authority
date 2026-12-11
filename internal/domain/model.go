@@ -76,6 +76,11 @@ const (
 	PlatformOther   Platform = "OTHER"
 )
 
+// PolicyReasonSingleDeviceException is appended to Policy_Reasons for every
+// request and audit event produced in single-device mode, so the exception is
+// searchable in WORM/SIEM storage without a new contract field.
+const PolicyReasonSingleDeviceException = "SINGLE_DEVICE_EXCEPTION"
+
 // AuditContext is the internal representation of the contract audit object.
 // All values are untrusted caller input until reconciled by the API layer.
 type AuditContext struct {
@@ -164,6 +169,10 @@ type Request struct {
 
 	RequiredApprovals int
 	SingleDeviceMode  bool
+	// AutoSignAuthorized may only be set after policy allowed auto-sign AND S5
+	// verified a LocalGrant assertion. It is the sole gate that lets a
+	// RequiredApprovals==0 request move to APPROVED without human approval.
+	AutoSignAuthorized bool
 	// PolicyTTLCapSeconds is the TTL cap returned by the policy provider. S5
 	// sets it before CreateRequest so prepareNewRequest can clamp the effective
 	// TTL to the policy cap in addition to the process-level maximum.
