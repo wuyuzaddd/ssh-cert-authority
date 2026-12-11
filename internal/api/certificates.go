@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/cloudtools/ssh-cert-authority/internal/approvalassert"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 	"github.com/cloudtools/ssh-cert-authority/internal/policy"
 	"github.com/cloudtools/ssh-cert-authority/internal/signer"
@@ -94,6 +95,16 @@ func (o CertificateOptions) fallback() time.Duration {
 	}
 	return 15 * time.Second
 }
+
+const (
+	// approvalAssertionMaxAge bounds how old the approver token's
+	// authenticated_at may be when a decision is submitted. The approver token
+	// itself is much shorter-lived; this only rejects a stale, replayed body.
+	approvalAssertionMaxAge = 5 * time.Minute
+	// approvalAssertionClockSkew allows for device/CA clock drift in the same
+	// way the request state machine does.
+	approvalAssertionClockSkew = 30 * time.Second
+)
 
 // registerCertificateRoutes mounts the S5 endpoints. The route owner decides
 // between real handlers and contract stubs; the central server does not filter
@@ -462,12 +473,17 @@ func handleDecideApproval(w http.ResponseWriter, r *http.Request, opts Certifica
 		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", "authenticated GUI device may not decide this request")
 		return
 	}
+	if !verifyApprovalAssertion(w, r, opts, device, body, requestID) {
+		return
+	}
 
 	actor := domain.Actor{
-		SubjectUUID: device.SubjectUUID,
-		Account:     body.Approver.Account,
-		DeviceUUID:  device.UUID,
-		AuthMethod:  principal.AuthMethod,
+		SubjectUUID:       device.SubjectUUID,
+		Account:           principal.Account,
+		DeviceUUID:        device.UUID,
+		AuthMethod:        principal.AuthMethod,
+		AssertionVerified: true,
+		AuthenticatedAt:   body.Approver.AuthenticatedAt,
 	}
 	decision := domain.Decision(body.Decision)
 	result, _, err := opts.Requests.Decide(r.Context(), requestID, int64(body.ExpectedRevision), actor, decision,
@@ -500,7 +516,7 @@ func handleDecideApproval(w http.ResponseWriter, r *http.Request, opts Certifica
 		Status:           responseStatus,
 		Revision:         int(result.Revision),
 		DecidedAt:        decidedAt,
-		DecidedBy:        body.Approver.Account,
+		DecidedBy:        principal.Account,
 		CertificateReady: result.Status == domain.StatusIssued,
 		PollAfterSeconds: opts.pollAfter(),
 	})
@@ -549,6 +565,10 @@ func requireApprover(w http.ResponseWriter, r *http.Request, opts CertificateOpt
 	principal, err := opts.ApproverAuth(token, fingerprint)
 	if err != nil {
 		writeProblem(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "approver token is invalid")
+		return nil, ApproverPrincipal{}, false
+	}
+	if principal.Account == "" || principal.DeviceUUID == "" || principal.AuthMethod == "" {
+		writeProblem(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "approver token did not identify an account, device and authentication method")
 		return nil, ApproverPrincipal{}, false
 	}
 	device, err := opts.Devices.AuthorizeApprover(r.Context(), principal.DeviceUUID)
@@ -892,6 +912,33 @@ func canApproveRequest(req *domain.Request, device *domain.Device, now time.Time
 		if req.RequiredApprovals < 2 && now.Before(req.CreatedAt.Add(fallback)) {
 			return false
 		}
+	}
+	return true
+}
+
+// verifyApprovalAssertion enforces the approval trust chain: the assertion
+// must be a device signature over this exact request_id, expected_revision and
+// decision, and authenticated_at must be fresh. The body account/auth_method
+// are display-only and never used as evidence.
+func verifyApprovalAssertion(w http.ResponseWriter, r *http.Request, opts CertificateOptions, device *domain.Device, body contract.ApprovalDecisionRequest, requestID string) bool {
+	payload := approvalassert.CanonicalPayload(requestID, int64(body.ExpectedRevision), string(body.Decision))
+	err := approvalassert.Verify(device.SigningPublicKeyPEM, payload, body.Approver.Assertion)
+	switch {
+	case errors.Is(err, approvalassert.ErrMissing):
+		writeProblem(w, r, http.StatusForbidden, "ASSERTION_REQUIRED", "a device-signed approval assertion is required")
+		return false
+	case err != nil:
+		writeProblem(w, r, http.StatusForbidden, "ASSERTION_INVALID", "approval assertion does not verify for this request_id, revision and decision")
+		return false
+	}
+
+	now := opts.now()
+	authAt := body.Approver.AuthenticatedAt
+	if authAt.IsZero() ||
+		authAt.After(now.Add(approvalAssertionClockSkew)) ||
+		authAt.Before(now.Add(-approvalAssertionMaxAge)) {
+		writeProblem(w, r, http.StatusForbidden, "ASSERTION_EXPIRED", "approver.authenticated_at is missing, stale or in the future")
+		return false
 	}
 	return true
 }

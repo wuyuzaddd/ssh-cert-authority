@@ -124,8 +124,8 @@ func TestSingleDeviceApprovalMarksAuditException(t *testing.T) {
 	h.policy.decision.SingleDeviceMode = true
 
 	receipt := h.create(s5Approver1)
-	resp, payload := h.request(http.MethodPost, "/v1/approvals/"+string(receipt.RequestID)+"/decision", "appr:"+s5Approver1,
-		decisionBody(s5Approver1, "APPROVE", 0), map[string]string{"Idempotency-Key": "single-device-approve-key"})
+	resp, payload := h.postDecision(string(receipt.RequestID), "appr:"+s5Approver1,
+		h.signedDecision(s5Approver1, string(receipt.RequestID), "APPROVE", 0), "single-device-approve-key")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("decision status=%d body=%s", resp.StatusCode, payload)
 	}

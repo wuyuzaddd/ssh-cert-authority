@@ -3,6 +3,8 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -135,6 +137,7 @@ type s5Harness struct {
 	issuer *fakeIssuer
 	policy *fakePolicy
 	auth   ApproverAuthenticator
+	keys   map[string]ed25519.PrivateKey
 	server *httptest.Server
 	now    time.Time
 }
@@ -165,6 +168,15 @@ func newS5HarnessWithOptions(t *testing.T, requiredApprovals int, mutate func(*C
 			s5Subject2: {UUID: s5Subject2, Account: s5Subject2Account, Type: domain.SubjectTypeHuman},
 		},
 	}
+	keys := make(map[string]ed25519.PrivateKey, len(devs.byUUID))
+	for uuid, device := range devs.byUUID {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		device.SigningPublicKeyPEM = publicKeyPEM(t, pub)
+		keys[uuid] = priv
+	}
 	issuer := &fakeIssuer{}
 	pol := &fakePolicy{decision: policy.Decision{
 		Effect:             policy.EffectAllow,
@@ -187,6 +199,7 @@ func newS5HarnessWithOptions(t *testing.T, requiredApprovals int, mutate func(*C
 	h.issuer = issuer
 	h.policy = pol
 	h.auth = auth
+	h.keys = keys
 	opts := CertificateOptions{
 		Requests:         svc,
 		Devices:          devs,
@@ -319,8 +332,8 @@ func TestCreatePollApproveIssues(t *testing.T) {
 		t.Fatalf("unexpected pending status: %+v", status)
 	}
 
-	resp, payload = h.request(http.MethodPost, "/v1/approvals/"+string(receipt.RequestID)+"/decision", "appr:"+s5Approver1,
-		decisionBody(s5Approver1, "APPROVE", status.Revision), map[string]string{"Idempotency-Key": "decision-key-0001"})
+	resp, payload = h.postDecision(string(receipt.RequestID), "appr:"+s5Approver1,
+		h.signedDecision(s5Approver1, string(receipt.RequestID), "APPROVE", status.Revision), "decision-key-0001")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("decision status=%d body=%s", resp.StatusCode, payload)
 	}
@@ -376,8 +389,8 @@ func TestConcurrentDecisionOnlyOneWins(t *testing.T) {
 		wg.Add(1)
 		go func(i int, device string) {
 			defer wg.Done()
-			resp, _ := h.request(http.MethodPost, "/v1/approvals/"+string(receipt.RequestID)+"/decision", "appr:"+device,
-				decisionBody(device, "APPROVE", 0), map[string]string{"Idempotency-Key": "race-decision-000" + string(rune('a'+i))})
+			resp, _ := h.postDecision(string(receipt.RequestID), "appr:"+device,
+				h.signedDecision(device, string(receipt.RequestID), "APPROVE", 0), "race-decision-000"+string(rune('a'+i)))
 			codes <- resp.StatusCode
 		}(i, device)
 	}
@@ -417,8 +430,8 @@ func TestHeadlessApproverForbidden(t *testing.T) {
 func TestRevisionConflictReturns409(t *testing.T) {
 	h := newS5Harness(t, 1)
 	receipt := h.create(s5Approver1)
-	resp, payload := h.request(http.MethodPost, "/v1/approvals/"+string(receipt.RequestID)+"/decision", "appr:"+s5Approver1,
-		decisionBody(s5Approver1, "APPROVE", 7), map[string]string{"Idempotency-Key": "stale-revision-0001"})
+	resp, payload := h.postDecision(string(receipt.RequestID), "appr:"+s5Approver1,
+		h.signedDecision(s5Approver1, string(receipt.RequestID), "APPROVE", 7), "stale-revision-0001")
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("status=%d body=%s", resp.StatusCode, payload)
 	}
@@ -448,8 +461,8 @@ func TestLongPollSeesApproval(t *testing.T) {
 	}()
 
 	time.Sleep(150 * time.Millisecond)
-	resp, payload := h.request(http.MethodPost, "/v1/approvals/"+string(receipt.RequestID)+"/decision", "appr:"+s5Approver1,
-		decisionBody(s5Approver1, "APPROVE", 0), map[string]string{"Idempotency-Key": "long-poll-key-0001"})
+	resp, payload := h.postDecision(string(receipt.RequestID), "appr:"+s5Approver1,
+		h.signedDecision(s5Approver1, string(receipt.RequestID), "APPROVE", 0), "long-poll-key-0001")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("decision status=%d body=%s", resp.StatusCode, payload)
 	}
@@ -466,8 +479,8 @@ func TestLongPollSeesApproval(t *testing.T) {
 func TestTwoPersonApprovalRequiresDistinctSubjects(t *testing.T) {
 	h := newS5Harness(t, 2)
 	receipt := h.create(s5Approver1)
-	resp, payload := h.request(http.MethodPost, "/v1/approvals/"+string(receipt.RequestID)+"/decision", "appr:"+s5Approver1,
-		decisionBody(s5Approver1, "APPROVE", 0), map[string]string{"Idempotency-Key": "first-approval-0001"})
+	resp, payload := h.postDecision(string(receipt.RequestID), "appr:"+s5Approver1,
+		h.signedDecision(s5Approver1, string(receipt.RequestID), "APPROVE", 0), "first-approval-0001")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("first status=%d body=%s", resp.StatusCode, payload)
 	}
@@ -479,8 +492,8 @@ func TestTwoPersonApprovalRequiresDistinctSubjects(t *testing.T) {
 		t.Fatalf("unexpected first decision: %+v", first)
 	}
 
-	resp, payload = h.request(http.MethodPost, "/v1/approvals/"+string(receipt.RequestID)+"/decision", "appr:"+s5Approver2,
-		decisionBody(s5Approver2, "APPROVE", first.Revision), map[string]string{"Idempotency-Key": "second-approval-01"})
+	resp, payload = h.postDecision(string(receipt.RequestID), "appr:"+s5Approver2,
+		h.signedDecision(s5Approver2, string(receipt.RequestID), "APPROVE", first.Revision), "second-approval-01")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("second status=%d body=%s", resp.StatusCode, payload)
 	}

@@ -129,11 +129,12 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       `attestation` payload or its verification result. Pending approvals
       currently always surface `ATTESTATION_MISSING`. S7 should persist it and
       verify the signer/nonce/payload hash before clearing the risk flag.
-- [ ] **Approver assertion verification** — the decision endpoint checks the
-      device UUID and AMR match the approver token, but does not verify the
-      optional Windows Hello/WebAuthn `assertion` cryptographically. Add a
-      device-signing public key registry and bind the assertion to
-      `request_id` + `expected_revision`.
+- [x] **Approver assertion verification** — T10 registers the enrolment
+      CSR's PKIX public key with the device and requires a device signature
+      over `request_id + expected_revision + decision` on every approval
+      decision. The approver account, Subject, device and auth method come from
+      the authenticated token/device record; `authenticated_at` is checked for
+      freshness. See `internal/approvalassert`.
 - [ ] **Approver token federation** — `cmd/ca-service` verifies the internal
       HMAC approver token as a local/dev implementation. Production must
       federate the `approverToken` from the IdP/Windows Hello flow and validate

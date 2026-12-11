@@ -85,16 +85,36 @@ func TestIntegrationMigrationsAreRepeatable(t *testing.T) {
 	if err := postgres.Migrate(ctx, store.Pool()); err != nil {
 		t.Fatalf("third migrate: %v", err)
 	}
-	var count int
-	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	migrations, err := os.ReadDir("migrations")
+	entries, err := os.ReadDir("migrations")
 	if err != nil {
+		t.Fatalf("read embedded migrations: %v", err)
+	}
+	var count, distinct int
+	if err := store.Pool().QueryRow(ctx,
+		`SELECT count(*), count(DISTINCT version) FROM schema_migrations`).Scan(&count, &distinct); err != nil {
 		t.Fatal(err)
 	}
-	if count != len(migrations) {
-		t.Fatalf("schema_migrations rows = %d, want %d", count, len(migrations))
+	if count != distinct {
+		t.Fatalf("schema_migrations has duplicate versions: total=%d distinct=%d", count, distinct)
+	}
+	if count < len(entries) {
+		t.Fatalf("schema_migrations rows = %d, want at least %d", count, len(entries))
+	}
+	// Every embedded migration must be recorded. Extra rows can come from
+	// another branch sharing the integration database; the repeatability check
+	// does not depend on an exact global count.
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		var applied bool
+		if err := store.Pool().QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, entry.Name()).Scan(&applied); err != nil {
+			t.Fatal(err)
+		}
+		if !applied {
+			t.Fatalf("migration %s was not recorded", entry.Name())
+		}
 	}
 	for _, table := range []string{
 		"certificate_requests", "approvals", "devices", "subjects", "idempotency_keys",
@@ -413,6 +433,15 @@ func integrationCSR(t *testing.T) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
 }
 
+func deviceSigningDER(t *testing.T, keyPEM string) []byte {
+	t.Helper()
+	block, _ := pem.Decode([]byte(keyPEM))
+	if block == nil || block.Type != "PUBLIC KEY" {
+		t.Fatalf("device signing key is not a PUBLIC KEY PEM")
+	}
+	return block.Bytes
+}
+
 func TestIntegrationDeviceEnrollmentAndRevocation(t *testing.T) {
 	store, svc := integrationStore(t)
 	deviceSvc := integrationDeviceService(t, store)
@@ -453,6 +482,12 @@ func TestIntegrationDeviceEnrollmentAndRevocation(t *testing.T) {
 	}
 	if device.MTLSFingerprintSHA256 == "" || device.MTLSNotAfter == nil {
 		t.Fatalf("device mTLS binding missing: %+v", device)
+	}
+	if device.SigningPublicKeyPEM == "" {
+		t.Fatalf("device signing key missing: %+v", device)
+	}
+	if _, err := x509.ParsePKIXPublicKey(deviceSigningDER(t, device.SigningPublicKeyPEM)); err != nil {
+		t.Fatalf("device signing key is not PKIX: %v", err)
 	}
 
 	// Create and issue a certificate for this device so revocation has a serial

@@ -162,7 +162,7 @@ func TestAuditCarriesPolicyApproverAndPurpose(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp, payload = h.request(http.MethodPost, "/v1/approvals/"+string(receipt.RequestID)+"/decision", "appr:"+s5Approver1,
-		decisionBody(s5Approver1, "APPROVE", status.Revision), map[string]string{"Idempotency-Key": "audit-decision-1"})
+		h.signedDecision(s5Approver1, string(receipt.RequestID), "APPROVE", status.Revision), map[string]string{"Idempotency-Key": "audit-decision-1"})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("decision status=%d body=%s", resp.StatusCode, payload)
 	}

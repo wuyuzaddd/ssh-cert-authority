@@ -569,6 +569,12 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 	if _, ok := payload["Approver_Device_UUID"]; !ok && req.Audit.ApproverDeviceUUID != "" {
 		payload["Approver_Device_UUID"] = req.Audit.ApproverDeviceUUID
 	}
+	if actor.AssertionVerified {
+		payload["Approval_Assertion_Verified"] = true
+	}
+	if !actor.AuthenticatedAt.IsZero() {
+		payload["Approval_Authenticated_At"] = actor.AuthenticatedAt.UTC()
+	}
 	if req.PolicyID != "" {
 		payload["Policy_ID"] = req.PolicyID
 	}
