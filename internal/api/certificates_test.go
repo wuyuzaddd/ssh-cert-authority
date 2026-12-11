@@ -153,13 +153,22 @@ type s5Harness struct {
 	auth   ApproverAuthenticator
 	keys   map[string]ed25519.PrivateKey
 	server *httptest.Server
+	now    time.Time
 }
 
 func newS5Harness(t *testing.T, requiredApprovals int) *s5Harness {
 	t.Helper()
+	return newS5HarnessWithOptions(t, requiredApprovals, nil)
+}
+
+// newS5HarnessWithOptions allows a test to add transport-facing options (IP
+// resolver, cleanup hooks) without duplicating the S5 fixture.
+func newS5HarnessWithOptions(t *testing.T, requiredApprovals int, mutate func(*CertificateOptions)) *s5Harness {
+	t.Helper()
 	store := memory.New()
 	now := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
-	svc := domain.NewService(store, domain.DefaultConfig()).WithClock(func() time.Time { return now })
+	h := &s5Harness{t: t, store: store, now: now}
+	svc := domain.NewService(store, domain.DefaultConfig()).WithClock(func() time.Time { return h.now })
 
 	devs := &fakeDevices{
 		byUUID: map[string]*domain.Device{
@@ -199,8 +208,13 @@ func newS5Harness(t *testing.T, requiredApprovals int) *s5Harness {
 		return ApproverPrincipal{Account: "CORP\\" + deviceUUID[len(deviceUUID)-4:], DeviceUUID: deviceUUID, AuthMethod: "WINDOWS_HELLO"}, nil
 	}
 
-	h := &s5Harness{t: t, store: store, svc: svc, devs: devs, issuer: issuer, policy: pol, auth: auth, keys: keys}
-	handler := NewHandlerWithServices(nil, slog.New(slog.NewTextHandler(io.Discard, nil)), DeviceOptions{}, CertificateOptions{
+	h.svc = svc
+	h.devs = devs
+	h.issuer = issuer
+	h.policy = pol
+	h.auth = auth
+	h.keys = keys
+	opts := CertificateOptions{
 		Requests:         svc,
 		Devices:          devs,
 		Policy:           pol,
@@ -209,12 +223,18 @@ func newS5Harness(t *testing.T, requiredApprovals int) *s5Harness {
 		RequirePeerCert:  false,
 		PollAfterSeconds: 1,
 		ApproverFallback: 15 * time.Second,
-		Now:              func() time.Time { return now },
-	})
+		Now:              func() time.Time { return h.now },
+	}
+	if mutate != nil {
+		mutate(&opts)
+	}
+	handler := NewHandlerWithServices(nil, slog.New(slog.NewTextHandler(io.Discard, nil)), DeviceOptions{}, opts)
 	h.server = httptest.NewServer(handler)
 	t.Cleanup(h.server.Close)
 	return h
 }
+
+func (h *s5Harness) advance(d time.Duration) { h.now = h.now.Add(d) }
 
 func (h *s5Harness) request(method, path, token string, body any, headers map[string]string) (*http.Response, []byte) {
 	h.t.Helper()

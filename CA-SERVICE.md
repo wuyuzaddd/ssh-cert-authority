@@ -231,6 +231,10 @@ service refuses to start without them. Environment variables:
 | `SSHCA_CLOCK_SKEW_SECONDS` | `30` |
 | `SSHCA_EXPIRY_INTERVAL_SECONDS` | `15` |
 | `SSHCA_IDEMPOTENCY_TTL_SECONDS` | `86400` |
+| `SSHCA_REQUEST_RETENTION_SECONDS` | `86400` (EXPIRED request stays queryable, then 410) |
+| `SSHCA_CLEANUP_INTERVAL_SECONDS` | `3600` (purge worker cadence) |
+| `SSHCA_TRUSTED_PROXY_CIDRS` | empty: never trust `X-Forwarded-For` |
+| `SSHCA_VPN_EGRESS_CIDRS` | empty: no VPN egress classification |
 | `SSHCA_DEVICE_CA_CERT_FILE` / `SSHCA_DEVICE_CA_KEY_FILE` | empty: ephemeral dev CA |
 | `SSHCA_TLS_CERT_FILE` / `SSHCA_TLS_KEY_FILE` | empty: plain HTTP (dev only) |
 | `SSHCA_TOKEN_HMAC_SECRET` | empty: ephemeral dev secret |
@@ -261,6 +265,13 @@ service refuses to start without them. Environment variables:
 `/healthz` is liveness; `/readyz` checks Postgres. S2 device and S5
 certificate/approval routes are implemented; S6 trust/KRL and S7 audit upload
 remain contract-shaped `501` stubs until their owning sessions.
+
+An `EXPIRED` request remains readable through `SSHCA_REQUEST_RETENTION_SECONDS`;
+after the cleanup worker purges it, polling returns `410 REQUEST_EXPIRED`.
+Unknown request ids remain `404 REQUEST_NOT_FOUND`. Only peers inside
+`SSHCA_TRUSTED_PROXY_CIDRS` may supply the observed client address through
+`X-Forwarded-For`; otherwise the transport remote address is authoritative. The
+declared, observed and effective public IP are all retained in the audit event.
 
 When TLS is configured, the server presents `SSHCA_TLS_*`, requests a client
 certificate if one is supplied (`VerifyClientCertIfGiven`, so enrolment can use
