@@ -174,6 +174,15 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		RequestedTTL:             time.Duration(req.RequestedTTLSeconds) * time.Second,
 		ApproverDeviceUUID:       req.Audit.ApproverDeviceUUID,
 	})
+	// Policy fields are security inputs, not suggestions. Reject contradictory
+	// approval semantics before any request state is derived from them. Only an
+	// ALLOW can be contradictory; an existing DENY already fails closed.
+	if decision.Allowed() {
+		if reason, denied := approvalSemanticsDenial(decision); denied {
+			decision = policy.Denied(decision.PolicyID, append([]string{reason}, decision.Reasons...)...)
+			policyErr = errors.New(reason)
+		}
+	}
 	req.PolicyID = decision.PolicyID
 	req.PolicyReasons = append([]string(nil), decision.Reasons...)
 	if policyErr != nil || !decision.Allowed() {
@@ -974,6 +983,26 @@ func reasonDetail(reasons []string) string {
 		return "policy denied issuance"
 	}
 	return "policy denied issuance: " + strings.Join(reasons, "; ")
+}
+
+// approvalSemanticsDenial rejects policy output that would bypass the
+// single-device or zero-approval rules:
+//
+//   - single-device mode requires exactly one approver (0/2 are contradictions);
+//   - zero approvals require an explicit auto-sign allowance;
+//   - zero approvals fail closed until S5 can verify a LocalGrant assertion. The
+//     T11 LocalGrant implementation replaces this last branch with a verified
+//     assertion check, not with an unconditional allow.
+func approvalSemanticsDenial(decision policy.Decision) (string, bool) {
+	switch {
+	case decision.SingleDeviceMode && decision.RequiredApprovals != 1:
+		return policy.ReasonSingleDeviceRequiresOne, true
+	case decision.RequiredApprovals == 0 && !decision.AutoSignAllowed:
+		return policy.ReasonZeroApprovalsRequiresAutoSign, true
+	case decision.RequiredApprovals == 0:
+		return policy.ReasonAutoSignUnavailable, true
+	}
+	return "", false
 }
 
 func writePolicyProblem(w http.ResponseWriter, r *http.Request, decision policy.Decision, err error) {

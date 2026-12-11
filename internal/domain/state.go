@@ -15,7 +15,7 @@ func (r *Request) Approve(now time.Time, expectedRevision int64, actor Actor, ex
 	if actor.SubjectUUID == "" || !IsUUID(actor.SubjectUUID) {
 		return ErrInvalidRequest
 	}
-	if r.SingleDeviceMode && r.RequiredApprovals > 1 {
+	if r.SingleDeviceMode && r.RequiredApprovals != 1 {
 		return ErrSingleDeviceMode
 	}
 

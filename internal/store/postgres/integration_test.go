@@ -355,6 +355,7 @@ func TestIntegrationDeviceEnrollmentAndRevocation(t *testing.T) {
 	// to queue.
 	req := integrationRequest()
 	req.RequiredApprovals = 0
+	req.AutoSignAuthorized = true // fixture: issue without a human approval row
 	req.Audit.InitiatorUUID = deviceUUID
 	created, _, err := svc.CreateRequest(ctx, req, "integration-cert-0001", "integration-cert-hash-0001")
 	if err != nil {

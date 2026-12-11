@@ -117,11 +117,13 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
 
 ## S5 follow-ups
 
-- [ ] **LocalGrant / auto-sign contract gap** — the frozen contract has no
-      request field carrying a LocalGrant assertion, so S5 does **not** silently
-      bypass human approval when `AutoSignAllowed=true`; only
-      `required_approvals=0` auto-approves. Extend the contract (and C#/Kotlin
-      types, samples, docs) before implementing the LocalGrant fast path.
+- [ ] **LocalGrant / auto-sign verification** — the v1.1.0 contract carries
+      `local_grant`, but S5 does not yet verify the assertion. Zero-approval
+      requests are therefore rejected (`AUTO_SIGN_UNAVAILABLE_LOCAL_GRANT_UNVERIFIED`)
+      even when policy returns `AutoSignAllowed=true`; the domain only accepts
+      `required_approvals=0` when a future verifier sets `AutoSignAuthorized`.
+      Implement the LocalGrant signature/scope/expiry check in T11 before
+      enabling the fast path.
 - [ ] **Attestation persistence and verification** — S5 validates public keys
       and records the response, but does not persist the optional
       `attestation` payload or its verification result. Pending approvals

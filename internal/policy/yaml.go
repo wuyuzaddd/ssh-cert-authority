@@ -217,20 +217,34 @@ func (p *YAMLProvider) Evaluate(ctx context.Context, in Input) (Decision, error)
 
 	requiredApprovals := p.requiredApprovals(matched)
 	singleDeviceMode := p.doc.SingleDeviceMode
-	if singleDeviceMode && requiredApprovals > 1 {
-		requiredApprovals = 1
-		reasons = appendReason(reasons, ReasonSingleDeviceCapped)
-	}
 	if requiredApprovals < 0 {
 		requiredApprovals = 0
 	}
 	if requiredApprovals > 2 {
 		requiredApprovals = 2
 	}
+	// Single-device mode must never silently cap or drop the configured count:
+	// it requires exactly one approver, so any other value is a contradiction
+	// that must fail closed instead of being reinterpreted by the caller.
+	if singleDeviceMode && requiredApprovals != 1 {
+		return Denied(p.doc.PolicyID, ReasonSingleDeviceRequiresOne), nil
+	}
 
 	autoSign := p.autoSignAllowed(matched)
+	// Zero approvals are only meaningful as an explicit auto-sign candidate.
+	// When the matched groups disable auto-sign the policy is contradictory;
+	// deny rather than return an ALLOW that could be issued without approval.
+	if requiredApprovals == 0 && !autoSign {
+		return Denied(p.doc.PolicyID, ReasonZeroApprovalsRequiresAutoSign), nil
+	}
 	if in.LocalGrantPresented && !in.LocalGrantValid {
 		return Denied(p.doc.PolicyID, ReasonLocalGrantInvalid), nil
+	}
+	// Zero approvals have no human fallback: without a LocalGrant assertion the
+	// request can never be satisfied, so deny instead of returning an ALLOW
+	// that a caller might issue or leave pending forever.
+	if requiredApprovals == 0 && !in.LocalGrantPresented {
+		return Denied(p.doc.PolicyID, ReasonLocalGrantRequired), nil
 	}
 	switch {
 	case requiredApprovals > 1:
@@ -600,6 +614,12 @@ func (d *Document) normalizeAndValidate() error {
 	if err := validateApprovals("required_approvals", *d.RequiredApprovals); err != nil {
 		return err
 	}
+	if d.SingleDeviceMode && *d.RequiredApprovals != 1 {
+		return fmt.Errorf("single_device_mode requires required_approvals=1, got %d", *d.RequiredApprovals)
+	}
+	if *d.RequiredApprovals == 0 && !*d.AutoSignAllowed {
+		return errors.New("required_approvals=0 requires auto_sign_allowed=true")
+	}
 	if *d.ApproverRouting.FallbackAfterSeconds < 1 || *d.ApproverRouting.FallbackAfterSeconds > 300 {
 		return errors.New("approver_routing.fallback_after_seconds must be between 1 and 300")
 	}
@@ -658,6 +678,18 @@ func (d *Document) normalizeAndValidate() error {
 		if group.RequiredApprovals != nil {
 			if err := validateApprovals("target group "+group.Name+" required_approvals", *group.RequiredApprovals); err != nil {
 				return err
+			}
+			if d.SingleDeviceMode && *group.RequiredApprovals != 1 {
+				return fmt.Errorf("target group %q required_approvals must be 1 in single_device_mode", group.Name)
+			}
+			if *group.RequiredApprovals == 0 {
+				groupAutoSign := *d.AutoSignAllowed
+				if group.AutoSignAllowed != nil {
+					groupAutoSign = *group.AutoSignAllowed
+				}
+				if !groupAutoSign {
+					return fmt.Errorf("target group %q required_approvals=0 requires auto_sign_allowed=true", group.Name)
+				}
 			}
 		}
 	}

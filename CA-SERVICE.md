@@ -123,8 +123,11 @@ PENDING ──approve──▶ APPROVED ──MarkIssued──▶ ISSUED
 
 `revision` increments on every accepted mutation and drives optimistic
 concurrency. `required_approvals` may be 0/1/2; two-person approval requires two
-distinct Subject UUIDs and denies `SINGLE_DEVICE` mode. `required_approvals=0`
-goes straight to `APPROVED` but still requires a separate signing step.
+distinct Subject UUIDs and is incompatible with `SINGLE_DEVICE` mode.
+`SINGLE_DEVICE` mode requires exactly one approval. `required_approvals=0` is an
+auto-sign candidate only when policy sets `auto_sign_allowed=true`, and S5 fails
+closed (rejects) until LocalGrant assertion verification lands in T11; zero
+approvals never issue a certificate on their own.
 
 ## Run
 
@@ -226,9 +229,9 @@ YAML fields (top level unless noted):
 
 | Field | Meaning |
 |---|---|
-| `single_device_mode` | Deployment is single-GUI-device; approvals are capped at 1 and the decision echoes the flag |
-| `required_approvals` | `0/1/2`, default 1; target groups may raise it |
-| `auto_sign_allowed` | Policy permits the LocalGrant fast path; final auto-sign also requires a verified LocalGrant assertion |
+| `single_device_mode` | Deployment is single-GUI-device; requires exactly 1 approval and the decision echoes the flag. Load-time validation rejects `required_approvals` 0/2 globally or in any target group |
+| `required_approvals` | `0/1/2`, default 1; target groups may raise it (but must stay 1 in single-device mode). `0` requires `auto_sign_allowed=true` |
+| `auto_sign_allowed` | Policy permits the LocalGrant fast path; final auto-sign also requires a verified LocalGrant assertion. S5 rejects zero-approval requests until T11 verifies that assertion |
 | `break_glass_allowed` | Policy permits pre-issued BreakGlass cache certificates |
 | `approver_routing.default_self` | GUI initiator is its own default approver |
 | `approver_routing.designated` / `designated_device_uuid` | Fallback GUI device when self-approval/rules do not resolve |
@@ -255,11 +258,17 @@ Fail-closed rules:
 - Auto-sign is only reported when both the policy allows it and a verified
   LocalGrant assertion is present; otherwise the request follows the normal
   approval count. The CA never signs offline.
+- Zero approvals never bypass single-device mode: `single_device_mode=true`
+  returns exactly one required approval or DENY. A policy that combines zero
+  approvals with `auto_sign_allowed=false` is rejected at load, and a matched
+  target group that disables auto-sign yields DENY rather than an unapproved
+  ALLOW.
 - A `LINUX_HEADLESS` initiator is never approval-capable. It must carry
   `Approver_Device_UUID` or match an approver rule; GUI self-approval is only
   applied when the registered client type is a GUI and approval-capable.
 - Two-person approval (`required_approvals=2`) disables auto-sign; single-device
-  mode caps approvals at one and records the exception reason.
+  mode requires exactly one approval and every request/audit record carries
+  `SINGLE_DEVICE_EXCEPTION` in `Policy_Reasons`.
 - BreakGlass must be explicitly enabled by defaults or a matching target group;
   cache TTL is capped at 7 days and standard certificates at 60 minutes.
 
@@ -273,7 +282,9 @@ go vet ./...
 
 The YAML schema is strict: unknown keys, a target group that matches every
 target (no `target_uuids`/`cmdb_groups`), invalid UUIDs, TTL caps outside the
-contract range and `required_approvals` outside 0–2 are rejected at load time.
+contract range, `required_approvals` outside 0–2, `required_approvals=0` without
+`auto_sign_allowed=true`, and any approval count other than 1 in
+`single_device_mode` are rejected at load time.
 
 ## Certificate and approval API (S5)
 
@@ -289,11 +300,15 @@ never hand-write a parallel wire DTO.
   fail-closed: the request is persisted as `DENIED` with
   `Policy_ID`/`Policy_Decision`/`Policy_Reasons` (so the audit outbox records
   the denial) and the caller receives an RFC 9457 problem.
-- On `ALLOW`, S5 applies `Decision.EffectiveTTL`, `RequiredApprovals`,
-  `SingleDeviceMode`, `ApproverFallback` and `ApproverDeviceUUID`; the routed
-  approver is re-checked against the S2 device table for GUI +
-  `approval_capable` + Subject ownership. `required_approvals=0` auto-approves
-  and signs online; the CA never signs offline.
+- On `ALLOW`, S5 validates the approval semantics before applying anything:
+  single-device mode must return exactly 1 approval, zero approvals must carry
+  `AutoSignAllowed=true`, and zero approvals are still rejected with `FORBIDDEN`
+  until LocalGrant assertion verification (T11) exists. S5 then applies
+  `Decision.EffectiveTTL`, `RequiredApprovals`, `SingleDeviceMode`,
+  `ApproverFallback` and `ApproverDeviceUUID`; the routed approver is re-checked
+  against the S2 device table for GUI + `approval_capable` + Subject ownership.
+  The CA never signs offline and never issues a zero-approval request without
+  verified auto-sign authorization.
 - `GET /v1/certificates/{id}` returns the current status, supports
   `If-None-Match`/`ETag` 304 and `wait_seconds` long polling up to 25 seconds.
   A certificate is returned only for `ISSUED`.
