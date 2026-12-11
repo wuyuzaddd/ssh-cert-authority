@@ -12,6 +12,7 @@ require (
 	golang.org/x/crypto v0.31.0
 	gopkg.in/yaml.v3 v3.0.1
 	google.golang.org/genproto v0.0.0-20181109154231-b5d43981345b
+	google.golang.org/grpc v1.16.0
 	sshca.local/contract v0.0.0
 )
 
@@ -41,5 +42,4 @@ require (
 	golang.org/x/text v0.21.0 // indirect
 	google.golang.org/api v0.0.0-20181114235557-83a9d304b1e6 // indirect
 	google.golang.org/appengine v1.1.0 // indirect
-	google.golang.org/grpc v1.16.0 // indirect
 )

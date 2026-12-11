@@ -24,7 +24,7 @@ internal/api          contract-shaped HTTP routing; S2 device + S5 certificate/a
 internal/audit        audit event model + WORM/SIEM hook boundary
 internal/config       environment configuration
 internal/deviceca     internal X.509 device CA for mTLS client certificates
-internal/devicetoken  HMAC-SHA256 device/admin JWTs bound to the mTLS fingerprint
+internal/devicetoken  HMAC-SHA256 device/admin/approver JWTs bound to the mTLS fingerprint
 internal/domain       request aggregate, state machine, approvals, devices, idempotency
 internal/policy       PolicyProvider: YAML rules, optional OPA, IdP/CMDB attributes
 internal/signer       Signer interface (S4)
@@ -92,6 +92,15 @@ to the SHA-256 of the DER certificate.
   (`device_uuid`, `subject_uuid`, `subject_type`, `client_type`). The enrolment
   body `platform` is registration metadata and is never passed to the policy,
   so a forged body platform cannot change approval capability.
+- Device, admin and approver tokens share claim construction but not lifetimes
+  (`devicetoken.TTLs`). `SSHCA_APPROVER_TOKEN_TTL_SECONDS` defaults to `300`;
+  admin tokens stay at a fixed 15 minutes, so an approval session can no longer
+  inherit the admin lifetime. Device and approver token verification share one
+  constant-time fingerprint comparison (`securecompare.FingerprintEqual`).
+- Approval-capability changes are auditable: `DEVICE_ENROLLED`,
+  `DEVICE_REVOKED` and `APPROVAL_CAPABILITY_REVOKED` record
+  `approval_capable`, the stored `subject_uuid`/`subject_account`, and
+  `approver_token_ttl_seconds` (the lifetime that applies to that capability).
 - `POST /v1/devices/{uuid}/revoke` requires `adminToken` and, when TLS is
   configured, a peer device certificate. It clears approval capability, marks
   the device revoked, queues every unexpired certificate serial (including
@@ -159,6 +168,7 @@ service refuses to start without them. Environment variables:
 | `SSHCA_TOKEN_HMAC_SECRET` | empty: ephemeral dev secret |
 | `SSHCA_DEVICE_CERT_TTL_SECONDS` | `7776000` (90d) |
 | `SSHCA_DEVICE_TOKEN_TTL_SECONDS` | `900` |
+| `SSHCA_APPROVER_TOKEN_TTL_SECONDS` | `300` |
 | `SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS` | `86400` |
 | `SSHCA_APPROVAL_IDLE_REVOKE_SECONDS` | `5184000` (60d) |
 | `SSHCA_HEARTBEAT_IDLE_REVOKE_SECONDS` | `2592000` (30d) |
@@ -344,6 +354,11 @@ never hand-write a parallel wire DTO.
 Approver tokens are verified through `ApproverAuthenticator`. `cmd/ca-service`
 wires the internal HMAC manager as the development/local verifier; production
 IdP federation and assertion verification remain follow-ups in `TODO.md`.
+The internal manager issues approver tokens with their own
+`SSHCA_APPROVER_TOKEN_TTL_SECONDS` lifetime (default 300s), bound to the GUI
+device UUID, AMR and mTLS fingerprint. S5 must keep calling
+`DeviceService.AuthorizeApprover` after token verification so a revoked or
+non-approval-capable device cannot use an otherwise valid token.
 
 ## Security invariants
 

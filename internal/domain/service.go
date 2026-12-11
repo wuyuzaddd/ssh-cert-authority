@@ -372,7 +372,7 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 		return err
 	}
 
-	req.CertificatePurpose = normalizePurpose(req.CertificatePurpose)
+	req.CertificatePurpose = NormalizePurpose(req.CertificatePurpose)
 	effective := req.RequestedTTLSeconds
 	if effective == 0 && req.CertificatePurpose == PurposeStandard {
 		effective = int(s.cfg.DefaultTTL / time.Second)
@@ -457,19 +457,25 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 		return err
 	}
 	payload := map[string]any{
-		"RequestID":       req.ID,
-		"EventType":       eventType,
-		"Status":          req.Status,
-		"Revision":        req.Revision,
-		"Subject_UUID":    req.Audit.SubjectUUID,
-		"Initiator_UUID":  req.Audit.InitiatorUUID,
-		"Target_UUID":     req.Audit.TargetUUID,
-		"ConnectionMode":  req.Audit.ConnectionMode,
-		"Principals":      req.Principals,
-		"TTL_Seconds":     req.EffectiveTTLSeconds,
-		"Request_Origin":  originFor(eventType),
-		"EventTime":       at,
-		"Observed_Source": req.Audit.InitiatorIP,
+		"RequestID":          req.ID,
+		"EventType":          eventType,
+		"Status":             req.Status,
+		"Revision":           req.Revision,
+		"Subject_UUID":       req.Audit.SubjectUUID,
+		"Subject_Account":    req.Audit.SubjectAccount,
+		"Subject_Type":       req.Audit.SubjectType,
+		"Initiator_UUID":     req.Audit.InitiatorUUID,
+		"Initiator_Hostname": req.Audit.InitiatorHostname,
+		"Initiator_IP":       req.Audit.InitiatorIP,
+		"Initiator_Platform": req.Audit.InitiatorPlatform,
+		"Initiator_Account":  req.Audit.InitiatorAccount,
+		"Target_UUID":        req.Audit.TargetUUID,
+		"ConnectionMode":     req.Audit.ConnectionMode,
+		"Principals":         req.Principals,
+		"TTL_Seconds":        req.EffectiveTTLSeconds,
+		"Request_Origin":     originFor(eventType),
+		"EventTime":          at,
+		"Observed_Source":    req.Audit.InitiatorIP,
 	}
 	if actor.SubjectUUID != "" {
 		payload["Approver_UUID"] = actor.SubjectUUID

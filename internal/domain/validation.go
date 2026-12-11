@@ -110,7 +110,9 @@ func validBreakGlassEntitlement(id string) bool {
 	return id != "" && entitlementPattern.MatchString(id) && len(id) <= 128
 }
 
-func normalizePurpose(p CertificatePurpose) CertificatePurpose {
+// NormalizePurpose resolves the contract default. It is exported so certificate
+// issuance and policy evaluation share one default instead of re-declaring it.
+func NormalizePurpose(p CertificatePurpose) CertificatePurpose {
 	if p == "" {
 		return PurposeStandard
 	}

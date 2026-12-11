@@ -33,7 +33,8 @@ const (
 )
 
 type fakeDevices struct {
-	byUUID map[string]*domain.Device
+	byUUID   map[string]*domain.Device
+	subjects map[string]*domain.Subject
 }
 
 func (f *fakeDevices) Enroll(context.Context, domain.EnrollInput, string, string, string) (*domain.EnrollResult, bool, error) {
@@ -54,6 +55,14 @@ func (f *fakeDevices) AuthenticateDevice(_ context.Context, token, _ string) (*d
 		return nil, domain.ErrDeviceNotFound
 	}
 	return device, nil
+}
+
+func (f *fakeDevices) GetSubject(_ context.Context, subjectUUID string) (*domain.Subject, error) {
+	subject, ok := f.subjects[subjectUUID]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	return subject, nil
 }
 
 func (f *fakeDevices) AuthorizeApprover(_ context.Context, deviceUUID string) (*domain.Device, error) {
@@ -109,7 +118,7 @@ func (f *fakeIssuer) Issue(_ context.Context, req signer.IssueRequest) (*signer.
 		ValidBefore:        now.Add(time.Duration(req.TTLSeconds) * time.Second),
 		FingerprintSHA256:  "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
 		CertificateType:    "user",
-		CertificatePurpose: signer.CertificatePurpose(req.Purpose),
+		CertificatePurpose: req.Purpose,
 		IssuedAt:           now,
 		TTLSeconds:         req.TTLSeconds,
 		Extensions: signer.EffectiveExtensions{
@@ -135,12 +144,18 @@ func newS5Harness(t *testing.T, requiredApprovals int) *s5Harness {
 	now := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
 	svc := domain.NewService(store, domain.DefaultConfig()).WithClock(func() time.Time { return now })
 
-	devs := &fakeDevices{byUUID: map[string]*domain.Device{
-		s5Initiator: {UUID: s5Initiator, Hostname: "win-alice-01", Platform: domain.PlatformWindows, ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: s5Subject1},
-		s5Approver1: {UUID: s5Approver1, Hostname: "win-alice-02", Platform: domain.PlatformWindows, ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: s5Subject1},
-		s5Approver2: {UUID: s5Approver2, Hostname: "win-bob-01", Platform: domain.PlatformWindows, ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: s5Subject2},
-		s5Headless:  {UUID: s5Headless, Hostname: "linux-01", Platform: domain.PlatformLinux, ClientType: domain.ClientTypeLinuxHeadless, ApprovalCapable: false, SubjectUUID: s5Subject1},
-	}}
+	devs := &fakeDevices{
+		byUUID: map[string]*domain.Device{
+			s5Initiator: {UUID: s5Initiator, Hostname: "win-alice-01", Platform: domain.PlatformWindows, ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: s5Subject1},
+			s5Approver1: {UUID: s5Approver1, Hostname: "win-alice-02", Platform: domain.PlatformWindows, ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: s5Subject1},
+			s5Approver2: {UUID: s5Approver2, Hostname: "win-bob-01", Platform: domain.PlatformWindows, ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: s5Subject2},
+			s5Headless:  {UUID: s5Headless, Hostname: "linux-01", Platform: domain.PlatformLinux, ClientType: domain.ClientTypeLinuxHeadless, ApprovalCapable: false, SubjectUUID: s5Subject1},
+		},
+		subjects: map[string]*domain.Subject{
+			s5Subject1: {UUID: s5Subject1, Account: s5Subject1Account, Type: domain.SubjectTypeHuman},
+			s5Subject2: {UUID: s5Subject2, Account: s5Subject2Account, Type: domain.SubjectTypeHuman},
+		},
+	}
 	issuer := &fakeIssuer{}
 	pol := &fakePolicy{decision: policy.Decision{
 		Effect:             policy.EffectAllow,
