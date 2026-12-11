@@ -74,12 +74,9 @@ type intKey struct {
 	apply func(*Config, int)
 }
 
-// noUpperBound/noLowerBound mark keys whose acceptable range is only bounded on
-// one side.
+// noUpperBound marks keys whose acceptable range is only upper-bounded.
 const (
-	noUpperBound = int(^uint(0) >> 1)
-	noLowerBound = -noUpperBound - 1
-
+	noUpperBound            = int(^uint(0) >> 1)
 	defaultClockSkewSeconds = 30
 )
 
@@ -91,9 +88,7 @@ var intKeys = []intKey{
 	{"SSHCA_MAX_TTL_SECONDS", seconds(ttl.StandardMax), seconds(ttl.StandardMin), seconds(ttl.StandardMax), durationField(func(c *Config) *time.Duration { return &c.MaxTTL })},
 	{"SSHCA_BREAK_GLASS_MAX_TTL_SECONDS", seconds(ttl.BreakGlassMax), seconds(ttl.BreakGlassMin), seconds(ttl.BreakGlassMax), durationField(func(c *Config) *time.Duration { return &c.BreakGlassMaxTTL })},
 	{"SSHCA_APPROVAL_WINDOW_SECONDS", 120, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.ApprovalWindow })},
-	// Negative clock skew is normalised to the default rather than failing
-	// startup.
-	{"SSHCA_CLOCK_SKEW_SECONDS", defaultClockSkewSeconds, noLowerBound, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.ClockSkew })},
+	{"SSHCA_CLOCK_SKEW_SECONDS", defaultClockSkewSeconds, 0, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.ClockSkew })},
 	{"SSHCA_EXPIRY_INTERVAL_SECONDS", 15, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.ExpiryInterval })},
 	{"SSHCA_IDEMPOTENCY_TTL_SECONDS", 86400, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.IdempotencyTTL })},
 
@@ -163,21 +158,16 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	if err := applyIntKeys(&cfg, getenv); err != nil {
 		return Config{}, err
 	}
-	cfg.normalize()
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
 }
 
-func (c *Config) normalize() {
-	if c.ClockSkew < 0 {
-		c.ClockSkew = time.Duration(defaultClockSkewSeconds) * time.Second
-	}
-}
-
 // Validate checks only cross-field rules. Per-key defaults and bounds live in
-// intKeys, the single source of truth used by applyIntKeys.
+// intKeys, the single source of truth used by applyIntKeys. The historic name
+// is kept for callers, but this method intentionally does not re-check per-key
+// min/max.
 func (c Config) Validate() error {
 	if c.ListenAddr == "" {
 		return fmt.Errorf("listen address is required")

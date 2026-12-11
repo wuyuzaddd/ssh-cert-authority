@@ -89,6 +89,45 @@ func TestIntegerKeyTableIsConsistent(t *testing.T) {
 	}
 }
 
+func TestIntegerKeyApplyTargets(t *testing.T) {
+	const probe = 123
+	expected := map[string]Config{
+		"SSHCA_DEFAULT_TTL_SECONDS":         {DefaultTTL: probe * time.Second},
+		"SSHCA_MAX_TTL_SECONDS":             {MaxTTL: probe * time.Second},
+		"SSHCA_BREAK_GLASS_MAX_TTL_SECONDS": {BreakGlassMaxTTL: probe * time.Second},
+		"SSHCA_APPROVAL_WINDOW_SECONDS":     {ApprovalWindow: probe * time.Second},
+		"SSHCA_CLOCK_SKEW_SECONDS":          {ClockSkew: probe * time.Second},
+		"SSHCA_EXPIRY_INTERVAL_SECONDS":     {ExpiryInterval: probe * time.Second},
+		"SSHCA_IDEMPOTENCY_TTL_SECONDS":     {IdempotencyTTL: probe * time.Second},
+
+		"SSHCA_DEVICE_CERT_TTL_SECONDS":       {DeviceCertTTL: probe * time.Second},
+		"SSHCA_DEVICE_TOKEN_TTL_SECONDS":      {DeviceTokenTTL: probe * time.Second},
+		"SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS":  {EnrollmentTokenTTL: probe * time.Second},
+		"SSHCA_APPROVAL_IDLE_REVOKE_SECONDS":  {ApprovalIdleRevoke: probe * time.Second},
+		"SSHCA_HEARTBEAT_IDLE_REVOKE_SECONDS": {HeartbeatIdleRevoke: probe * time.Second},
+		"SSHCA_DEVICE_SWEEP_INTERVAL_SECONDS": {DeviceSweepInterval: probe * time.Second},
+
+		"SSHCA_APPROVER_FALLBACK_SECONDS":        {ApproverFallback: probe * time.Second},
+		"SSHCA_POLL_AFTER_SECONDS":               {PollAfterSeconds: probe},
+		"SSHCA_POLICY_ATTRIBUTE_TIMEOUT_SECONDS": {PolicyAttributeTimeout: probe * time.Second},
+		"SSHCA_POLICY_OPA_TIMEOUT_SECONDS":       {PolicyOPATimeout: probe * time.Second},
+	}
+	if len(expected) != len(intKeys) {
+		t.Fatalf("expectation count = %d, intKeys = %d", len(expected), len(intKeys))
+	}
+	for _, spec := range intKeys {
+		want, ok := expected[spec.name]
+		if !ok {
+			t.Fatalf("no apply-target expectation for %s", spec.name)
+		}
+		var got Config
+		spec.apply(&got, probe)
+		if got != want {
+			t.Fatalf("%s applied to wrong field: got %+v want %+v", spec.name, got, want)
+		}
+	}
+}
+
 func TestLoadRejectsTTLAboveHardMax(t *testing.T) {
 	cases := map[string]string{
 		"default TTL above 15m": "SSHCA_DEFAULT_TTL_SECONDS",
@@ -166,18 +205,15 @@ func TestLoadRejectsNegativePollAfter(t *testing.T) {
 	}
 }
 
-func TestLoadNormalizesNegativeClockSkew(t *testing.T) {
-	cfg, err := LoadFromEnv(func(k string) string {
+func TestLoadRejectsNegativeClockSkew(t *testing.T) {
+	_, err := LoadFromEnv(func(k string) string {
 		if k == "SSHCA_CLOCK_SKEW_SECONDS" {
 			return "-5"
 		}
 		return ""
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.ClockSkew != 30*time.Second {
-		t.Fatalf("clock skew = %s, want default 30s", cfg.ClockSkew)
+	if err == nil {
+		t.Fatal("expected negative clock skew to fail startup")
 	}
 }
 
