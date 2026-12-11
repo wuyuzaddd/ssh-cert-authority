@@ -371,3 +371,65 @@ func TestEnrollmentSubjectMismatchReturnsDeviceMismatch(t *testing.T) {
 		t.Fatalf("code = %s, want DEVICE_MISMATCH", problem.Code)
 	}
 }
+
+type denyApprovalPolicy struct{}
+
+func (denyApprovalPolicy) EvaluateApprovalCapability(context.Context, domain.ApprovalCapabilityInput) (domain.ApprovalCapabilityDecision, error) {
+	return domain.ApprovalCapabilityDecision{
+		Allowed:  false,
+		PolicyID: "deny-approval-policy",
+		Reasons:  []string{"APPROVAL_CAPABILITY_DENIED_BY_POLICY"},
+	}, nil
+}
+
+type allowApprovalPolicy struct{}
+
+func (allowApprovalPolicy) EvaluateApprovalCapability(context.Context, domain.ApprovalCapabilityInput) (domain.ApprovalCapabilityDecision, error) {
+	return domain.ApprovalCapabilityDecision{Allowed: true, PolicyID: "allow-approval-policy"}, nil
+}
+
+func TestPolicyDeniedGUIRegistersWithoutApprovalCapability(t *testing.T) {
+	h := newTLSHarness(t)
+	h.service.WithApprovalPolicy(denyApprovalPolicy{})
+	csr, _ := makeCSR(t)
+
+	result, status := h.enroll(tlsDevice, string(domain.ClientTypeWindowsGUI),
+		h.enrollmentToken(tlsDevice, string(domain.ClientTypeWindowsGUI)), csr, "idem-enroll-0000000010")
+	if status != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", status)
+	}
+	if result.ApprovalCapable {
+		t.Fatal("policy-denied GUI must not be approval capable")
+	}
+	if result.ClientType != contract.ClientTypeWindowsGUI {
+		t.Fatalf("client_type = %s, want WINDOWS_GUI", result.ClientType)
+	}
+
+	events := h.store.DeviceEvents()
+	if len(events) != 1 {
+		t.Fatalf("device events = %d, want 1", len(events))
+	}
+	details := events[0].Details
+	if details["approval_capability_policy_id"] != "deny-approval-policy" {
+		t.Fatalf("missing policy id in audit: %+v", details)
+	}
+	reasons, ok := details["approval_capability_reasons"].([]any)
+	if !ok || len(reasons) != 1 || reasons[0] != "APPROVAL_CAPABILITY_DENIED_BY_POLICY" {
+		t.Fatalf("missing policy reason in audit: %+v", details)
+	}
+}
+
+func TestPolicyCannotGrantHeadlessApprovalOverTLS(t *testing.T) {
+	h := newTLSHarness(t)
+	h.service.WithApprovalPolicy(allowApprovalPolicy{})
+	csr, _ := makeCSR(t)
+
+	result, status := h.enroll(tlsDevice, string(domain.ClientTypeLinuxHeadless),
+		h.enrollmentToken(tlsDevice, string(domain.ClientTypeLinuxHeadless)), csr, "idem-enroll-0000000011")
+	if status != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", status)
+	}
+	if result.ApprovalCapable {
+		t.Fatal("policy must not grant approval capability to a headless device")
+	}
+}

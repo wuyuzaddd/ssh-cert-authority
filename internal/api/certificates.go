@@ -91,11 +91,15 @@ func (o CertificateOptions) fallback() time.Duration {
 	return 15 * time.Second
 }
 
-// registerCertificateRoutes mounts the S5 endpoints. When the required services
-// are not wired, the contract stubs remain in place.
-func registerCertificateRoutes(mux *http.ServeMux, opts CertificateOptions) bool {
+// registerCertificateRoutes mounts the S5 endpoints. The route owner decides
+// between real handlers and contract stubs; the central server does not filter
+// certificate paths.
+func registerCertificateRoutes(mux *http.ServeMux, opts CertificateOptions) {
 	if opts.Requests == nil || opts.Policy == nil || opts.Issuer == nil {
-		return false
+		registerStub(mux, http.MethodPost, "/v1/certificates")
+		registerStub(mux, http.MethodGet, "/v1/certificates/{request_id}")
+		registerCertificateApprovalStubs(mux)
+		return
 	}
 	mux.HandleFunc("POST /v1/certificates", func(w http.ResponseWriter, r *http.Request) {
 		handleCreateCertificate(w, r, opts)
@@ -103,18 +107,25 @@ func registerCertificateRoutes(mux *http.ServeMux, opts CertificateOptions) bool
 	mux.HandleFunc("GET /v1/certificates/{request_id}", func(w http.ResponseWriter, r *http.Request) {
 		handleGetCertificate(w, r, opts)
 	})
-	if opts.Devices != nil && opts.ApproverAuth != nil {
-		mux.HandleFunc("GET /v1/approvals/pending", func(w http.ResponseWriter, r *http.Request) {
-			handleListPendingApprovals(w, r, opts)
-		})
-		mux.HandleFunc("GET /v1/approvals/{request_id}", func(w http.ResponseWriter, r *http.Request) {
-			handleGetPendingApproval(w, r, opts)
-		})
-		mux.HandleFunc("POST /v1/approvals/{request_id}/decision", func(w http.ResponseWriter, r *http.Request) {
-			handleDecideApproval(w, r, opts)
-		})
+	if opts.Devices == nil || opts.ApproverAuth == nil {
+		registerCertificateApprovalStubs(mux)
+		return
 	}
-	return true
+	mux.HandleFunc("GET /v1/approvals/pending", func(w http.ResponseWriter, r *http.Request) {
+		handleListPendingApprovals(w, r, opts)
+	})
+	mux.HandleFunc("GET /v1/approvals/{request_id}", func(w http.ResponseWriter, r *http.Request) {
+		handleGetPendingApproval(w, r, opts)
+	})
+	mux.HandleFunc("POST /v1/approvals/{request_id}/decision", func(w http.ResponseWriter, r *http.Request) {
+		handleDecideApproval(w, r, opts)
+	})
+}
+
+func registerCertificateApprovalStubs(mux *http.ServeMux) {
+	registerStub(mux, http.MethodGet, "/v1/approvals/pending")
+	registerStub(mux, http.MethodGet, "/v1/approvals/{request_id}")
+	registerStub(mux, http.MethodPost, "/v1/approvals/{request_id}/decision")
 }
 
 // ------------------------------------------------------------------ create ---
@@ -175,7 +186,7 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		// outbox even though the HTTP caller receives an error.
 		created, _, createErr := opts.Requests.CreateRequest(r.Context(), req, idempotencyKey, hashRequest(raw, []byte(device.UUID)))
 		if createErr != nil {
-			writeCertificateProblem(w, r, createErr)
+			writeDomainProblem(w, r, createErr, problemCertificate)
 			return
 		}
 		_ = created
@@ -201,7 +212,7 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		}
 		approver, err := opts.Devices.AuthorizeApprover(r.Context(), approverUUID)
 		if err != nil {
-			writeDeviceProblem(w, r, err)
+			writeDomainProblem(w, r, err, problemDevice)
 			return
 		}
 		if approver.SubjectUUID != req.Audit.SubjectUUID {
@@ -213,7 +224,7 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 
 	created, replayed, err := opts.Requests.CreateRequest(r.Context(), req, idempotencyKey, hashRequest(raw, []byte(device.UUID)))
 	if err != nil {
-		writeCertificateProblem(w, r, err)
+		writeDomainProblem(w, r, err, problemCertificate)
 		return
 	}
 	if created.Status == domain.StatusDenied {
@@ -259,7 +270,7 @@ func handleGetCertificate(w http.ResponseWriter, r *http.Request, opts Certifica
 
 	req, err := opts.Requests.GetRequest(r.Context(), requestID)
 	if err != nil {
-		writeCertificateProblem(w, r, err)
+		writeDomainProblem(w, r, err, problemCertificate)
 		return
 	}
 	if !requestVisibleToDevice(req, device.UUID) {
@@ -282,7 +293,7 @@ func handleGetCertificate(w http.ResponseWriter, r *http.Request, opts Certifica
 		}
 		next, err := opts.Requests.GetRequest(r.Context(), requestID)
 		if err != nil {
-			writeCertificateProblem(w, r, err)
+			writeDomainProblem(w, r, err, problemCertificate)
 			return
 		}
 		req = next
@@ -330,7 +341,7 @@ func handleListPendingApprovals(w http.ResponseWriter, r *http.Request, opts Cer
 
 	candidates, err := opts.Requests.ListPendingRequests(r.Context(), device.SubjectUUID, after, limit+1)
 	if err != nil {
-		writeCertificateProblem(w, r, err)
+		writeDomainProblem(w, r, err, problemCertificate)
 		return
 	}
 	now := opts.now()
@@ -350,7 +361,7 @@ func handleListPendingApprovals(w http.ResponseWriter, r *http.Request, opts Cer
 		}
 		approvals, err := opts.Requests.ListApprovals(r.Context(), req.ID)
 		if err != nil {
-			writeCertificateProblem(w, r, err)
+			writeDomainProblem(w, r, err, problemCertificate)
 			return
 		}
 		if alreadyApprovedBy(approvals, device.SubjectUUID) {
@@ -415,7 +426,7 @@ func handleDecideApproval(w http.ResponseWriter, r *http.Request, opts Certifica
 	}
 	req, err := opts.Requests.GetRequest(r.Context(), requestID)
 	if err != nil {
-		writeCertificateProblem(w, r, err)
+		writeDomainProblem(w, r, err, problemCertificate)
 		return
 	}
 	if req.Status != domain.StatusPending {
@@ -437,7 +448,7 @@ func handleDecideApproval(w http.ResponseWriter, r *http.Request, opts Certifica
 	result, _, err := opts.Requests.Decide(r.Context(), requestID, int64(body.ExpectedRevision), actor, decision,
 		body.Reason, idempotencyKey, hashRequest(raw, []byte(requestID), []byte(device.UUID)))
 	if err != nil {
-		writeCertificateProblem(w, r, err)
+		writeDomainProblem(w, r, err, problemCertificate)
 		return
 	}
 	if err := opts.Devices.RecordApprovalActivity(r.Context(), device.UUID); err != nil && opts.Logger != nil {
@@ -489,7 +500,7 @@ func requireDevice(w http.ResponseWriter, r *http.Request, opts CertificateOptio
 	}
 	device, err := opts.Devices.AuthenticateDevice(r.Context(), token, fingerprint)
 	if err != nil {
-		writeDeviceProblem(w, r, err)
+		writeDomainProblem(w, r, err, problemDevice)
 		return nil, false
 	}
 	return device, true
@@ -517,7 +528,7 @@ func requireApprover(w http.ResponseWriter, r *http.Request, opts CertificateOpt
 	}
 	device, err := opts.Devices.AuthorizeApprover(r.Context(), principal.DeviceUUID)
 	if err != nil {
-		writeDeviceProblem(w, r, err)
+		writeDomainProblem(w, r, err, problemDevice)
 		return nil, ApproverPrincipal{}, false
 	}
 	return device, principal, true
@@ -531,7 +542,7 @@ func loadApprovableRequest(w http.ResponseWriter, r *http.Request, opts Certific
 	}
 	req, err := opts.Requests.GetRequest(r.Context(), requestID)
 	if err != nil {
-		writeCertificateProblem(w, r, err)
+		writeDomainProblem(w, r, err, problemCertificate)
 		return nil, false
 	}
 	if req.Status != domain.StatusPending {
@@ -981,39 +992,4 @@ func writePolicyProblem(w http.ResponseWriter, r *http.Request, decision policy.
 		detail = "policy provider unavailable: " + err.Error()
 	}
 	writeProblem(w, r, status, code, detail)
-}
-
-func writeCertificateProblem(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, domain.ErrNotFound):
-		writeProblem(w, r, http.StatusNotFound, "REQUEST_NOT_FOUND", "request not found")
-	case errors.Is(err, domain.ErrRequestExpired):
-		writeProblem(w, r, http.StatusGone, "REQUEST_EXPIRED", "request has expired")
-	case errors.Is(err, domain.ErrRevisionConflict):
-		writeProblem(w, r, http.StatusConflict, "REVISION_CONFLICT", "revision changed concurrently; re-read and retry")
-	case errors.Is(err, domain.ErrRequestNotPending), errors.Is(err, domain.ErrAlreadyDecided):
-		writeProblem(w, r, http.StatusConflict, "APPROVAL_ALREADY_DECIDED", "request is no longer pending")
-	case errors.Is(err, domain.ErrDuplicateApproval):
-		writeProblem(w, r, http.StatusConflict, "APPROVAL_ALREADY_DECIDED", "this approver already decided")
-	case errors.Is(err, domain.ErrSecondApproverRequired), errors.Is(err, domain.ErrNonInitiatorRequired), errors.Is(err, domain.ErrSingleDeviceMode):
-		writeProblem(w, r, http.StatusUnprocessableEntity, "VALIDATION_FAILED", err.Error())
-	case errors.Is(err, domain.ErrDenyReasonRequired):
-		writeProblem(w, r, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "DENY requires a non-empty reason")
-	case errors.Is(err, domain.ErrInvalidPrincipal):
-		writeProblem(w, r, http.StatusUnprocessableEntity, "PRINCIPAL_INVALID", "principals must be SSH account names, never device UUIDs")
-	case errors.Is(err, domain.ErrTTLOutOfPolicy):
-		writeProblem(w, r, http.StatusUnprocessableEntity, "TTL_OUT_OF_POLICY", "ttl_seconds is outside the allowed range")
-	case errors.Is(err, domain.ErrIdempotencyConflict):
-		writeProblem(w, r, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "Idempotency-Key was reused with a different request")
-	case errors.Is(err, domain.ErrDeviceTokenInvalid), errors.Is(err, domain.ErrDeviceRevoked):
-		writeProblem(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "device token is invalid or revoked")
-	case errors.Is(err, domain.ErrDeviceNotApprovalCapable), errors.Is(err, domain.ErrForbidden):
-		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", "device is not allowed to perform this action")
-	case errors.Is(err, domain.ErrDeviceMismatch):
-		writeProblem(w, r, http.StatusForbidden, "DEVICE_MISMATCH", "device identity does not match the request")
-	case errors.Is(err, domain.ErrInvalidRequest), errors.Is(err, domain.ErrInvalidApprovalCount):
-		writeProblem(w, r, http.StatusUnprocessableEntity, "VALIDATION_FAILED", err.Error())
-	default:
-		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "internal error")
-	}
 }

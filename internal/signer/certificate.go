@@ -18,20 +18,21 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/boolutil"
+	"github.com/cloudtools/ssh-cert-authority/internal/ttl"
 )
 
 const (
 	// HardMaxStandardTTL is the absolute contract limit for standard SSH
 	// certificates (15 minutes).
-	HardMaxStandardTTL = 15 * time.Minute
+	HardMaxStandardTTL = ttl.StandardMax
 	// HardMaxBreakGlassTTL is the absolute contract limit for pre-issued
 	// BreakGlass cache certificates (7 days).
-	HardMaxBreakGlassTTL = 7 * 24 * time.Hour
+	HardMaxBreakGlassTTL = ttl.BreakGlassMax
 	// DefaultClockSkew is subtracted from ValidAfter to absorb clock drift.
 	DefaultClockSkew = 30 * time.Second
 
-	minStandardTTL   = 60 * time.Second
-	minBreakGlassTTL = 5 * time.Minute
+	minStandardTTL   = ttl.StandardMin
+	minBreakGlassTTL = ttl.BreakGlassMin
 )
 
 // CertificatePurpose mirrors the contract enum.

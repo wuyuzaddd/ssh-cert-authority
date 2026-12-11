@@ -3,15 +3,13 @@ name: S3 policy CI
 on:
   push:
     paths:
-      - "internal/policy/**"
-      - "internal/domain/**"
+      - "**/*.go"
       - "go.mod"
       - "go.sum"
       - ".github/workflows/policy-ci.yml"
   pull_request:
     paths:
-      - "internal/policy/**"
-      - "internal/domain/**"
+      - "**/*.go"
       - "go.mod"
       - "go.sum"
       - ".github/workflows/policy-ci.yml"
@@ -24,6 +22,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The CA module imports the frozen contract models via
+      # `replace sshca.local/contract => ../sshCA-center/models/go`.
+      # Check out the contract repo at the pinned tag and make that relative
+      # path resolvable inside the runner workspace.
+      - uses: actions/checkout@v4
+        with:
+          repository: wuyuzaddd/ssh-ca-center
+          ref: contract-v1.0.0
+          path: .contract
+      - name: Link frozen contract models
+        run: ln -sfn "$GITHUB_WORKSPACE/.contract" "$GITHUB_WORKSPACE/../sshCA-center"
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24.x"

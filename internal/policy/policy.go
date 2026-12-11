@@ -50,6 +50,8 @@ const (
 	ReasonAttributesUnavailable = "POLICY_ATTRIBUTES_UNAVAILABLE"
 	ReasonLocalGrantRequired    = "AUTO_SIGN_REQUIRES_LOCAL_GRANT"
 	ReasonLocalGrantInvalid     = "LOCAL_GRANT_INVALID"
+
+	ReasonApprovalCapabilityDenied = "APPROVAL_CAPABILITY_DENIED_BY_POLICY"
 )
 
 // Input is the complete decision input. Devices/Subjects are opaque IDs from

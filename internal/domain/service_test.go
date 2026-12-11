@@ -232,6 +232,37 @@ func TestSingleDeviceModeCannotRequireTwo(t *testing.T) {
 	}
 }
 
+func TestStandardTTLHardMaxIndependentOfConfig(t *testing.T) {
+	store := memory.New()
+	svc := domain.NewService(store, domain.Config{
+		DefaultTTL:       5 * time.Minute,
+		MaxTTL:           30 * time.Minute,
+		BreakGlassMaxTTL: 7 * 24 * time.Hour,
+		ApprovalWindow:   2 * time.Minute,
+		IdempotencyTTL:   time.Hour,
+	})
+	req := baseRequest()
+	req.RequestedTTLSeconds = 3600
+	created, _, err := svc.CreateRequest(context.Background(), req, "k", "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.EffectiveTTLSeconds != 900 {
+		t.Fatalf("effective ttl = %d, want hard max 900", created.EffectiveTTLSeconds)
+	}
+}
+
+func TestNegativeClockSkewNormalizesToDefault(t *testing.T) {
+	svc := domain.NewService(memory.New(), domain.Config{ClockSkew: -5 * time.Second})
+	if got := svc.Config().ClockSkew; got != 30*time.Second {
+		t.Fatalf("service clock skew = %s, want 30s", got)
+	}
+	dev := domain.NewDeviceService(memory.New(), domain.DeviceConfig{ClockSkew: -5 * time.Second}, nil, nil)
+	if got := dev.Config().ClockSkew; got != 30*time.Second {
+		t.Fatalf("device clock skew = %s, want 30s", got)
+	}
+}
+
 func TestPrincipalCannotBeDeviceUUID(t *testing.T) {
 	h := newHarness(t)
 	req := baseRequest()
@@ -311,6 +342,21 @@ func TestDecisionIdempotencyReplayDoesNotDoubleApprove(t *testing.T) {
 	}
 	if len(approvals) != 1 {
 		t.Fatalf("approvals = %d, want 1", len(approvals))
+	}
+}
+
+func TestDecisionIdempotencyConflict(t *testing.T) {
+	h := newHarness(t)
+	req := baseRequest()
+	req.RequiredApprovals = 2
+	req = h.create(req)
+
+	if _, _, err := h.svc.Decide(context.Background(), req.ID, 0, actor(approver1UUID, "alice"), domain.DecisionApprove, "", "idem", "hash"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := h.svc.Decide(context.Background(), req.ID, 0, actor(approver1UUID, "alice"), domain.DecisionApprove, "", "idem", "different-hash")
+	if !errors.Is(err, domain.ErrIdempotencyConflict) {
+		t.Fatalf("got %v, want ErrIdempotencyConflict", err)
 	}
 }
 

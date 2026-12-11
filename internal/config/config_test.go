@@ -70,6 +70,167 @@ func TestLoadRejectsInvalidInteger(t *testing.T) {
 	}
 }
 
+func TestIntegerKeyTableIsConsistent(t *testing.T) {
+	seen := make(map[string]struct{}, len(intKeys))
+	for _, spec := range intKeys {
+		if _, ok := seen[spec.name]; ok {
+			t.Fatalf("duplicate integer key %s", spec.name)
+		}
+		seen[spec.name] = struct{}{}
+		if spec.apply == nil {
+			t.Fatalf("%s: apply func is nil", spec.name)
+		}
+		if spec.min > spec.max {
+			t.Fatalf("%s: min %d > max %d", spec.name, spec.min, spec.max)
+		}
+		if spec.def < spec.min || (spec.max != noUpperBound && spec.def > spec.max) {
+			t.Fatalf("%s: default %d outside [%d,%d]", spec.name, spec.def, spec.min, spec.max)
+		}
+	}
+}
+
+func TestIntegerKeyApplyTargets(t *testing.T) {
+	const probe = 123
+	expected := map[string]Config{
+		"SSHCA_DEFAULT_TTL_SECONDS":         {DefaultTTL: probe * time.Second},
+		"SSHCA_MAX_TTL_SECONDS":             {MaxTTL: probe * time.Second},
+		"SSHCA_BREAK_GLASS_MAX_TTL_SECONDS": {BreakGlassMaxTTL: probe * time.Second},
+		"SSHCA_APPROVAL_WINDOW_SECONDS":     {ApprovalWindow: probe * time.Second},
+		"SSHCA_CLOCK_SKEW_SECONDS":          {ClockSkew: probe * time.Second},
+		"SSHCA_EXPIRY_INTERVAL_SECONDS":     {ExpiryInterval: probe * time.Second},
+		"SSHCA_IDEMPOTENCY_TTL_SECONDS":     {IdempotencyTTL: probe * time.Second},
+
+		"SSHCA_DEVICE_CERT_TTL_SECONDS":       {DeviceCertTTL: probe * time.Second},
+		"SSHCA_DEVICE_TOKEN_TTL_SECONDS":      {DeviceTokenTTL: probe * time.Second},
+		"SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS":  {EnrollmentTokenTTL: probe * time.Second},
+		"SSHCA_APPROVAL_IDLE_REVOKE_SECONDS":  {ApprovalIdleRevoke: probe * time.Second},
+		"SSHCA_HEARTBEAT_IDLE_REVOKE_SECONDS": {HeartbeatIdleRevoke: probe * time.Second},
+		"SSHCA_DEVICE_SWEEP_INTERVAL_SECONDS": {DeviceSweepInterval: probe * time.Second},
+
+		"SSHCA_APPROVER_FALLBACK_SECONDS":        {ApproverFallback: probe * time.Second},
+		"SSHCA_POLL_AFTER_SECONDS":               {PollAfterSeconds: probe},
+		"SSHCA_POLICY_ATTRIBUTE_TIMEOUT_SECONDS": {PolicyAttributeTimeout: probe * time.Second},
+		"SSHCA_POLICY_OPA_TIMEOUT_SECONDS":       {PolicyOPATimeout: probe * time.Second},
+	}
+	if len(expected) != len(intKeys) {
+		t.Fatalf("expectation count = %d, intKeys = %d", len(expected), len(intKeys))
+	}
+	for _, spec := range intKeys {
+		want, ok := expected[spec.name]
+		if !ok {
+			t.Fatalf("no apply-target expectation for %s", spec.name)
+		}
+		var got Config
+		spec.apply(&got, probe)
+		if got != want {
+			t.Fatalf("%s applied to wrong field: got %+v want %+v", spec.name, got, want)
+		}
+	}
+}
+
+func TestLoadRejectsTTLAboveHardMax(t *testing.T) {
+	cases := map[string]string{
+		"default TTL above 15m": "SSHCA_DEFAULT_TTL_SECONDS",
+		"max TTL above 15m":     "SSHCA_MAX_TTL_SECONDS",
+		"break-glass above 7d":  "SSHCA_BREAK_GLASS_MAX_TTL_SECONDS",
+	}
+	values := map[string]string{
+		"SSHCA_DEFAULT_TTL_SECONDS":         "901",
+		"SSHCA_MAX_TTL_SECONDS":             "901",
+		"SSHCA_BREAK_GLASS_MAX_TTL_SECONDS": "604801",
+	}
+	for name, key := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := LoadFromEnv(func(k string) string {
+				if k == key {
+					return values[key]
+				}
+				return ""
+			})
+			if err == nil {
+				t.Fatalf("expected %s to be rejected", key)
+			}
+		})
+	}
+}
+
+func TestLoadAcceptsTTLHardMax(t *testing.T) {
+	cfg, err := LoadFromEnv(func(k string) string {
+		switch k {
+		case "SSHCA_DEFAULT_TTL_SECONDS":
+			return "300"
+		case "SSHCA_MAX_TTL_SECONDS":
+			return "900"
+		case "SSHCA_BREAK_GLASS_MAX_TTL_SECONDS":
+			return "604800"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxTTL != 15*time.Minute || cfg.DefaultTTL != 5*time.Minute {
+		t.Fatalf("ttl = %s/%s, want 5m/15m", cfg.DefaultTTL, cfg.MaxTTL)
+	}
+	if cfg.BreakGlassMaxTTL != 7*24*time.Hour {
+		t.Fatalf("break-glass ttl = %s, want 7d", cfg.BreakGlassMaxTTL)
+	}
+}
+
+func TestLoadPreservesPollAfterAbove300(t *testing.T) {
+	cfg, err := LoadFromEnv(func(k string) string {
+		if k == "SSHCA_POLL_AFTER_SECONDS" {
+			return "301"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PollAfterSeconds != 301 {
+		t.Fatalf("poll after = %d, want 301", cfg.PollAfterSeconds)
+	}
+}
+
+func TestLoadRejectsNegativePollAfter(t *testing.T) {
+	_, err := LoadFromEnv(func(k string) string {
+		if k == "SSHCA_POLL_AFTER_SECONDS" {
+			return "-1"
+		}
+		return ""
+	})
+	if err == nil {
+		t.Fatal("expected negative poll-after seconds to be rejected")
+	}
+}
+
+func TestLoadRejectsNegativeClockSkew(t *testing.T) {
+	_, err := LoadFromEnv(func(k string) string {
+		if k == "SSHCA_CLOCK_SKEW_SECONDS" {
+			return "-5"
+		}
+		return ""
+	})
+	if err == nil {
+		t.Fatal("expected negative clock skew to fail startup")
+	}
+}
+
+func TestValidateRejectsUnpairedTLSFiles(t *testing.T) {
+	cfg := Config{ListenAddr: "127.0.0.1:8443", DefaultTTL: 5 * time.Minute, MaxTTL: 15 * time.Minute, TLSCertFile: "server.pem"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected unpaired TLS certificate/key to be rejected")
+	}
+}
+
+func TestValidateRejectsUnpairedDeviceCAFiles(t *testing.T) {
+	cfg := Config{ListenAddr: "127.0.0.1:8443", DefaultTTL: 5 * time.Minute, MaxTTL: 15 * time.Minute, DeviceCACertFile: "ca.pem"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected unpaired device CA certificate/key to be rejected")
+	}
+}
+
 func TestValidateRejectsDefaultAboveMax(t *testing.T) {
 	cfg := Config{
 		ListenAddr:       "127.0.0.1:8443",

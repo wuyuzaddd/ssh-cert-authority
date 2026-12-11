@@ -17,6 +17,11 @@ required_approvals: 1
 auto_sign_allowed: true
 break_glass_allowed: false
 
+# Device enrolment approval gate. Policy can only restrict GUI capability;
+# headless clients are always non-approvers.
+approval_capability:
+  allow: true
+
 approver_routing:
   default_self: true
   designated: bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb

@@ -57,11 +57,15 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       `APPROVAL_CAPABILITY_REVOKED`. S2 stores these in `device_events` and emits
       `CERTIFICATE_REVOKED` per queued serial. Decide whether to extend the
       contract or keep a separate management audit stream before S7.
-- [ ] **Policy-gated approval capability** — S2 sets `approval_capable` from
-      the enrolment token's provisioned `client_type` only (body values are
-      ignored except for consistency checks). S3/S5 must apply policy (device
-      posture, subject, tenant) and may only further restrict, never grant,
-      capability.
+- [x] **Policy-gated approval capability** — `approval_capable` is
+      `token.client_type.IsGUI() && policy.AllowsApprovalCapability(...)`;
+      body values are consistency-only. The built-in YAML policy exposes
+      `approval_capability.allow`, policy errors fail closed, and denial reasons
+      are recorded on the `DEVICE_ENROLLED` audit event. (T03)
+- [ ] **OPA approval-capability gating** — `GuardedProvider` delegates the
+      device capability decision to its YAML primary. An OPA-only deployment
+      cannot yet deny approval capability; add a dedicated OPA capability query
+      before relying on OPA for device posture.
 - [ ] **Device attestation** — the enrolment schema accepts `attestation`, but
       S2 does not verify TPM/device attestation. Add verification and risk
       flags before relying on it for approval capability.

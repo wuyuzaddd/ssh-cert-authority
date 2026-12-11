@@ -44,13 +44,16 @@ type DeviceOptions struct {
 	RequirePeerCert bool
 }
 
-// registerDeviceRoutes mounts the two S2 endpoints. When no service is wired
-// (unit tests of unrelated routes) the contract stubs remain in place.
+// registerDeviceRoutes mounts the two S2 endpoints. The route owner decides
+// between the real handler and the contract stub, so the central server does
+// not need to filter device paths.
 func registerDeviceRoutes(mux *http.ServeMux, opts DeviceOptions, logger interface {
 	Debug(msg string, args ...any)
-}) bool {
+}) {
 	if opts.Service == nil {
-		return false
+		registerStub(mux, http.MethodPost, "/v1/devices/enroll")
+		registerStub(mux, http.MethodPost, "/v1/devices/{device_uuid}/revoke")
+		return
 	}
 	mux.HandleFunc("POST /v1/devices/enroll", func(w http.ResponseWriter, r *http.Request) {
 		handleEnroll(w, r, opts, logger)
@@ -58,7 +61,6 @@ func registerDeviceRoutes(mux *http.ServeMux, opts DeviceOptions, logger interfa
 	mux.HandleFunc("POST /v1/devices/{device_uuid}/revoke", func(w http.ResponseWriter, r *http.Request) {
 		handleRevoke(w, r, opts, logger)
 	})
-	return true
 }
 
 func handleEnroll(w http.ResponseWriter, r *http.Request, opts DeviceOptions, logger interface {
@@ -91,7 +93,7 @@ func handleEnroll(w http.ResponseWriter, r *http.Request, opts DeviceOptions, lo
 		OSVersion:      req.OSVersion,
 	}, token, idempotencyKey, hashRequest(body, []byte(token)))
 	if err != nil {
-		writeDeviceProblem(w, r, err)
+		writeDomainProblem(w, r, err, problemDevice)
 		return
 	}
 	if logger != nil {
@@ -151,7 +153,7 @@ func handleRevoke(w http.ResponseWriter, r *http.Request, opts DeviceOptions, lo
 		Actor:                    account,
 	}, idempotencyKey, hashRequest(body, []byte(deviceUUID)))
 	if err != nil {
-		writeDeviceProblem(w, r, err)
+		writeDomainProblem(w, r, err, problemDevice)
 		return
 	}
 	if logger != nil {
@@ -217,33 +219,4 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
-}
-
-func writeDeviceProblem(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, domain.ErrEnrollmentTokenInvalid), errors.Is(err, domain.ErrDeviceTokenInvalid):
-		writeProblem(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "enrollment or device token is invalid, expired or already used")
-	case errors.Is(err, domain.ErrDeviceNotFound):
-		writeProblem(w, r, http.StatusNotFound, "REQUEST_NOT_FOUND", "device not found")
-	case errors.Is(err, domain.ErrDeviceMismatch):
-		writeProblem(w, r, http.StatusForbidden, "DEVICE_MISMATCH", "device identity or capability does not match the provisioned token")
-	case errors.Is(err, domain.ErrDeviceRevoked),
-		errors.Is(err, domain.ErrDeviceNotApprovalCapable),
-		errors.Is(err, domain.ErrForbidden):
-		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", "device is not allowed to perform this action")
-	case errors.Is(err, domain.ErrCSRInvalid):
-		writeProblem(w, r, http.StatusUnprocessableEntity, "PUBLIC_KEY_INVALID", "the CSR is invalid or uses an unsupported key")
-	case errors.Is(err, domain.ErrDeviceAlreadyExists):
-		writeProblem(w, r, http.StatusConflict, "VALIDATION_FAILED", "device is already registered")
-	case errors.Is(err, domain.ErrIdempotencyConflict):
-		writeProblem(w, r, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "Idempotency-Key was reused with a different request")
-	case errors.Is(err, domain.ErrRevisionConflict):
-		writeProblem(w, r, http.StatusConflict, "REVISION_CONFLICT", "device state changed concurrently; retry the request")
-	case errors.Is(err, domain.ErrSubjectInvalid),
-		errors.Is(err, domain.ErrSubjectMismatch),
-		errors.Is(err, domain.ErrInvalidRequest):
-		writeProblem(w, r, http.StatusUnprocessableEntity, "VALIDATION_FAILED", err.Error())
-	default:
-		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "internal error")
-	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,17 @@ func (f fakeCertIssuer) IssueClientCertificate(csrPEM []byte, deviceUUID, hostna
 	}
 	sum := sha256HexTest(csrPEM)
 	return "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----", []string{"ca-pem"}, sum, f.now().Add(ttl), nil
+}
+
+type fakeApprovalPolicy struct {
+	decision domain.ApprovalCapabilityDecision
+	err      error
+	calls    int
+}
+
+func (f *fakeApprovalPolicy) EvaluateApprovalCapability(_ context.Context, _ domain.ApprovalCapabilityInput) (domain.ApprovalCapabilityDecision, error) {
+	f.calls++
+	return f.decision, f.err
 }
 
 type fakeTokenIssuer struct {
@@ -247,6 +259,103 @@ func TestHeadlessTokenNeverApprovalCapable(t *testing.T) {
 		h.issueToken(humanSpec(devHeadless, domain.ClientTypeLinuxHeadless)))
 	if result.ClientType != domain.ClientTypeLinuxHeadless || result.ApprovalCapable {
 		t.Fatalf("unexpected headless enrolment: %+v", result)
+	}
+}
+
+func TestPolicyDeniedGUIEnrollsWithoutApprovalCapability(t *testing.T) {
+	h := newDeviceHarness(t)
+	policy := &fakeApprovalPolicy{decision: domain.ApprovalCapabilityDecision{
+		Allowed:  false,
+		PolicyID: "deny-approval",
+		Reasons:  []string{"APPROVAL_CAPABILITY_DENIED_BY_POLICY"},
+	}}
+	h.dev.WithApprovalPolicy(policy)
+
+	result := h.enroll(devGUI, string(domain.ClientTypeWindowsGUI), subjHuman,
+		h.issueToken(humanSpec(devGUI, domain.ClientTypeWindowsGUI)))
+	if result.ApprovalCapable {
+		t.Fatal("policy-denied GUI must not be approval capable")
+	}
+	if policy.calls != 1 {
+		t.Fatalf("policy calls = %d, want 1", policy.calls)
+	}
+	event := h.store.DeviceEvents()[0]
+	if event.Details["approval_capability_policy_id"] != "deny-approval" {
+		t.Fatalf("missing policy id in audit: %+v", event.Details)
+	}
+	reasons, ok := event.Details["approval_capability_reasons"].([]any)
+	if !ok || len(reasons) != 1 || reasons[0] != "APPROVAL_CAPABILITY_DENIED_BY_POLICY" {
+		t.Fatalf("missing policy reasons in audit: %+v", event.Details)
+	}
+}
+
+func TestPolicyCannotGrantHeadlessApproval(t *testing.T) {
+	h := newDeviceHarness(t)
+	policy := &fakeApprovalPolicy{decision: domain.ApprovalCapabilityDecision{Allowed: true, PolicyID: "allow-all"}}
+	h.dev.WithApprovalPolicy(policy)
+
+	result := h.enroll(devHeadless, string(domain.ClientTypeLinuxHeadless), subjHuman,
+		h.issueToken(humanSpec(devHeadless, domain.ClientTypeLinuxHeadless)))
+	if result.ApprovalCapable {
+		t.Fatal("policy must not grant approval capability to a headless device")
+	}
+	if policy.calls != 0 {
+		t.Fatalf("policy should not be consulted for headless devices, calls=%d", policy.calls)
+	}
+}
+
+func TestPolicyErrorFailsClosed(t *testing.T) {
+	h := newDeviceHarness(t)
+	h.dev.WithApprovalPolicy(&fakeApprovalPolicy{err: errors.New("policy unavailable")})
+
+	result := h.enroll(devGUI, string(domain.ClientTypeWindowsGUI), subjHuman,
+		h.issueToken(humanSpec(devGUI, domain.ClientTypeWindowsGUI)))
+	if result.ApprovalCapable {
+		t.Fatal("policy error must fail closed")
+	}
+	event := h.store.DeviceEvents()[0]
+	reasons, ok := event.Details["approval_capability_reasons"].([]any)
+	if !ok || len(reasons) != 1 || reasons[0] != domain.ReasonApprovalCapabilityPolicyUnavailable {
+		t.Fatalf("missing fail-closed audit reason: %+v", event.Details)
+	}
+}
+
+func TestApprovalCapabilityInputHasNoBodyPlatformField(t *testing.T) {
+	if _, ok := reflect.TypeOf(domain.ApprovalCapabilityInput{}).FieldByName("Platform"); ok {
+		t.Fatal("ApprovalCapabilityInput must not contain a body-derived Platform field")
+	}
+}
+
+func TestBodyPlatformDoesNotAffectApprovalCapability(t *testing.T) {
+	h := newDeviceHarness(t)
+	policy := &fakeApprovalPolicy{decision: domain.ApprovalCapabilityDecision{Allowed: true, PolicyID: "allow-all"}}
+	h.dev.WithApprovalPolicy(policy)
+
+	enrollWithPlatform := func(deviceUUID string, platform domain.Platform) *domain.EnrollResult {
+		result, _, err := h.dev.Enroll(context.Background(), domain.EnrollInput{
+			DeviceUUID:     deviceUUID,
+			Hostname:       "host-" + deviceUUID[len(deviceUUID)-4:],
+			Platform:       platform,
+			ClientType:     domain.ClientTypeWindowsGUI,
+			SubjectUUID:    subjHuman,
+			SubjectAccount: "alice@corp.example.com",
+			CSRPEM:         []byte("csr"),
+		}, h.issueToken(humanSpec(deviceUUID, domain.ClientTypeWindowsGUI)),
+			"idem-platform-"+deviceUUID, "hash-platform-"+deviceUUID)
+		if err != nil {
+			t.Fatalf("enrol %s: %v", deviceUUID, err)
+		}
+		return result
+	}
+
+	windowsResult := enrollWithPlatform(devGUI, domain.PlatformWindows)
+	linuxResult := enrollWithPlatform(devGUI2, domain.PlatformLinux)
+	if !windowsResult.ApprovalCapable || !linuxResult.ApprovalCapable {
+		t.Fatalf("body platform changed approval capability: windows=%v linux=%v",
+			windowsResult.ApprovalCapable, linuxResult.ApprovalCapable)
+	}
+	if policy.calls != 2 {
+		t.Fatalf("policy calls = %d, want 2", policy.calls)
 	}
 }
 
