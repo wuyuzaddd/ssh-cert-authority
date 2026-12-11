@@ -5,8 +5,10 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/ttl"
@@ -48,6 +50,15 @@ type Config struct {
 	PolicyOPAToken         string
 	ApproverFallback       time.Duration
 	PollAfterSeconds       int
+	// RequestRetention is how long an EXPIRED request remains queryable before
+	// it becomes a 410 tombstone. CleanupInterval drives the purge worker.
+	RequestRetention time.Duration
+	CleanupInterval  time.Duration
+	// TrustedProxyCIDRs lists reverse proxies whose forwarding headers may be
+	// trusted for the observed source IP. Empty means never trust headers.
+	// VPNCIDRs classifies known VPN egress ranges during IP reconciliation.
+	TrustedProxyCIDRs []string
+	VPNCIDRs          []string
 
 	SignerBackend     string
 	SignerKeyID       string
@@ -92,6 +103,8 @@ var intKeys = []intKey{
 	{"SSHCA_CLOCK_SKEW_SECONDS", defaultClockSkewSeconds, 0, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.ClockSkew })},
 	{"SSHCA_EXPIRY_INTERVAL_SECONDS", 15, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.ExpiryInterval })},
 	{"SSHCA_IDEMPOTENCY_TTL_SECONDS", 86400, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.IdempotencyTTL })},
+	{"SSHCA_REQUEST_RETENTION_SECONDS", 86400, 0, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.RequestRetention })},
+	{"SSHCA_CLEANUP_INTERVAL_SECONDS", 3600, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.CleanupInterval })},
 
 	{"SSHCA_DEVICE_CERT_TTL_SECONDS", 7776000, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.DeviceCertTTL })},
 	{"SSHCA_DEVICE_TOKEN_TTL_SECONDS", 900, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.DeviceTokenTTL })},
@@ -144,6 +157,9 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		PolicyOPAURL:         envString(getenv, "SSHCA_POLICY_OPA_URL", ""),
 		PolicyOPAToken:       envString(getenv, "SSHCA_POLICY_OPA_TOKEN", ""),
 
+		TrustedProxyCIDRs: envList(getenv, "SSHCA_TRUSTED_PROXY_CIDRS"),
+		VPNCIDRs:          envList(getenv, "SSHCA_VPN_EGRESS_CIDRS"),
+
 		SignerBackend:     envString(getenv, "SSHCA_SIGNER_BACKEND", ""),
 		SignerKeyID:       envString(getenv, "SSHCA_SIGNER_KEY_ID", "ca-v1"),
 		SignerDevMode:     envBool(getenv, "SSHCA_SIGNER_DEV_MODE", false),
@@ -183,6 +199,16 @@ func (c Config) Validate() error {
 	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
 		return fmt.Errorf("SSHCA_TLS_CERT_FILE and SSHCA_TLS_KEY_FILE must be set together")
 	}
+	for _, raw := range c.TrustedProxyCIDRs {
+		if _, _, err := net.ParseCIDR(raw); err != nil {
+			return fmt.Errorf("SSHCA_TRUSTED_PROXY_CIDRS: %q is not a CIDR: %w", raw, err)
+		}
+	}
+	for _, raw := range c.VPNCIDRs {
+		if _, _, err := net.ParseCIDR(raw); err != nil {
+			return fmt.Errorf("SSHCA_VPN_EGRESS_CIDRS: %q is not a CIDR: %w", raw, err)
+		}
+	}
 	return nil
 }
 
@@ -215,6 +241,23 @@ func envString(getenv func(string) string, key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// envList parses a comma-separated environment value, trimming spaces and
+// dropping empty entries. It preserves input order for deterministic config.
+func envList(getenv func(string) string, key string) []string {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if value := strings.TrimSpace(part); value != "" {
+			out = append(out, value)
+		}
+	}
+	return out
 }
 
 func envBool(getenv func(string) string, key string, fallback bool) bool {
