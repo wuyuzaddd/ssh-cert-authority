@@ -590,6 +590,7 @@ target_groups:
 		{name: "bad uuid", yaml: "version: \"1\"\npolicy_id: test\ntarget_groups:\n  - name: x\n    target_uuids: [not-a-uuid]\n"},
 		{name: "bad approvals", yaml: valid() + "required_approvals: 3\n"},
 		{name: "bad ttl cap", yaml: valid() + "defaults:\n  ttl_cap_seconds: 10\n"},
+		{name: "ttl cap above hard max", yaml: valid() + "defaults:\n  ttl_cap_seconds: 901\n"},
 		{name: "bad fallback", yaml: valid() + "approver_routing:\n  fallback_after_seconds: 301\n"},
 		{name: "duplicate group", yaml: valid() + "  - name: prod\n    cmdb_groups: [dev]\n"},
 		{name: "bad approver uuid", yaml: valid() + "approver_routing:\n  rules:\n    - device_uuid: nope\n"},

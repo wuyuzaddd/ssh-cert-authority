@@ -60,27 +60,13 @@ func DefaultDeviceConfig() DeviceConfig {
 
 func (c DeviceConfig) normalize() DeviceConfig {
 	d := DefaultDeviceConfig()
-	if c.DeviceTokenTTL <= 0 {
-		c.DeviceTokenTTL = d.DeviceTokenTTL
-	}
-	if c.DeviceCertTTL <= 0 {
-		c.DeviceCertTTL = d.DeviceCertTTL
-	}
-	if c.EnrollmentTokenTTL <= 0 {
-		c.EnrollmentTokenTTL = d.EnrollmentTokenTTL
-	}
-	if c.ApprovalIdleRevoke <= 0 {
-		c.ApprovalIdleRevoke = d.ApprovalIdleRevoke
-	}
-	if c.HeartbeatIdleRevoke <= 0 {
-		c.HeartbeatIdleRevoke = d.HeartbeatIdleRevoke
-	}
-	if c.ClockSkew < 0 {
-		c.ClockSkew = d.ClockSkew
-	}
-	if c.IdempotencyTTL <= 0 {
-		c.IdempotencyTTL = d.IdempotencyTTL
-	}
+	c.DeviceTokenTTL = positiveDuration(c.DeviceTokenTTL, d.DeviceTokenTTL)
+	c.DeviceCertTTL = positiveDuration(c.DeviceCertTTL, d.DeviceCertTTL)
+	c.EnrollmentTokenTTL = positiveDuration(c.EnrollmentTokenTTL, d.EnrollmentTokenTTL)
+	c.ApprovalIdleRevoke = positiveDuration(c.ApprovalIdleRevoke, d.ApprovalIdleRevoke)
+	c.HeartbeatIdleRevoke = positiveDuration(c.HeartbeatIdleRevoke, d.HeartbeatIdleRevoke)
+	c.ClockSkew = nonNegativeDuration(c.ClockSkew, d.ClockSkew)
+	c.IdempotencyTTL = positiveDuration(c.IdempotencyTTL, d.IdempotencyTTL)
 	return c
 }
 

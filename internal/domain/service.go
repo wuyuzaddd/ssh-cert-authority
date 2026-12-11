@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
+	"github.com/cloudtools/ssh-cert-authority/internal/ttl"
 )
 
 // Config holds the domain-level knobs required by S1. Transport, database and
@@ -26,9 +27,9 @@ type Config struct {
 // 30 second clock skew, BreakGlass cap 7 days.
 func DefaultConfig() Config {
 	return Config{
-		DefaultTTL:       5 * time.Minute,
-		MaxTTL:           15 * time.Minute,
-		BreakGlassMaxTTL: 7 * 24 * time.Hour,
+		DefaultTTL:       ttl.StandardDefault,
+		MaxTTL:           ttl.StandardMax,
+		BreakGlassMaxTTL: ttl.BreakGlassMax,
 		ApprovalWindow:   2 * time.Minute,
 		ClockSkew:        30 * time.Second,
 		IdempotencyTTL:   24 * time.Hour,
@@ -37,24 +38,12 @@ func DefaultConfig() Config {
 
 func (c Config) normalize() Config {
 	d := DefaultConfig()
-	if c.DefaultTTL <= 0 {
-		c.DefaultTTL = d.DefaultTTL
-	}
-	if c.MaxTTL <= 0 {
-		c.MaxTTL = d.MaxTTL
-	}
-	if c.BreakGlassMaxTTL <= 0 {
-		c.BreakGlassMaxTTL = d.BreakGlassMaxTTL
-	}
-	if c.ApprovalWindow <= 0 {
-		c.ApprovalWindow = d.ApprovalWindow
-	}
-	if c.ClockSkew < 0 {
-		c.ClockSkew = d.ClockSkew
-	}
-	if c.IdempotencyTTL <= 0 {
-		c.IdempotencyTTL = d.IdempotencyTTL
-	}
+	c.DefaultTTL = positiveDuration(c.DefaultTTL, d.DefaultTTL)
+	c.MaxTTL = positiveDuration(c.MaxTTL, d.MaxTTL)
+	c.BreakGlassMaxTTL = positiveDuration(c.BreakGlassMaxTTL, d.BreakGlassMaxTTL)
+	c.ApprovalWindow = positiveDuration(c.ApprovalWindow, d.ApprovalWindow)
+	c.ClockSkew = nonNegativeDuration(c.ClockSkew, d.ClockSkew)
+	c.IdempotencyTTL = positiveDuration(c.IdempotencyTTL, d.IdempotencyTTL)
 	return c
 }
 
@@ -382,18 +371,21 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 	}
 
 	req.CertificatePurpose = normalizePurpose(req.CertificatePurpose)
-	ttl := req.RequestedTTLSeconds
-	if ttl == 0 && req.CertificatePurpose == PurposeStandard {
-		ttl = int(s.cfg.DefaultTTL / time.Second)
+	effective := req.RequestedTTLSeconds
+	if effective == 0 && req.CertificatePurpose == PurposeStandard {
+		effective = int(s.cfg.DefaultTTL / time.Second)
 	}
 	switch req.CertificatePurpose {
 	case PurposeStandard:
-		if ttl < 60 {
+		if effective < int(ttl.StandardMin/time.Second) {
 			return ErrTTLOutOfPolicy
 		}
-		max := int(s.cfg.MaxTTL / time.Second)
-		if ttl > max {
-			ttl = max
+		max := s.cfg.MaxTTL
+		if max > ttl.StandardMax {
+			max = ttl.StandardMax
+		}
+		if effective > int(max/time.Second) {
+			effective = int(max / time.Second)
 		}
 	case PurposeBreakGlassCache:
 		if !validBreakGlassEntitlement(req.BreakGlassEntitlementID) {
@@ -402,22 +394,25 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 		if len(req.Principals) > 1 {
 			return ErrInvalidPrincipal
 		}
-		if ttl < 300 {
+		if effective < int(ttl.BreakGlassMin/time.Second) {
 			return ErrTTLOutOfPolicy
 		}
-		max := int(s.cfg.BreakGlassMaxTTL / time.Second)
-		if ttl > max {
-			ttl = max
+		max := s.cfg.BreakGlassMaxTTL
+		if max > ttl.BreakGlassMax {
+			max = ttl.BreakGlassMax
+		}
+		if effective > int(max/time.Second) {
+			effective = int(max / time.Second)
 		}
 	default:
 		return ErrInvalidRequest
 	}
 	// A policy TTL cap is tighter than the process-level maximum and is applied
 	// after it, never widening the contract limit.
-	if req.PolicyTTLCapSeconds > 0 && ttl > req.PolicyTTLCapSeconds {
-		ttl = req.PolicyTTLCapSeconds
+	if req.PolicyTTLCapSeconds > 0 && effective > req.PolicyTTLCapSeconds {
+		effective = req.PolicyTTLCapSeconds
 	}
-	req.EffectiveTTLSeconds = ttl
+	req.EffectiveTTLSeconds = effective
 
 	req.CreatedAt = now
 	req.UpdatedAt = now

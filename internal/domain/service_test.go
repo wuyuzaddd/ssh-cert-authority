@@ -232,6 +232,26 @@ func TestSingleDeviceModeCannotRequireTwo(t *testing.T) {
 	}
 }
 
+func TestStandardTTLHardMaxIndependentOfConfig(t *testing.T) {
+	store := memory.New()
+	svc := domain.NewService(store, domain.Config{
+		DefaultTTL:       5 * time.Minute,
+		MaxTTL:           30 * time.Minute,
+		BreakGlassMaxTTL: 7 * 24 * time.Hour,
+		ApprovalWindow:   2 * time.Minute,
+		IdempotencyTTL:   time.Hour,
+	})
+	req := baseRequest()
+	req.RequestedTTLSeconds = 3600
+	created, _, err := svc.CreateRequest(context.Background(), req, "k", "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.EffectiveTTLSeconds != 900 {
+		t.Fatalf("effective ttl = %d, want hard max 900", created.EffectiveTTLSeconds)
+	}
+}
+
 func TestPrincipalCannotBeDeviceUUID(t *testing.T) {
 	h := newHarness(t)
 	req := baseRequest()

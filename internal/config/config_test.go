@@ -70,6 +70,87 @@ func TestLoadRejectsInvalidInteger(t *testing.T) {
 	}
 }
 
+func TestIntegerKeyTableIsConsistent(t *testing.T) {
+	seen := make(map[string]struct{}, len(intKeys))
+	for _, spec := range intKeys {
+		if _, ok := seen[spec.name]; ok {
+			t.Fatalf("duplicate integer key %s", spec.name)
+		}
+		seen[spec.name] = struct{}{}
+		if spec.min > spec.max {
+			t.Fatalf("%s: min %d > max %d", spec.name, spec.min, spec.max)
+		}
+		if spec.def < spec.min || (spec.max != noUpperBound && spec.def > spec.max) {
+			t.Fatalf("%s: default %d outside [%d,%d]", spec.name, spec.def, spec.min, spec.max)
+		}
+	}
+}
+
+func TestLoadRejectsTTLAboveHardMax(t *testing.T) {
+	cases := map[string]string{
+		"default TTL above 15m": "SSHCA_DEFAULT_TTL_SECONDS",
+		"max TTL above 15m":     "SSHCA_MAX_TTL_SECONDS",
+		"break-glass above 7d":  "SSHCA_BREAK_GLASS_MAX_TTL_SECONDS",
+	}
+	values := map[string]string{
+		"SSHCA_DEFAULT_TTL_SECONDS":         "901",
+		"SSHCA_MAX_TTL_SECONDS":             "901",
+		"SSHCA_BREAK_GLASS_MAX_TTL_SECONDS": "604801",
+	}
+	for name, key := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := LoadFromEnv(func(k string) string {
+				if k == key {
+					return values[key]
+				}
+				return ""
+			})
+			if err == nil {
+				t.Fatalf("expected %s to be rejected", key)
+			}
+		})
+	}
+}
+
+func TestLoadAcceptsTTLHardMax(t *testing.T) {
+	cfg, err := LoadFromEnv(func(k string) string {
+		switch k {
+		case "SSHCA_DEFAULT_TTL_SECONDS":
+			return "300"
+		case "SSHCA_MAX_TTL_SECONDS":
+			return "900"
+		case "SSHCA_BREAK_GLASS_MAX_TTL_SECONDS":
+			return "604800"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxTTL != 15*time.Minute || cfg.DefaultTTL != 5*time.Minute {
+		t.Fatalf("ttl = %s/%s, want 5m/15m", cfg.DefaultTTL, cfg.MaxTTL)
+	}
+	if cfg.BreakGlassMaxTTL != 7*24*time.Hour {
+		t.Fatalf("break-glass ttl = %s, want 7d", cfg.BreakGlassMaxTTL)
+	}
+}
+
+func TestValidateRejectsMaxTTLAboveHardMax(t *testing.T) {
+	cfg := Config{
+		ListenAddr:       "127.0.0.1:8443",
+		DefaultTTL:       5 * time.Minute,
+		MaxTTL:           30 * time.Minute,
+		BreakGlassMaxTTL: 7 * 24 * time.Hour,
+		ApprovalWindow:   2 * time.Minute,
+		ExpiryInterval:   15 * time.Second,
+		IdempotencyTTL:   time.Hour,
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected max TTL above 15 minutes to be rejected")
+	}
+}
+
 func TestValidateRejectsDefaultAboveMax(t *testing.T) {
 	cfg := Config{
 		ListenAddr:       "127.0.0.1:8443",

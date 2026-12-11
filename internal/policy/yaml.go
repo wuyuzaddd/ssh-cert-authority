@@ -13,6 +13,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+	"github.com/cloudtools/ssh-cert-authority/internal/ttl"
 )
 
 // YAMLProvider evaluates a request against the built-in YAML policy document.
@@ -102,12 +103,12 @@ type ApproverMatch struct {
 }
 
 const (
-	defaultStandardTTLCap   = 900
-	defaultBreakGlassTTLCap = 24 * 60 * 60
-	standardHardMaxTTL      = 3600
-	breakGlassHardMaxTTL    = 7 * 24 * 60 * 60
-	minimumStandardTTL      = 60
-	minimumBreakGlassTTL    = 300
+	defaultStandardTTLCap   = int(ttl.StandardMax / time.Second)
+	defaultBreakGlassTTLCap = int(ttl.BreakGlassDefault / time.Second)
+	standardHardMaxTTL      = int(ttl.StandardMax / time.Second)
+	breakGlassHardMaxTTL    = int(ttl.BreakGlassMax / time.Second)
+	minimumStandardTTL      = int(ttl.StandardMin / time.Second)
+	minimumBreakGlassTTL    = int(ttl.BreakGlassMin / time.Second)
 )
 
 // NewYAMLProvider validates a policy document and returns an evaluator. A nil
@@ -365,7 +366,7 @@ func (p *YAMLProvider) ttlLimits(purpose string, groups []TargetGroup) ttlLimits
 		}
 		return ttlLimitsResult{
 			Cap:         time.Duration(seconds) * time.Second,
-			Minimum:     minimumBreakGlassTTL * time.Second,
+			Minimum:     time.Duration(minimumBreakGlassTTL) * time.Second,
 			AllowReason: "BREAK_GLASS_ALLOWED",
 		}
 	case string(domain.PurposeStandard):
@@ -380,7 +381,7 @@ func (p *YAMLProvider) ttlLimits(purpose string, groups []TargetGroup) ttlLimits
 		}
 		return ttlLimitsResult{
 			Cap:     time.Duration(seconds) * time.Second,
-			Minimum: minimumStandardTTL * time.Second,
+			Minimum: time.Duration(minimumStandardTTL) * time.Second,
 		}
 	default:
 		return ttlLimitsResult{DenyReason: ReasonInvalidInput}
