@@ -285,6 +285,15 @@ remains the base policy, OPA can only deny/tighten, and every OPA timeout or
 error fails closed. OPA receives the same IdP/CMDB groups as the YAML provider. `SSHCA_POLICY_OPA_TOKEN` / `SSHCA_POLICY_ATTRIBUTE_TOKEN`
 set a Bearer token; timeouts are configured in seconds.
 
+An OPA `ALLOW` never replaces the YAML decision. It may only tighten it: lower
+`TTLCap`, raise `RequiredApprovals` (supplying an approver when it does), or
+disable `AutoSignAllowed`. It cannot raise the cap, lower approvals, enable
+auto-sign, or grant device approval capability. The YAML policy source is split
+into `schema.go` (types and defaults), `validation.go` (load-time rules) and
+`evaluate.go` (request evaluation); validation reuses `internal/domain` for
+UUID, principal account, app-context, client-type and certificate-purpose
+rules.
+
 Fail-closed rules:
 
 - Invalid input, unknown target, principal outside the allowlist, disallowed

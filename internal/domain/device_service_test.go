@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -645,23 +646,65 @@ func TestRevokeQueuesCertificatesAndClearsBreakGlass(t *testing.T) {
 	}
 
 	var certRevokedEvents int
+	auditedSerials := map[string]bool{}
 	for _, event := range h.store.Events() {
-		if event.EventType == audit.EventTypeCertificateRevoked {
-			certRevokedEvents++
+		if event.EventType != audit.EventTypeCertificateRevoked {
+			continue
+		}
+		certRevokedEvents++
+		var payload map[string]any
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatalf("decode certificate audit payload: %v", err)
+		}
+		serial, _ := payload["Certificate_Serial"].(string)
+		auditedSerials[serial] = true
+		if payload["Reason"] != "device stolen" {
+			t.Fatalf("certificate audit reason = %v, want device stolen", payload["Reason"])
 		}
 	}
 	if certRevokedEvents != 2 {
 		t.Fatalf("CERTIFICATE_REVOKED audit events = %d, want 2", certRevokedEvents)
 	}
+	if !auditedSerials["42"] || !auditedSerials["43"] {
+		t.Fatalf("certificate audit missing affected serials: %+v", auditedSerials)
+	}
 
 	var revokedDeviceEvents int
-	for _, event := range h.store.DeviceEvents() {
-		if event.EventType == domain.DeviceEventRevoked {
+	var revokedEvent *domain.DeviceEvent
+	deviceEvents := h.store.DeviceEvents()
+	for i := range deviceEvents {
+		if deviceEvents[i].EventType == domain.DeviceEventRevoked {
 			revokedDeviceEvents++
+			revokedEvent = &deviceEvents[i]
 		}
 	}
 	if revokedDeviceEvents != 1 {
 		t.Fatalf("DEVICE_REVOKED events = %d, want 1", revokedDeviceEvents)
+	}
+	if revokedEvent == nil {
+		t.Fatal("DEVICE_REVOKED event not found")
+	}
+	if revokedEvent.Details["subject_uuid"] != subjHuman ||
+		revokedEvent.Details["subject_account"] != "alice@corp.example.com" {
+		t.Fatalf("device audit did not record the stored subject: %+v", revokedEvent.Details)
+	}
+	detailSerials := map[string]bool{}
+	switch serials := revokedEvent.Details["certificate_serials"].(type) {
+	case []any:
+		for _, item := range serials {
+			if serial, ok := item.(string); ok {
+				detailSerials[serial] = true
+			}
+		}
+	case []string:
+		for _, serial := range serials {
+			detailSerials[serial] = true
+		}
+	default:
+		t.Fatalf("device audit certificate_serials has unexpected type %T: %+v", revokedEvent.Details["certificate_serials"], revokedEvent.Details)
+	}
+	if !detailSerials["42"] || !detailSerials["43"] {
+		t.Fatalf("device audit missing affected serials: %+v", revokedEvent.Details)
 	}
 
 	device, err := h.store.GetDevice(context.Background(), devGUI)
@@ -672,6 +715,94 @@ func TestRevokeQueuesCertificatesAndClearsBreakGlass(t *testing.T) {
 		t.Fatalf("device revocation not persisted: %+v", device)
 	}
 	_ = issued
+}
+
+func TestRevokeIsIdempotentAcrossRetries(t *testing.T) {
+	h := newDeviceHarness(t)
+	h.enroll(devGUI, string(domain.ClientTypeWindowsGUI), subjHuman, h.issueToken(humanSpec(devGUI, domain.ClientTypeWindowsGUI)))
+	h.issueCertificateForDevice(devGUI, "42")
+	if err := h.store.CreateBreakGlassCacheEntry(context.Background(), &domain.BreakGlassCacheEntry{
+		ID:         "f0000000-0000-4000-8000-000000000002",
+		DeviceUUID: devGUI,
+		RequestID:  "e0000000-0000-4000-8000-000000000002",
+		Serial:     "43",
+		CAKeyID:    caKeyID,
+		ExpiresAt:  h.now.Add(24 * time.Hour),
+		CreatedAt:  h.now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	input := domain.RevokeInput{Reason: "device stolen", Actor: "admin@corp.example.com"}
+	first, replayed, err := h.dev.Revoke(context.Background(), devGUI, input, "idem-revoke-repeat-01", "hash-repeat-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayed {
+		t.Fatal("first revocation must not be a replay")
+	}
+	if first.CertificatesRevoked != 2 || !first.KRLVersionPending {
+		t.Fatalf("unexpected first revocation result: %+v", first)
+	}
+	assertRevocationState(t, h, 2, 2, 1)
+
+	// A retry with the same Idempotency-Key replays the first response verbatim
+	// and performs no second queue or audit write.
+	replay, replayed, err := h.dev.Revoke(context.Background(), devGUI, input, "idem-revoke-repeat-01", "hash-repeat-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !replayed {
+		t.Fatal("same-key retry must be reported as a replay")
+	}
+	if !replay.RevokedAt.Equal(first.RevokedAt) ||
+		replay.CertificatesRevoked != first.CertificatesRevoked ||
+		replay.KRLVersionPending != first.KRLVersionPending {
+		t.Fatalf("replay result = %+v, want %+v", replay, first)
+	}
+	assertRevocationState(t, h, 2, 2, 1)
+
+	// A new key for an already revoked device is still a no-op: the KRL queue
+	// and audit trail must not gain duplicate entries.
+	repeated, replayed, err := h.dev.Revoke(context.Background(), devGUI, input, "idem-revoke-repeat-02", "hash-repeat-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayed {
+		t.Fatal("a new key must execute rather than replay")
+	}
+	if repeated.CertificatesRevoked != 0 || repeated.KRLVersionPending {
+		t.Fatalf("repeat revocation reported new work: %+v", repeated)
+	}
+	if !repeated.RevokedAt.Equal(first.RevokedAt) {
+		t.Fatalf("repeat revocation changed revoked_at: %s -> %s", first.RevokedAt, repeated.RevokedAt)
+	}
+	assertRevocationState(t, h, 2, 2, 1)
+}
+
+func assertRevocationState(t *testing.T, h *deviceHarness, wantPending, wantCertAudit, wantDeviceEvents int) {
+	t.Helper()
+	if got := len(h.store.PendingRevocations()); got != wantPending {
+		t.Fatalf("pending revocations = %d, want %d", got, wantPending)
+	}
+	var certAudits int
+	for _, event := range h.store.Events() {
+		if event.EventType == audit.EventTypeCertificateRevoked {
+			certAudits++
+		}
+	}
+	if certAudits != wantCertAudit {
+		t.Fatalf("CERTIFICATE_REVOKED audit events = %d, want %d", certAudits, wantCertAudit)
+	}
+	var revokedEvents int
+	for _, event := range h.store.DeviceEvents() {
+		if event.EventType == domain.DeviceEventRevoked {
+			revokedEvents++
+		}
+	}
+	if revokedEvents != wantDeviceEvents {
+		t.Fatalf("DEVICE_REVOKED events = %d, want %d", revokedEvents, wantDeviceEvents)
+	}
 }
 
 func (h *deviceHarness) issueCertificateForDevice(deviceUUID, serial string) *domain.Request {

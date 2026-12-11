@@ -415,6 +415,37 @@ func TestIntegrationDeviceEnrollmentAndRevocation(t *testing.T) {
 		t.Fatalf("unexpected revoke result: %+v", result)
 	}
 
+	// Same-key retry replays the first response and writes nothing new.
+	replay, replayed, err := deviceSvc.Revoke(ctx, deviceUUID, domain.RevokeInput{
+		Reason: "integration revocation",
+		Actor:  "admin@corp.example.com",
+	}, "integration-revoke-0001", "integration-revoke-hash-0001")
+	if err != nil || !replayed {
+		t.Fatalf("same-key revoke retry: replayed=%v err=%v", replayed, err)
+	}
+	if !replay.RevokedAt.Equal(result.RevokedAt) || replay.CertificatesRevoked != result.CertificatesRevoked {
+		t.Fatalf("replayed revoke result = %+v, want %+v", replay, result)
+	}
+
+	// A new key for an already revoked device is a no-op for the KRL queue and
+	// the audit trail.
+	repeated, replayed, err := deviceSvc.Revoke(ctx, deviceUUID, domain.RevokeInput{
+		Reason: "integration revocation",
+		Actor:  "admin@corp.example.com",
+	}, "integration-revoke-0002", "integration-revoke-hash-0002")
+	if err != nil {
+		t.Fatalf("repeat revoke: %v", err)
+	}
+	if replayed {
+		t.Fatal("new Idempotency-Key must not be treated as a replay")
+	}
+	if repeated.CertificatesRevoked != 0 || repeated.KRLVersionPending {
+		t.Fatalf("repeat revocation reported new work: %+v", repeated)
+	}
+	if !repeated.RevokedAt.Truncate(time.Microsecond).Equal(result.RevokedAt.Truncate(time.Microsecond)) {
+		t.Fatalf("repeat revocation changed revoked_at: %s -> %s", result.RevokedAt, repeated.RevokedAt)
+	}
+
 	var pending int
 	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM pending_revocations WHERE device_uuid = $1`, deviceUUID).Scan(&pending); err != nil {
 		t.Fatal(err)
@@ -431,12 +462,35 @@ func TestIntegrationDeviceEnrollmentAndRevocation(t *testing.T) {
 		t.Fatalf("cleared break-glass entries = %d, want 1", cleared)
 	}
 
-	var deviceEvents int
-	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM device_events WHERE device_uuid = $1`, deviceUUID).Scan(&deviceEvents); err != nil {
+	var certificateAudits int
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE event_type = 'CERTIFICATE_REVOKED'`).Scan(&certificateAudits); err != nil {
 		t.Fatal(err)
 	}
-	if deviceEvents < 2 { // enrolled + revoked
-		t.Fatalf("device_events = %d, want >= 2", deviceEvents)
+	if certificateAudits != 2 {
+		t.Fatalf("CERTIFICATE_REVOKED audit events = %d, want 2", certificateAudits)
+	}
+	var auditedSerials string
+	if err := store.Pool().QueryRow(ctx, `SELECT string_agg(payload->>'Certificate_Serial', ',' ORDER BY payload->>'Certificate_Serial') FROM audit_events WHERE event_type = 'CERTIFICATE_REVOKED'`).Scan(&auditedSerials); err != nil {
+		t.Fatal(err)
+	}
+	if auditedSerials != "12345,12346" {
+		t.Fatalf("audited certificate serials = %q, want 12345,12346", auditedSerials)
+	}
+
+	var revokedEvents int
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM device_events WHERE device_uuid = $1 AND event_type = 'DEVICE_REVOKED'`, deviceUUID).Scan(&revokedEvents); err != nil {
+		t.Fatal(err)
+	}
+	if revokedEvents != 1 {
+		t.Fatalf("DEVICE_REVOKED events = %d, want 1", revokedEvents)
+	}
+	var auditSubject, auditAccount string
+	if err := store.Pool().QueryRow(ctx, `SELECT details->>'subject_uuid', details->>'subject_account'
+		FROM device_events WHERE device_uuid = $1 AND event_type = 'DEVICE_REVOKED'`, deviceUUID).Scan(&auditSubject, &auditAccount); err != nil {
+		t.Fatal(err)
+	}
+	if auditSubject != subjectUUID || auditAccount != "alice@corp.example.com" {
+		t.Fatalf("revocation audit subject = %s/%s, want %s/alice@corp.example.com", auditSubject, auditAccount, subjectUUID)
 	}
 }
 

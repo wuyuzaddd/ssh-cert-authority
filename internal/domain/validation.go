@@ -11,6 +11,21 @@ var (
 	entitlementPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
 )
 
+// ValidPrincipalAccount reports whether name is a syntactically valid SSH
+// account principal. It checks the field regex only; list-level rules such as
+// count and uniqueness live in ValidatePrincipals. Policy pattern matching
+// (for example a trailing '*') trims its wildcard and reuses this function so
+// there is one principal regex in the codebase.
+func ValidPrincipalAccount(name string) bool {
+	return principalPattern.MatchString(name) && !IsUUID(name)
+}
+
+// ValidAppContext reports whether value matches the contract app_context
+// field pattern used by request validation and policy match rules.
+func ValidAppContext(value string) bool {
+	return appContextPattern.MatchString(value)
+}
+
 // ValidatePrincipals enforces the hard contract rule that principals are SSH
 // account names only. Device UUIDs, commas, whitespace and newlines are
 // rejected because OpenSSH joins principals with commas.
@@ -20,7 +35,7 @@ func ValidatePrincipals(principals []string) error {
 	}
 	seen := make(map[string]struct{}, len(principals))
 	for _, p := range principals {
-		if !principalPattern.MatchString(p) || IsUUID(p) {
+		if !ValidPrincipalAccount(p) {
 			return ErrInvalidPrincipal
 		}
 		if _, ok := seen[p]; ok {

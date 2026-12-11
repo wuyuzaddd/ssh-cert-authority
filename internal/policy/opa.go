@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 )
 
 // OPAConfig configures the optional OPA/Rego HTTP provider. The provider sends
@@ -78,8 +80,8 @@ func (p *OPAProvider) Evaluate(ctx context.Context, in Input) (Decision, error) 
 		if err != nil {
 			return p.fail(fmt.Errorf("OPA attributes: %w", err))
 		}
-		in.IDPGroups = uniqueSorted(append(in.IDPGroups, attrs.IDPGroups...))
-		in.CMDBGroups = uniqueSorted(append(in.CMDBGroups, attrs.CMDBGroups...))
+		in.IDPGroups = dedupePreserveOrder(append(in.IDPGroups, attrs.IDPGroups...))
+		in.CMDBGroups = dedupePreserveOrder(append(in.CMDBGroups, attrs.CMDBGroups...))
 	}
 	payload, err := json.Marshal(struct {
 		Input opaInput `json:"input"`
@@ -162,7 +164,7 @@ func (p *OPAProvider) toDecision(in Input, result opaResult) (Decision, error) {
 		return p.fail(fmt.Errorf("OPA ttl_cap_seconds must be between %d and %d", minimum, maximum))
 	}
 	approver := strings.TrimSpace(result.ApproverDeviceUUID)
-	if approver != "" && !validUUID(approver) {
+	if approver != "" && !domain.IsUUID(approver) {
 		return p.fail(errors.New("OPA approver_device_uuid must be a canonical UUID"))
 	}
 	if *result.RequiredApprovals > 0 && approver == "" {

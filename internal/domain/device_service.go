@@ -390,21 +390,31 @@ func (s *DeviceService) Revoke(ctx context.Context, deviceUUID string, in Revoke
 				return 0, nil, err
 			}
 
-			if device.RevokedAt == nil {
+			wasRevoked := device.RevokedAt != nil
+			deviceChanged := false
+			if !wasRevoked {
 				device.RevokedAt = &now
 				device.RevocationReason = in.Reason
 				device.RevokedBy = in.Actor
+				deviceChanged = true
 			}
 			// A revoked device must never remain approval-capable, regardless of
 			// the optional flag.
-			device.ApprovalCapable = false
+			if device.ApprovalCapable {
+				device.ApprovalCapable = false
+				deviceChanged = true
+			}
 			if device.ApprovalRevokedAt == nil {
 				device.ApprovalRevokedAt = &now
+				deviceChanged = true
 			}
 
 			// Count each distinct certificate once even if it appears in both the
-			// issued-certificate query and the BreakGlass cache.
+			// issued-certificate query and the BreakGlass cache. Only newly queued
+			// serials count: retries must not report the same revocation as new
+			// work.
 			seen := make(map[string]struct{})
+			affectedSerials := make([]string, 0, 2)
 			certificatesRevoked := 0
 			krlPending := false
 			enqueue := func(ref IssuedCertificateRef) error {
@@ -416,12 +426,13 @@ func (s *DeviceService) Revoke(ctx context.Context, deviceUUID string, in Revoke
 					return nil
 				}
 				seen[key] = struct{}{}
-				certificatesRevoked++
+				affectedSerials = append(affectedSerials, ref.Serial)
 				inserted, err := s.enqueueRevocation(ctx, repo, ref, deviceUUID, in.Reason, now)
 				if err != nil {
 					return err
 				}
 				if inserted {
+					certificatesRevoked++
 					krlPending = true
 				}
 				return nil
@@ -460,43 +471,53 @@ func (s *DeviceService) Revoke(ctx context.Context, deviceUUID string, in Revoke
 				}
 			}
 
-			device.UpdatedAt = now
-			expected := device.Revision
-			if err := repo.UpdateDevice(ctx, device, expected); err != nil {
-				return 0, nil, err
-			}
-			eventID, err := s.newID()
-			if err != nil {
-				return 0, nil, err
-			}
-			details := map[string]any{
-				"subject_uuid":               device.SubjectUUID,
-				"approval_capable":           false,
-				"approver_token_ttl_seconds": int(s.cfg.ApproverTokenTTL / time.Second),
-				"certificates_revoked":       certificatesRevoked,
-				"krl_version_pending":        krlPending,
-			}
-			if subject, subjErr := repo.GetSubject(ctx, device.SubjectUUID); subjErr == nil {
-				details["subject_account"] = subject.Account
-				details["subject_type"] = subject.Type
-				details["owner_subject_uuid"] = subject.OwnerSubjectUUID
-			}
-			if err := repo.CreateDeviceEvent(ctx, &DeviceEvent{
-				ID:         eventID,
-				DeviceUUID: device.UUID,
-				EventType:  DeviceEventRevoked,
-				Actor:      in.Actor,
-				Reason:     in.Reason,
-				Details:    details,
-				CreatedAt:  now,
-			}); err != nil {
-				return 0, nil, err
+			if deviceChanged {
+				device.UpdatedAt = now
+				expected := device.Revision
+				if err := repo.UpdateDevice(ctx, device, expected); err != nil {
+					return 0, nil, err
+				}
 			}
 
 			revokedAt := now
 			if device.RevokedAt != nil {
 				revokedAt = *device.RevokedAt
 			}
+
+			// Only the first revocation emits DEVICE_REVOKED. Retries with a new
+			// Idempotency-Key may queue previously-missed serials, but they must
+			// not duplicate the device-management audit event.
+			if !wasRevoked {
+				eventID, err := s.newID()
+				if err != nil {
+					return 0, nil, err
+				}
+				details := map[string]any{
+					"subject_uuid":               device.SubjectUUID,
+					"approval_capable":           false,
+					"approver_token_ttl_seconds": int(s.cfg.ApproverTokenTTL / time.Second),
+					"certificates_revoked":       certificatesRevoked,
+					"certificate_serials":        affectedSerials,
+					"krl_version_pending":        krlPending,
+				}
+				if subject, subjErr := repo.GetSubject(ctx, device.SubjectUUID); subjErr == nil {
+					details["subject_account"] = subject.Account
+					details["subject_type"] = subject.Type
+					details["owner_subject_uuid"] = subject.OwnerSubjectUUID
+				}
+				if err := repo.CreateDeviceEvent(ctx, &DeviceEvent{
+					ID:         eventID,
+					DeviceUUID: device.UUID,
+					EventType:  DeviceEventRevoked,
+					Actor:      in.Actor,
+					Reason:     in.Reason,
+					Details:    details,
+					CreatedAt:  now,
+				}); err != nil {
+					return 0, nil, err
+				}
+			}
+
 			result := &RevokeResult{
 				DeviceUUID:          device.UUID,
 				RevokedAt:           revokedAt,
