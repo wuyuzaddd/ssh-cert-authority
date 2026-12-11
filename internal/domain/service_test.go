@@ -247,8 +247,8 @@ func TestStandardTTLHardMaxIndependentOfConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created.EffectiveTTLSeconds != 900 {
-		t.Fatalf("effective ttl = %d, want hard max 900", created.EffectiveTTLSeconds)
+	if created.EffectiveTTLSeconds != 1800 {
+		t.Fatalf("effective ttl = %d, want config cap 1800", created.EffectiveTTLSeconds)
 	}
 }
 
@@ -278,8 +278,8 @@ func TestTTLClamping(t *testing.T) {
 	req := baseRequest()
 	req.RequestedTTLSeconds = 3600
 	created := h.create(req)
-	if created.EffectiveTTLSeconds != 900 {
-		t.Fatalf("effective ttl = %d, want 900", created.EffectiveTTLSeconds)
+	if created.EffectiveTTLSeconds != 3600 {
+		t.Fatalf("effective ttl = %d, want 3600", created.EffectiveTTLSeconds)
 	}
 
 	defaulted := baseRequest()

@@ -15,7 +15,7 @@ const (
 	// StandardMin is the minimum accepted standard certificate lifetime.
 	StandardMin = 60 * time.Second
 	// StandardMax is the absolute contract maximum for standard certificates.
-	StandardMax = 15 * time.Minute
+	StandardMax = 60 * time.Minute
 
 	// BreakGlassDefault is the default pre-issued offline cache lifetime (24h).
 	BreakGlassDefault = 24 * time.Hour

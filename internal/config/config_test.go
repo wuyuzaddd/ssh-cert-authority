@@ -13,7 +13,7 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.ListenAddr != "127.0.0.1:8443" {
 		t.Fatalf("listen addr = %q", cfg.ListenAddr)
 	}
-	if cfg.DefaultTTL != 5*time.Minute || cfg.MaxTTL != 15*time.Minute {
+	if cfg.DefaultTTL != 5*time.Minute || cfg.MaxTTL != 60*time.Minute {
 		t.Fatalf("ttl defaults = %s/%s", cfg.DefaultTTL, cfg.MaxTTL)
 	}
 	if cfg.ApprovalWindow != 2*time.Minute {
@@ -130,13 +130,13 @@ func TestIntegerKeyApplyTargets(t *testing.T) {
 
 func TestLoadRejectsTTLAboveHardMax(t *testing.T) {
 	cases := map[string]string{
-		"default TTL above 15m": "SSHCA_DEFAULT_TTL_SECONDS",
-		"max TTL above 15m":     "SSHCA_MAX_TTL_SECONDS",
+		"default TTL above 60m": "SSHCA_DEFAULT_TTL_SECONDS",
+		"max TTL above 60m":     "SSHCA_MAX_TTL_SECONDS",
 		"break-glass above 7d":  "SSHCA_BREAK_GLASS_MAX_TTL_SECONDS",
 	}
 	values := map[string]string{
-		"SSHCA_DEFAULT_TTL_SECONDS":         "901",
-		"SSHCA_MAX_TTL_SECONDS":             "901",
+		"SSHCA_DEFAULT_TTL_SECONDS":         "3601",
+		"SSHCA_MAX_TTL_SECONDS":             "3601",
 		"SSHCA_BREAK_GLASS_MAX_TTL_SECONDS": "604801",
 	}
 	for name, key := range cases {
@@ -160,7 +160,7 @@ func TestLoadAcceptsTTLHardMax(t *testing.T) {
 		case "SSHCA_DEFAULT_TTL_SECONDS":
 			return "300"
 		case "SSHCA_MAX_TTL_SECONDS":
-			return "900"
+			return "3600"
 		case "SSHCA_BREAK_GLASS_MAX_TTL_SECONDS":
 			return "604800"
 		default:
@@ -170,8 +170,8 @@ func TestLoadAcceptsTTLHardMax(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.MaxTTL != 15*time.Minute || cfg.DefaultTTL != 5*time.Minute {
-		t.Fatalf("ttl = %s/%s, want 5m/15m", cfg.DefaultTTL, cfg.MaxTTL)
+	if cfg.MaxTTL != 60*time.Minute || cfg.DefaultTTL != 5*time.Minute {
+		t.Fatalf("ttl = %s/%s, want 5m/60m", cfg.DefaultTTL, cfg.MaxTTL)
 	}
 	if cfg.BreakGlassMaxTTL != 7*24*time.Hour {
 		t.Fatalf("break-glass ttl = %s, want 7d", cfg.BreakGlassMaxTTL)

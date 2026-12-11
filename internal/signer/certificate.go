@@ -23,7 +23,7 @@ import (
 
 const (
 	// HardMaxStandardTTL is the absolute contract limit for standard SSH
-	// certificates (15 minutes).
+	// certificates (60 minutes).
 	HardMaxStandardTTL = ttl.StandardMax
 	// HardMaxBreakGlassTTL is the absolute contract limit for pre-issued
 	// BreakGlass cache certificates (7 days).

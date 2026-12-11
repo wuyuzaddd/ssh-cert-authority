@@ -23,7 +23,7 @@ type Config struct {
 }
 
 // DefaultConfig returns the v1 defaults from the architecture contract:
-// standard TTL 5 minutes (policy cap 15 minutes), approval window 2 minutes,
+// standard TTL 5 minutes (policy cap up to 60 minutes), approval window 2 minutes,
 // 30 second clock skew, BreakGlass cap 7 days.
 func DefaultConfig() Config {
 	return Config{

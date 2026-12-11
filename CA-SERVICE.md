@@ -59,7 +59,7 @@ explicitly true. Signing failures are classified as `KMS_UNAVAILABLE`,
 `INTERNAL_ERROR` so S5 can map them to the contract failure/problem codes.
 
 `signer.Issuer` enforces `KeyID=sshca:<RequestID>`, ValidAfter=`now-30s`,
-ValidBefore=`now+TTL`, standard TTL ≤15 minutes, BreakGlass TTL ≤7 days,
+ValidBefore=`now+TTL`, standard TTL ≤60 minutes, BreakGlass TTL ≤7 days,
 BreakGlass single-principal/no-forwarding, and rejects UUID principals. Tests
 include `ssh-keygen -L` parsing for Ed25519 and ECDSA P-256.
 
@@ -145,7 +145,7 @@ service refuses to start without them. Environment variables:
 |---|---|
 | `SSHCA_LISTEN_ADDR` | `127.0.0.1:8443` |
 | `SSHCA_DEFAULT_TTL_SECONDS` | `300` |
-| `SSHCA_MAX_TTL_SECONDS` | `900` |
+| `SSHCA_MAX_TTL_SECONDS` | `3600` |
 | `SSHCA_BREAK_GLASS_MAX_TTL_SECONDS` | `604800` |
 | `SSHCA_APPROVAL_WINDOW_SECONDS` | `120` |
 | `SSHCA_CLOCK_SKEW_SECONDS` | `30` |
@@ -261,7 +261,7 @@ Fail-closed rules:
 - Two-person approval (`required_approvals=2`) disables auto-sign; single-device
   mode caps approvals at one and records the exception reason.
 - BreakGlass must be explicitly enabled by defaults or a matching target group;
-  cache TTL is capped at 7 days and standard certificates at 15 minutes.
+  cache TTL is capped at 7 days and standard certificates at 60 minutes.
 
 YAML test vectors live in `internal/policy/testdata/` and run in CI:
 

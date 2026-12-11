@@ -217,7 +217,7 @@ func TestTTLClampingAndMinimums(t *testing.T) {
 		wantTTL  int
 		wantCode ErrorCode
 	}{
-		{name: "standard clamped to 15m", purpose: PurposeStandard, ttl: 3600, wantTTL: 900},
+		{name: "standard at one hour maximum", purpose: PurposeStandard, ttl: 3600, wantTTL: 3600},
 		{name: "standard below minimum", purpose: PurposeStandard, ttl: 30, wantCode: CodeTTLOutOfPolicy},
 		{name: "breakglass clamped to 7d", purpose: PurposeBreakGlassCache, ttl: 30 * 24 * 3600, wantTTL: 604800},
 		{name: "breakglass below minimum", purpose: PurposeBreakGlassCache, ttl: 60, wantCode: CodeTTLOutOfPolicy},
@@ -403,7 +403,7 @@ func TestCertificateInvariants(t *testing.T) {
 		maxTTL  time.Duration
 		wantTTL int
 	}{
-		{name: "standard", purpose: PurposeStandard, ttl: 3600, maxTTL: 15 * time.Minute, wantTTL: 900},
+		{name: "standard", purpose: PurposeStandard, ttl: 3600, maxTTL: 60 * time.Minute, wantTTL: 3600},
 		{name: "break-glass", purpose: PurposeBreakGlassCache, ttl: 30 * 24 * 3600, maxTTL: 7 * 24 * time.Hour, wantTTL: 604800},
 	}
 	for _, tc := range cases {
