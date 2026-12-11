@@ -103,10 +103,13 @@ func TestOpenBaoSignerMisconfiguration(t *testing.T) {
 
 func TestUnimplementedBackendIsNotSelectable(t *testing.T) {
 	// PKCS#11 is deliberately not exposed as a Backend constant until a real
-	// implementation exists. An operator typo must fail closed.
-	_, err := Open(context.Background(), Config{Backend: Backend("pkcs11"), KeyID: testCAKeyID})
-	if err == nil || !strings.Contains(err.Error(), "unknown signer backend") {
-		t.Fatalf("got %v, want unknown backend rejection", err)
+	// implementation exists. An operator typo must fail closed, whether it is
+	// lower case, upper case or a half-configured HSM path.
+	for _, backend := range []Backend{"pkcs11", "PKCS11", "pkcs11-hsm", "p11-kit"} {
+		_, err := Open(context.Background(), Config{Backend: backend, KeyID: testCAKeyID})
+		if err == nil || !strings.Contains(err.Error(), "unknown signer backend") {
+			t.Fatalf("backend %q: got %v, want unknown backend rejection", backend, err)
+		}
 	}
 }
 

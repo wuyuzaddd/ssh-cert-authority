@@ -370,7 +370,7 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 		return err
 	}
 
-	req.CertificatePurpose = normalizePurpose(req.CertificatePurpose)
+	req.CertificatePurpose = NormalizePurpose(req.CertificatePurpose)
 	effective := req.RequestedTTLSeconds
 	if effective == 0 && req.CertificatePurpose == PurposeStandard {
 		effective = int(s.cfg.DefaultTTL / time.Second)

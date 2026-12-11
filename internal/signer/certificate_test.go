@@ -11,11 +11,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 )
 
 const (
@@ -96,7 +99,7 @@ func baseIssueRequest() IssueRequest {
 		PublicKey:  "", // filled by caller
 		TTLSeconds: 300,
 		Principals: []string{"alice"},
-		Purpose:    PurposeStandard,
+		Purpose:    domain.PurposeStandard,
 	}
 }
 
@@ -143,7 +146,7 @@ func TestIssueEd25519CertificateAssembly(t *testing.T) {
 	if !issued.ValidBefore.Equal(testNow.Add(300 * time.Second)) {
 		t.Fatalf("valid_before = %s", issued.ValidBefore)
 	}
-	if issued.CertificateType != "user" || issued.CertificatePurpose != PurposeStandard {
+	if issued.CertificateType != "user" || issued.CertificatePurpose != domain.PurposeStandard {
 		t.Fatalf("unexpected type/purpose: %s/%s", issued.CertificateType, issued.CertificatePurpose)
 	}
 	if !strings.HasPrefix(issued.Certificate, ssh.CertAlgoED25519v01+" ") {
@@ -181,7 +184,7 @@ func TestIssueEd25519CertificateAssembly(t *testing.T) {
 	if issued.FingerprintSHA256 != ssh.FingerprintSHA256(cert) {
 		t.Fatalf("fingerprint = %q", issued.FingerprintSHA256)
 	}
-	assertSSHKeygenParses(t, issued.Certificate, issued.KeyID)
+	assertSSHKeygenParses(t, issued)
 }
 
 func TestIssueECDSAP256CertificateAssembly(t *testing.T) {
@@ -203,7 +206,7 @@ func TestIssueECDSAP256CertificateAssembly(t *testing.T) {
 	if cert.SignatureKey.Type() != ssh.KeyAlgoECDSA256 {
 		t.Fatalf("CA key algorithm = %q", cert.SignatureKey.Type())
 	}
-	assertSSHKeygenParses(t, issued.Certificate, issued.KeyID)
+	assertSSHKeygenParses(t, issued)
 }
 
 func TestTTLClampingAndMinimums(t *testing.T) {
@@ -212,15 +215,15 @@ func TestTTLClampingAndMinimums(t *testing.T) {
 
 	cases := []struct {
 		name     string
-		purpose  CertificatePurpose
+		purpose  domain.CertificatePurpose
 		ttl      int
 		wantTTL  int
 		wantCode ErrorCode
 	}{
-		{name: "standard at one hour maximum", purpose: PurposeStandard, ttl: 3600, wantTTL: 3600},
-		{name: "standard below minimum", purpose: PurposeStandard, ttl: 30, wantCode: CodeTTLOutOfPolicy},
-		{name: "breakglass clamped to 7d", purpose: PurposeBreakGlassCache, ttl: 30 * 24 * 3600, wantTTL: 604800},
-		{name: "breakglass below minimum", purpose: PurposeBreakGlassCache, ttl: 60, wantCode: CodeTTLOutOfPolicy},
+		{name: "standard at one hour maximum", purpose: domain.PurposeStandard, ttl: 3600, wantTTL: 3600},
+		{name: "standard below minimum", purpose: domain.PurposeStandard, ttl: 30, wantCode: CodeTTLOutOfPolicy},
+		{name: "breakglass clamped to 7d", purpose: domain.PurposeBreakGlassCache, ttl: 30 * 24 * 3600, wantTTL: 604800},
+		{name: "breakglass below minimum", purpose: domain.PurposeBreakGlassCache, ttl: 60, wantCode: CodeTTLOutOfPolicy},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -279,7 +282,7 @@ func TestBreakGlassForbidsForwardingAndExtraPrincipals(t *testing.T) {
 	issuer, _ := ed25519Authority(t)
 	req := baseIssueRequest()
 	req.PublicKey = userPublicKey(t, ssh.KeyAlgoED25519)
-	req.Purpose = PurposeBreakGlassCache
+	req.Purpose = domain.PurposeBreakGlassCache
 	req.TTLSeconds = 24 * 3600
 
 	// Defaults must never enable forwarding for a cache certificate.
@@ -303,7 +306,7 @@ func TestBreakGlassForbidsForwardingAndExtraPrincipals(t *testing.T) {
 		t.Fatalf("code = %s (err %v), want VALIDATION_FAILED", CodeOf(err), err)
 	}
 
-	req.Options = CertificateOptions{}
+	req.Options = domain.CertificateOptions{}
 	req.Principals = []string{"alice", "deploy"}
 	if _, err := issuer.Issue(context.Background(), req); CodeOf(err) != CodePrincipalInvalid {
 		t.Fatalf("code = %s (err %v), want PRINCIPAL_INVALID", CodeOf(err), err)
@@ -398,13 +401,13 @@ func TestCertificateInvariants(t *testing.T) {
 
 	cases := []struct {
 		name    string
-		purpose CertificatePurpose
+		purpose domain.CertificatePurpose
 		ttl     int
 		maxTTL  time.Duration
 		wantTTL int
 	}{
-		{name: "standard", purpose: PurposeStandard, ttl: 3600, maxTTL: 60 * time.Minute, wantTTL: 3600},
-		{name: "break-glass", purpose: PurposeBreakGlassCache, ttl: 30 * 24 * 3600, maxTTL: 7 * 24 * time.Hour, wantTTL: 604800},
+		{name: "standard", purpose: domain.PurposeStandard, ttl: 3600, maxTTL: 60 * time.Minute, wantTTL: 3600},
+		{name: "break-glass", purpose: domain.PurposeBreakGlassCache, ttl: 30 * 24 * 3600, maxTTL: 7 * 24 * time.Hour, wantTTL: 604800},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -420,7 +423,7 @@ func TestCertificateInvariants(t *testing.T) {
 				t.Fatalf("key id = %q", issued.KeyID)
 			}
 			for _, principal := range issued.Principals {
-				if uuidPattern.MatchString(principal) {
+				if domain.IsUUID(principal) {
 					t.Fatalf("principal %q is a device UUID", principal)
 				}
 			}
@@ -445,25 +448,25 @@ func TestValidateCertificateOptionsSingleSource(t *testing.T) {
 	yes := true
 	cases := []struct {
 		name       string
-		purpose    CertificatePurpose
+		purpose    domain.CertificatePurpose
 		principals []string
-		options    CertificateOptions
+		options    domain.CertificateOptions
 		wantCode   ErrorCode
 	}{
 		{
-			name: "force command newline", purpose: PurposeStandard, principals: []string{"alice"},
-			options: CertificateOptions{ForceCommand: "a\nb"}, wantCode: CodeValidationFailed,
+			name: "force command newline", purpose: domain.PurposeStandard, principals: []string{"alice"},
+			options: domain.CertificateOptions{ForceCommand: "a\nb"}, wantCode: CodeValidationFailed,
 		},
 		{
-			name: "invalid cidr", purpose: PurposeStandard, principals: []string{"alice"},
-			options: CertificateOptions{SourceAddress: []string{"not-a-cidr"}}, wantCode: CodeValidationFailed,
+			name: "invalid cidr", purpose: domain.PurposeStandard, principals: []string{"alice"},
+			options: domain.CertificateOptions{SourceAddress: []string{"not-a-cidr"}}, wantCode: CodeValidationFailed,
 		},
 		{
-			name: "break-glass forwarding", purpose: PurposeBreakGlassCache, principals: []string{"alice"},
-			options: CertificateOptions{PermitPortForwarding: &yes}, wantCode: CodeValidationFailed,
+			name: "break-glass forwarding", purpose: domain.PurposeBreakGlassCache, principals: []string{"alice"},
+			options: domain.CertificateOptions{PermitPortForwarding: &yes}, wantCode: CodeValidationFailed,
 		},
 		{
-			name: "break-glass two principals", purpose: PurposeBreakGlassCache, principals: []string{"alice", "deploy"},
+			name: "break-glass two principals", purpose: domain.PurposeBreakGlassCache, principals: []string{"alice", "deploy"},
 			wantCode: CodePrincipalInvalid,
 		},
 	}
@@ -477,13 +480,42 @@ func TestValidateCertificateOptionsSingleSource(t *testing.T) {
 	}
 }
 
-func assertSSHKeygenParses(t *testing.T, certificate, wantKeyID string) {
+func TestSerialIsAllocatedByCAWhenOmitted(t *testing.T) {
+	issuer, _ := ed25519Authority(t)
+	userKey := userPublicKey(t, ssh.KeyAlgoED25519)
+
+	issue := func() *IssuedCertificate {
+		req := baseIssueRequest()
+		req.PublicKey = userKey
+		req.Serial = 0
+		issued, err := issuer.Issue(context.Background(), req)
+		if err != nil {
+			t.Fatalf("issue: %v", err)
+		}
+		return issued
+	}
+
+	first := issue()
+	second := issue()
+	if first.Serial == "0" || second.Serial == "0" {
+		t.Fatalf("serial was not allocated: %q / %q", first.Serial, second.Serial)
+	}
+	if first.Serial == second.Serial {
+		t.Fatalf("two certificates share serial %q", first.Serial)
+	}
+	cert := parseCertificate(t, first.Certificate)
+	if strconv.FormatUint(cert.Serial, 10) != first.Serial {
+		t.Fatalf("certificate serial %d does not match metadata %q", cert.Serial, first.Serial)
+	}
+}
+
+func assertSSHKeygenParses(t *testing.T, issued *IssuedCertificate) {
 	t.Helper()
 	if _, err := exec.LookPath("ssh-keygen"); err != nil {
 		t.Skip("ssh-keygen not installed")
 	}
 	path := filepath.Join(t.TempDir(), "id-cert.pub")
-	if err := os.WriteFile(path, []byte(certificate+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(issued.Certificate+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	out, err := exec.Command("ssh-keygen", "-L", "-f", path).CombinedOutput()
@@ -492,13 +524,21 @@ func assertSSHKeygenParses(t *testing.T, certificate, wantKeyID string) {
 	}
 	text := string(out)
 	t.Logf("ssh-keygen -L:\n%s", text)
-	if !strings.Contains(text, wantKeyID) {
-		t.Fatalf("ssh-keygen output missing key id %q:\n%s", wantKeyID, text)
+	if !strings.Contains(text, issued.KeyID) {
+		t.Fatalf("ssh-keygen output missing key id %q:\n%s", issued.KeyID, text)
 	}
-	if !strings.Contains(text, "alice") {
-		t.Fatalf("ssh-keygen output missing principal:\n%s", text)
+	if !strings.Contains(text, "Serial: "+issued.Serial) {
+		t.Fatalf("ssh-keygen output missing serial %q:\n%s", issued.Serial, text)
+	}
+	for _, principal := range issued.Principals {
+		if !strings.Contains(text, principal) {
+			t.Fatalf("ssh-keygen output missing principal %q:\n%s", principal, text)
+		}
 	}
 	if !strings.Contains(text, "Valid: from") {
 		t.Fatalf("ssh-keygen output missing validity:\n%s", text)
+	}
+	if !strings.Contains(text, "user certificate") {
+		t.Fatalf("ssh-keygen output missing user certificate type:\n%s", text)
 	}
 }
