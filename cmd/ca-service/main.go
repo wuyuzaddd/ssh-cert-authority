@@ -69,7 +69,13 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	tokenManager, err := devicetoken.NewManager(tokenSecret, cfg.DeviceTokenTTL, 15*time.Minute)
+	tokenManager, err := devicetoken.NewManager(tokenSecret, devicetoken.TTLs{
+		Device: cfg.DeviceTokenTTL,
+		// Admin tokens keep their existing fixed lifetime; approval tokens get
+		// their own configurable, shorter lifetime.
+		Admin:    15 * time.Minute,
+		Approver: cfg.ApproverTokenTTL,
+	})
 	if err != nil {
 		return err
 	}
@@ -77,6 +83,7 @@ func run(logger *slog.Logger) error {
 		DeviceTokenTTL:      cfg.DeviceTokenTTL,
 		DeviceCertTTL:       cfg.DeviceCertTTL,
 		EnrollmentTokenTTL:  cfg.EnrollmentTokenTTL,
+		ApproverTokenTTL:    tokenManager.TTLs().Approver,
 		ApprovalIdleRevoke:  cfg.ApprovalIdleRevoke,
 		HeartbeatIdleRevoke: cfg.HeartbeatIdleRevoke,
 		IdempotencyTTL:      cfg.IdempotencyTTL,

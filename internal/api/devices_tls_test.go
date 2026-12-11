@@ -48,7 +48,7 @@ func newTLSHarness(t *testing.T) *tlsHarness {
 		t.Fatal(err)
 	}
 	store := memory.New()
-	tokens, err := devicetoken.NewManager([]byte("0123456789abcdef0123456789abcdef"), time.Minute, time.Minute)
+	tokens, err := devicetoken.NewManager([]byte("0123456789abcdef0123456789abcdef"), devicetoken.TTLs{Device: time.Minute, Admin: time.Minute, Approver: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}

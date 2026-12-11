@@ -22,6 +22,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.ClockSkew != 30*time.Second {
 		t.Fatalf("clock skew = %s", cfg.ClockSkew)
 	}
+	if cfg.ApproverTokenTTL != 5*time.Minute {
+		t.Fatalf("approver token ttl = %s, want 5m", cfg.ApproverTokenTTL)
+	}
 	if cfg.PolicyAttributeTimeout != 2*time.Second || cfg.PolicyOPATimeout != 2*time.Second {
 		t.Fatalf("policy endpoint timeouts = %s/%s", cfg.PolicyAttributeTimeout, cfg.PolicyOPATimeout)
 	}
@@ -102,6 +105,7 @@ func TestIntegerKeyApplyTargets(t *testing.T) {
 
 		"SSHCA_DEVICE_CERT_TTL_SECONDS":       {DeviceCertTTL: probe * time.Second},
 		"SSHCA_DEVICE_TOKEN_TTL_SECONDS":      {DeviceTokenTTL: probe * time.Second},
+		"SSHCA_APPROVER_TOKEN_TTL_SECONDS":    {ApproverTokenTTL: probe * time.Second},
 		"SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS":  {EnrollmentTokenTTL: probe * time.Second},
 		"SSHCA_APPROVAL_IDLE_REVOKE_SECONDS":  {ApprovalIdleRevoke: probe * time.Second},
 		"SSHCA_HEARTBEAT_IDLE_REVOKE_SECONDS": {HeartbeatIdleRevoke: probe * time.Second},

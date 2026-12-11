@@ -675,23 +675,21 @@ func issueRequestFromDomain(req *domain.Request) signer.IssueRequest {
 		PublicKey:  req.PublicKey,
 		TTLSeconds: req.EffectiveTTLSeconds,
 		Principals: append([]string(nil), req.Principals...),
-		Purpose:    signer.CertificatePurpose(req.CertificatePurpose),
-		Options:    signerOptionsFromDomain(req.CertificateOptions),
+		Purpose:    req.CertificatePurpose,
+		Options:    certificateOptionsValue(req.CertificateOptions),
 	}
 }
 
-func signerOptionsFromDomain(in *domain.CertificateOptions) signer.CertificateOptions {
+// certificateOptionsValue dereferences the optional domain options. The signer
+// uses domain.CertificateOptions directly, so there is no second option type to
+// keep in sync.
+func certificateOptionsValue(in *domain.CertificateOptions) domain.CertificateOptions {
 	if in == nil {
-		return signer.CertificateOptions{}
+		return domain.CertificateOptions{}
 	}
-	return signer.CertificateOptions{
-		ForceCommand:          in.ForceCommand,
-		SourceAddress:         append([]string(nil), in.SourceAddress...),
-		PermitPTY:             in.PermitPTY,
-		PermitPortForwarding:  in.PermitPortForwarding,
-		PermitAgentForwarding: in.PermitAgentForwarding,
-		PermitX11Forwarding:   in.PermitX11Forwarding,
-	}
+	out := *in
+	out.SourceAddress = append([]string(nil), in.SourceAddress...)
+	return out
 }
 
 func issuedFromSigner(in *signer.IssuedCertificate) contract.IssuedCertificate {
@@ -906,9 +904,9 @@ func alreadyApprovedBy(approvals []domain.Approval, subjectUUID string) bool {
 // signer's single validation source. It must not re-implement option rules.
 func validateCertificateRequestOptions(purpose contract.CertificatePurpose, principals []string, in *contract.CertificateOptions) error {
 	return signer.ValidateCertificateOptions(
-		signer.CertificatePurpose(purpose),
+		domain.CertificatePurpose(purpose),
 		principals,
-		signerOptionsFromDomain(certificateOptionsFromContract(in)),
+		certificateOptionsValue(certificateOptionsFromContract(in)),
 	)
 }
 

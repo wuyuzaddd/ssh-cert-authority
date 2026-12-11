@@ -118,7 +118,7 @@ func (f *fakeIssuer) Issue(_ context.Context, req signer.IssueRequest) (*signer.
 		ValidBefore:        now.Add(time.Duration(req.TTLSeconds) * time.Second),
 		FingerprintSHA256:  "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
 		CertificateType:    "user",
-		CertificatePurpose: signer.CertificatePurpose(req.Purpose),
+		CertificatePurpose: req.Purpose,
 		IssuedAt:           now,
 		TTLSeconds:         req.TTLSeconds,
 		Extensions: signer.EffectiveExtensions{
