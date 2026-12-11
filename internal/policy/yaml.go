@@ -36,7 +36,16 @@ type Document struct {
 	AutoSignAllowed   *bool           `yaml:"auto_sign_allowed"`
 	BreakGlassAllowed *bool           `yaml:"break_glass_allowed"`
 	ApproverRouting   ApproverRouting `yaml:"approver_routing"`
-	TargetGroups      []TargetGroup   `yaml:"target_groups"`
+	// ApprovalCapability can only restrict the GUI approval capability decided
+	// at device enrolment. It never grants capability to a headless client.
+	ApprovalCapability ApprovalCapability `yaml:"approval_capability"`
+	TargetGroups       []TargetGroup      `yaml:"target_groups"`
+}
+
+// ApprovalCapability is the device-enrolment approval gate. The default is true
+// for GUI clients; setting allow=false makes every new GUI device non-approver.
+type ApprovalCapability struct {
+	Allow *bool `yaml:"allow"`
 }
 
 // PrincipalPolicy is a global account-name allowlist. An empty allow list means
@@ -562,6 +571,10 @@ func (d *Document) normalizeAndValidate() error {
 	if d.BreakGlassAllowed == nil {
 		falseValue := false
 		d.BreakGlassAllowed = &falseValue
+	}
+	if d.ApprovalCapability.Allow == nil {
+		trueValue := true
+		d.ApprovalCapability.Allow = &trueValue
 	}
 	if d.ApproverRouting.DefaultSelf == nil {
 		trueValue := true

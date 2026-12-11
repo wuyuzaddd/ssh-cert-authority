@@ -74,12 +74,13 @@ func (c DeviceConfig) normalize() DeviceConfig {
 // approval-capability lifecycle. It does not expose HTTP and does not implement
 // certificate request/approval flows (S5).
 type DeviceService struct {
-	repo   Repository
-	cfg    DeviceConfig
-	certs  DeviceCertificateIssuer
-	tokens DeviceTokenIssuer
-	clock  func() time.Time
-	newID  func() (string, error)
+	repo           Repository
+	cfg            DeviceConfig
+	certs          DeviceCertificateIssuer
+	tokens         DeviceTokenIssuer
+	approvalPolicy ApprovalCapabilityPolicy
+	clock          func() time.Time
+	newID          func() (string, error)
 }
 
 // NewDeviceService wires a DeviceService.
@@ -92,6 +93,14 @@ func NewDeviceService(repo Repository, cfg DeviceConfig, certs DeviceCertificate
 		clock:  time.Now,
 		newID:  NewUUIDv4,
 	}
+}
+
+// WithApprovalPolicy wires the optional policy provider used to gate GUI
+// approval capability at enrolment. A nil policy keeps the previous default
+// (GUI client types are eligible), but policy can only ever restrict.
+func (s *DeviceService) WithApprovalPolicy(policy ApprovalCapabilityPolicy) *DeviceService {
+	s.approvalPolicy = policy
+	return s
 }
 
 // WithClock overrides the clock (tests).
@@ -265,12 +274,13 @@ func (s *DeviceService) Enroll(ctx context.Context, in EnrollInput, enrollmentTo
 			if err != nil {
 				return 0, nil, err
 			}
+			approvalCapable, approvalPolicyID, approvalReasons := s.evaluateApprovalCapability(ctx, token, in.Platform)
 			device := &Device{
 				UUID:                  in.DeviceUUID,
 				Hostname:              in.Hostname,
 				Platform:              in.Platform,
 				ClientType:            token.ClientType,
-				ApprovalCapable:       s.approvalCapableFor(token.ClientType),
+				ApprovalCapable:       approvalCapable,
 				SubjectUUID:           token.SubjectUUID,
 				MTLSFingerprintSHA256: fingerprint,
 				MTLSNotAfter:          &notAfter,
@@ -298,14 +308,16 @@ func (s *DeviceService) Enroll(ctx context.Context, in EnrollInput, enrollmentTo
 				Details: map[string]any{
 					// Subject identity comes from the authoritative token, never
 					// from free-text request fields.
-					"subject_uuid":       token.SubjectUUID,
-					"subject_account":    token.SubjectAccount,
-					"subject_type":       token.SubjectType,
-					"owner_subject_uuid": token.OwnerSubjectUUID,
-					"client_type":        device.ClientType,
-					"platform":           device.Platform,
-					"hostname":           device.Hostname,
-					"approval_capable":   device.ApprovalCapable,
+					"subject_uuid":                  token.SubjectUUID,
+					"subject_account":               token.SubjectAccount,
+					"subject_type":                  token.SubjectType,
+					"owner_subject_uuid":            token.OwnerSubjectUUID,
+					"client_type":                   device.ClientType,
+					"platform":                      device.Platform,
+					"hostname":                      device.Hostname,
+					"approval_capable":              device.ApprovalCapable,
+					"approval_capability_policy_id": approvalPolicyID,
+					"approval_capability_reasons":   approvalReasons,
 				},
 				CreatedAt: now,
 			}); err != nil {
@@ -691,9 +703,32 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// approvalCapableFor computes approval capability from the authoritative
-// provisioned client type. It can never grant capability to a non-GUI type;
-// S3 may further restrict this from policy.
-func (s *DeviceService) approvalCapableFor(clientType ClientType) bool {
-	return clientType.IsGUI()
+// evaluateApprovalCapability applies the security invariant and then asks
+// policy for an optional restriction. A non-GUI client type is always false,
+// even if policy returns allow. A policy error fails closed.
+func (s *DeviceService) evaluateApprovalCapability(ctx context.Context, token *EnrollmentToken, platform Platform) (bool, string, []string) {
+	if token == nil || !token.ClientType.IsGUI() {
+		return false, "", []string{ReasonApprovalCapabilityClientTypeNotGUI}
+	}
+	if s.approvalPolicy == nil {
+		return true, "", nil
+	}
+	decision, err := s.approvalPolicy.EvaluateApprovalCapability(ctx, ApprovalCapabilityInput{
+		DeviceUUID:  token.DeviceUUID,
+		SubjectUUID: token.SubjectUUID,
+		SubjectType: token.SubjectType,
+		ClientType:  token.ClientType,
+		Platform:    platform,
+	})
+	if err != nil {
+		return false, "", []string{ReasonApprovalCapabilityPolicyUnavailable}
+	}
+	if !decision.Allowed {
+		reasons := append([]string(nil), decision.Reasons...)
+		if len(reasons) == 0 {
+			reasons = []string{"APPROVAL_CAPABILITY_DENIED_BY_POLICY"}
+		}
+		return false, decision.PolicyID, reasons
+	}
+	return true, decision.PolicyID, append([]string(nil), decision.Reasons...)
 }

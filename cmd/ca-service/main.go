@@ -170,6 +170,11 @@ func run(logger *slog.Logger) error {
 		policyProvider = policy.NewGuardedProvider(yamlProvider, opaProvider)
 		logger.Info("OPA policy guard enabled", "url", cfg.PolicyOPAURL)
 	}
+	if capabilityPolicy, ok := policyProvider.(domain.ApprovalCapabilityPolicy); ok {
+		deviceSvc = deviceSvc.WithApprovalPolicy(capabilityPolicy)
+	} else {
+		logger.Warn("policy provider does not implement approval capability gating; GUI enrolment defaults to eligible")
+	}
 	caSigner, err := signer.Open(ctx, signer.Config{
 		Backend:          signer.Backend(cfg.SignerBackend),
 		KeyID:            cfg.SignerKeyID,

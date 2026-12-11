@@ -77,10 +77,17 @@ to the SHA-256 of the DER certificate.
   request. The body values may only confirm them; any mismatch is
   `DEVICE_MISMATCH`. A client cannot enrol as another Subject or upgrade a
   headless token to a GUI device.
-- `approval_capable` is computed server-side from the token's `client_type`
-  (and later policy restrictions): only `WINDOWS_GUI`, `LINUX_GUI` and
-  `ANDROID_GUI` may be true; `LINUX_HEADLESS` is always false. The request body
-  cannot set it.
+- `approval_capable` is computed server-side as
+  `token.client_type.IsGUI() && policy.AllowsApprovalCapability(...)`. Only
+  `WINDOWS_GUI`, `LINUX_GUI` and `ANDROID_GUI` are eligible; `LINUX_HEADLESS`
+  is always false and policy can never grant it. The request body cannot set
+  `approval_capable`.
+- The built-in YAML policy exposes `approval_capability.allow` (default
+  `true`). Setting it to `false` still allows GUI enrolment but stores the
+  device with `approval_capable=false` and records
+  `approval_capability_policy_id` / `approval_capability_reasons` in the
+  `DEVICE_ENROLLED` audit event. A policy provider error also fails closed
+  (`approval_capable=false`).
 - `POST /v1/devices/{uuid}/revoke` requires `adminToken` and, when TLS is
   configured, a peer device certificate. It clears approval capability, marks
   the device revoked, queues every unexpired certificate serial (including
