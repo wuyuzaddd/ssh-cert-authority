@@ -138,6 +138,32 @@ auto-sign candidate only when policy sets `auto_sign_allowed=true`, and S5 fails
 closed (rejects) until LocalGrant assertion verification lands in T11; zero
 approvals never issue a certificate on their own.
 
+### Approval trust chain (T10)
+
+Every decision (`POST /v1/approvals/{request_id}/decision`) requires a
+device-signed assertion; a stolen approver token alone cannot decide.
+
+- The approver account, Subject UUID, device and auth method come from the
+  authenticated approver token plus the registered device record. Body
+  `approver.account`, `hostname`, `ip` and `auth_method` are display-only and
+  never override audit identity.
+- Only devices enrolled as a GUI client with `approval_capable=true` may list
+  or decide approvals. A headless or policy-demoted device gets `403`.
+- The canonical signed payload is UTF-8
+  `request_id + "\n" + decimal(expected_revision) + "\n" + decision`.
+  `approver.assertion` is standard base64 of the detached signature (Ed25519,
+  ECDSA P-256/384/521 or RSA-2048+), verified with the PKIX public key the
+  device enrolled through its CSR (`devices.signing_public_key_pem`).
+- Missing or invalid assertions return `403 ASSERTION_REQUIRED` /
+  `ASSERTION_INVALID`; a stale/future `approver.authenticated_at` (5 minute
+  window, 30 second skew) returns `403 ASSERTION_EXPIRED`. A stale body
+  `expected_revision` still returns `409 REVISION_CONFLICT`.
+- `APPROVAL_GRANTED`/`APPROVAL_DENIED` audit records `Approver_UUID`,
+  `Approver_Account`, `Approver_Device_UUID`, `Approval_Method`, `reason`,
+  `Approval_Assertion_Verified` and `Approval_Authenticated_At`.
+- Devices enrolled before migration `0006_s5_device_signing_key.sql` have no
+  registered signing key and fail closed until re-enrolled.
+
 ## Run
 
 ```bash

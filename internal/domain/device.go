@@ -78,6 +78,12 @@ type Device struct {
 	MTLSFingerprintSHA256 string
 	MTLSNotAfter          *time.Time
 
+	// SigningPublicKeyPEM is the PKIX PEM public key registered at enrolment
+	// from the CSR. Approval assertions must verify against this key; it is
+	// the same key as the mTLS client certificate, so a device cannot approve
+	// with a key it did not enrol.
+	SigningPublicKeyPEM string
+
 	Revision  int64
 	CreatedAt time.Time
 	UpdatedAt time.Time

@@ -40,6 +40,15 @@ func (f fakeCertIssuer) IssueClientCertificate(csrPEM []byte, deviceUUID, hostna
 	return "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----", []string{"ca-pem"}, sum, f.now().Add(ttl), nil
 }
 
+const fakeDeviceSigningKeyPEM = "-----BEGIN PUBLIC KEY-----\nfake-device-signing-key\n-----END PUBLIC KEY-----\n"
+
+func (f fakeCertIssuer) SigningPublicKeyPEM(csrPEM []byte) (string, error) {
+	if len(csrPEM) == 0 {
+		return "", domain.ErrCSRInvalid
+	}
+	return fakeDeviceSigningKeyPEM, nil
+}
+
 type fakeApprovalPolicy struct {
 	decision domain.ApprovalCapabilityDecision
 	err      error
@@ -140,6 +149,19 @@ func humanSpec(deviceUUID string, clientType domain.ClientType) domain.Enrollmen
 		SubjectUUID:    subjHuman,
 		SubjectAccount: "alice@corp.example.com",
 		SubjectType:    domain.SubjectTypeHuman,
+	}
+}
+
+func TestEnrollStoresDeviceSigningPublicKey(t *testing.T) {
+	h := newDeviceHarness(t)
+	h.enroll(devGUI, string(domain.ClientTypeWindowsGUI), subjHuman, h.issueToken(humanSpec(devGUI, domain.ClientTypeWindowsGUI)))
+
+	device, err := h.store.GetDevice(context.Background(), devGUI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if device.SigningPublicKeyPEM != fakeDeviceSigningKeyPEM {
+		t.Fatalf("stored signing key = %q, want the CSR-derived device key", device.SigningPublicKeyPEM)
 	}
 }
 

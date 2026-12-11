@@ -228,12 +228,19 @@ type Approval struct {
 	RequestRevision int64
 }
 
-// Actor identifies the subject/device performing a state change.
+// Actor identifies the subject/device performing a state change. Every field
+// except AssertionVerified/AuthenticatedAt comes from authenticated inputs
+// (device token, device record, approver token), never from a request body.
 type Actor struct {
 	SubjectUUID string
 	Account     string
 	DeviceUUID  string
 	AuthMethod  string
+	// AssertionVerified records that the approval assertion was verified
+	// before the decision was applied. AuthenticatedAt is the device-reported
+	// authentication time that was checked for freshness.
+	AssertionVerified bool
+	AuthenticatedAt   time.Time
 }
 
 // RequestCursor is the stable ordering key for the approval inbox. It mirrors

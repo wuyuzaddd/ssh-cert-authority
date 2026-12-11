@@ -89,8 +89,8 @@ func TestIntegrationMigrationsAreRepeatable(t *testing.T) {
 	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 5 {
-		t.Fatalf("schema_migrations rows = %d, want 5", count)
+	if count != 6 {
+		t.Fatalf("schema_migrations rows = %d, want 6", count)
 	}
 	for _, table := range []string{
 		"certificate_requests", "approvals", "devices", "subjects", "idempotency_keys",
@@ -309,6 +309,15 @@ func integrationCSR(t *testing.T) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
 }
 
+func deviceSigningDER(t *testing.T, keyPEM string) []byte {
+	t.Helper()
+	block, _ := pem.Decode([]byte(keyPEM))
+	if block == nil || block.Type != "PUBLIC KEY" {
+		t.Fatalf("device signing key is not a PUBLIC KEY PEM")
+	}
+	return block.Bytes
+}
+
 func TestIntegrationDeviceEnrollmentAndRevocation(t *testing.T) {
 	store, svc := integrationStore(t)
 	deviceSvc := integrationDeviceService(t, store)
@@ -349,6 +358,12 @@ func TestIntegrationDeviceEnrollmentAndRevocation(t *testing.T) {
 	}
 	if device.MTLSFingerprintSHA256 == "" || device.MTLSNotAfter == nil {
 		t.Fatalf("device mTLS binding missing: %+v", device)
+	}
+	if device.SigningPublicKeyPEM == "" {
+		t.Fatalf("device signing key missing: %+v", device)
+	}
+	if _, err := x509.ParsePKIXPublicKey(deviceSigningDER(t, device.SigningPublicKeyPEM)); err != nil {
+		t.Fatalf("device signing key is not PKIX: %v", err)
 	}
 
 	// Create and issue a certificate for this device so revocation has a serial
