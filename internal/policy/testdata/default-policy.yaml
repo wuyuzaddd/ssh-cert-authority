@@ -25,7 +25,11 @@ approval_capability:
 approver_routing:
   default_self: true
   designated: bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb
+  fallback_enabled: true
   fallback_after_seconds: 15
+  # Routed second approvers for targets that require two-person approval.
+  secondary_device_uuids:
+    - bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb
   rules:
     - name: prod-windows
       match:

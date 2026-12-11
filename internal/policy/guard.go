@@ -79,10 +79,16 @@ func tighten(primary, guard Decision) (Decision, error) {
 		merged.RequiredApprovals = guard.RequiredApprovals
 		if guard.ApproverDeviceUUID != "" {
 			merged.ApproverDeviceUUID = guard.ApproverDeviceUUID
+			merged.ApproverDeviceUUIDs = dedupePreserveOrder(append(append([]string(nil), guard.ApproverDeviceUUIDs...), guard.ApproverDeviceUUID))
 		}
 	}
 	if !guard.AutoSignAllowed {
 		merged.AutoSignAllowed = false
+	}
+	// A guard may tighten the fallback switch but can never re-enable it. A
+	// guard that does not express the field leaves the primary decision alone.
+	if primary.ApproverFallbackEnabled && !guard.ApproverFallbackEnabled && guard.ApproverFallback > 0 {
+		merged.ApproverFallbackEnabled = false
 	}
 	if guard.SingleDeviceMode {
 		merged.SingleDeviceMode = true

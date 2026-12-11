@@ -39,6 +39,7 @@ func TestPolicyFallbackControlsApproverWindow(t *testing.T) {
 		},
 		RequiredApprovals:       1,
 		ApproverFallbackSeconds: 42,
+		ApproverFallbackEnabled: true,
 	}
 	device := &domain.Device{
 		UUID:        otherApprover,
@@ -46,10 +47,10 @@ func TestPolicyFallbackControlsApproverWindow(t *testing.T) {
 		ClientType:  domain.ClientTypeWindowsGUI,
 	}
 
-	if canApproveRequest(req, device, now.Add(16*time.Second), 15*time.Second) {
+	if canApproveRequest(req, device, nil, now.Add(16*time.Second), 15*time.Second, req.ApproverFallbackEnabled) {
 		t.Fatalf("fallback opened at 16s; policy said 42s")
 	}
-	if !canApproveRequest(req, device, now.Add(43*time.Second), 15*time.Second) {
+	if !canApproveRequest(req, device, nil, now.Add(43*time.Second), 15*time.Second, req.ApproverFallbackEnabled) {
 		t.Fatalf("fallback did not open after the policy window")
 	}
 

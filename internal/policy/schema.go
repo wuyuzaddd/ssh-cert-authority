@@ -65,10 +65,18 @@ type TargetGroup struct {
 // initiators need an explicit rule/designated device or a caller-supplied
 // Approver_Device_UUID.
 type ApproverRouting struct {
-	DefaultSelf          *bool          `yaml:"default_self"`
-	Designated           string         `yaml:"designated"`
-	DesignatedDeviceUUID string         `yaml:"designated_device_uuid"`
-	FallbackAfterSeconds *int           `yaml:"fallback_after_seconds"`
+	DefaultSelf          *bool  `yaml:"default_self"`
+	Designated           string `yaml:"designated"`
+	DesignatedDeviceUUID string `yaml:"designated_device_uuid"`
+	FallbackAfterSeconds *int   `yaml:"fallback_after_seconds"`
+	// FallbackEnabled is the explicit fallback policy switch. When false, a
+	// routed device that misses the window blocks approval instead of opening
+	// the request to another GUI device.
+	FallbackEnabled *bool `yaml:"fallback_enabled"`
+	// SecondaryDeviceUUIDs are additional routed approvers for two-person
+	// requests. S5 accepts them only as a later approval, never as an
+	// arbitrary GUI substitute for the primary route.
+	SecondaryDeviceUUIDs []string       `yaml:"secondary_device_uuids"`
 	Rules                []ApproverRule `yaml:"rules"`
 }
 

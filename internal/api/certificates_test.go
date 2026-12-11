@@ -139,13 +139,15 @@ type s5Harness struct {
 	auth   ApproverAuthenticator
 	keys   map[string]ed25519.PrivateKey
 	server *httptest.Server
+	now    time.Time
 }
 
 func newS5Harness(t *testing.T, requiredApprovals int) *s5Harness {
 	t.Helper()
 	store := memory.New()
 	now := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
-	svc := domain.NewService(store, domain.DefaultConfig()).WithClock(func() time.Time { return now })
+	h := &s5Harness{t: t, store: store, now: now}
+	svc := domain.NewService(store, domain.DefaultConfig()).WithClock(func() time.Time { return h.now })
 
 	devs := &fakeDevices{
 		byUUID: map[string]*domain.Device{
@@ -170,12 +172,14 @@ func newS5Harness(t *testing.T, requiredApprovals int) *s5Harness {
 	}
 	issuer := &fakeIssuer{}
 	pol := &fakePolicy{decision: policy.Decision{
-		Effect:             policy.EffectAllow,
-		PolicyID:           "test-policy",
-		Reasons:            []string{"TARGET_GROUP_MATCHED:test"},
-		TTLCap:             5 * time.Minute,
-		RequiredApprovals:  requiredApprovals,
-		ApproverDeviceUUID: s5Approver1,
+		Effect:                  policy.EffectAllow,
+		PolicyID:                "test-policy",
+		Reasons:                 []string{"TARGET_GROUP_MATCHED:test"},
+		TTLCap:                  5 * time.Minute,
+		RequiredApprovals:       requiredApprovals,
+		ApproverDeviceUUID:      s5Approver1,
+		ApproverFallback:        15 * time.Second,
+		ApproverFallbackEnabled: true,
 	}}
 	auth := func(token, _ string) (ApproverPrincipal, error) {
 		deviceUUID, ok := tokenSubject(token, "appr:")
@@ -185,7 +189,12 @@ func newS5Harness(t *testing.T, requiredApprovals int) *s5Harness {
 		return ApproverPrincipal{Account: "CORP\\" + deviceUUID[len(deviceUUID)-4:], DeviceUUID: deviceUUID, AuthMethod: "WINDOWS_HELLO"}, nil
 	}
 
-	h := &s5Harness{t: t, store: store, svc: svc, devs: devs, issuer: issuer, policy: pol, auth: auth, keys: keys}
+	h.svc = svc
+	h.devs = devs
+	h.issuer = issuer
+	h.policy = pol
+	h.auth = auth
+	h.keys = keys
 	handler := NewHandlerWithServices(nil, slog.New(slog.NewTextHandler(io.Discard, nil)), DeviceOptions{}, CertificateOptions{
 		Requests:         svc,
 		Devices:          devs,
@@ -195,7 +204,7 @@ func newS5Harness(t *testing.T, requiredApprovals int) *s5Harness {
 		RequirePeerCert:  false,
 		PollAfterSeconds: 1,
 		ApproverFallback: 15 * time.Second,
-		Now:              func() time.Time { return now },
+		Now:              func() time.Time { return h.now },
 	})
 	h.server = httptest.NewServer(handler)
 	t.Cleanup(h.server.Close)
@@ -458,6 +467,7 @@ func TestLongPollSeesApproval(t *testing.T) {
 
 func TestTwoPersonApprovalRequiresDistinctSubjects(t *testing.T) {
 	h := newS5Harness(t, 2)
+	h.policy.decision.ApproverDeviceUUIDs = []string{s5Approver1, s5Approver2}
 	receipt := h.create(s5Approver1)
 	resp, payload := h.postDecision(string(receipt.RequestID), "appr:"+s5Approver1,
 		h.signedDecision(s5Approver1, string(receipt.RequestID), "APPROVE", 0), "first-approval-0001")

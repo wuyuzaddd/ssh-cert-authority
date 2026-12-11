@@ -129,16 +129,48 @@ func (p *YAMLProvider) Evaluate(ctx context.Context, in Input) (Decision, error)
 	}
 
 	return Decision{
-		Effect:             EffectAllow,
-		PolicyID:           p.doc.PolicyID,
-		Reasons:            reasons,
-		TTLCap:             limits.Cap,
-		RequiredApprovals:  requiredApprovals,
-		AutoSignAllowed:    autoSign,
-		ApproverDeviceUUID: approver,
-		ApproverFallback:   p.approverFallback(),
-		SingleDeviceMode:   singleDeviceMode,
+		Effect:                  EffectAllow,
+		PolicyID:                p.doc.PolicyID,
+		Reasons:                 reasons,
+		TTLCap:                  limits.Cap,
+		RequiredApprovals:       requiredApprovals,
+		AutoSignAllowed:         autoSign,
+		ApproverDeviceUUID:      approver,
+		ApproverDeviceUUIDs:     p.approverDeviceUUIDs(in, approver, groupNames),
+		ApproverFallback:        p.approverFallback(),
+		ApproverFallbackEnabled: p.fallbackEnabled(),
+		SingleDeviceMode:        singleDeviceMode,
 	}, nil
+}
+
+func (p *YAMLProvider) fallbackEnabled() bool {
+	if p.doc.ApproverRouting.FallbackEnabled != nil {
+		return *p.doc.ApproverRouting.FallbackEnabled
+	}
+	return true
+}
+
+// approverDeviceUUIDs returns the routed approver set, primary first. Rules are
+// ordered but every matching rule is a legitimate route, which lets a
+// two-person target name a second approver without inventing a second routing
+// mechanism. Explicit secondary_device_uuids are appended for deployments that
+// route the second person by device identity rather than target attributes.
+func (p *YAMLProvider) approverDeviceUUIDs(in Input, primary string, matchedGroups []string) []string {
+	groupSet := make(map[string]struct{}, len(matchedGroups))
+	for _, name := range matchedGroups {
+		groupSet[name] = struct{}{}
+	}
+	uuids := make([]string, 0, 2+len(p.doc.ApproverRouting.Rules)+len(p.doc.ApproverRouting.SecondaryDeviceUUIDs))
+	if primary != "" {
+		uuids = append(uuids, primary)
+	}
+	for _, rule := range p.doc.ApproverRouting.Rules {
+		if rule.matches(in, groupSet) {
+			uuids = append(uuids, rule.DeviceUUID)
+		}
+	}
+	uuids = append(uuids, p.doc.ApproverRouting.SecondaryDeviceUUIDs...)
+	return dedupePreserveOrder(uuids)
 }
 
 func (p *YAMLProvider) approverFallback() time.Duration {

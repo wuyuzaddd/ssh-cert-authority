@@ -166,6 +166,9 @@ func TestIntegrationS5RequestOptionsAndPendingList(t *testing.T) {
 	req.PolicyReasons = []string{"TARGET_GROUP_MATCHED:test"}
 	req.PolicyTTLCapSeconds = 300
 	req.ApproverFallbackSeconds = 42
+	req.ApproverFallbackEnabled = true
+	req.Audit.ApproverDeviceUUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	req.ApproverDeviceUUIDs = []string{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}
 	permitPTY := true
 	req.CertificateOptions = &domain.CertificateOptions{PermitPTY: &permitPTY, SourceAddress: []string{"10.0.0.0/8"}}
 	created, _, err := svc.CreateRequest(ctx, req, "create-s5", "hash-s5")
@@ -176,8 +179,12 @@ func TestIntegrationS5RequestOptionsAndPendingList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.PolicyID != "policy-test" || got.PolicyDecision != "ALLOW" || len(got.PolicyReasons) != 1 || got.ApproverFallbackSeconds != 42 {
+	if got.PolicyID != "policy-test" || got.PolicyDecision != "ALLOW" || len(got.PolicyReasons) != 1 ||
+		got.ApproverFallbackSeconds != 42 || !got.ApproverFallbackEnabled {
 		t.Fatalf("policy metadata not persisted: %+v", got)
+	}
+	if len(got.ApproverDeviceUUIDs) != 2 || got.ApproverDeviceUUIDs[1] != "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" {
+		t.Fatalf("routed approvers not persisted: %v", got.ApproverDeviceUUIDs)
 	}
 	if got.CertificateOptions == nil || len(got.CertificateOptions.SourceAddress) != 1 || got.CertificateOptions.PermitPTY == nil || !*got.CertificateOptions.PermitPTY {
 		t.Fatalf("certificate options not persisted: %+v", got.CertificateOptions)
@@ -188,6 +195,20 @@ func TestIntegrationS5RequestOptionsAndPendingList(t *testing.T) {
 	}
 	if len(page) != 1 || page[0].ID != got.ID {
 		t.Fatalf("unexpected pending page: %+v", page)
+	}
+	routed, err := svc.ListPendingRequestsForApprover(ctx, "99999999-9999-4999-8999-999999999999", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(routed) != 1 || routed[0].ID != got.ID {
+		t.Fatalf("secondary routed approver inbox = %+v, want request %s", routed, got.ID)
+	}
+	unrouted, err := svc.ListPendingRequestsForApprover(ctx, "99999999-9999-4999-8999-999999999999", "cccccccc-cccc-4ccc-8ccc-cccccccccccc", nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unrouted) != 0 {
+		t.Fatalf("unrouted device inbox = %+v, want empty", unrouted)
 	}
 }
 

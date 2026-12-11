@@ -87,13 +87,22 @@ func (s *Service) GetRequest(ctx context.Context, requestID string) (*Request, e
 	return s.repo.GetRequest(ctx, requestID)
 }
 
-// ListPendingRequests returns PENDING requests for one Subject. The HTTP layer
-// applies approver routing and readiness filters on top.
+// ListPendingRequests returns PENDING requests for one Subject. It is kept for
+// callers that only know the Subject; the approval inbox uses
+// ListPendingRequestsForApprover so routed secondary approvers are included.
 func (s *Service) ListPendingRequests(ctx context.Context, subjectUUID string, after *RequestCursor, limit int) ([]*Request, error) {
+	return s.ListPendingRequestsForApprover(ctx, subjectUUID, "", after, limit)
+}
+
+// ListPendingRequestsForApprover returns PENDING requests visible to one
+// approver device: requests for its Subject, requests it is the primary route
+// for, and two-person requests where it is a routed secondary approver. The
+// HTTP layer applies readiness and eligibility filters on top.
+func (s *Service) ListPendingRequestsForApprover(ctx context.Context, subjectUUID, deviceUUID string, after *RequestCursor, limit int) ([]*Request, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	return s.repo.ListPendingRequests(ctx, subjectUUID, after, limit)
+	return s.repo.ListPendingRequests(ctx, subjectUUID, deviceUUID, after, limit)
 }
 
 // ListApprovals loads the immutable decision rows for one request.

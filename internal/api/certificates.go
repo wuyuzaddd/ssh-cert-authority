@@ -35,6 +35,13 @@ type RequestService interface {
 	ListApprovals(ctx context.Context, requestID string) ([]domain.Approval, error)
 }
 
+// RoutedPendingApprovalLister is implemented by the domain service to include
+// the device's primary route and two-person secondary routes, not just the
+// request Subject. The optional interface keeps older test doubles working.
+type RoutedPendingApprovalLister interface {
+	ListPendingRequestsForApprover(ctx context.Context, subjectUUID, deviceUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error)
+}
+
 // CertificateIssuer is the S4 signing boundary. It is an interface so S5 tests
 // can use a fake signer without a KMS.
 type CertificateIssuer interface {
@@ -235,6 +242,7 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	req.RequiredApprovals = decision.RequiredApprovals
 	req.SingleDeviceMode = decision.SingleDeviceMode
 	req.ApproverFallbackSeconds = int(decision.ApproverFallback / time.Second)
+	req.ApproverFallbackEnabled = decision.ApproverFallbackEnabled
 	req.PolicyDecision = string(decision.Effect)
 	if req.RequiredApprovals > 0 {
 		approverUUID := decision.ApproverDeviceUUID
@@ -252,6 +260,7 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 			return
 		}
 		req.Audit.ApproverDeviceUUID = approverUUID
+		req.ApproverDeviceUUIDs = normalizeApproverDeviceUUIDs(decision.ApproverDeviceUUIDs, approverUUID)
 	}
 
 	created, replayed, err := opts.Requests.CreateRequest(r.Context(), req, idempotencyKey, hashRequest(raw, []byte(device.UUID)))
@@ -370,7 +379,12 @@ func handleListPendingApprovals(w http.ResponseWriter, r *http.Request, opts Cer
 		return
 	}
 
-	candidates, err := opts.Requests.ListPendingRequests(r.Context(), device.SubjectUUID, after, limit+1)
+	var candidates []*domain.Request
+	if routed, ok := opts.Requests.(RoutedPendingApprovalLister); ok {
+		candidates, err = routed.ListPendingRequestsForApprover(r.Context(), device.SubjectUUID, device.UUID, after, limit+1)
+	} else {
+		candidates, err = opts.Requests.ListPendingRequests(r.Context(), device.SubjectUUID, after, limit+1)
+	}
 	if err != nil {
 		writeDomainProblem(w, r, err, problemCertificate)
 		return
@@ -378,7 +392,12 @@ func handleListPendingApprovals(w http.ResponseWriter, r *http.Request, opts Cer
 	now := opts.now()
 	items := make([]contract.PendingApproval, 0, len(candidates))
 	for _, req := range candidates {
-		if !canApproveRequest(req, device, now, opts.fallback()) {
+		approvals, err := opts.Requests.ListApprovals(r.Context(), req.ID)
+		if err != nil {
+			writeDomainProblem(w, r, err, problemCertificate)
+			return
+		}
+		if !canApproveRequest(req, device, approvals, now, opts.fallback(), req.ApproverFallbackEnabled) {
 			continue
 		}
 		if targetFilter != "" && req.Audit.TargetUUID != targetFilter {
@@ -389,11 +408,6 @@ func handleListPendingApprovals(w http.ResponseWriter, r *http.Request, opts Cer
 		}
 		if modeFilter != "" && string(req.Audit.ConnectionMode) != modeFilter {
 			continue
-		}
-		approvals, err := opts.Requests.ListApprovals(r.Context(), req.ID)
-		if err != nil {
-			writeDomainProblem(w, r, err, problemCertificate)
-			return
 		}
 		if alreadyApprovedBy(approvals, device.SubjectUUID) {
 			continue
@@ -464,8 +478,13 @@ func handleDecideApproval(w http.ResponseWriter, r *http.Request, opts Certifica
 		writeProblem(w, r, http.StatusConflict, "APPROVAL_ALREADY_DECIDED", "request is no longer pending")
 		return
 	}
-	if !canApproveRequest(req, device, opts.now(), opts.fallback()) {
-		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", "authenticated GUI device may not decide this request")
+	approvals, err := opts.Requests.ListApprovals(r.Context(), requestID)
+	if err != nil {
+		writeDomainProblem(w, r, err, problemCertificate)
+		return
+	}
+	if reason, ok := approvalRoutingDenial(req, device, approvals, opts.now(), opts.fallback(), req.ApproverFallbackEnabled); !ok {
+		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", reason)
 		return
 	}
 	if !verifyApprovalAssertion(w, r, opts, device, body, requestID) {
@@ -589,8 +608,13 @@ func loadApprovableRequest(w http.ResponseWriter, r *http.Request, opts Certific
 		writeProblem(w, r, http.StatusConflict, "APPROVAL_ALREADY_DECIDED", "request is no longer pending")
 		return nil, false
 	}
-	if !canApproveRequest(req, device, opts.now(), opts.fallback()) {
-		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", "authenticated GUI device may not view this request")
+	approvals, err := opts.Requests.ListApprovals(r.Context(), requestID)
+	if err != nil {
+		writeDomainProblem(w, r, err, problemCertificate)
+		return nil, false
+	}
+	if reason, ok := approvalRoutingDenial(req, device, approvals, opts.now(), opts.fallback(), req.ApproverFallbackEnabled); !ok {
+		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", reason)
 		return nil, false
 	}
 	return req, true
@@ -893,22 +917,103 @@ func requestFallback(req *domain.Request, fallback time.Duration) time.Duration 
 	return fallback
 }
 
-func canApproveRequest(req *domain.Request, device *domain.Device, now time.Time, fallback time.Duration) bool {
-	fallback = requestFallback(req, fallback)
-	if req.Status != domain.StatusPending {
-		return false
+func normalizeApproverDeviceUUIDs(routed []string, primary string) []string {
+	out := make([]string, 0, len(routed)+1)
+	if primary != "" {
+		out = append(out, primary)
 	}
-	// Two-person approval intentionally allows a second, different Subject.
-	if req.Audit.SubjectUUID != device.SubjectUUID && req.RequiredApprovals < 2 {
-		return false
+	for _, uuid := range routed {
+		if uuid == "" || containsString(out, uuid) {
+			continue
+		}
+		out = append(out, uuid)
 	}
-	if req.Audit.ApproverDeviceUUID != "" && req.Audit.ApproverDeviceUUID != device.UUID {
-		// The routed GUI has exclusive access until the fallback deadline.
-		if req.RequiredApprovals < 2 && now.Before(req.CreatedAt.Add(fallback)) {
-			return false
+	return out
+}
+
+func containsString(values []string, value string) bool {
+	for _, existing := range values {
+		if existing == value {
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+func canApproveRequest(req *domain.Request, device *domain.Device, approvals []domain.Approval, now time.Time, fallback time.Duration, fallbackEnabled bool) bool {
+	_, ok := approvalRoutingDenial(req, device, approvals, now, fallback, fallbackEnabled)
+	return ok
+}
+
+// approvalRoutingDenial is the single eligibility decision for listing and
+// deciding approvals. It enforces:
+//
+//   - ONE approval: only the routed GUI device, or another GUI of the same
+//     Subject after the policy-enabled fallback window.
+//   - TWO approvals: the first decision must come from the routed device (or a
+//     same-Subject fallback). The second must be an explicitly routed approver
+//     device from the policy's approver set; an arbitrary GUI is not enough.
+//
+// Subject distinctness and the non-initiator rule remain domain invariants so
+// they cannot drift between the HTTP and state-machine layers.
+func approvalRoutingDenial(req *domain.Request, device *domain.Device, approvals []domain.Approval, now time.Time, fallback time.Duration, fallbackEnabled bool) (string, bool) {
+	if req == nil || device == nil {
+		return "request or device is missing", false
+	}
+	if req.Status != domain.StatusPending {
+		return "request is no longer pending", false
+	}
+	fallback = requestFallback(req, fallback)
+	fallbackOpen := fallbackEnabled && !now.Before(req.CreatedAt.Add(fallback))
+	routed := req.Audit.ApproverDeviceUUID
+	eligible := containsString(req.ApproverDeviceUUIDs, device.UUID) || (routed != "" && routed == device.UUID)
+
+	approverSubjects := make(map[string]struct{}, len(approvals))
+	for _, approval := range approvals {
+		if approval.Decision == domain.DecisionApprove {
+			approverSubjects[approval.ApproverSubjectUUID] = struct{}{}
+		}
+	}
+
+	if req.RequiredApprovals < 2 {
+		if routed != "" && routed == device.UUID {
+			return "", true
+		}
+		if device.SubjectUUID != req.Audit.SubjectUUID {
+			return "approval is routed to another device", false
+		}
+		if !fallbackEnabled {
+			return "approval fallback is disabled by policy", false
+		}
+		if !fallbackOpen {
+			return "the routed approver still has an exclusive approval window", false
+		}
+		return "", true
+	}
+
+	// Two-person: the primary route owns the first decision. This prevents a
+	// cross-Subject GUI from satisfying the first signature just because it is
+	// approval-capable.
+	if len(approverSubjects) == 0 {
+		if routed != "" && routed == device.UUID {
+			return "", true
+		}
+		if device.SubjectUUID == req.Audit.SubjectUUID {
+			if !fallbackEnabled {
+				return "approval fallback is disabled by policy", false
+			}
+			if !fallbackOpen {
+				return "the routed approver still has an exclusive approval window", false
+			}
+			return "", true
+		}
+		return "the first approval must come from the routed approver", false
+	}
+
+	if !eligible {
+		return "second approver device is not routed for this request", false
+	}
+	return "", true
 }
 
 // verifyApprovalAssertion enforces the approval trust chain: the assertion
