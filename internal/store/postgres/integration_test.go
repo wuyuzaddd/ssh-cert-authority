@@ -85,12 +85,36 @@ func TestIntegrationMigrationsAreRepeatable(t *testing.T) {
 	if err := postgres.Migrate(ctx, store.Pool()); err != nil {
 		t.Fatalf("third migrate: %v", err)
 	}
-	var count int
-	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&count); err != nil {
+	entries, err := os.ReadDir("migrations")
+	if err != nil {
+		t.Fatalf("read embedded migrations: %v", err)
+	}
+	var count, distinct int
+	if err := store.Pool().QueryRow(ctx,
+		`SELECT count(*), count(DISTINCT version) FROM schema_migrations`).Scan(&count, &distinct); err != nil {
 		t.Fatal(err)
 	}
-	if count != 6 {
-		t.Fatalf("schema_migrations rows = %d, want 6", count)
+	if count != distinct {
+		t.Fatalf("schema_migrations has duplicate versions: total=%d distinct=%d", count, distinct)
+	}
+	if count < len(entries) {
+		t.Fatalf("schema_migrations rows = %d, want at least %d", count, len(entries))
+	}
+	// Every embedded migration must be recorded. Extra rows can come from
+	// another branch sharing the integration database; the repeatability check
+	// does not depend on an exact global count.
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		var applied bool
+		if err := store.Pool().QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, entry.Name()).Scan(&applied); err != nil {
+			t.Fatal(err)
+		}
+		if !applied {
+			t.Fatalf("migration %s was not recorded", entry.Name())
+		}
 	}
 	for _, table := range []string{
 		"certificate_requests", "approvals", "devices", "subjects", "idempotency_keys",
