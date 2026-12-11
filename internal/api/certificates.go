@@ -19,6 +19,7 @@ import (
 
 	"github.com/cloudtools/ssh-cert-authority/internal/approvalassert"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+	"github.com/cloudtools/ssh-cert-authority/internal/localgrant"
 	"github.com/cloudtools/ssh-cert-authority/internal/policy"
 	"github.com/cloudtools/ssh-cert-authority/internal/signer"
 )
@@ -177,16 +178,48 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		return
 	}
 	bindAuthenticatedIdentity(&body.Audit, device, subject)
-	if _, err := signer.ValidatePublicKey(body.PublicKey, body.PublicKeyFingerprintSHA256); err != nil {
+	requestKey, err := signer.ValidatePublicKey(body.PublicKey, body.PublicKeyFingerprintSHA256)
+	if err != nil {
 		writeProblem(w, r, http.StatusUnprocessableEntity, "PUBLIC_KEY_INVALID", err.Error())
 		return
 	}
+	publicKeyFingerprint := ssh.FingerprintSHA256(requestKey)
 	if err := validateCertificateRequestOptions(body.CertificatePurpose, body.Principals, body.CertificateOptions); err != nil {
 		writeProblem(w, r, http.StatusUnprocessableEntity, "VALIDATION_FAILED", err.Error())
 		return
 	}
 
+	// A presented LocalGrant is verified before policy runs: the provider only
+	// decides whether a *valid* grant may take the auto-sign path. Any mismatch
+	// is rejected below and persisted for audit.
+	grantPresented := body.LocalGrant != nil
+	grantValid := false
+	grantFailure := ""
+	grantID := ""
+	if grantPresented {
+		grant := localGrantFromContract(*body.LocalGrant)
+		grantID = grant.GrantID
+		scope := localgrant.Scope{
+			DeviceUUID:                 device.UUID,
+			TargetUUID:                 string(body.Audit.TargetUUID),
+			Principals:                 append([]string(nil), body.Principals...),
+			PublicKeyFingerprintSHA256: publicKeyFingerprint,
+		}
+		if err := localgrant.Verify(grant, device.SigningPublicKeyPEM, scope, opts.now(), approvalAssertionClockSkew); err != nil {
+			grantFailure = localgrant.Code(err)
+		} else {
+			grantValid = true
+		}
+	}
+
 	req := requestFromContract(body)
+	if grantPresented && !grantValid {
+		// Keep the rejected grant id on the request so the denial audit can
+		// correlate it. Valid grants are only attached when they actually
+		// authorize auto-sign, so a human approval never inherits a grant id.
+		req.LocalGrantID = grantID
+		req.LocalGrantFailure = grantFailure
+	}
 	applyObservedIP(&req.Audit, opts.SourceIP.ObservedSourceIP(r), opts.SourceIP)
 	decision, policyErr := opts.Policy.Evaluate(r.Context(), policy.Input{
 		SubjectUUID:              req.Audit.SubjectUUID,
@@ -202,12 +235,21 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		CertificatePurpose:       string(req.CertificatePurpose),
 		RequestedTTL:             time.Duration(req.RequestedTTLSeconds) * time.Second,
 		ApproverDeviceUUID:       req.Audit.ApproverDeviceUUID,
+		LocalGrantPresented:      grantPresented,
+		LocalGrantValid:          grantValid,
 	})
+	// An invalid or mismatched LocalGrant is a denial, not something policy can
+	// ignore. Provider errors already fail closed and keep their 503 mapping.
+	if grantPresented && !grantValid && policyErr == nil && decision.Allowed() {
+		reasons := append([]string{policy.ReasonLocalGrantInvalid, grantFailure}, decision.Reasons...)
+		decision = policy.Denied(decision.PolicyID, reasons...)
+		policyErr = errors.New("local grant rejected")
+	}
 	// Policy fields are security inputs, not suggestions. Reject contradictory
 	// approval semantics before any request state is derived from them. Only an
 	// ALLOW can be contradictory; an existing DENY already fails closed.
 	if decision.Allowed() {
-		if reason, denied := approvalSemanticsDenial(decision); denied {
+		if reason, denied := approvalSemanticsDenial(decision, grantPresented, grantValid); denied {
 			decision = policy.Denied(decision.PolicyID, append([]string{reason}, decision.Reasons...)...)
 			policyErr = errors.New(reason)
 		}
@@ -241,6 +283,14 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	req.SingleDeviceMode = decision.SingleDeviceMode
 	req.ApproverFallbackSeconds = int(decision.ApproverFallback / time.Second)
 	req.PolicyDecision = string(decision.Effect)
+	if req.RequiredApprovals == 0 {
+		// approvalSemanticsDenial guarantees this zero-approval path has both
+		// an explicit policy allowance and a verified LocalGrant. Without it the
+		// domain refuses to issue (fail closed).
+		req.AutoSignAuthorized = true
+		req.LocalGrantID = grantID
+		req.LocalGrantVerified = true
+	}
 	if req.RequiredApprovals > 0 {
 		approverUUID := decision.ApproverDeviceUUID
 		if approverUUID == "" {
@@ -268,7 +318,9 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", reasonDetail(created.PolicyReasons))
 		return
 	}
-	if created.Status == domain.StatusApproved {
+	// An idempotent replay returns the stored PENDING/APPROVED receipt and must
+	// never invoke the issuer again; the original call owns the signing step.
+	if created.Status == domain.StatusApproved && !replayed {
 		created = issueApproved(r.Context(), opts, created)
 	}
 	if opts.Logger != nil {
@@ -1080,20 +1132,38 @@ func reasonDetail(reasons []string) string {
 // single-device or zero-approval rules:
 //
 //   - single-device mode requires exactly one approver (0/2 are contradictions);
-//   - zero approvals require an explicit auto-sign allowance;
-//   - zero approvals fail closed until S5 can verify a LocalGrant assertion. The
-//     T11 LocalGrant implementation replaces this last branch with a verified
-//     assertion check, not with an unconditional allow.
-func approvalSemanticsDenial(decision policy.Decision) (string, bool) {
+//   - zero approvals require an explicit auto-sign allowance AND a verified
+//     LocalGrant assertion. Missing or invalid grants fail closed; T11 never
+//     turns an unverified zero-approval request into an issuance.
+func approvalSemanticsDenial(decision policy.Decision, grantPresented, grantValid bool) (string, bool) {
 	switch {
 	case decision.SingleDeviceMode && decision.RequiredApprovals != 1:
 		return policy.ReasonSingleDeviceRequiresOne, true
 	case decision.RequiredApprovals == 0 && !decision.AutoSignAllowed:
 		return policy.ReasonZeroApprovalsRequiresAutoSign, true
-	case decision.RequiredApprovals == 0:
-		return policy.ReasonAutoSignUnavailable, true
+	case decision.RequiredApprovals == 0 && !grantPresented:
+		return policy.ReasonLocalGrantRequired, true
+	case decision.RequiredApprovals == 0 && !grantValid:
+		return policy.ReasonLocalGrantInvalid, true
 	}
 	return "", false
+}
+
+// localGrantFromContract maps the frozen wire object to the verifier's input.
+// The signature stays opaque; only the LocalGrant verifier interprets it.
+func localGrantFromContract(in contract.LocalGrant) localgrant.Grant {
+	return localgrant.Grant{
+		GrantID:                    string(in.GrantID),
+		DeviceUUID:                 string(in.DeviceUUID),
+		ProcessIdentity:            in.ProcessIdentity,
+		TargetUUID:                 string(in.TargetUUID),
+		Principal:                  in.Principal,
+		PublicKeyFingerprintSHA256: in.PublicKeyFingerprintSHA256,
+		IssuedAt:                   in.IssuedAt,
+		ExpiresAt:                  in.ExpiresAt,
+		Signature:                  in.Signature,
+		SignatureKeyID:             in.SignatureKeyID,
+	}
 }
 
 func writePolicyProblem(w http.ResponseWriter, r *http.Request, decision policy.Decision, err error) {

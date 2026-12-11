@@ -584,6 +584,23 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 	if len(req.PolicyReasons) > 0 {
 		payload["Policy_Reasons"] = req.PolicyReasons
 	}
+	// LocalGrant audit evidence: grant id is recorded even when the grant was
+	// rejected, so a denial can be correlated with the client's remembered
+	// authorization. Auto_Sign is only true after policy + verifier both pass.
+	if req.LocalGrantID != "" {
+		payload["Grant_ID"] = req.LocalGrantID
+		payload["Grant_Type"] = "LOCAL_GRANT"
+	}
+	switch {
+	case req.LocalGrantVerified:
+		payload["Local_Grant_Status"] = "VERIFIED"
+	case req.LocalGrantFailure != "":
+		payload["Local_Grant_Status"] = "REJECTED:" + req.LocalGrantFailure
+	}
+	if req.AutoSignAuthorized {
+		payload["Auto_Sign"] = true
+		payload["Remembered_Authorization"] = true
+	}
 	for k, v := range extra {
 		payload[k] = v
 	}

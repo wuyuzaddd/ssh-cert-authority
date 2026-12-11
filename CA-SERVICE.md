@@ -134,9 +134,9 @@ PENDING ──approve──▶ APPROVED ──MarkIssued──▶ ISSUED
 concurrency. `required_approvals` may be 0/1/2; two-person approval requires two
 distinct Subject UUIDs and is incompatible with `SINGLE_DEVICE` mode.
 `SINGLE_DEVICE` mode requires exactly one approval. `required_approvals=0` is an
-auto-sign candidate only when policy sets `auto_sign_allowed=true`, and S5 fails
-closed (rejects) until LocalGrant assertion verification lands in T11; zero
-approvals never issue a certificate on their own.
+auto-sign candidate only when policy sets `auto_sign_allowed=true` **and** a
+valid LocalGrant assertion is verified (see below); zero approvals never issue
+a certificate on their own.
 
 ### Approval trust chain (T10)
 
@@ -164,6 +164,47 @@ device-signed assertion; a stolen approver token alone cannot decide.
   `Approval_Assertion_Verified` and `Approval_Authenticated_At`.
 - Devices enrolled before migration `0006_s5_device_signing_key.sql` have no
   registered signing key and fail closed until re-enrolled.
+
+### LocalGrant auto-sign (T11)
+
+`required_approvals=0` issues without a human only when all three hold: the
+policy returns `auto_sign_allowed=true`, the request carries `local_grant`, and
+the CA verifies that grant (`internal/localgrant`). The signed payload is UTF-8
+`grant_id|device_uuid|process_identity|target_uuid|principal|public_key_fingerprint_sha256|issued_at|expires_at`,
+with timestamps canonicalized to UTC and rendered as `time.RFC3339Nano`
+(`2026-12-09T08:00:00Z`). The signature is standard base64 of a detached
+signature verified with the enrolled device key
+(`devices.signing_public_key_pem`) — the same key used for approval assertions.
+
+Verification rejects a grant when:
+
+- the signature is missing or does not cover the canonical payload;
+- `device_uuid` is not the authenticated device;
+- `target_uuid` is not the request `Target_UUID`;
+- `principal` is not the request's single principal (multi-principal requests
+  cannot be satisfied by one grant);
+- `public_key_fingerprint_sha256` is not the request public key's SHA256
+  fingerprint;
+- `process_identity` is empty or outside the contract limits (it is bound by
+  the signature; the CA has no server-side process registry);
+- `expires_at` is not after `issued_at`, the grant is expired, or `issued_at`
+  is in the future beyond the 30 second clock skew.
+
+A rejected grant returns `403 FORBIDDEN` with `LOCAL_GRANT_INVALID` plus a stable
+subreason in the detail (`EXPIRED`, `DEVICE_MISMATCH`, `TARGET_MISMATCH`,
+`PRINCIPAL_MISMATCH`, `FINGERPRINT_MISMATCH`, `SIGNATURE_MISSING`,
+`SIGNATURE_INVALID`, `LIFETIME_INVALID`, `NOT_YET_VALID`, `MALFORMED`). The
+request is persisted as `DENIED` and the audit outbox records `Grant_ID` and
+`Local_Grant_Status=REJECTED:<reason>`.
+
+A valid grant never widens policy: the policy TTL cap still applies, a policy
+`DENY` still wins, and single-device/two-person rules are unchanged. On success
+the request is auto-approved, signed and issued; `APPROVAL_GRANTED` carries
+`Grant_ID`, `Grant_Type=LOCAL_GRANT`, `Auto_Sign=true` and
+`Remembered_Authorization=true`, followed by `CERTIFICATE_ISSUED`. The CA cannot
+observe a client restart or screen lock; the client must drop the grant on
+restart/lock and present a new signature, and a changed process identity no
+longer matches a previously signed grant.
 
 ## Run
 
@@ -279,7 +320,7 @@ YAML fields (top level unless noted):
 |---|---|
 | `single_device_mode` | Deployment is single-GUI-device; requires exactly 1 approval and the decision echoes the flag. Load-time validation rejects `required_approvals` 0/2 globally or in any target group |
 | `required_approvals` | `0/1/2`, default 1; target groups may raise it (but must stay 1 in single-device mode). `0` requires `auto_sign_allowed=true` |
-| `auto_sign_allowed` | Policy permits the LocalGrant fast path; final auto-sign also requires a verified LocalGrant assertion. S5 rejects zero-approval requests until T11 verifies that assertion |
+| `auto_sign_allowed` | Policy permits the LocalGrant fast path; final auto-sign also requires a verified LocalGrant assertion (T11). A zero-approval request without a valid grant is rejected |
 | `break_glass_allowed` | Policy permits pre-issued BreakGlass cache certificates |
 | `approver_routing.default_self` | GUI initiator is its own default approver |
 | `approver_routing.designated` / `designated_device_uuid` | Fallback GUI device when self-approval/rules do not resolve |
@@ -358,9 +399,9 @@ never hand-write a parallel wire DTO.
   `Policy_ID`/`Policy_Decision`/`Policy_Reasons` (so the audit outbox records
   the denial) and the caller receives an RFC 9457 problem.
 - On `ALLOW`, S5 validates the approval semantics before applying anything:
-  single-device mode must return exactly 1 approval, zero approvals must carry
-  `AutoSignAllowed=true`, and zero approvals are still rejected with `FORBIDDEN`
-  until LocalGrant assertion verification (T11) exists. S5 then applies
+  single-device mode must return exactly 1 approval; zero approvals must carry
+  `AutoSignAllowed=true` **and** a verified LocalGrant assertion, otherwise the
+  request is rejected with `FORBIDDEN`. S5 then applies
   `Decision.EffectiveTTL`, `RequiredApprovals`, `SingleDeviceMode`,
   `ApproverFallback` and `ApproverDeviceUUID`; the routed approver is re-checked
   against the S2 device table for GUI + `approval_capable` + Subject ownership.

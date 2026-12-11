@@ -90,22 +90,36 @@ func tokenSubject(token, prefix string) (string, bool) {
 type fakePolicy struct {
 	decision policy.Decision
 	err      error
+
+	mu    sync.Mutex
+	input policy.Input
 }
 
-func (f fakePolicy) Evaluate(context.Context, policy.Input) (policy.Decision, error) {
+func (f *fakePolicy) Evaluate(_ context.Context, in policy.Input) (policy.Decision, error) {
+	f.mu.Lock()
+	f.input = in
+	f.mu.Unlock()
 	return f.decision, f.err
 }
 
+func (f *fakePolicy) lastInput() policy.Input {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.input
+}
+
 type fakeIssuer struct {
-	mu    sync.Mutex
-	calls int
-	err   error
+	mu      sync.Mutex
+	calls   int
+	err     error
+	lastTTL int
 }
 
 func (f *fakeIssuer) Issue(_ context.Context, req signer.IssueRequest) (*signer.IssuedCertificate, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
+	f.lastTTL = req.TTLSeconds
 	if f.err != nil {
 		return nil, f.err
 	}
