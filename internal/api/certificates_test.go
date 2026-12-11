@@ -193,12 +193,14 @@ func newS5HarnessWithOptions(t *testing.T, requiredApprovals int, mutate func(*C
 	}
 	issuer := &fakeIssuer{}
 	pol := &fakePolicy{decision: policy.Decision{
-		Effect:             policy.EffectAllow,
-		PolicyID:           "test-policy",
-		Reasons:            []string{"TARGET_GROUP_MATCHED:test"},
-		TTLCap:             5 * time.Minute,
-		RequiredApprovals:  requiredApprovals,
-		ApproverDeviceUUID: s5Approver1,
+		Effect:                  policy.EffectAllow,
+		PolicyID:                "test-policy",
+		Reasons:                 []string{"TARGET_GROUP_MATCHED:test"},
+		TTLCap:                  5 * time.Minute,
+		RequiredApprovals:       requiredApprovals,
+		ApproverDeviceUUID:      s5Approver1,
+		ApproverFallback:        15 * time.Second,
+		ApproverFallbackEnabled: true,
 	}}
 	auth := func(token, _ string) (ApproverPrincipal, error) {
 		deviceUUID, ok := tokenSubject(token, "appr:")
@@ -492,6 +494,7 @@ func TestLongPollSeesApproval(t *testing.T) {
 
 func TestTwoPersonApprovalRequiresDistinctSubjects(t *testing.T) {
 	h := newS5Harness(t, 2)
+	h.policy.decision.ApproverDeviceUUIDs = []string{s5Approver1, s5Approver2}
 	receipt := h.create(s5Approver1)
 	resp, payload := h.postDecision(string(receipt.RequestID), "appr:"+s5Approver1,
 		h.signedDecision(s5Approver1, string(receipt.RequestID), "APPROVE", 0), "first-approval-0001")

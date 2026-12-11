@@ -110,12 +110,17 @@ const requestColumns = `
 	target_uuid, target_hostname, target_ip,
 	connection_mode, app_context, app_context_source,
 	transport_hop_uuid, transport_hop_hostname, transport_hop_ip, transport_hop_session_id,
-	required_approvals, single_device_mode, approver_fallback_seconds, policy_id, policy_reasons, policy_decision, policy_denied,
+	required_approvals, single_device_mode, approver_fallback_seconds, approver_fallback_enabled, approver_device_uuids,
+	policy_id, policy_reasons, policy_decision, policy_denied,
 	certificate_options, decision, failure, certificate, purged_at,
 	observed_source_ip, effective_public_ip, ip_resolution, declared_ip_class, observed_ip_class`
 
 func (b *baseRepo) CreateRequest(ctx context.Context, r *domain.Request) error {
 	reasons, err := encodeJSON(r.PolicyReasons, []byte("[]"))
+	if err != nil {
+		return err
+	}
+	approverUUIDs, err := encodeJSON(r.ApproverDeviceUUIDs, []byte("[]"))
 	if err != nil {
 		return err
 	}
@@ -136,8 +141,8 @@ func (b *baseRepo) CreateRequest(ctx context.Context, r *domain.Request) error {
 	_, err = b.q.Exec(ctx, `
 		INSERT INTO certificate_requests (`+requestColumns+`)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
-		        $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,
-		        $46,$47,$48,$49,$50)`,
+		        $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,
+		        $41,$42,$43,$44,$45,$46,$47,$48,$49,$50,$51,$52)`,
 		r.ID, string(r.Status), r.Revision, r.CreatedAt, r.UpdatedAt, r.ExpiresAt,
 		r.RequestedTTLSeconds, r.EffectiveTTLSeconds, string(r.CertificatePurpose), r.BreakGlassEntitlementID,
 		r.Principals, r.PublicKey, r.PublicKeyFingerprintSHA256,
@@ -148,7 +153,8 @@ func (b *baseRepo) CreateRequest(ctx context.Context, r *domain.Request) error {
 		r.Audit.TargetUUID, r.Audit.TargetHostname, r.Audit.TargetIP,
 		string(r.Audit.ConnectionMode), r.Audit.AppContext, string(r.Audit.AppContextSource),
 		nullableText(r.Audit.TransportHopUUID), r.Audit.TransportHopHostname, r.Audit.TransportHopIP, r.Audit.TransportHopSessionID,
-		r.RequiredApprovals, r.SingleDeviceMode, r.ApproverFallbackSeconds, r.PolicyID, reasons, r.PolicyDecision, r.PolicyDenied,
+		r.RequiredApprovals, r.SingleDeviceMode, r.ApproverFallbackSeconds, r.ApproverFallbackEnabled, approverUUIDs,
+		r.PolicyID, reasons, r.PolicyDecision, r.PolicyDenied,
 		options, decision, failure, certificate, r.PurgedAt,
 		r.Audit.ObservedSourceIP, r.Audit.EffectivePublicIP, string(r.Audit.IPResolution), string(r.Audit.DeclaredIPClass), string(r.Audit.ObservedIPClass))
 	if err != nil {
@@ -266,7 +272,7 @@ func (b *baseRepo) MarkRequestPurged(ctx context.Context, id string, at time.Tim
 	return false, nil
 }
 
-func (b *baseRepo) ListPendingRequests(ctx context.Context, subjectUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
+func (b *baseRepo) ListPendingRequests(ctx context.Context, subjectUUID, deviceUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
 	var (
 		rows pgx.Rows
 		err  error
@@ -275,17 +281,23 @@ func (b *baseRepo) ListPendingRequests(ctx context.Context, subjectUUID string, 
 		rows, err = b.q.Query(ctx, `
 			SELECT `+requestColumns+`
 			FROM certificate_requests
-			WHERE status = 'PENDING' AND subject_uuid = $1
+			WHERE status = 'PENDING'
+			  AND (subject_uuid = $1
+			       OR approver_device_uuid = $2::uuid
+			       OR approver_device_uuids ? $2::text)
 			ORDER BY created_at, request_id
-			LIMIT $2`, subjectUUID, limit)
+			LIMIT $3`, subjectUUID, nullableText(deviceUUID), limit)
 	} else {
 		rows, err = b.q.Query(ctx, `
 			SELECT `+requestColumns+`
 			FROM certificate_requests
-			WHERE status = 'PENDING' AND subject_uuid = $1
-			  AND (created_at, request_id) > ($2::timestamptz, $3::uuid)
+			WHERE status = 'PENDING'
+			  AND (subject_uuid = $1
+			       OR approver_device_uuid = $2::uuid
+			       OR approver_device_uuids ? $2::text)
+			  AND (created_at, request_id) > ($3::timestamptz, $4::uuid)
 			ORDER BY created_at, request_id
-			LIMIT $4`, subjectUUID, after.CreatedAt, after.RequestID, limit)
+			LIMIT $5`, subjectUUID, nullableText(deviceUUID), after.CreatedAt, after.RequestID, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -420,6 +432,7 @@ func scanRequest(row pgx.Row) (*domain.Request, error) {
 		transportHopUUID             *string
 
 		policyReasons     []byte
+		approverUUIDs     []byte
 		options, decision []byte
 		failure, certJSON []byte
 		purgedAt          *time.Time
@@ -436,7 +449,8 @@ func scanRequest(row pgx.Row) (*domain.Request, error) {
 		&r.Audit.TargetUUID, &r.Audit.TargetHostname, &r.Audit.TargetIP,
 		&connectionMode, &appContext, &appContextSource,
 		&transportHopUUID, &r.Audit.TransportHopHostname, &r.Audit.TransportHopIP, &r.Audit.TransportHopSessionID,
-		&r.RequiredApprovals, &r.SingleDeviceMode, &r.ApproverFallbackSeconds, &r.PolicyID, &policyReasons, &r.PolicyDecision, &r.PolicyDenied,
+		&r.RequiredApprovals, &r.SingleDeviceMode, &r.ApproverFallbackSeconds, &r.ApproverFallbackEnabled, &approverUUIDs,
+		&r.PolicyID, &policyReasons, &r.PolicyDecision, &r.PolicyDenied,
 		&options, &decision, &failure, &certJSON, &purgedAt,
 		&observedSourceIP, &effectivePublicIP, &ipResolution, &declaredIPClass, &observedIPClass,
 	)
@@ -467,6 +481,11 @@ func scanRequest(row pgx.Row) (*domain.Request, error) {
 	if len(policyReasons) > 0 {
 		if err := json.Unmarshal(policyReasons, &r.PolicyReasons); err != nil {
 			return nil, fmt.Errorf("decode policy reasons: %w", err)
+		}
+	}
+	if len(approverUUIDs) > 0 {
+		if err := json.Unmarshal(approverUUIDs, &r.ApproverDeviceUUIDs); err != nil {
+			return nil, fmt.Errorf("decode approver device UUIDs: %w", err)
 		}
 	}
 	if len(options) > 0 {

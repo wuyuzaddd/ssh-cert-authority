@@ -104,8 +104,16 @@ type Decision struct {
 	RequiredApprovals  int
 	AutoSignAllowed    bool
 	ApproverDeviceUUID string
-	ApproverFallback   time.Duration
-	SingleDeviceMode   bool
+	// ApproverDeviceUUIDs lists every device the routing rules consider a
+	// valid approver for this request, primary first. Two-person approval uses
+	// it to reject an arbitrary GUI device as the second approver.
+	ApproverDeviceUUIDs []string
+	ApproverFallback    time.Duration
+	// ApproverFallbackEnabled is the policy kill switch for the fallback
+	// window. S5 only opens a request to another GUI device of the same Subject
+	// when this is true and the window has elapsed.
+	ApproverFallbackEnabled bool
+	SingleDeviceMode        bool
 }
 
 // Provider evaluates a request. Implementations MUST fail closed: any error,

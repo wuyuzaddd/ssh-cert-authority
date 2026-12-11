@@ -237,6 +237,14 @@ type Request struct {
 	// ApproverFallbackSeconds is the policy-controlled fallback window for the
 	// routed GUI. Zero means "use the process default".
 	ApproverFallbackSeconds int
+	// ApproverFallbackEnabled is the policy kill switch for the fallback
+	// window. When false, a routed approver that misses the window blocks
+	// instead of opening the request to another GUI device.
+	ApproverFallbackEnabled bool
+	// ApproverDeviceUUIDs is the ordered set of devices the policy considers
+	// routed approvers for this request, primary first. Two-person approval
+	// uses it to reject an arbitrary GUI as the second approver.
+	ApproverDeviceUUIDs []string
 
 	CertificateOptions *CertificateOptions
 

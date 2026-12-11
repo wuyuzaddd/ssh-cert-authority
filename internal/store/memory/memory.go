@@ -196,11 +196,11 @@ func (s *Store) MarkRequestPurged(_ context.Context, id string, at time.Time) (b
 	return true, nil
 }
 
-func (s *Store) ListPendingRequests(_ context.Context, subjectUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
+func (s *Store) ListPendingRequests(_ context.Context, subjectUUID, deviceUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
 	defer s.lock()()
 	var out []*domain.Request
 	for _, r := range s.state.requests {
-		if r.Status != domain.StatusPending || r.Audit.SubjectUUID != subjectUUID {
+		if r.Status != domain.StatusPending || !requestVisibleToApprover(r, subjectUUID, deviceUUID) {
 			continue
 		}
 		if after != nil {
@@ -221,6 +221,27 @@ func (s *Store) ListPendingRequests(_ context.Context, subjectUUID string, after
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+// requestVisibleToApprover mirrors the Postgres inbox predicate: the approver
+// sees requests for its Subject plus explicitly routed approver devices, which
+// is what lets a second Subject participate in two-person approval.
+func requestVisibleToApprover(r *domain.Request, subjectUUID, deviceUUID string) bool {
+	if r.Audit.SubjectUUID == subjectUUID {
+		return true
+	}
+	if deviceUUID == "" {
+		return false
+	}
+	if r.Audit.ApproverDeviceUUID == deviceUUID {
+		return true
+	}
+	for _, uuid := range r.ApproverDeviceUUIDs {
+		if uuid == deviceUUID {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) ListApprovals(_ context.Context, requestID string) ([]domain.Approval, error) {

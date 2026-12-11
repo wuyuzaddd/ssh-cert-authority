@@ -205,6 +205,29 @@ the request is auto-approved, signed and issued; `APPROVAL_GRANTED` carries
 observe a client restart or screen lock; the client must drop the grant on
 restart/lock and present a new signature, and a changed process identity no
 longer matches a previously signed grant.
+### Two-person approval and policy-gated fallback (T12)
+
+- `required_approvals=2` keeps the S1 rule: two distinct Subject UUIDs and at
+  least one non-initiator. The second approval is additionally gated by the
+  policy-routed approver set, not by GUI capability alone.
+- The first decision must come from the request's primary routed device (or a
+  same-Subject fallback after the policy window). A different-Subject GUI
+  cannot jump in as the first signature.
+- The second approver must be in `Decision.ApproverDeviceUUIDs` (persisted as
+  `approver_device_uuids`, primary first). That set combines the primary route,
+  every matching `approver_routing.rules[]` device and explicit
+  `approver_routing.secondary_device_uuids`. An unlisted GUI gets `403`.
+- `approver_routing.fallback_enabled` (default true) is the kill switch for the
+  fallback window. When false, a non-routed same-Subject device is rejected with
+  `403` even after `fallback_after_seconds`; when true, it may decide only after
+  the window. The window itself defaults to 15 seconds when
+  `fallback_after_seconds` is omitted.
+- The pending inbox includes requests for the approver's Subject, requests it is
+  the primary route for, and two-person requests where it is a routed secondary
+  approver. Postgres stores the routed set as JSONB (`0008_s5_two_person_fallback.sql`).
+- Each accepted approval still emits its own `APPROVAL_GRANTED`/`APPROVAL_DENIED`
+  event with the authenticated approver Subject, device, method and reason, so
+  both signatures are independently auditable.
 
 ## Run
 
@@ -310,8 +333,8 @@ SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disa
 
 Evaluation never signs a certificate. The S5 API layer applies the returned
 `TTLCap`, `RequiredApprovals`, `AutoSignAllowed`, `ApproverDeviceUUID`,
-`ApproverFallback` and `SingleDeviceMode`, then stores `PolicyID` /
-`PolicyReasons` on the request. The audit outbox writes `Policy_ID`,
+`ApproverDeviceUUIDs`, `ApproverFallback`, `ApproverFallbackEnabled` and
+`SingleDeviceMode`, then stores `PolicyID` / `PolicyReasons` on the request. The audit outbox writes `Policy_ID`,
 `Policy_Decision` and `Policy_Reasons` with `REQUEST_RECEIVED`.
 
 YAML fields (top level unless noted):
@@ -324,7 +347,9 @@ YAML fields (top level unless noted):
 | `break_glass_allowed` | Policy permits pre-issued BreakGlass cache certificates |
 | `approver_routing.default_self` | GUI initiator is its own default approver |
 | `approver_routing.designated` / `designated_device_uuid` | Fallback GUI device when self-approval/rules do not resolve |
-| `approver_routing.fallback_after_seconds` | Policy-controlled fallback window, `1–300`; returned as `Decision.ApproverFallback` (no hard-coded 15s in S5) |
+| `approver_routing.fallback_after_seconds` | Policy-controlled fallback window, `1–300`, default 15; returned as `Decision.ApproverFallback` (no hard-coded 15s in S5) |
+| `approver_routing.fallback_enabled` | Fallback kill switch, default `true`; `false` blocks non-routed same-Subject devices with `403` instead of opening the request |
+| `approver_routing.secondary_device_uuids[]` | Additional routed approvers for two-person requests; merged with primary and matching rule devices into `Decision.ApproverDeviceUUIDs` |
 | `approver_routing.rules[]` | Ordered routing rules; match `target_groups`, `cmdb_groups`, `idp_groups`, platform, client type, app context, connection mode, principals |
 | `target_groups[].cmdb_groups` | Match CMDB target attributes |
 | `target_groups[].idp_groups` | Additionally require an IdP subject group |
@@ -364,9 +389,10 @@ Fail-closed rules:
 - A `LINUX_HEADLESS` initiator is never approval-capable. It must carry
   `Approver_Device_UUID` or match an approver rule; GUI self-approval is only
   applied when the registered client type is a GUI and approval-capable.
-- Two-person approval (`required_approvals=2`) disables auto-sign; single-device
-  mode requires exactly one approval and every request/audit record carries
-  `SINGLE_DEVICE_EXCEPTION` in `Policy_Reasons`.
+- Two-person approval (`required_approvals=2`) disables auto-sign and requires
+  the second device to be policy-routed (`Decision.ApproverDeviceUUIDs`), not
+  merely GUI-capable; single-device mode requires exactly one approval and every
+  request/audit record carries `SINGLE_DEVICE_EXCEPTION` in `Policy_Reasons`.
 - BreakGlass must be explicitly enabled by defaults or a matching target group;
   cache TTL is capped at 7 days and standard certificates at 60 minutes.
 
@@ -403,8 +429,9 @@ never hand-write a parallel wire DTO.
   `AutoSignAllowed=true` **and** a verified LocalGrant assertion, otherwise the
   request is rejected with `FORBIDDEN`. S5 then applies
   `Decision.EffectiveTTL`, `RequiredApprovals`, `SingleDeviceMode`,
-  `ApproverFallback` and `ApproverDeviceUUID`; the routed approver is re-checked
-  against the S2 device table for GUI + `approval_capable` + Subject ownership.
+  `ApproverFallback`, `ApproverFallbackEnabled`, `ApproverDeviceUUID` and
+  `ApproverDeviceUUIDs`; the routed approver is re-checked against the S2 device
+  table for GUI + `approval_capable` + Subject ownership.
   The CA never signs offline and never issues a zero-approval request without
   verified auto-sign authorization.
 - `GET /v1/certificates/{id}` returns the current status, supports
@@ -414,13 +441,17 @@ never hand-write a parallel wire DTO.
   approver token and call `DeviceService.AuthorizeApprover` before reading.
   Headless devices are rejected with 403. The routed GUI has a
   policy-controlled exclusive window (`Decision.ApproverFallback`), after which
-  same-Subject GUI devices may see the request. The inbox is ordered by
-  `(created_at, request_id)` with an opaque cursor.
+  same-Subject GUI devices may see the request when
+  `Decision.ApproverFallbackEnabled` is true. The inbox also includes routed
+  secondary approvers, is ordered by `(created_at, request_id)`, and uses an
+  opaque cursor.
 - `POST /v1/approvals/{id}/decision` requires `expected_revision`, matches the
   body device UUID to the authenticated approver device, records the decision
   through the S1 state machine, then signs on `APPROVED`. `RecordApprovalActivity`
   runs after a successful decision. Two-person approval uses the S1 invariant of
-  two distinct Subject UUIDs with at least one non-initiator.
+  two distinct Subject UUIDs with at least one non-initiator, plus the API rule
+  that the first decision is the primary route and the second is a routed
+  approver device from `Decision.ApproverDeviceUUIDs`.
 - Signing uses `signer.Issuer`; failures are stored as terminal `FAILED` with a
   contract failure code (`KMS_UNAVAILABLE`, `KMS_POLICY_DENIED`,
   `SIGNING_TIMEOUT`, `INVALID_PUBLIC_KEY`, `INTERNAL_ERROR`). The issued

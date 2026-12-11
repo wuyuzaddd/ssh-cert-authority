@@ -95,6 +95,10 @@ func (d *Document) normalizeAndValidate() error {
 		fallback := 15
 		d.ApproverRouting.FallbackAfterSeconds = &fallback
 	}
+	if d.ApproverRouting.FallbackEnabled == nil {
+		enabled := true
+		d.ApproverRouting.FallbackEnabled = &enabled
+	}
 	if d.ApproverRouting.Designated != "" && d.ApproverRouting.DesignatedDeviceUUID != "" &&
 		d.ApproverRouting.Designated != d.ApproverRouting.DesignatedDeviceUUID {
 		return errors.New("approver_routing.designated and designated_device_uuid disagree")
@@ -122,6 +126,16 @@ func (d *Document) normalizeAndValidate() error {
 	}
 	if d.ApproverRouting.DesignatedDeviceUUID != "" && !domain.IsUUID(d.ApproverRouting.DesignatedDeviceUUID) {
 		return errors.New("approver_routing.designated must be a canonical UUID")
+	}
+	secondarySeen := make(map[string]struct{}, len(d.ApproverRouting.SecondaryDeviceUUIDs))
+	for _, uuid := range d.ApproverRouting.SecondaryDeviceUUIDs {
+		if !domain.IsUUID(uuid) {
+			return errors.New("approver_routing.secondary_device_uuids must contain canonical UUIDs")
+		}
+		if _, ok := secondarySeen[uuid]; ok {
+			return errors.New("approver_routing.secondary_device_uuids contains a duplicate UUID")
+		}
+		secondarySeen[uuid] = struct{}{}
 	}
 	if len(d.TargetGroups) == 0 {
 		return errors.New("at least one target_groups entry is required")
