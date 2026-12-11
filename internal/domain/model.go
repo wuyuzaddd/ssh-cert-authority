@@ -41,6 +41,16 @@ const (
 	PurposeBreakGlassCache CertificatePurpose = "BREAK_GLASS_CACHE"
 )
 
+// Valid reports whether the purpose is one of the frozen contract values.
+func (p CertificatePurpose) Valid() bool {
+	switch p {
+	case PurposeStandard, PurposeBreakGlassCache:
+		return true
+	default:
+		return false
+	}
+}
+
 // ConnectionMode mirrors the contract enum.
 type ConnectionMode string
 

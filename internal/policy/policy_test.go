@@ -226,6 +226,26 @@ func TestEvaluateDenies(t *testing.T) {
 		}
 		assertDenied(t, decision, ReasonInvalidInput)
 	})
+
+	t.Run("invalid app context", func(t *testing.T) {
+		in := baseInput()
+		in.AppContext = "SSH"
+		decision, err := provider.Evaluate(context.Background(), in)
+		if err == nil {
+			t.Fatalf("expected fail-closed error")
+		}
+		assertDenied(t, decision, ReasonInvalidInput)
+	})
+
+	t.Run("invalid certificate purpose", func(t *testing.T) {
+		in := baseInput()
+		in.CertificatePurpose = "OTHER"
+		decision, err := provider.Evaluate(context.Background(), in)
+		if err == nil {
+			t.Fatalf("expected fail-closed error")
+		}
+		assertDenied(t, decision, ReasonInvalidInput)
+	})
 }
 
 func TestEvaluateBreakGlass(t *testing.T) {
@@ -679,6 +699,19 @@ func TestEvaluateAttributeFailureIsFailClosed(t *testing.T) {
 	assertDenied(t, decision, ReasonAttributesUnavailable)
 }
 
+func TestDedupePreserveOrder(t *testing.T) {
+	got := dedupePreserveOrder([]string{" b ", "a", "b", "", "a", "c"})
+	want := []string{"b", "a", "c"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+}
+
 func TestEffectiveTTL(t *testing.T) {
 	decision := Decision{TTLCap: 5 * time.Minute}
 	if got := decision.EffectiveTTL(2 * time.Minute); got != 2*time.Minute {
@@ -736,6 +769,8 @@ target_groups:
 		{name: "ttl cap above hard max", yaml: valid() + "defaults:\n  ttl_cap_seconds: 3601\n"},
 		{name: "bad fallback", yaml: valid() + "approver_routing:\n  fallback_after_seconds: 301\n"},
 		{name: "duplicate group", yaml: valid() + "  - name: prod\n    cmdb_groups: [dev]\n"},
+		{name: "bad principal pattern", yaml: valid() + "principals:\n  allow: [1bad]\n"},
+		{name: "bad match app context", yaml: valid() + "approver_routing:\n  rules:\n    - device_uuid: aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\n      match:\n        app_context: SSH\n"},
 		{name: "bad approver uuid", yaml: valid() + "approver_routing:\n  rules:\n    - device_uuid: nope\n"},
 		{name: "unknown target group in rule", yaml: valid() + "approver_routing:\n  rules:\n    - device_uuid: aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\n      match:\n        target_groups: [missing]\n"},
 	}
