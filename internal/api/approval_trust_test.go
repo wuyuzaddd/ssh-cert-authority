@@ -61,6 +61,25 @@ func requireProblemCode(t *testing.T, resp *http.Response, payload []byte, statu
 	}
 }
 
+// requireProblemFieldCode asserts the contract-level code plus the precise
+// machine code carried in errors[]. The frozen problem schema has no
+// ASSERTION_* top-level codes, so the taxonomy lives at field level.
+func requireProblemFieldCode(t *testing.T, resp *http.Response, payload []byte, status int, code, field, fieldCode string) Problem {
+	t.Helper()
+	requireProblemCode(t, resp, payload, status, code)
+	var problem Problem
+	if err := json.Unmarshal(payload, &problem); err != nil {
+		t.Fatalf("decode problem: %v (%s)", err, payload)
+	}
+	for _, item := range problem.Errors {
+		if item.Field == field && item.Code == fieldCode {
+			return problem
+		}
+	}
+	t.Fatalf("problem errors = %+v, want field %q code %q (%s)", problem.Errors, field, fieldCode, payload)
+	return problem
+}
+
 func TestDecisionUsesAuthenticatedIdentityAndAuditsTrustChain(t *testing.T) {
 	h := newS5Harness(t, 1)
 	receipt := h.create(s5Approver1)
@@ -118,7 +137,7 @@ func TestDecisionRejectsMissingAssertion(t *testing.T) {
 
 	resp, payload := h.postDecision(requestID, "appr:"+s5Approver1,
 		decisionBody(s5Approver1, "APPROVE", receipt.Revision), "missing-assertion-01")
-	requireProblemCode(t, resp, payload, http.StatusForbidden, "ASSERTION_REQUIRED")
+	requireProblemFieldCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN", "approver.assertion", "ASSERTION_REQUIRED")
 
 	req, err := h.svc.GetRequest(t.Context(), requestID)
 	if err != nil {
@@ -143,7 +162,7 @@ func TestDecisionRejectsAssertionBoundToAnotherRequest(t *testing.T) {
 
 	body := h.signedDecision(s5Approver1, "99999999-9999-4999-8999-999999999999", "APPROVE", receipt.Revision)
 	resp, payload := h.postDecision(requestID, "appr:"+s5Approver1, body, "wrong-request-binding-01")
-	requireProblemCode(t, resp, payload, http.StatusForbidden, "ASSERTION_INVALID")
+	requireProblemFieldCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN", "approver.assertion", "ASSERTION_INVALID")
 }
 
 func TestDecisionRejectsAssertionBoundToAnotherRevision(t *testing.T) {
@@ -156,7 +175,7 @@ func TestDecisionRejectsAssertionBoundToAnotherRevision(t *testing.T) {
 	body := decisionBody(s5Approver1, "APPROVE", receipt.Revision)
 	body.Approver.Assertion = signApproval(t, h.keys[s5Approver1], requestID, int64(receipt.Revision)+1, "APPROVE")
 	resp, payload := h.postDecision(requestID, "appr:"+s5Approver1, body, "wrong-revision-binding")
-	requireProblemCode(t, resp, payload, http.StatusForbidden, "ASSERTION_INVALID")
+	requireProblemFieldCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN", "approver.assertion", "ASSERTION_INVALID")
 }
 
 func TestDecisionRejectsAssertionBoundToAnotherDecision(t *testing.T) {
@@ -168,7 +187,7 @@ func TestDecisionRejectsAssertionBoundToAnotherDecision(t *testing.T) {
 	body.Reason = "not approved"
 	body.Approver.Assertion = signApproval(t, h.keys[s5Approver1], requestID, int64(receipt.Revision), "APPROVE")
 	resp, payload := h.postDecision(requestID, "appr:"+s5Approver1, body, "wrong-decision-binding")
-	requireProblemCode(t, resp, payload, http.StatusForbidden, "ASSERTION_INVALID")
+	requireProblemFieldCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN", "approver.assertion", "ASSERTION_INVALID")
 }
 
 func TestDecisionRejectsAssertionFromUnregisteredKey(t *testing.T) {
@@ -183,7 +202,7 @@ func TestDecisionRejectsAssertionFromUnregisteredKey(t *testing.T) {
 	body := decisionBody(s5Approver1, "APPROVE", receipt.Revision)
 	body.Approver.Assertion = signApproval(t, otherKey, requestID, int64(receipt.Revision), "APPROVE")
 	resp, payload := h.postDecision(requestID, "appr:"+s5Approver1, body, "unregistered-key-0001")
-	requireProblemCode(t, resp, payload, http.StatusForbidden, "ASSERTION_INVALID")
+	requireProblemFieldCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN", "approver.assertion", "ASSERTION_INVALID")
 }
 
 func TestDecisionRejectsExpiredAuthenticatedAt(t *testing.T) {
@@ -194,7 +213,7 @@ func TestDecisionRejectsExpiredAuthenticatedAt(t *testing.T) {
 	body := h.signedDecision(s5Approver1, requestID, "APPROVE", receipt.Revision)
 	body.Approver.AuthenticatedAt = time.Date(2026, 12, 9, 7, 50, 0, 0, time.UTC)
 	resp, payload := h.postDecision(requestID, "appr:"+s5Approver1, body, "stale-auth-time-0001")
-	requireProblemCode(t, resp, payload, http.StatusForbidden, "ASSERTION_EXPIRED")
+	requireProblemFieldCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN", "approver.authenticated_at", "ASSERTION_EXPIRED")
 }
 
 func TestDecisionRejectsFutureAuthenticatedAt(t *testing.T) {
@@ -205,7 +224,7 @@ func TestDecisionRejectsFutureAuthenticatedAt(t *testing.T) {
 	body := h.signedDecision(s5Approver1, requestID, "APPROVE", receipt.Revision)
 	body.Approver.AuthenticatedAt = time.Date(2026, 12, 9, 8, 5, 0, 0, time.UTC)
 	resp, payload := h.postDecision(requestID, "appr:"+s5Approver1, body, "future-auth-time-0001")
-	requireProblemCode(t, resp, payload, http.StatusForbidden, "ASSERTION_EXPIRED")
+	requireProblemFieldCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN", "approver.authenticated_at", "ASSERTION_EXPIRED")
 }
 
 func TestHeadlessDeviceCannotDecide(t *testing.T) {

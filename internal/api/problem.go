@@ -3,8 +3,10 @@ package api
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+	"github.com/cloudtools/ssh-cert-authority/internal/policy"
 )
 
 // problemContext selects the few status/code differences between the device
@@ -104,4 +106,25 @@ func writeCertificateOnlyProblem(w http.ResponseWriter, r *http.Request, err err
 	default:
 		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "internal error")
 	}
+}
+
+func reasonDetail(reasons []string) string {
+	if len(reasons) == 0 {
+		return "policy denied issuance"
+	}
+	return "policy denied issuance: " + strings.Join(reasons, "; ")
+}
+
+func writePolicyProblem(w http.ResponseWriter, r *http.Request, decision policy.Decision, err error) {
+	status := http.StatusForbidden
+	code := "FORBIDDEN"
+	if errors.Is(err, policy.ErrProviderError) {
+		status = http.StatusServiceUnavailable
+		code = "SERVICE_UNAVAILABLE"
+	}
+	detail := reasonDetail(decision.Reasons)
+	if errors.Is(err, policy.ErrProviderError) && err != nil {
+		detail = "policy provider unavailable: " + err.Error()
+	}
+	writeProblem(w, r, status, code, detail)
 }

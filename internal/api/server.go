@@ -124,6 +124,13 @@ func requestIDFrom(ctx context.Context) string {
 }
 
 func writeProblem(w http.ResponseWriter, r *http.Request, status int, code, detail string) {
+	writeProblemWithErrors(w, r, status, code, detail)
+}
+
+// writeProblemWithErrors adds field-level machine codes to the RFC 9457
+// envelope. The top-level code must stay inside problem.schema.json's enum;
+// callers that need a finer taxonomy put it in errors[].code.
+func writeProblemWithErrors(w http.ResponseWriter, r *http.Request, status int, code, detail string, fields ...ProblemField) {
 	problem := Problem{
 		Type:      "about:blank",
 		Title:     http.StatusText(status),
@@ -132,6 +139,7 @@ func writeProblem(w http.ResponseWriter, r *http.Request, status int, code, deta
 		Instance:  r.URL.Path,
 		Code:      code,
 		RequestID: requestIDFrom(r.Context()),
+		Errors:    fields,
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)

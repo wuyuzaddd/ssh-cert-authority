@@ -125,7 +125,7 @@ func (f *fakeIssuer) Issue(_ context.Context, req signer.IssueRequest) (*signer.
 	}
 	now := time.Date(2026, 12, 9, 8, 0, 14, 0, time.UTC)
 	return &signer.IssuedCertificate{
-		Certificate:        "ssh-ed25519-cert-v01@openssh.com AAAAIExampleCertificateBody",
+		Certificate:        "ssh-ed25519-cert-v01@openssh.com AAAAIExampleCertificateBodyAAAA",
 		CAKeyID:            "ca-2026-01",
 		Serial:             "1844674407370955161",
 		KeyID:              "sshca:" + req.RequestID,
