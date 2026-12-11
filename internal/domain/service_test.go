@@ -232,23 +232,23 @@ func TestSingleDeviceModeCannotRequireTwo(t *testing.T) {
 	}
 }
 
-func TestStandardTTLHardMaxIndependentOfConfig(t *testing.T) {
+func TestStandardTTLHardMaxCapsConfigAboveContract(t *testing.T) {
 	store := memory.New()
 	svc := domain.NewService(store, domain.Config{
 		DefaultTTL:       5 * time.Minute,
-		MaxTTL:           30 * time.Minute,
+		MaxTTL:           2 * time.Hour,
 		BreakGlassMaxTTL: 7 * 24 * time.Hour,
 		ApprovalWindow:   2 * time.Minute,
 		IdempotencyTTL:   time.Hour,
 	})
 	req := baseRequest()
-	req.RequestedTTLSeconds = 3600
+	req.RequestedTTLSeconds = 7200
 	created, _, err := svc.CreateRequest(context.Background(), req, "k", "h")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created.EffectiveTTLSeconds != 1800 {
-		t.Fatalf("effective ttl = %d, want config cap 1800", created.EffectiveTTLSeconds)
+	if created.EffectiveTTLSeconds != 3600 {
+		t.Fatalf("effective ttl = %d, want hard max 3600", created.EffectiveTTLSeconds)
 	}
 }
 
@@ -276,10 +276,10 @@ func TestPrincipalCannotBeDeviceUUID(t *testing.T) {
 func TestTTLClamping(t *testing.T) {
 	h := newHarness(t)
 	req := baseRequest()
-	req.RequestedTTLSeconds = 3600
+	req.RequestedTTLSeconds = 7200
 	created := h.create(req)
 	if created.EffectiveTTLSeconds != 3600 {
-		t.Fatalf("effective ttl = %d, want 3600", created.EffectiveTTLSeconds)
+		t.Fatalf("effective ttl = %d, want hard max 3600", created.EffectiveTTLSeconds)
 	}
 
 	defaulted := baseRequest()

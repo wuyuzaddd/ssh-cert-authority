@@ -112,7 +112,7 @@ type ApproverMatch struct {
 }
 
 const (
-	defaultStandardTTLCap   = int(ttl.StandardMax / time.Second)
+	defaultStandardTTLCap   = 900 // stricter default policy cap; independent of the 3600s hard maximum
 	defaultBreakGlassTTLCap = int(ttl.BreakGlassDefault / time.Second)
 	standardHardMaxTTL      = int(ttl.StandardMax / time.Second)
 	breakGlassHardMaxTTL    = int(ttl.BreakGlassMax / time.Second)

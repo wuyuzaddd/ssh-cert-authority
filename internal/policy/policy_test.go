@@ -569,6 +569,25 @@ func TestEffectiveTTL(t *testing.T) {
 	}
 }
 
+func TestDefaultPolicyTTLCapIs900WhenOmitted(t *testing.T) {
+	provider, err := ParseYAML([]byte(`version: "1"
+policy_id: test
+target_groups:
+  - name: prod
+    target_uuids: ["33333333-3333-4333-8333-333333333333"]
+`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision, err := provider.Evaluate(context.Background(), baseInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision.TTLCap != 900*time.Second {
+		t.Fatalf("default ttl cap = %v, want 900s", decision.TTLCap)
+	}
+}
+
 func TestPolicyDocumentValidation(t *testing.T) {
 	valid := func() string {
 		return `version: "1"

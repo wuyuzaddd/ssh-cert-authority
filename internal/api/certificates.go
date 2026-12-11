@@ -184,12 +184,11 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		}
 		// Persist the denial so Policy_ID / Policy_Reasons reach the audit
 		// outbox even though the HTTP caller receives an error.
-		created, _, createErr := opts.Requests.CreateRequest(r.Context(), req, idempotencyKey, hashRequest(raw, []byte(device.UUID)))
+		_, _, createErr := opts.Requests.CreateRequest(r.Context(), req, idempotencyKey, hashRequest(raw, []byte(device.UUID)))
 		if createErr != nil {
 			writeDomainProblem(w, r, createErr, problemCertificate)
 			return
 		}
-		_ = created
 		writePolicyProblem(w, r, decision, policyErr)
 		return
 	}
@@ -311,11 +310,10 @@ func handleGetCertificate(w http.ResponseWriter, r *http.Request, opts Certifica
 // ---------------------------------------------------------------- approvals ---
 
 func handleListPendingApprovals(w http.ResponseWriter, r *http.Request, opts CertificateOptions) {
-	device, principal, ok := requireApprover(w, r, opts)
+	device, _, ok := requireApprover(w, r, opts)
 	if !ok {
 		return
 	}
-	_ = principal
 
 	limit, ok := parseLimit(w, r)
 	if !ok {
