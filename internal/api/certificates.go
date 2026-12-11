@@ -312,7 +312,9 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", reasonDetail(created.PolicyReasons))
 		return
 	}
-	if created.Status == domain.StatusApproved {
+	// An idempotent replay returns the stored PENDING/APPROVED receipt and must
+	// never invoke the issuer again; the original call owns the signing step.
+	if created.Status == domain.StatusApproved && !replayed {
 		created = issueApproved(r.Context(), opts, created)
 	}
 	if opts.Logger != nil {

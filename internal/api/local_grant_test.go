@@ -248,3 +248,27 @@ func TestLocalGrantDoesNotBypassPolicyDeny(t *testing.T) {
 		t.Fatalf("issuer called %d times after policy denial", h.issuer.calls)
 	}
 }
+
+func TestLocalGrantAutoSignIdempotentReplayDoesNotResign(t *testing.T) {
+	h := newS5Harness(t, 0)
+	h.policy.decision.AutoSignAllowed = true
+	now := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
+	body := createBodyWithGrant(h.signedLocalGrant(now, h.localGrant(now)))
+	headers := map[string]string{"Idempotency-Key": "local-grant-replay"}
+
+	resp, payload := h.request(http.MethodPost, "/v1/certificates", "dev:"+s5Initiator, body, headers)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("first create status=%d body=%s", resp.StatusCode, payload)
+	}
+	if h.issuer.calls != 1 {
+		t.Fatalf("issuer calls after first create = %d, want 1", h.issuer.calls)
+	}
+
+	resp, payload = h.request(http.MethodPost, "/v1/certificates", "dev:"+s5Initiator, body, headers)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("replay status=%d body=%s", resp.StatusCode, payload)
+	}
+	if h.issuer.calls != 1 {
+		t.Fatalf("idempotent replay re-invoked the issuer: calls=%d, want 1", h.issuer.calls)
+	}
+}
