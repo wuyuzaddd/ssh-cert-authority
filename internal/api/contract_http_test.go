@@ -54,6 +54,10 @@ func (contractDeviceService) GetSubject(context.Context, string) (*domain.Subjec
 	return nil, domain.ErrNotFound
 }
 
+func (contractDeviceService) GetDevice(context.Context, string) (*domain.Device, error) {
+	return nil, domain.ErrDeviceNotFound
+}
+
 func (contractDeviceService) AuthorizeApprover(context.Context, string) (*domain.Device, error) {
 	return nil, domain.ErrForbidden
 }

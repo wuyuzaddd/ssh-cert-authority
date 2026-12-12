@@ -841,6 +841,29 @@ func (h *deviceHarness) issueCertificateForDevice(deviceUUID, serial string) *do
 	return created
 }
 
+// TestGetDeviceReadsEnrolledDeviceWithoutApprovalFilter locks the T19 lookup
+// boundary: TransportHop resolution must see non-approval-capable devices, and
+// unknown/invalid UUIDs stay device-not-found rather than surfacing the raw repo
+// error.
+func TestGetDeviceReadsEnrolledDeviceWithoutApprovalFilter(t *testing.T) {
+	h := newDeviceHarness(t)
+	h.enroll(devHeadless, string(domain.ClientTypeLinuxHeadless), subjHuman, h.issueToken(humanSpec(devHeadless, domain.ClientTypeLinuxHeadless)))
+
+	device, err := h.dev.GetDevice(context.Background(), devHeadless)
+	if err != nil {
+		t.Fatalf("GetDevice(%s) = %v, want enrolled headless device", devHeadless, err)
+	}
+	if device.UUID != devHeadless || device.Hostname == "" {
+		t.Fatalf("GetDevice = %+v, want stored device identity", device)
+	}
+	if _, err := h.dev.GetDevice(context.Background(), "99999999-9999-4999-8999-999999999999"); !errors.Is(err, domain.ErrDeviceNotFound) {
+		t.Fatalf("unknown GetDevice = %v, want ErrDeviceNotFound", err)
+	}
+	if _, err := h.dev.GetDevice(context.Background(), "not-a-uuid"); !errors.Is(err, domain.ErrDeviceNotFound) {
+		t.Fatalf("invalid GetDevice = %v, want ErrDeviceNotFound", err)
+	}
+}
+
 func TestAuthorizeApproverRejectsHeadlessAndRevoked(t *testing.T) {
 	h := newDeviceHarness(t)
 	h.enroll(devGUI, string(domain.ClientTypeWindowsGUI), subjHuman, h.issueToken(humanSpec(devGUI, domain.ClientTypeWindowsGUI)))

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"time"
@@ -248,6 +249,38 @@ func pendingFromDomain(req *domain.Request, fallback time.Duration) contract.Pen
 
 func requestSubjectMatches(audit contract.AuditContext, subject *domain.Subject) bool {
 	return subject != nil && string(audit.SubjectUUID) == subject.UUID && audit.SubjectAccount == subject.Account
+}
+
+// bindDeclaredTransportHop resolves a VIA_TRANSPORT_HOP declaration against the
+// enrolled device registry. v1 always authenticates the Initiator; a hop is a
+// declared forwarding peer and can never stand in for the Initiator. The
+// declared hostname must match the registered hostname and is rewritten to the
+// registry value before the request is stored or audited. TransportHop_IP stays
+// a declaration: §3.5 reconciliation may legitimately observe a different
+// source address behind NAT or VPN egress.
+func bindDeclaredTransportHop(ctx context.Context, audit *contract.AuditContext, devices DeviceService) error {
+	if audit.ConnectionMode != contract.ConnectionModeViaTransportHop {
+		return nil
+	}
+	// Validate the declaration shape before identity resolution so an
+	// incomplete hop remains 422 VALIDATION_FAILED instead of being conflated
+	// with an unknown device (403 DEVICE_MISMATCH).
+	if err := domain.ValidateAudit(auditFromContract(*audit)); err != nil {
+		return err
+	}
+	if audit.TransportHopUUID == nil {
+		return domain.ErrInvalidRequest
+	}
+	hop, err := devices.GetDevice(ctx, string(*audit.TransportHopUUID))
+	if err != nil {
+		return domain.ErrDeviceMismatch
+	}
+	if audit.TransportHopHostname != hop.Hostname {
+		return domain.ErrDeviceMismatch
+	}
+	// Persist the registry's canonical hostname, never the caller-declared copy.
+	audit.TransportHopHostname = hop.Hostname
+	return nil
 }
 
 // bindAuthenticatedIdentity overwrites caller-declared identity fields with the

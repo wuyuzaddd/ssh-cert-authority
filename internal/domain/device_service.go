@@ -555,6 +555,19 @@ func (s *DeviceService) GetSubject(ctx context.Context, subjectUUID string) (*Su
 	return s.repo.GetSubject(ctx, subjectUUID)
 }
 
+// GetDevice loads an enrolled device by UUID. This is the plain identity
+// boundary used for declared peers such as a TransportHop: unlike
+// AuthorizeApprover it does not require GUI or approval_capable, because a hop
+// is a forwarding device, not an approver. A malformed or unknown UUID is
+// reported as ErrDeviceNotFound so callers can map it to a single mismatch
+// response.
+func (s *DeviceService) GetDevice(ctx context.Context, deviceUUID string) (*Device, error) {
+	if !IsUUID(deviceUUID) {
+		return nil, ErrDeviceNotFound
+	}
+	return s.repo.GetDevice(ctx, deviceUUID)
+}
+
 // AuthenticateDevice verifies a device token and its mTLS fingerprint, then
 // checks that the device is not revoked. It also records a best-effort
 // heartbeat. S5/S8 use this for every authenticated request.
