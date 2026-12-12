@@ -171,12 +171,8 @@ func mapGCPKMSError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var existing *Error
-	if errors.As(err, &existing) {
-		return err
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return &Error{Code: CodeSigningTimeout, Retryable: true, Err: err}
+	if classified, done := classifiedTransport(err); done {
+		return classified
 	}
 	switch gcpGRPCCode(err) {
 	case codes.DeadlineExceeded:

@@ -196,6 +196,15 @@ func TestIntegrationS5RequestOptionsAndPendingList(t *testing.T) {
 	if len(page) != 1 || page[0].ID != got.ID {
 		t.Fatalf("unexpected pending page: %+v", page)
 	}
+	// The optional cursor must work through the same query as the first page:
+	// paging past the only request returns an empty page, not the request again.
+	past, err := svc.ListPendingRequests(ctx, got.Audit.SubjectUUID, &domain.RequestCursor{CreatedAt: got.CreatedAt, RequestID: got.ID}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(past) != 0 {
+		t.Fatalf("cursor page = %+v, want empty", past)
+	}
 	routed, err := svc.ListPendingRequestsForApprover(ctx, "99999999-9999-4999-8999-999999999999", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", nil, 10)
 	if err != nil {
 		t.Fatal(err)

@@ -196,6 +196,14 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("configure source IP resolver: %w", err)
 	}
 
+	// The approval assertion is contract-optional but policy-gated. The YAML
+	// policy (directly or behind the OPA guard) owns the switch; a provider
+	// that does not expose it keeps the secure default of requiring it.
+	requireApprovalAssertion := true
+	if assertionPolicy, ok := policyProvider.(interface{ RequireApprovalAssertion() bool }); ok {
+		requireApprovalAssertion = assertionPolicy.RequireApprovalAssertion()
+	}
+
 	handler := api.NewHandlerWithServices(store.Ping, logger, api.DeviceOptions{
 		Service: deviceSvc,
 		Admin: func(token string) (string, error) {
@@ -222,11 +230,12 @@ func run(logger *slog.Logger) error {
 				AuthMethod: claims.AMR,
 			}, nil
 		},
-		RequirePeerCert:  cfg.TLSCertFile != "",
-		PollAfterSeconds: cfg.PollAfterSeconds,
-		ApproverFallback: cfg.ApproverFallback,
-		SourceIP:         sourceIPResolver,
-		Logger:           logger,
+		RequirePeerCert:          cfg.TLSCertFile != "",
+		PollAfterSeconds:         cfg.PollAfterSeconds,
+		ApproverFallback:         cfg.ApproverFallback,
+		SourceIP:                 sourceIPResolver,
+		Logger:                   logger,
+		RequireApprovalAssertion: &requireApprovalAssertion,
 	})
 	srv := api.NewServerWithHandler(cfg.ListenAddr, handler)
 	if cfg.TLSCertFile != "" {

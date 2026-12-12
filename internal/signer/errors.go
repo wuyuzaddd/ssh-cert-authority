@@ -96,6 +96,21 @@ func contextError(ctx context.Context) error {
 	}
 }
 
+// classifiedTransport returns err unchanged when a backend already classified
+// it, or maps a context deadline to SIGNING_TIMEOUT. The bool reports whether
+// classification is complete; the caller only handles backend-specific codes
+// when it is false.
+func classifiedTransport(err error) (error, bool) {
+	var existing *Error
+	if errors.As(err, &existing) {
+		return err, true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &Error{Code: CodeSigningTimeout, Retryable: true, Err: err}, true
+	}
+	return nil, false
+}
+
 // mapTransportError classifies HTTP/network failures for remote signers. A
 // timeout is SIGNING_TIMEOUT; other transport failures are retryable
 // KMS_UNAVAILABLE. Policy/auth failures are mapped by the caller from the HTTP
@@ -104,12 +119,8 @@ func mapTransportError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var existing *Error
-	if errors.As(err, &existing) {
-		return err
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return &Error{Code: CodeSigningTimeout, Retryable: true, Err: err}
+	if classified, done := classifiedTransport(err); done {
+		return classified
 	}
 	return &Error{Code: CodeKMSUnavailable, Retryable: true, Err: err}
 }

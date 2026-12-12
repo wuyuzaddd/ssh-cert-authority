@@ -164,18 +164,26 @@ func statusFromDomain(req *domain.Request, pollAfter int) contract.CertificateSt
 func pendingFromDomain(req *domain.Request, fallback time.Duration) contract.PendingApproval {
 	fallback = requestFallback(req, fallback)
 	flags := []contract.RiskFlag{}
-	level := contract.RiskLevel("LOW")
+	level := contract.RiskLevelLow
 	if req.Audit.AppContextSource == domain.AppContextSourceUnavailable {
-		flags = append(flags, contract.RiskFlag("APP_CONTEXT_UNAVAILABLE"))
-		level = contract.RiskLevel("MEDIUM")
+		flags = append(flags, contract.RiskFlagAppContextUnavailable)
+		level = contract.RiskLevelMedium
 	}
 	if req.Audit.AppContext == "unknown" {
-		flags = append(flags, contract.RiskFlag("UNKNOWN_APP_CONTEXT"))
-		level = contract.RiskLevel("MEDIUM")
+		flags = append(flags, contract.RiskFlagUnknownAppContext)
+		level = contract.RiskLevelMedium
+	}
+	// Data dictionary §3.5: an unreconcilable declared/observed public IP pair
+	// keeps both raw values and raises risk. HIGH is deliberate (not CRITICAL):
+	// the device and approval chain are still authenticated, but the network
+	// origin cannot be trusted, so an approver must look before approving.
+	if req.Audit.IPResolution == domain.IPResolutionAmbiguous {
+		flags = append(flags, contract.RiskFlagSourceIPMismatch, contract.RiskFlagIPAmbiguous)
+		level = contract.RiskLevelHigh
 	}
 	// S1/S5 do not persist the attestation payload yet, so pending approvals
 	// conservatively surface ATTESTATION_MISSING until S7 wires verification.
-	flags = append(flags, contract.RiskFlag("ATTESTATION_MISSING"))
+	flags = append(flags, contract.RiskFlagAttestationMissing)
 
 	out := contract.PendingApproval{
 		RequestID:           contract.UUID(req.ID),

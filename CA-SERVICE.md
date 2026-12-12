@@ -141,7 +141,11 @@ a certificate on their own.
 ### Approval trust chain (T10)
 
 Every decision (`POST /v1/approvals/{request_id}/decision`) requires a
-device-signed assertion; a stolen approver token alone cannot decide.
+device-signed assertion by default (policy `require_approval_assertion=true`);
+a stolen approver token alone cannot decide. The contract field stays optional
+so a deployment can set `require_approval_assertion=false`; an assertion that
+is presented is still verified, and `authenticated_at` freshness is always
+enforced.
 
 - The approver account, Subject UUID, device and auth method come from the
   authenticated approver token plus the registered device record. Body
@@ -158,14 +162,18 @@ device-signed assertion; a stolen approver token alone cannot decide.
 - Missing or invalid assertions return `403 FORBIDDEN` with
   `errors[].code=ASSERTION_REQUIRED` / `ASSERTION_INVALID`; a stale/future
   `approver.authenticated_at` (5 minute window, 30 second skew) returns
-  `403 FORBIDDEN` with `errors[].code=ASSERTION_EXPIRED`. The frozen
+  `403 FORBIDDEN` with `errors[].code=ASSERTION_EXPIRED`. When policy disables
+  the assertion gate, a missing assertion is accepted but an invalid one is
+  still rejected, and the freshness check still runs. The frozen
   `problem.schema.json` enum has no `ASSERTION_*` top-level codes, so the
   stable contract code stays `FORBIDDEN` and the precise code is carried in the
   standard field-error array. A stale body `expected_revision` still returns
   `409 REVISION_CONFLICT`.
 - `APPROVAL_GRANTED`/`APPROVAL_DENIED` audit records `Approver_UUID`,
   `Approver_Account`, `Approver_Device_UUID`, `Approval_Method`, `reason`,
-  `Approval_Assertion_Verified` and `Approval_Authenticated_At`.
+  `Approval_Assertion_Verified` and `Approval_Authenticated_At`. The
+  assertion flag is written for every approval, including `false` on the
+  policy-gated token-only path.
 - Devices enrolled before migration `0006_s5_device_signing_key.sql` have no
   registered signing key and fail closed until re-enrolled.
 
@@ -191,8 +199,13 @@ Verification rejects a grant when:
   fingerprint;
 - `process_identity` is empty or outside the contract limits (it is bound by
   the signature; the CA has no server-side process registry);
-- `expires_at` is not after `issued_at`, the grant is expired, or `issued_at`
-  is in the future beyond the 30 second clock skew.
+- `expires_at - issued_at` is outside the server-enforced 1–1440 minute
+  (inclusive) window. Exactly 1 minute and exactly 1440 minutes are accepted;
+  59 seconds and 1441 minutes are rejected with `LIFETIME_INVALID`. The bound
+  is derived from the signed timestamps, so a client cannot turn a remembered
+  authorization into a long-lived credential;
+- the grant is expired, or `issued_at` is in the future beyond the 30 second
+  clock skew.
 
 A rejected grant returns `403 FORBIDDEN` with `LOCAL_GRANT_INVALID` plus a stable
 subreason in the detail (`EXPIRED`, `DEVICE_MISMATCH`, `TARGET_MISMATCH`,
@@ -349,6 +362,7 @@ YAML fields (top level unless noted):
 | `required_approvals` | `0/1/2`, default 1; target groups may raise it (but must stay 1 in single-device mode). `0` requires `auto_sign_allowed=true` |
 | `auto_sign_allowed` | Policy permits the LocalGrant fast path; final auto-sign also requires a verified LocalGrant assertion (T11). A zero-approval request without a valid grant is rejected |
 | `break_glass_allowed` | Policy permits pre-issued BreakGlass cache certificates |
+| `require_approval_assertion` | Gate for the device-signed approval assertion, default `true`. `false` allows a token-only decision when no assertion is presented; a presented assertion is still verified and `authenticated_at` freshness is unchanged |
 | `approver_routing.default_self` | GUI initiator is its own default approver |
 | `approver_routing.designated` / `designated_device_uuid` | Fallback GUI device when self-approval/rules do not resolve |
 | `approver_routing.fallback_after_seconds` | Policy-controlled fallback window, `1–300`, default 15; returned as `Decision.ApproverFallback` (no hard-coded 15s in S5) |
@@ -460,7 +474,12 @@ by being too permissive.
   same-Subject GUI devices may see the request when
   `Decision.ApproverFallbackEnabled` is true. The inbox also includes routed
   secondary approvers, is ordered by `(created_at, request_id)`, and uses an
-  opaque cursor.
+  opaque cursor. Pending snapshots map audit facts to risk: when
+  `IP_Resolution=AMBIGUOUS` (declared and observed public addresses cannot be
+  reconciled), `risk.flags` carries both `SOURCE_IP_MISMATCH` and
+  `IP_AMBIGUOUS` and `risk.level` is `HIGH`. `HIGH` rather than `CRITICAL` is
+  deliberate: the device/approval chain is authenticated, but the network
+  origin is unverifiable, so the approver must inspect the request.
 - `POST /v1/approvals/{id}/decision` requires `expected_revision`, matches the
   body device UUID to the authenticated approver device, records the decision
   through the S1 state machine, then signs on `APPROVED`. `RecordApprovalActivity`

@@ -578,8 +578,11 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 	if _, ok := payload["Approver_Device_UUID"]; !ok && req.Audit.ApproverDeviceUUID != "" {
 		payload["Approver_Device_UUID"] = req.Audit.ApproverDeviceUUID
 	}
-	if actor.AssertionVerified {
-		payload["Approval_Assertion_Verified"] = true
+	// Record the boolean for every approval actor, including the policy-gated
+	// path where no assertion was presented: omitting it would look the same
+	// as a verified assertion to an audit consumer.
+	if actor.SubjectUUID != "" {
+		payload["Approval_Assertion_Verified"] = actor.AssertionVerified
 	}
 	if !actor.AuthenticatedAt.IsZero() {
 		payload["Approval_Authenticated_At"] = actor.AuthenticatedAt.UTC()

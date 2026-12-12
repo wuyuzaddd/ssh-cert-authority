@@ -50,8 +50,9 @@ var (
 	// ErrScopeMismatch covers a grant bound to a different device, target or
 	// principal than the certificate request.
 	ErrScopeMismatch = errors.New("local grant scope does not match the request")
-	// ErrLifetimeInvalid means expires_at is not after issued_at, or the grant
-	// is presented outside its validity window.
+	// ErrLifetimeInvalid means expires_at is outside the server-enforced
+	// 1–1440 minute lifetime (inclusive), or the grant is presented outside its
+	// validity window.
 	ErrLifetimeInvalid = errors.New("local grant is outside its validity window")
 	// ErrSignatureMissing means the grant carried no signature.
 	ErrSignatureMissing = errors.New("local grant signature is required")
@@ -129,6 +130,7 @@ func CanonicalPayload(g Grant) []byte {
 // Verify checks the grant scope, lifetime and device signature. now and
 // clockSkew bound client clock drift for issued_at; expires_at has no grace
 // because a remembered authorization must stop exactly when it says it does.
+// The signed lifetime must stay within [MinLifetime, MaxLifetime].
 func Verify(g Grant, devicePublicKeyPEM string, scope Scope, now time.Time, clockSkew time.Duration) error {
 	if err := validateShape(g); err != nil {
 		return err
@@ -183,8 +185,18 @@ func validateScope(g Grant, scope Scope) error {
 	return nil
 }
 
+const (
+	// MinLifetime and MaxLifetime bound a LocalGrant's validity window. A
+	// remembered authorization is only useful for a short, server-bounded
+	// period: one minute is enough for a single request, 24 hours is the hard
+	// ceiling so a grant can never become a long-lived offline credential.
+	MinLifetime = time.Minute
+	MaxLifetime = 24 * time.Hour
+)
+
 func validateLifetime(g Grant, now time.Time, clockSkew time.Duration) error {
-	if !g.ExpiresAt.After(g.IssuedAt) {
+	lifetime := g.ExpiresAt.Sub(g.IssuedAt)
+	if lifetime < MinLifetime || lifetime > MaxLifetime {
 		return &Error{Reason: ReasonLifetimeInvalid, Err: ErrLifetimeInvalid}
 	}
 	if clockSkew < 0 {

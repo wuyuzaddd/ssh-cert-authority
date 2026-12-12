@@ -154,6 +154,43 @@ func TestVerifyRejectsBadLifetime(t *testing.T) {
 	}
 }
 
+// TestVerifyEnforcesLifetimeBounds pins the server-side 1–1440 minute limit.
+// The grant is re-signed for each case so only the lifetime can fail.
+func TestVerifyEnforcesLifetimeBounds(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := publicKeyPEM(t, pub)
+	issued := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name     string
+		lifetime time.Duration
+		want     string
+	}{
+		{name: "minimum one minute", lifetime: time.Minute},
+		{name: "below minimum 59 seconds", lifetime: 59 * time.Second, want: localgrant.ReasonLifetimeInvalid},
+		{name: "maximum 1440 minutes", lifetime: 1440 * time.Minute},
+		{name: "above maximum 1441 minutes", lifetime: 1441 * time.Minute, want: localgrant.ReasonLifetimeInvalid},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			grant := testGrant()
+			grant.IssuedAt = issued
+			grant.ExpiresAt = issued.Add(tc.lifetime)
+			grant.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, localgrant.CanonicalPayload(grant)))
+
+			// now == issued_at so neither expiry nor not-yet-valid can mask the
+			// lifetime-bound result.
+			err := localgrant.Verify(grant, keyPEM, testScope(), issued, 30*time.Second)
+			if got := localgrant.Code(err); got != tc.want {
+				t.Fatalf("code = %q, want %q (err=%v)", got, tc.want, err)
+			}
+		})
+	}
+}
+
 func TestVerifyRejectsMissingAndForgedSignature(t *testing.T) {
 	grant, keyPEM := signedGrant(t)
 	now := time.Date(2026, 12, 9, 8, 5, 0, 0, time.UTC)
