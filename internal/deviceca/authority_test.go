@@ -24,6 +24,48 @@ func makeCSR(t *testing.T, key any, commonName string) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
 }
 
+func TestIssueClientCertificateReturnsNamedResult(t *testing.T) {
+	ca, err := NewEphemeral()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, time.March, 1, 12, 0, 0, 0, time.UTC)
+	ca.WithClock(func() time.Time { return now })
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const ttl = 90 * time.Minute
+	issued, err := ca.IssueClientCertificate(makeCSR(t, key, "device"), "d0000000-0000-4000-8000-000000000003", "win-gui-03", ttl)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	block, _ := pem.Decode([]byte(issued.CertPEM))
+	if block == nil || block.Type != "CERTIFICATE" {
+		t.Fatalf("CertPEM is not a CERTIFICATE PEM: %q", issued.CertPEM)
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(issued.ChainPEM) != 1 || issued.ChainPEM[0] != string(ca.CertificatePEM()) {
+		t.Fatalf("ChainPEM = %v, want the device CA PEM", issued.ChainPEM)
+	}
+	sum := sha256.Sum256(cert.Raw)
+	if issued.Fingerprint != hex.EncodeToString(sum[:]) {
+		t.Fatalf("Fingerprint = %s, want SHA-256 of the parsed certificate", issued.Fingerprint)
+	}
+	if !issued.NotAfter.Equal(cert.NotAfter) {
+		t.Fatalf("NotAfter = %s, parsed certificate NotAfter = %s", issued.NotAfter, cert.NotAfter)
+	}
+	if !issued.NotAfter.Equal(now.Add(ttl)) {
+		t.Fatalf("NotAfter = %s, want %s", issued.NotAfter, now.Add(ttl))
+	}
+}
+
 func TestIssueClientCertificateBindsDeviceUUID(t *testing.T) {
 	ca, err := NewEphemeral()
 	if err != nil {
@@ -38,14 +80,14 @@ func TestIssueClientCertificateBindsDeviceUUID(t *testing.T) {
 	csr := makeCSR(t, key, "evil-admin")
 
 	const deviceUUID = "d0000000-0000-4000-8000-000000000001"
-	certPEM, chain, fingerprint, notAfter, err := ca.IssueClientCertificate(csr, deviceUUID, "win-gui-01", time.Hour)
+	issued, err := ca.IssueClientCertificate(csr, deviceUUID, "win-gui-01", time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(chain) != 1 {
-		t.Fatalf("chain length = %d", len(chain))
+	if len(issued.ChainPEM) != 1 {
+		t.Fatalf("chain length = %d", len(issued.ChainPEM))
 	}
-	block, _ := pem.Decode([]byte(certPEM))
+	block, _ := pem.Decode([]byte(issued.CertPEM))
 	if block == nil {
 		t.Fatal("certificate PEM did not decode")
 	}
@@ -63,11 +105,11 @@ func TestIssueClientCertificateBindsDeviceUUID(t *testing.T) {
 		t.Fatalf("unexpected EKU: %+v", cert.ExtKeyUsage)
 	}
 	sum := sha256.Sum256(cert.Raw)
-	if fingerprint != hex.EncodeToString(sum[:]) {
-		t.Fatalf("fingerprint mismatch: %s", fingerprint)
+	if issued.Fingerprint != hex.EncodeToString(sum[:]) {
+		t.Fatalf("fingerprint mismatch: %s", issued.Fingerprint)
 	}
-	if !notAfter.After(time.Now()) {
-		t.Fatalf("notAfter = %s", notAfter)
+	if !issued.NotAfter.After(time.Now()) {
+		t.Fatalf("notAfter = %s", issued.NotAfter)
 	}
 	if len(cert.DNSNames) != 1 || cert.DNSNames[0] != "win-gui-01" {
 		t.Fatalf("unexpected DNS names: %+v", cert.DNSNames)
@@ -111,7 +153,7 @@ func TestIssueClientCertificateRejectsBadCSR(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, _, err := ca.IssueClientCertificate([]byte("not a csr"), "d0000000-0000-4000-8000-000000000001", "h", time.Hour); err == nil {
+	if _, err := ca.IssueClientCertificate([]byte("not a csr"), "d0000000-0000-4000-8000-000000000001", "h", time.Hour); err == nil {
 		t.Fatal("expected invalid CSR error")
 	}
 
@@ -120,7 +162,7 @@ func TestIssueClientCertificateRejectsBadCSR(t *testing.T) {
 		t.Fatal(err)
 	}
 	csr := makeCSR(t, weak, "device")
-	if _, _, _, _, err := ca.IssueClientCertificate(csr, "d0000000-0000-4000-8000-000000000001", "h", time.Hour); err == nil {
+	if _, err := ca.IssueClientCertificate(csr, "d0000000-0000-4000-8000-000000000001", "h", time.Hour); err == nil {
 		t.Fatal("expected weak RSA rejection")
 	}
 }
@@ -134,15 +176,15 @@ func TestFingerprintPEM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	certPEM, _, fingerprint, _, err := ca.IssueClientCertificate(makeCSR(t, key, "device"), "d0000000-0000-4000-8000-000000000002", "h", time.Hour)
+	issued, err := ca.IssueClientCertificate(makeCSR(t, key, "device"), "d0000000-0000-4000-8000-000000000002", "h", time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := FingerprintPEM([]byte(certPEM))
+	got, err := FingerprintPEM([]byte(issued.CertPEM))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != fingerprint {
-		t.Fatalf("FingerprintPEM = %s, want %s", got, fingerprint)
+	if got != issued.Fingerprint {
+		t.Fatalf("FingerprintPEM = %s, want %s", got, issued.Fingerprint)
 	}
 }
