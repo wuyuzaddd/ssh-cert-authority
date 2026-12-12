@@ -245,6 +245,15 @@ type Request struct {
 	// routed approvers for this request, primary first. Two-person approval
 	// uses it to reject an arbitrary GUI as the second approver.
 	ApproverDeviceUUIDs []string
+	// AllowCrossSubjectApprover snapshots approver_routing.allow_cross_subject
+	// at create time. It only governs the primary routing target; the second
+	// approver remains gated by route eligibility (rule 20 / T12).
+	AllowCrossSubjectApprover bool
+	// ApproverRoutingReason records how policy resolved the primary approver
+	// (APPROVER_RULE[:name], APPROVER_DESIGNATED, APPROVER_EXPLICIT,
+	// SELF_APPROVAL). Only rule/designated reasons authorize a cross-Subject
+	// primary route.
+	ApproverRoutingReason string
 
 	CertificateOptions *CertificateOptions
 

@@ -93,6 +93,11 @@ func tighten(primary, guard Decision) (Decision, error) {
 		if guard.ApproverDeviceUUID != "" {
 			merged.ApproverDeviceUUID = guard.ApproverDeviceUUID
 			merged.ApproverDeviceUUIDs = dedupePreserveOrder(append(append([]string(nil), guard.ApproverDeviceUUIDs...), guard.ApproverDeviceUUID))
+			// A guard-supplied approver is not one of the policy rule /
+			// designated routes, and a guard may never widen routing. Keep the
+			// primary-route subject check fail closed.
+			merged.ApproverRoutingReason = ApproverRoutingGuard
+			merged.AllowCrossSubject = false
 		}
 	}
 	if !guard.AutoSignAllowed {

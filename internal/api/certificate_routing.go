@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+	"github.com/cloudtools/ssh-cert-authority/internal/policy"
 )
 
 func requestFallback(req *domain.Request, fallback time.Duration) time.Duration {
@@ -36,9 +37,56 @@ func containsString(values []string, value string) bool {
 	return false
 }
 
+// appendReasonOnce keeps audit reason lists free of duplicates while preserving
+// the policy provider's original order.
+func appendReasonOnce(reasons []string, reason string) []string {
+	if containsString(reasons, reason) {
+		return reasons
+	}
+	return append(reasons, reason)
+}
+
 func canApproveRequest(req *domain.Request, device *domain.Device, approvals []domain.Approval, now time.Time, fallback time.Duration, fallbackEnabled bool) bool {
 	_, ok := approvalRoutingDenial(req, device, approvals, now, fallback, fallbackEnabled)
 	return ok
+}
+
+// approverSubjectRoutingDenial enforces data-dictionary §10 rule 18b for the
+// primary routing target. An approver device is eligible when:
+//
+//  1. it belongs to the request Subject (unchanged rule);
+//  2. the request Subject is SERVICE and the device belongs to its owner
+//     (default owner route — independent of allow_cross_subject);
+//  3. it belongs to another Subject only when the policy switch
+//     approver_routing.allow_cross_subject is on AND the device was resolved by
+//     a policy rule or designated_device_uuid. A body-supplied
+//     Approver_Device_UUID (APPROVER_EXPLICIT) never qualifies.
+//
+// This is the primary route only. Rule 18a (each approval's authenticated
+// Subject owns its device) and the second-approver routing rules remain
+// unchanged.
+func approverSubjectRoutingDenial(req *domain.Request, approverSubjectUUID string) (string, bool) {
+	if req == nil {
+		return "request is missing", false
+	}
+	if approverSubjectUUID == "" {
+		return "approver device has no stored Subject", false
+	}
+	if approverSubjectUUID == req.Audit.SubjectUUID {
+		return "", true
+	}
+	if req.Audit.SubjectType == domain.SubjectTypeService &&
+		req.Audit.SubjectOwnerUUID != "" &&
+		approverSubjectUUID == req.Audit.SubjectOwnerUUID {
+		return "", true
+	}
+	if !req.AllowCrossSubjectApprover {
+		return "cross-Subject approval routing is disabled by policy", false
+	}
+	if !policy.PolicyResolvedApprover(req.ApproverRoutingReason) {
+		return "cross-Subject approval routing requires a policy rule or designated approver device", false
+	}
+	return "", true
 }
 
 // approvalRoutingDenial is the single eligibility decision for listing and
@@ -73,7 +121,7 @@ func approvalRoutingDenial(req *domain.Request, device *domain.Device, approvals
 
 	if req.RequiredApprovals < 2 {
 		if routed != "" && routed == device.UUID {
-			return "", true
+			return approverSubjectRoutingDenial(req, device.SubjectUUID)
 		}
 		if device.SubjectUUID != req.Audit.SubjectUUID {
 			return "approval is routed to another device", false
@@ -92,7 +140,7 @@ func approvalRoutingDenial(req *domain.Request, device *domain.Device, approvals
 	// approval-capable.
 	if len(approverSubjects) == 0 {
 		if routed != "" && routed == device.UUID {
-			return "", true
+			return approverSubjectRoutingDenial(req, device.SubjectUUID)
 		}
 		if device.SubjectUUID == req.Audit.SubjectUUID {
 			if !fallbackEnabled {

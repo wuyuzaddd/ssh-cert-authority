@@ -111,6 +111,7 @@ const requestColumns = `
 	connection_mode, app_context, app_context_source,
 	transport_hop_uuid, transport_hop_hostname, transport_hop_ip, transport_hop_session_id,
 	required_approvals, single_device_mode, approver_fallback_seconds, approver_fallback_enabled, approver_device_uuids,
+	allow_cross_subject_approver, approver_routing_reason,
 	policy_id, policy_reasons, policy_decision, policy_denied,
 	certificate_options, decision, failure, certificate, purged_at,
 	observed_source_ip, effective_public_ip, ip_resolution, declared_ip_class, observed_ip_class`
@@ -142,7 +143,7 @@ func (b *baseRepo) CreateRequest(ctx context.Context, r *domain.Request) error {
 		INSERT INTO certificate_requests (`+requestColumns+`)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
 		        $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,
-		        $41,$42,$43,$44,$45,$46,$47,$48,$49,$50,$51,$52)`,
+		        $41,$42,$43,$44,$45,$46,$47,$48,$49,$50,$51,$52,$53,$54)`,
 		r.ID, string(r.Status), r.Revision, r.CreatedAt, r.UpdatedAt, r.ExpiresAt,
 		r.RequestedTTLSeconds, r.EffectiveTTLSeconds, string(r.CertificatePurpose), r.BreakGlassEntitlementID,
 		r.Principals, r.PublicKey, r.PublicKeyFingerprintSHA256,
@@ -154,6 +155,7 @@ func (b *baseRepo) CreateRequest(ctx context.Context, r *domain.Request) error {
 		string(r.Audit.ConnectionMode), r.Audit.AppContext, string(r.Audit.AppContextSource),
 		nullableText(r.Audit.TransportHopUUID), r.Audit.TransportHopHostname, r.Audit.TransportHopIP, r.Audit.TransportHopSessionID,
 		r.RequiredApprovals, r.SingleDeviceMode, r.ApproverFallbackSeconds, r.ApproverFallbackEnabled, approverUUIDs,
+		r.AllowCrossSubjectApprover, r.ApproverRoutingReason,
 		r.PolicyID, reasons, r.PolicyDecision, r.PolicyDenied,
 		options, decision, failure, certificate, r.PurgedAt,
 		r.Audit.ObservedSourceIP, r.Audit.EffectivePublicIP, string(r.Audit.IPResolution), string(r.Audit.DeclaredIPClass), string(r.Audit.ObservedIPClass))
@@ -450,6 +452,7 @@ func scanRequest(row pgx.Row) (*domain.Request, error) {
 		&connectionMode, &appContext, &appContextSource,
 		&transportHopUUID, &r.Audit.TransportHopHostname, &r.Audit.TransportHopIP, &r.Audit.TransportHopSessionID,
 		&r.RequiredApprovals, &r.SingleDeviceMode, &r.ApproverFallbackSeconds, &r.ApproverFallbackEnabled, &approverUUIDs,
+		&r.AllowCrossSubjectApprover, &r.ApproverRoutingReason,
 		&r.PolicyID, &policyReasons, &r.PolicyDecision, &r.PolicyDenied,
 		&options, &decision, &failure, &certJSON, &purgedAt,
 		&observedSourceIP, &effectivePublicIP, &ipResolution, &declaredIPClass, &observedIPClass,
