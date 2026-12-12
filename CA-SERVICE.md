@@ -428,13 +428,15 @@ SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disa
 | `YAMLProvider` | Built-in default policy: principal allowlist, target groups, TTL caps, required approvals, BreakGlass, single-device mode, approver routing |
 | `OPAProvider` | Optional OPA/Rego HTTP decision endpoint; timeout, non-2xx, malformed or ambiguous results fail closed |
 | `GuardedProvider` | Runs YAML as the base and OPA as a deny/tighten-only guard |
-| `AttributeProvider` | Read-only IdP/CMDB attribute adapter (`HTTPAttributeProvider`, `StaticAttributeProvider`); it supplies group attributes and never returns ALLOW/DENY. OPA and HTTP attributes share one HTTP client and a 1 MiB response limit |
+| `AttributeProvider` | Read-only IdP/CMDB attribute adapter (`HTTPAttributeProvider`, `StaticAttributeProvider`); it supplies group attributes and never returns ALLOW/DENY. OPA and HTTP attributes share helper settings and a 1 MiB response limit; each may construct its own `http.Client` when none is injected |
 
 Evaluation never signs a certificate. The S5 API layer applies the returned
-`TTLCap`, `RequiredApprovals`, `AutoSignAllowed`, `BreakGlassAllowed`,
-`ApproverDeviceUUID`, `PrimaryApproverRoute` (typed route + `allow_cross_subject` snapshot),
+`TTLCap`, `RequiredApprovals`, `AutoSignAllowed`, `ApproverDeviceUUID`,
+`PrimaryApproverRoute` (typed route + `allow_cross_subject` snapshot),
 `ApproverDeviceUUIDs`, `ApproverFallback`, `ApproverFallbackEnabled` and
-`SingleDeviceMode`, then stores `PolicyID` / `PolicyReasons` on the request.
+`SingleDeviceMode`. `BreakGlassAllowed` is returned as a policy-output field;
+break-glass eligibility itself is enforced by policy TTL/deny rules and S1
+entitlement/TTL checks, not by a second S5 gate., then stores `PolicyID` / `PolicyReasons` on the request.
 The audit outbox writes `Policy_ID`, `Policy_Decision` and `Policy_Reasons`
 with `REQUEST_RECEIVED`.
 
@@ -547,8 +549,9 @@ by being too permissive.
   `AutoSignAllowed=true` **and** a verified LocalGrant assertion, otherwise the
   request is rejected with `FORBIDDEN`. S5 then applies
   `Decision.EffectiveTTL`, `RequiredApprovals`, `SingleDeviceMode`,
-  `BreakGlassAllowed`, `ApproverFallback`, `ApproverFallbackEnabled`,
-  `ApproverDeviceUUID` and `ApproverDeviceUUIDs`; the routed approver is re-checked against the S2 device
+  `ApproverFallback`, `ApproverFallbackEnabled`, `ApproverDeviceUUID` and
+  `ApproverDeviceUUIDs`. `Decision.BreakGlassAllowed` is recorded as a policy
+  output; break-glass refusal remains policy/TTL-driven, not an S5 gate.; the routed approver is re-checked against the S2 device
   table for GUI + `approval_capable` + Subject ownership.
   The CA never signs offline and never issues a zero-approval request without
   verified auto-sign authorization.
