@@ -384,9 +384,9 @@ service refuses to start without them. Environment variables:
 | `SSHCA_OPENBAO_ADDRESS` / `SSHCA_OPENBAO_TOKEN` / `SSHCA_OPENBAO_MOUNT` / `SSHCA_OPENBAO_KEY_NAME` / `SSHCA_OPENBAO_NAMESPACE` | OpenBao Transit inputs |
 | `SSHCA_GCP_KMS_KEY_NAME` | GCP KMS key resource |
 
-`/healthz` is liveness; `/readyz` checks Postgres. S2 device and S5
-certificate/approval routes are implemented; S6 trust/KRL and S7 audit upload
-remain contract-shaped `501` stubs until their owning sessions.
+`/healthz` is liveness; `/readyz` checks Postgres. S2 device, S5
+certificate/approval and S6 trust/KRL routes are implemented; S7 audit upload
+remains a contract-shaped `501` stub until its owning session.
 
 An `EXPIRED` request remains readable through `SSHCA_REQUEST_RETENTION_SECONDS`;
 after the cleanup worker purges it, polling returns `410 REQUEST_EXPIRED`.
@@ -412,9 +412,14 @@ go vet ./...
 # headless 403, revision conflict 409, two-person approval, policy-deny audit.
 go test ./internal/api -run 'TestCreate|TestStatus|TestConcurrent|TestHeadless|TestRevision|TestLongPoll|TestTwoPerson|TestPolicyDeny' -v
 
+# S6 trust tests: CA key invariants, bundle ETag/304, cumulative KRL and
+# ssh-keygen parsing/revocation (skipped only when ssh-keygen is unavailable).
+go test ./internal/domain -run Trust -v
+go test ./internal/api -run 'Trust|CAPublicKeys|RevocationsKRL|KRLUpdate' -v
+
 # Postgres integration tests (migrations, concurrent revision, duplicate
 # approval, idempotency conflict, expiry outbox, request options, pending
-# inbox, device enrolment/revocation, stale-approval sweep)
+# inbox, device enrolment/revocation, stale-approval sweep, trust bundle/KRL)
 SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
   go test ./internal/store/postgres -run Integration -v
 ```
@@ -615,6 +620,43 @@ The internal manager issues approver tokens with their own
 device UUID, AMR and mTLS fingerprint. S5 must keep calling
 `DeviceService.AuthorizeApprover` after token verification so a revoked or
 non-approval-capable device cannot use an otherwise valid token.
+
+## CA trust bundle and KRL (S6)
+
+Migration `0010_s6_trust.sql` adds the internal `trust_events` stream and the
+`bundle_version_seq`/`krl_version_seq` sequences. CA private keys never enter
+Postgres; `ca_keys` stores only the OpenSSH public key, algorithm, fingerprint
+and lifecycle metadata. Every CA key, bundle and KRL mutation runs in one
+transaction under a Postgres advisory lock, so the "at least one `ACTIVE` key"
+check and version allocation cannot race.
+
+- `POST`-equivalent provisioning is the domain `TrustService.AddCAKey`; the
+  management CLI lands in T56. Deprecation requires `deprecated_at`,
+  `grace_period_ends_at` and `replaced_by_key_id`, and the grace floor is
+  `deprecated_at + max TTL + clock skew`. Deprecating or revoking the last
+  `ACTIVE` key fails with a stable domain error.
+- `GET /v1/ca/public-keys` and `GET /v1/revocations/krl` require a device token
+  and, when TLS is configured, a verified mTLS peer certificate. Bundles are
+  persisted JSON with ETag `"bundle-<version>"`; KRLs are persisted binaries
+  with ETag `"krl-<version>"`. Both return `304` for a matching
+  `If-None-Match`. Once materialized, a GET never allocates a new version; the
+  first GET may lazily create the initial bundle/empty KRL.
+- A new KRL is allocated only when unassigned `pending_revocations` exist. All
+  unassigned rows are stamped with the new version in the same transaction, and
+  the KRL contains every revocation with `krl_version <= N` grouped by CA key,
+  sorted and deduplicated. The response carries `X-KRL-Version` and
+  `X-KRL-Generated-At`. A KRL bump also bumps the bundle because
+  `revocation.krl_version` changed.
+- The served KRL is **unsigned** (`KRL_SECTION_SIGNATURE` is never emitted).
+  OpenSSH >= 9.4 rejects KRLs containing that section, and the frozen contract
+  serves the binary over authenticated mTLS. Clients must install it through a
+  privileged helper; the CA relies on mTLS, not a detached signature.
+- `trust_events` records CA key/bundle/KRL changes with kind, version, key,
+  actor, reason and time. It deliberately does **not** reuse the contract
+  `AuditEvent`, which is bound to a `RequestID` and has no trust event types.
+  **Accepted risk:** `trust_events` is not forwarded to S7 WORM and is not part
+  of the hash-chained audit stream; it is protected by Postgres permissions and
+  backup/retention controls only.
 
 ## Security invariants
 
