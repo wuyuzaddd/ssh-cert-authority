@@ -83,6 +83,10 @@ func (d *Document) normalizeAndValidate() error {
 		falseValue := false
 		d.BreakGlassAllowed = &falseValue
 	}
+	if d.RequireApprovalAssertion == nil {
+		trueValue := true
+		d.RequireApprovalAssertion = &trueValue
+	}
 	if d.ApprovalCapability.Allow == nil {
 		trueValue := true
 		d.ApprovalCapability.Allow = &trueValue

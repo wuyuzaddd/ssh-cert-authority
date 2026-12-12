@@ -23,6 +23,19 @@ func NewGuardedProvider(primary Provider, guards ...Provider) *GuardedProvider {
 	return &GuardedProvider{Primary: primary, Guards: guards}
 }
 
+// RequireApprovalAssertion delegates to the primary provider. Guards may only
+// restrict policy decisions, so they cannot weaken the approval trust chain.
+// An unrecognized primary keeps the secure default of true.
+func (g *GuardedProvider) RequireApprovalAssertion() bool {
+	if g == nil || g.Primary == nil {
+		return true
+	}
+	if provider, ok := g.Primary.(interface{ RequireApprovalAssertion() bool }); ok {
+		return provider.RequireApprovalAssertion()
+	}
+	return true
+}
+
 // Evaluate implements Provider.
 func (g *GuardedProvider) Evaluate(ctx context.Context, input Input) (Decision, error) {
 	if g == nil || g.Primary == nil {

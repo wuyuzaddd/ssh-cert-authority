@@ -17,7 +17,11 @@ type Document struct {
 	RequiredApprovals *int            `yaml:"required_approvals"`
 	AutoSignAllowed   *bool           `yaml:"auto_sign_allowed"`
 	BreakGlassAllowed *bool           `yaml:"break_glass_allowed"`
-	ApproverRouting   ApproverRouting `yaml:"approver_routing"`
+	// RequireApprovalAssertion gates the device-signed approval assertion.
+	// The contract field stays optional; this policy switch decides whether the
+	// CA accepts a decision without it. Defaults to true (secure by default).
+	RequireApprovalAssertion *bool           `yaml:"require_approval_assertion"`
+	ApproverRouting          ApproverRouting `yaml:"approver_routing"`
 	// ApprovalCapability can only restrict the GUI approval capability decided
 	// at device enrolment. It never grants capability to a headless client.
 	ApprovalCapability ApprovalCapability `yaml:"approval_capability"`

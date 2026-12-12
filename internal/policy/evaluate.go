@@ -20,6 +20,16 @@ type YAMLProvider struct {
 // PolicyID returns the configured policy identifier.
 func (p *YAMLProvider) PolicyID() string { return p.doc.PolicyID }
 
+// RequireApprovalAssertion reports whether a decision must carry a device
+// signature. The zero-value/uninitialized provider returns true so a wiring
+// mistake can never weaken the approval trust chain.
+func (p *YAMLProvider) RequireApprovalAssertion() bool {
+	if p == nil || p.doc == nil || p.doc.RequireApprovalAssertion == nil {
+		return true
+	}
+	return *p.doc.RequireApprovalAssertion
+}
+
 // Evaluate implements Provider.
 func (p *YAMLProvider) Evaluate(ctx context.Context, in Input) (Decision, error) {
 	if p == nil || p.doc == nil {
@@ -106,7 +116,10 @@ func (p *YAMLProvider) Evaluate(ctx context.Context, in Input) (Decision, error)
 		autoSign = false
 		reasons = appendReason(reasons, ReasonTwoPersonAutoSignDeny)
 	case !autoSign:
-		// Policy forbids the LocalGrant fast path.
+		// Named negative branch: the base policy or a matched target group
+		// forbids the LocalGrant fast path. Assign explicitly so this is not
+		// mistaken for an accidental no-op.
+		autoSign = false
 	case !in.LocalGrantPresented:
 		autoSign = false
 		reasons = appendReason(reasons, ReasonLocalGrantRequired)
@@ -311,13 +324,18 @@ func (p *YAMLProvider) requiredApprovals(groups []TargetGroup) int {
 	return required
 }
 
-func (p *YAMLProvider) autoSignAllowed(groups []TargetGroup) bool {
-	allowed := p.doc.AutoSignAllowed != nil && *p.doc.AutoSignAllowed
+// groupBoolAllowed resolves a policy boolean that can be enabled or disabled
+// per target group. The base switch is the default; every explicit group value
+// participates, and any explicit false always wins so a group can never be
+// widened by another group.
+func groupBoolAllowed(base *bool, groups []TargetGroup, override func(TargetGroup) *bool) bool {
+	allowed := base != nil && *base
 	for _, group := range groups {
-		if group.AutoSignAllowed == nil {
+		value := override(group)
+		if value == nil {
 			continue
 		}
-		if !*group.AutoSignAllowed {
+		if !*value {
 			return false
 		}
 		allowed = true
@@ -325,18 +343,16 @@ func (p *YAMLProvider) autoSignAllowed(groups []TargetGroup) bool {
 	return allowed
 }
 
+func (p *YAMLProvider) autoSignAllowed(groups []TargetGroup) bool {
+	return groupBoolAllowed(p.doc.AutoSignAllowed, groups, func(group TargetGroup) *bool {
+		return group.AutoSignAllowed
+	})
+}
+
 func (p *YAMLProvider) breakGlassAllowed(groups []TargetGroup) bool {
-	allowed := p.doc.BreakGlassAllowed != nil && *p.doc.BreakGlassAllowed
-	for _, group := range groups {
-		if group.BreakGlassAllowed == nil {
-			continue
-		}
-		if !*group.BreakGlassAllowed {
-			return false
-		}
-		allowed = true
-	}
-	return allowed
+	return groupBoolAllowed(p.doc.BreakGlassAllowed, groups, func(group TargetGroup) *bool {
+		return group.BreakGlassAllowed
+	})
 }
 
 func (p *YAMLProvider) resolveApprover(in Input, matchedGroups []string) (string, string) {

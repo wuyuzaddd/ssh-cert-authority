@@ -273,32 +273,18 @@ func (b *baseRepo) MarkRequestPurged(ctx context.Context, id string, at time.Tim
 }
 
 func (b *baseRepo) ListPendingRequests(ctx context.Context, subjectUUID, deviceUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
-	var (
-		rows pgx.Rows
-		err  error
-	)
-	if after == nil {
-		rows, err = b.q.Query(ctx, `
-			SELECT `+requestColumns+`
-			FROM certificate_requests
-			WHERE status = 'PENDING'
-			  AND (subject_uuid = $1
-			       OR approver_device_uuid = $2::uuid
-			       OR approver_device_uuids ? $2::text)
-			ORDER BY created_at, request_id
-			LIMIT $3`, subjectUUID, nullableText(deviceUUID), limit)
-	} else {
-		rows, err = b.q.Query(ctx, `
-			SELECT `+requestColumns+`
-			FROM certificate_requests
-			WHERE status = 'PENDING'
-			  AND (subject_uuid = $1
-			       OR approver_device_uuid = $2::uuid
-			       OR approver_device_uuids ? $2::text)
-			  AND (created_at, request_id) > ($3::timestamptz, $4::uuid)
-			ORDER BY created_at, request_id
-			LIMIT $5`, subjectUUID, nullableText(deviceUUID), after.CreatedAt, after.RequestID, limit)
-	}
+	rows, err := b.q.Query(ctx, `
+		SELECT `+requestColumns+`
+		FROM certificate_requests
+		WHERE status = 'PENDING'
+		  AND (subject_uuid = $1
+		       OR approver_device_uuid = $2::uuid
+		       OR approver_device_uuids ? $2::text)
+		  AND ($3::timestamptz IS NULL
+		       OR (created_at, request_id) > ($3::timestamptz, $4::uuid))
+		ORDER BY created_at, request_id
+		LIMIT $5`,
+		subjectUUID, nullableText(deviceUUID), cursorCreatedAt(after), cursorRequestID(after), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -313,6 +299,20 @@ func (b *baseRepo) ListPendingRequests(ctx context.Context, subjectUUID, deviceU
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func cursorCreatedAt(after *domain.RequestCursor) *time.Time {
+	if after == nil {
+		return nil
+	}
+	return &after.CreatedAt
+}
+
+func cursorRequestID(after *domain.RequestCursor) *string {
+	if after == nil {
+		return nil
+	}
+	return &after.RequestID
 }
 
 func (b *baseRepo) ListApprovals(ctx context.Context, requestID string) ([]domain.Approval, error) {

@@ -58,6 +58,12 @@ type CertificateOptions struct {
 	// certificate. It mirrors DeviceOptions.RequirePeerCert.
 	RequirePeerCert  bool
 	PollAfterSeconds int
+	// RequireApprovalAssertion gates the device-signed approval assertion.
+	// Nil means "require it": the secure default keeps older call sites and
+	// test doubles from silently accepting token-only decisions. When false,
+	// an absent assertion is accepted, but a presented assertion is still
+	// verified and authenticated_at freshness is still enforced.
+	RequireApprovalAssertion *bool
 	// ApproverFallback is the service default exclusive window for the routed
 	// GUI. A request-level policy value (Request.ApproverFallbackSeconds)
 	// overrides it.
@@ -89,6 +95,15 @@ func (o CertificateOptions) fallback() time.Duration {
 		return o.ApproverFallback
 	}
 	return 15 * time.Second
+}
+
+// requireApprovalAssertion reports the effective assertion gate. A nil option
+// is the secure default: require the assertion.
+func (o CertificateOptions) requireApprovalAssertion() bool {
+	if o.RequireApprovalAssertion == nil {
+		return true
+	}
+	return *o.RequireApprovalAssertion
 }
 
 const (

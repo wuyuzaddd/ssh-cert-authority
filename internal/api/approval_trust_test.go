@@ -130,6 +130,62 @@ func TestDecisionUsesAuthenticatedIdentityAndAuditsTrustChain(t *testing.T) {
 	}
 }
 
+// TestDecisionAllowsMissingAssertionWhenPolicyDisablesIt covers the
+// policy-gated mode: the contract field stays optional, an explicit policy
+// switch can accept a token-only decision, and the audit records that the
+// assertion was not verified instead of claiming it was.
+func TestDecisionAllowsMissingAssertionWhenPolicyDisablesIt(t *testing.T) {
+	disabled := false
+	h := newS5HarnessWithOptions(t, 1, func(opts *CertificateOptions) {
+		opts.RequireApprovalAssertion = &disabled
+	})
+	receipt := h.create(s5Approver1)
+	requestID := string(receipt.RequestID)
+
+	resp, payload := h.postDecision(requestID, "appr:"+s5Approver1,
+		decisionBody(s5Approver1, "APPROVE", receipt.Revision), "disabled-assertion-1")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", resp.StatusCode, payload)
+	}
+	event := firstEvent(t, h, audit.EventTypeApprovalGranted)
+	if event["Approval_Assertion_Verified"] != false {
+		t.Fatalf("Approval_Assertion_Verified = %v, want false", event["Approval_Assertion_Verified"])
+	}
+}
+
+// TestDecisionStillRejectsInvalidAssertionWhenPolicyDisablesIt pins that the
+// policy switch only relaxes the required-when-absent rule; a presented
+// assertion is always verified.
+func TestDecisionStillRejectsInvalidAssertionWhenPolicyDisablesIt(t *testing.T) {
+	disabled := false
+	h := newS5HarnessWithOptions(t, 1, func(opts *CertificateOptions) {
+		opts.RequireApprovalAssertion = &disabled
+	})
+	receipt := h.create(s5Approver1)
+	requestID := string(receipt.RequestID)
+
+	body := decisionBody(s5Approver1, "APPROVE", receipt.Revision)
+	body.Approver.Assertion = base64.StdEncoding.EncodeToString([]byte("not-the-device-signature"))
+	resp, payload := h.postDecision(requestID, "appr:"+s5Approver1, body, "disabled-invalid-assert")
+	requireProblemFieldCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN", "approver.assertion", "ASSERTION_INVALID")
+}
+
+// TestDecisionStillRejectsStaleAuthenticatedAtWhenPolicyDisablesIt keeps the
+// freshness check independent from the signature gate.
+func TestDecisionStillRejectsStaleAuthenticatedAtWhenPolicyDisablesIt(t *testing.T) {
+	disabled := false
+	h := newS5HarnessWithOptions(t, 1, func(opts *CertificateOptions) {
+		opts.RequireApprovalAssertion = &disabled
+	})
+	receipt := h.create(s5Approver1)
+	requestID := string(receipt.RequestID)
+
+	body := decisionBody(s5Approver1, "APPROVE", receipt.Revision)
+	body.Approver.AuthenticatedAt = time.Date(2026, 12, 9, 7, 50, 0, 0, time.UTC)
+	resp, payload := h.postDecision(requestID, "appr:"+s5Approver1, body, "disabled-stale-auth-1")
+	requireProblemFieldCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN", "approver.authenticated_at", "ASSERTION_EXPIRED")
+}
+
 func TestDecisionRejectsMissingAssertion(t *testing.T) {
 	h := newS5Harness(t, 1)
 	receipt := h.create(s5Approver1)
