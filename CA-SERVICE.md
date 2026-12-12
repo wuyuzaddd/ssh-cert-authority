@@ -419,6 +419,24 @@ SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disa
   go test ./internal/store/postgres -run Integration -v
 ```
 
+CI (`policy-ci.yml`) starts a `postgres:16-alpine` service and exports
+`SSHCA_TEST_DATABASE_URL`; a dedicated step fails if any `TestIntegration*` test
+is skipped, so **0 skips applies to the Postgres integration suite**. The
+OpenBao Transit live test is opt-in and still skips locally and in CI unless all
+three variables are set:
+
+```bash
+SSHCA_TEST_OPENBAO_ADDR='https://openbao.example:8200' \
+SSHCA_TEST_OPENBAO_TOKEN='...' \
+SSHCA_TEST_OPENBAO_KEY='ca' \
+  go test ./internal/signer -run TestOpenBaoTransitIntegration -v
+```
+
+`SSHCA_TEST_OPENBAO_KEY` maps to `Config.OpenBaoKeyName`; the live test signs
+and verifies with an `ed25519` Transit key. ECDSA live coverage stays pending
+while the Transit request shape is revisited (see `TODO.md`). The protocol-level
+httptest coverage in `internal/signer/openbao_test.go` always runs.
+
 ## Policy provider (S3)
 
 `internal/policy` exposes a pluggable `Provider` with three implementations:
