@@ -30,6 +30,14 @@ const (
 	t30Target         = "33333333-3333-4333-8333-333333333333"
 )
 
+// fixedClock pins CertificateOptions.Clock to one instant while keeping the
+// real wait timer.
+type fixedClock struct{ now time.Time }
+
+func (c fixedClock) Now() time.Time { return c.now }
+
+func (fixedClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
+
 // TestIntegrationT30ServiceOwnerHTTPCreateListDecide is the Postgres counterpart
 // of the in-memory SERVICE owner routing tests. It exercises the real HTTP
 // handlers over the Postgres repository: create resolves the owner as the
@@ -51,7 +59,7 @@ func TestIntegrationT30ServiceOwnerHTTPCreateListDecide(t *testing.T) {
 		ApproverAuth:             t30ApproverAuth,
 		RequireApprovalAssertion: &requireAssertion,
 		SourceIP:                 resolver,
-		Now:                      func() time.Time { return now },
+		Clock:                    fixedClock{now: now},
 	})
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)

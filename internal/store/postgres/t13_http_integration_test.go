@@ -106,7 +106,6 @@ func TestIntegrationT13HTTPRetentionAndObservedIP(t *testing.T) {
 		Policy:   t13Policy{},
 		Issuer:   t13Issuer{},
 		SourceIP: resolver,
-		Now:      time.Now,
 	})
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)

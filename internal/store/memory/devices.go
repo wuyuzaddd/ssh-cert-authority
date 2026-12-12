@@ -93,7 +93,7 @@ func (s *Store) ListStaleApprovalDevices(_ context.Context, approvalCutoff, hear
 		if len(out) >= limit {
 			break
 		}
-		if !device.ApprovalCapable || device.RevokedAt != nil {
+		if !device.ApprovalCapable || device.Revoked() {
 			continue
 		}
 		approvalBaseline := device.CreatedAt

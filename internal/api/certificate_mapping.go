@@ -280,7 +280,7 @@ func bindDeclaredTransportHop(ctx context.Context, audit *contract.AuditContext,
 		}
 		return err
 	}
-	if hop.RevokedAt != nil {
+	if hop.Revoked() {
 		// Rule 9 requires a valid registered hop; a revoked device is not one.
 		return domain.ErrDeviceMismatch
 	}

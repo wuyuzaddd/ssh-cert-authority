@@ -390,7 +390,7 @@ func (s *DeviceService) Revoke(ctx context.Context, deviceUUID string, in Revoke
 				return 0, nil, err
 			}
 
-			wasRevoked := device.RevokedAt != nil
+			wasRevoked := device.Revoked()
 			deviceChanged := false
 			if !wasRevoked {
 				device.RevokedAt = &now
@@ -480,7 +480,7 @@ func (s *DeviceService) Revoke(ctx context.Context, deviceUUID string, in Revoke
 			}
 
 			revokedAt := now
-			if device.RevokedAt != nil {
+			if device.Revoked() {
 				revokedAt = *device.RevokedAt
 			}
 
@@ -580,7 +580,7 @@ func (s *DeviceService) AuthenticateDevice(ctx context.Context, token, mtlsFinge
 	if err != nil {
 		return nil, err
 	}
-	if device.RevokedAt != nil {
+	if device.Revoked() {
 		return nil, ErrDeviceRevoked
 	}
 	if device.MTLSFingerprintSHA256 != "" && !securecompare.FingerprintEqual(device.MTLSFingerprintSHA256, mtlsFingerprint) {
@@ -597,7 +597,7 @@ func (s *DeviceService) AuthorizeApprover(ctx context.Context, deviceUUID string
 	if err != nil {
 		return nil, err
 	}
-	if device.RevokedAt != nil {
+	if device.Revoked() {
 		return nil, ErrDeviceRevoked
 	}
 	if !device.ClientType.IsGUI() || !device.ApprovalCapable {
@@ -635,7 +635,7 @@ func (s *DeviceService) RevokeStaleApprovalCapability(ctx context.Context, limit
 			if err != nil {
 				return err
 			}
-			if !device.ApprovalCapable || device.RevokedAt != nil {
+			if !device.ApprovalCapable || device.Revoked() {
 				return nil
 			}
 			device.ApprovalCapable = false

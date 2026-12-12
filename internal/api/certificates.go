@@ -46,6 +46,23 @@ type ApproverPrincipal struct {
 // ApproverAuthenticator verifies an approverToken and its mTLS binding.
 type ApproverAuthenticator func(token, mtlsFingerprint string) (ApproverPrincipal, error)
 
+// Clock is the injectable time source for certificate handlers. Production
+// uses SystemClock; tests substitute a fake to advance time without sleeping.
+type Clock interface {
+	Now() time.Time
+	After(time.Duration) <-chan time.Time
+}
+
+// SystemClock is the production Clock. Delegating both halves to the standard
+// library keeps the status deadline and its poll tick on one clock.
+type SystemClock struct{}
+
+// Now returns the real current time.
+func (SystemClock) Now() time.Time { return time.Now().UTC() }
+
+// After returns the real timer channel.
+func (SystemClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
+
 // CertificateOptions wires the S5 certificate/approval endpoints.
 type CertificateOptions struct {
 	Requests RequestService
@@ -72,28 +89,27 @@ type CertificateOptions struct {
 	// the declared endpoint IP. Nil means "transport peer only, no trusted
 	// proxy headers and no VPN CIDRs".
 	SourceIP *SourceIPResolver
-	// Now and After are the injectable wait clock. Nil means the real clock.
-	// Tests that advance time must inject both: mixing an injected Now with
-	// time.After leaves the deadline and the poll tick on different clocks.
-	Now    func() time.Time
-	After  func(time.Duration) <-chan time.Time
+	// Clock is the injectable time source. Nil means SystemClock, the real
+	// clock.
+	Clock  Clock
 	Logger *slog.Logger
 }
 
-func (o CertificateOptions) now() time.Time {
-	if o.Now != nil {
-		return o.Now().UTC()
+// clock returns the configured Clock, defaulting to the real one.
+func (o CertificateOptions) clock() Clock {
+	if o.Clock != nil {
+		return o.Clock
 	}
-	return time.Now().UTC()
+	return SystemClock{}
 }
 
-// after returns the wait-loop tick channel. The default delegates to
-// time.After so production keeps the real timer.
+func (o CertificateOptions) now() time.Time {
+	return o.clock().Now().UTC()
+}
+
+// after returns the wait-loop tick channel.
 func (o CertificateOptions) after(d time.Duration) <-chan time.Time {
-	if o.After != nil {
-		return o.After(d)
-	}
-	return time.After(d)
+	return o.clock().After(d)
 }
 
 func (o CertificateOptions) pollAfter() int {

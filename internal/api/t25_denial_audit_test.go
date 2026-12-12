@@ -118,7 +118,7 @@ func TestPolicyAndRoutingDenialsPersistTheSameAuditShape(t *testing.T) {
 		h.policy.decision.Reasons = []string{policy.ReasonTargetNotAllowed}
 
 		resp, payload := h.postCertificate("t25-policy-denial", createBody(s5Approver1), "dev:"+s5Initiator)
-		problem := requireProblemCodeDetail(t, resp, payload, http.StatusForbidden, "FORBIDDEN")
+		problem := requireProblemCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN")
 		if !strings.Contains(problem.Detail, policy.ReasonTargetNotAllowed) {
 			t.Fatalf("problem detail = %q, want %s", problem.Detail, policy.ReasonTargetNotAllowed)
 		}
@@ -136,7 +136,7 @@ func TestPolicyAndRoutingDenialsPersistTheSameAuditShape(t *testing.T) {
 		h.policy.decision.PrimaryApproverRoute = domain.ApproverRoute{Kind: domain.ApproverRouteRule}
 
 		resp, payload := h.postCertificate("t25-routing-denial", createBody(s5Approver2), "dev:"+s5Initiator)
-		problem := requireProblemCodeDetail(t, resp, payload, http.StatusForbidden, "FORBIDDEN")
+		problem := requireProblemCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN")
 		if problem.Detail != "cross-Subject approval routing is disabled by policy" {
 			t.Fatalf("problem detail = %q, want routing denial detail", problem.Detail)
 		}
@@ -150,23 +150,6 @@ func TestPolicyAndRoutingDenialsPersistTheSameAuditShape(t *testing.T) {
 				evidence.request.PolicyReasons, policy.ReasonApproverRoutingDenied)
 		}
 	})
-}
-
-// requireProblemCodeDetail mirrors approval_trust_test's assertion helper but
-// returns the envelope so a test can inspect the detail.
-func requireProblemCodeDetail(t *testing.T, resp *http.Response, payload []byte, status int, code string) Problem {
-	t.Helper()
-	if resp.StatusCode != status {
-		t.Fatalf("status = %d, want %d: %s", resp.StatusCode, status, payload)
-	}
-	var problem Problem
-	if err := json.Unmarshal(payload, &problem); err != nil {
-		t.Fatalf("decode problem: %v (%s)", err, payload)
-	}
-	if problem.Code != code {
-		t.Fatalf("problem code = %s, want %s (%s)", problem.Code, code, payload)
-	}
-	return problem
 }
 
 // T25: a pending/decide routing denial has no contract audit event, so the

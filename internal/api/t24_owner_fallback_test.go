@@ -8,11 +8,37 @@ import (
 	"testing"
 	"time"
 
+	contract "sshca.local/contract"
+
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 	"github.com/cloudtools/ssh-cert-authority/internal/policy"
 )
 
 const t24ServiceApprover = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+
+// newT24ServiceHarness builds the fixture shared by the T24 tests: a SERVICE
+// Subject owned by s5Subject1, a service-owned routed approver, and a policy
+// decision that sends the primary approval to it. approverUUIDs is the optional
+// routed set for two-person requests.
+func newT24ServiceHarness(t *testing.T, requiredApprovals int, approverUUIDs ...string) *s5Harness {
+	t.Helper()
+	h := newS5Harness(t, requiredApprovals)
+	h.addServiceSubject(t, s5Subject1)
+	h.addServiceApproverDevice(t)
+	h.policy.decision.ApproverDeviceUUID = t24ServiceApprover
+	h.policy.decision.PrimaryApproverRoute = domain.ApproverRoute{Kind: domain.ApproverRouteRule}
+	h.policy.decision.ApproverDeviceUUIDs = approverUUIDs
+	return h
+}
+
+// createT24ServiceRequest submits the SERVICE request the T24 tests approve and
+// returns its receipt plus request id.
+func createT24ServiceRequest(t *testing.T, h *s5Harness, idemKey string) (contract.RequestReceipt, string) {
+	t.Helper()
+	resp, payload := h.postCertificate(idemKey, serviceCreateBody(t24ServiceApprover, s5Subject1), "dev:"+t20ServiceDevice)
+	receipt := createReceipt(t, resp, payload)
+	return receipt, string(receipt.RequestID)
+}
 
 // addServiceApproverDevice registers an approval-capable GUI device owned by
 // the SERVICE Subject itself. T24 needs the routed primary to belong to the
@@ -41,23 +67,15 @@ func (h *s5Harness) addServiceApproverDevice(t *testing.T) *domain.Device {
 // Subject_Owner_UUID. The owner must be able to discover the request in the
 // pending inbox and then decide it; create, list and decide share the route.
 func TestServiceOwnerFallbackVisibleAndUsableAfterWindow(t *testing.T) {
-	h := newS5Harness(t, 1)
-	h.addServiceSubject(t, s5Subject1)
-	h.addServiceApproverDevice(t)
-	h.policy.decision.ApproverDeviceUUID = t24ServiceApprover
-	h.policy.decision.PrimaryApproverRoute = domain.ApproverRoute{Kind: domain.ApproverRouteRule}
-
-	body := serviceCreateBody(t24ServiceApprover, s5Subject1)
-	resp, payload := h.postCertificate("t24-owner-fallback-create", body, "dev:"+t20ServiceDevice)
-	receipt := createReceipt(t, resp, payload)
-	requestID := string(receipt.RequestID)
+	h := newT24ServiceHarness(t, 1)
+	receipt, requestID := createT24ServiceRequest(t, h, "t24-owner-fallback-create")
 
 	// The routed service device owns the exclusive window, so the owner's GUI
 	// is neither visible nor eligible before it elapses.
 	if list := h.pendingFor(t, s5Approver1); len(list.Items) != 0 {
 		t.Fatalf("owner inbox before window = %+v, want empty", list.Items)
 	}
-	resp, payload = h.postDecision(requestID, "appr:"+s5Approver1,
+	resp, payload := h.postDecision(requestID, "appr:"+s5Approver1,
 		h.signedDecision(s5Approver1, requestID, "APPROVE", receipt.Revision), "t24-owner-fallback-early")
 	requireProblemCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN")
 
@@ -88,23 +106,15 @@ func TestServiceOwnerFallbackVisibleAndUsableAfterWindow(t *testing.T) {
 
 // T24: the owner fallback must not open the window to an unrelated Subject.
 func TestServiceOwnerFallbackRejectsNonOwnerCrossSubject(t *testing.T) {
-	h := newS5Harness(t, 1)
-	h.addServiceSubject(t, s5Subject1)
-	h.addServiceApproverDevice(t)
-	h.policy.decision.ApproverDeviceUUID = t24ServiceApprover
-	h.policy.decision.PrimaryApproverRoute = domain.ApproverRoute{Kind: domain.ApproverRouteRule}
-
-	body := serviceCreateBody(t24ServiceApprover, s5Subject1)
-	resp, payload := h.postCertificate("t24-nonowner-create", body, "dev:"+t20ServiceDevice)
-	receipt := createReceipt(t, resp, payload)
-	requestID := string(receipt.RequestID)
+	h := newT24ServiceHarness(t, 1)
+	receipt, requestID := createT24ServiceRequest(t, h, "t24-nonowner-create")
 
 	h.advance(16 * time.Second)
 
 	if list := h.pendingFor(t, s5Approver2); len(list.Items) != 0 {
 		t.Fatalf("non-owner inbox = %+v, want empty", list.Items)
 	}
-	resp, payload = h.postDecision(requestID, "appr:"+s5Approver2,
+	resp, payload := h.postDecision(requestID, "appr:"+s5Approver2,
 		h.signedDecision(s5Approver2, requestID, "APPROVE", receipt.Revision), "t24-nonowner-decide")
 	requireProblemCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN")
 }
@@ -112,22 +122,13 @@ func TestServiceOwnerFallbackRejectsNonOwnerCrossSubject(t *testing.T) {
 // T24: the owner fallback applies to the first/primary decision of a two-person
 // request and never to the second approver.
 func TestServiceOwnerFallbackOnlyPrimaryDecision(t *testing.T) {
-	h := newS5Harness(t, 2)
-	h.addServiceSubject(t, s5Subject1)
-	h.addServiceApproverDevice(t)
-	h.policy.decision.ApproverDeviceUUID = t24ServiceApprover
-	h.policy.decision.PrimaryApproverRoute = domain.ApproverRoute{Kind: domain.ApproverRouteRule}
-	h.policy.decision.ApproverDeviceUUIDs = []string{t24ServiceApprover, s5Approver2}
-
-	body := serviceCreateBody(t24ServiceApprover, s5Subject1)
-	resp, payload := h.postCertificate("t24-two-person-create", body, "dev:"+t20ServiceDevice)
-	receipt := createReceipt(t, resp, payload)
-	requestID := string(receipt.RequestID)
+	h := newT24ServiceHarness(t, 2, t24ServiceApprover, s5Approver2)
+	receipt, requestID := createT24ServiceRequest(t, h, "t24-two-person-create")
 
 	h.advance(16 * time.Second)
 
 	// The owner's GUI may take the first decision through the fallback.
-	resp, payload = h.postDecision(requestID, "appr:"+s5Approver1,
+	resp, payload := h.postDecision(requestID, "appr:"+s5Approver1,
 		h.signedDecision(s5Approver1, requestID, "APPROVE", receipt.Revision), "t24-two-person-owner-first")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("owner first decision status=%d body=%s", resp.StatusCode, payload)
@@ -144,21 +145,12 @@ func TestServiceOwnerFallbackOnlyPrimaryDecision(t *testing.T) {
 // T24: an owner device that is not in the routed approver set can never fill
 // the second slot, even with the fallback window open.
 func TestServiceOwnerFallbackNotAppliedToSecondApprover(t *testing.T) {
-	h := newS5Harness(t, 2)
-	h.addServiceSubject(t, s5Subject1)
-	h.addServiceApproverDevice(t)
-	h.policy.decision.ApproverDeviceUUID = t24ServiceApprover
-	h.policy.decision.PrimaryApproverRoute = domain.ApproverRoute{Kind: domain.ApproverRouteRule}
-	h.policy.decision.ApproverDeviceUUIDs = []string{t24ServiceApprover, s5Approver2}
-
-	body := serviceCreateBody(t24ServiceApprover, s5Subject1)
-	resp, payload := h.postCertificate("t24-second-not-owner-create", body, "dev:"+t20ServiceDevice)
-	receipt := createReceipt(t, resp, payload)
-	requestID := string(receipt.RequestID)
+	h := newT24ServiceHarness(t, 2, t24ServiceApprover, s5Approver2)
+	receipt, requestID := createT24ServiceRequest(t, h, "t24-second-not-owner-create")
 
 	h.advance(16 * time.Second)
 
-	resp, payload = h.postDecision(requestID, "appr:"+t24ServiceApprover,
+	resp, payload := h.postDecision(requestID, "appr:"+t24ServiceApprover,
 		h.signedDecision(t24ServiceApprover, requestID, "APPROVE", receipt.Revision), "t24-second-not-owner-first")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("routed first decision status=%d body=%s", resp.StatusCode, payload)

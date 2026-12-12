@@ -89,6 +89,13 @@ type Device struct {
 	UpdatedAt time.Time
 }
 
+// Revoked reports whether the device has been revoked. Every guard that treats
+// a revoked device as unusable goes through this method instead of testing the
+// timestamp field directly.
+func (d *Device) Revoked() bool {
+	return d != nil && d.RevokedAt != nil
+}
+
 // EnrollmentToken is a one-time, pre-provisioned token issued out-of-band by
 // MDM/CMDB. Only its SHA-256 hash is stored. The Subject binding and client
 // capability are carried by the token, not by the client request, so a client
