@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -354,6 +355,50 @@ func (b *baseRepo) ListApprovals(ctx context.Context, requestID string) ([]domai
 			a.ApproverDeviceUUID = *approverDev
 		}
 		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ListApprovalsForRequests is the batched form used by the pending inbox: one
+// query serves a whole candidate page. Unknown IDs simply have no rows.
+func (b *baseRepo) ListApprovalsForRequests(ctx context.Context, requestIDs []string) (map[string][]domain.Approval, error) {
+	out := make(map[string][]domain.Approval, len(requestIDs))
+	if len(requestIDs) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, len(requestIDs))
+	args := make([]any, len(requestIDs))
+	for i, requestID := range requestIDs {
+		placeholders[i] = fmt.Sprintf("$%d", i+1)
+		args[i] = requestID
+		out[requestID] = nil
+	}
+	rows, err := b.q.Query(ctx, `
+		SELECT approval_id, request_id, approver_subject_uuid, approver_account, approver_device_uuid,
+		       decision, reason, auth_method, decided_at, request_revision
+		FROM approvals
+		WHERE request_id IN (`+strings.Join(placeholders, ", ")+`)
+		ORDER BY request_id, decided_at, approval_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			a           domain.Approval
+			decision    string
+			approverDev *string
+		)
+		if err := rows.Scan(&a.ID, &a.RequestID, &a.ApproverSubjectUUID, &a.ApproverAccount,
+			&approverDev, &decision, &a.Reason, &a.AuthMethod, &a.DecidedAt, &a.RequestRevision); err != nil {
+			return nil, err
+		}
+		a.Decision = domain.Decision(decision)
+		if approverDev != nil {
+			a.ApproverDeviceUUID = *approverDev
+		}
+		out[a.RequestID] = append(out[a.RequestID], a)
 	}
 	return out, rows.Err()
 }

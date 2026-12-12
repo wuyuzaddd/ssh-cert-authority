@@ -114,9 +114,11 @@ func TestPrimaryRouteAuditAndFallbackShareOwnerPredicate(t *testing.T) {
 	}
 }
 
-// T30: approvalRoutingDenial must preserve its reason/ok contract so callers
-// cannot observe an empty denial as a failure or a non-empty denial as success.
-func TestApprovalRoutingDenialReasonMatchesOk(t *testing.T) {
+// T30/T37: approvalRoutingDenial returns one result type. Allowed is defined as
+// Matched && DenialReason == "", so callers can neither observe an empty denial
+// as a failure nor a non-empty denial as success, and a denial always carries a
+// reason while an allowed decision always matched.
+func TestApprovalRoutingDenialResultContract(t *testing.T) {
 	now := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
 	req := &domain.Request{
 		Status:    domain.StatusPending,
@@ -130,14 +132,14 @@ func TestApprovalRoutingDenialReasonMatchesOk(t *testing.T) {
 	}
 	device := &domain.Device{UUID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", SubjectUUID: req.Audit.SubjectUUID, ApprovalCapable: true, ClientType: domain.ClientTypeWindowsGUI}
 
-	reason, ok := approvalRoutingDenial(req, device, nil, now, 15*time.Second, true)
-	if !ok || reason != "" {
-		t.Fatalf("routed device = (%q, %t), want (\"\", true)", reason, ok)
+	result := approvalRoutingDenial(req, device, nil, now, 15*time.Second, true)
+	if !result.Allowed() || !result.Matched || result.DenialReason != "" {
+		t.Fatalf("routed device = %+v, want Matched=true with no denial", result)
 	}
 
 	other := &domain.Device{UUID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", SubjectUUID: "22222222-2222-4222-8222-222222222222", ApprovalCapable: true, ClientType: domain.ClientTypeWindowsGUI}
-	reason, ok = approvalRoutingDenial(req, other, nil, now, 15*time.Second, true)
-	if ok || reason == "" {
-		t.Fatalf("unrouted device = (%q, %t), want (non-empty, false)", reason, ok)
+	result = approvalRoutingDenial(req, other, nil, now, 15*time.Second, true)
+	if result.Allowed() || result.DenialReason == "" {
+		t.Fatalf("unrouted device = %+v, want denied with a reason", result)
 	}
 }

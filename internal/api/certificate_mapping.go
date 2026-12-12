@@ -163,8 +163,10 @@ func statusFromDomain(req *domain.Request, pollAfter int) contract.CertificateSt
 	return out
 }
 
-func pendingFromDomain(req *domain.Request, fallback time.Duration) contract.PendingApproval {
-	fallback = requestFallback(req, fallback)
+// pendingRiskAssessment computes the data-dictionary §3 risk flags and level
+// for one pending candidate. Callers reuse the single assessment for both the
+// risk filter and the projected item.
+func pendingRiskAssessment(req *domain.Request) contract.RiskAssessment {
 	flags := []contract.RiskFlag{}
 	level := contract.RiskLevelLow
 	if req.Audit.AppContextSource == domain.AppContextSourceUnavailable {
@@ -186,6 +188,17 @@ func pendingFromDomain(req *domain.Request, fallback time.Duration) contract.Pen
 	// S1/S5 do not persist the attestation payload yet, so pending approvals
 	// conservatively surface ATTESTATION_MISSING until S7 wires verification.
 	flags = append(flags, contract.RiskFlagAttestationMissing)
+	return contract.RiskAssessment{Level: level, Flags: flags}
+}
+
+func pendingFromDomain(req *domain.Request, fallback time.Duration) contract.PendingApproval {
+	return pendingFromDomainWithRisk(req, fallback, pendingRiskAssessment(req))
+}
+
+// pendingFromDomainWithRisk projects one request using a risk assessment the
+// caller already computed, so pagination does not duplicate the work.
+func pendingFromDomainWithRisk(req *domain.Request, fallback time.Duration, risk contract.RiskAssessment) contract.PendingApproval {
+	fallback = requestFallback(req, fallback)
 
 	out := contract.PendingApproval{
 		RequestID:           contract.UUID(req.ID),
@@ -218,7 +231,7 @@ func pendingFromDomain(req *domain.Request, fallback time.Duration) contract.Pen
 		AppContextSource:    contract.AppContextSource(req.Audit.AppContextSource),
 		Principals:          append([]string(nil), req.Principals...),
 		PublicKey:           contract.PublicKeySummary{Algorithm: contract.PublicKeyAlgorithm(publicKeyAlgorithm(req.PublicKey)), FingerprintSHA256: req.PublicKeyFingerprintSHA256},
-		Risk:                contract.RiskAssessment{Level: level, Flags: flags},
+		Risk:                risk,
 		AttestationVerified: false,
 		PolicyID:            req.PolicyID,
 		PolicyReasons:       append([]string(nil), req.PolicyReasons...),

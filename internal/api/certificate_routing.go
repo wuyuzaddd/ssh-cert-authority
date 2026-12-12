@@ -33,8 +33,35 @@ func normalizeApproverDeviceUUIDs(routed []string, primary string) []string {
 // approvals. It delegates to approvalRoutingDenial so listing and deciding an
 // approval can never diverge.
 func canApproveRequest(req *domain.Request, device *domain.Device, approvals []domain.Approval, now time.Time, fallback time.Duration, fallbackEnabled bool) bool {
-	_, ok := approvalRoutingDenial(req, device, approvals, now, fallback, fallbackEnabled)
-	return ok
+	return approvalRoutingDenial(req, device, approvals, now, fallback, fallbackEnabled).Allowed()
+}
+
+// approvalRoutingResult is the single eligibility outcome shared by listing and
+// deciding an approval. Matched reports whether the predicate could evaluate the
+// request/device pair (false only for missing inputs); DenialReason is non-empty
+// exactly when the device is not eligible. Allowed encodes both conditions, so
+// a caller cannot treat an empty denial as a failure or a reason as success.
+type approvalRoutingResult struct {
+	Matched      bool
+	DenialReason string
+}
+
+// Allowed reports whether the approver device may decide the request now.
+func (r approvalRoutingResult) Allowed() bool { return r.Matched && r.DenialReason == "" }
+
+// routingAllowed is the result for an eligible approver device.
+func routingAllowed() approvalRoutingResult { return approvalRoutingResult{Matched: true} }
+
+// routingDenied is a denied decision that still matched the request/device
+// pair. The reason is always recorded so the HTTP layer can explain it.
+func routingDenied(reason string) approvalRoutingResult {
+	return approvalRoutingResult{Matched: true, DenialReason: reason}
+}
+
+// routingDeniedNoMatch is a denial produced before the predicate could evaluate
+// a request/device pair (nil input).
+func routingDeniedNoMatch(reason string) approvalRoutingResult {
+	return approvalRoutingResult{DenialReason: reason}
 }
 
 // approverSubjectRoute is the outcome of the primary approver subject route
@@ -103,14 +130,30 @@ func fallbackSubjectAllowed(req *domain.Request, subjectUUID string) bool {
 
 // approvalFallbackDenial applies the shared kill-switch and window checks for a
 // same-Subject fallback approver.
-func approvalFallbackDenial(fallbackEnabled, fallbackOpen bool) (string, bool) {
+func approvalFallbackDenial(fallbackEnabled, fallbackOpen bool) approvalRoutingResult {
 	if !fallbackEnabled {
-		return "approval fallback is disabled by policy", false
+		return routingDenied("approval fallback is disabled by policy")
 	}
 	if !fallbackOpen {
-		return "the routed approver still has an exclusive approval window", false
+		return routingDenied("the routed approver still has an exclusive approval window")
 	}
-	return "", true
+	return routingAllowed()
+}
+
+// firstApprovalRouting evaluates the first-approval route shared by the
+// one-approval and two-person paths: the routed primary device, or a
+// same-Subject/SERVICE-owner fallback after the policy window. handled is false
+// when neither arm applies; the caller then returns its branch-specific denial
+// so the one-approval and two-person messages stay byte-for-byte compatible.
+func firstApprovalRouting(req *domain.Request, device *domain.Device, routed string, fallbackEnabled, fallbackOpen bool) (result approvalRoutingResult, handled bool) {
+	if routed != "" && routed == device.UUID {
+		route := approverSubjectRoutingDenial(req, device.SubjectUUID)
+		return approvalRoutingResult{Matched: true, DenialReason: route.DenialReason}, true
+	}
+	if fallbackSubjectAllowed(req, device.SubjectUUID) {
+		return approvalFallbackDenial(fallbackEnabled, fallbackOpen), true
+	}
+	return approvalRoutingResult{}, false
 }
 
 // approvalRoutingDenial is the single eligibility decision for listing and
@@ -126,12 +169,12 @@ func approvalFallbackDenial(fallbackEnabled, fallbackOpen bool) (string, bool) {
 //
 // Subject distinctness and the non-initiator rule remain domain invariants so
 // they cannot drift between the HTTP and state-machine layers.
-func approvalRoutingDenial(req *domain.Request, device *domain.Device, approvals []domain.Approval, now time.Time, fallback time.Duration, fallbackEnabled bool) (string, bool) {
+func approvalRoutingDenial(req *domain.Request, device *domain.Device, approvals []domain.Approval, now time.Time, fallback time.Duration, fallbackEnabled bool) approvalRoutingResult {
 	if req == nil || device == nil {
-		return "request or device is missing", false
+		return routingDeniedNoMatch("request or device is missing")
 	}
 	if req.Status != domain.StatusPending {
-		return "request is no longer pending", false
+		return routingDenied("request is no longer pending")
 	}
 	fallback = requestFallback(req, fallback)
 	fallbackOpen := fallbackEnabled && !now.Before(req.CreatedAt.Add(fallback))
@@ -146,34 +189,26 @@ func approvalRoutingDenial(req *domain.Request, device *domain.Device, approvals
 	}
 
 	if req.RequiredApprovals < 2 {
-		if routed != "" && routed == device.UUID {
-			route := approverSubjectRoutingDenial(req, device.SubjectUUID)
-			return route.DenialReason, route.Allowed()
+		if result, handled := firstApprovalRouting(req, device, routed, fallbackEnabled, fallbackOpen); handled {
+			return result
 		}
-		if !fallbackSubjectAllowed(req, device.SubjectUUID) {
-			return "approval is routed to another device", false
-		}
-		return approvalFallbackDenial(fallbackEnabled, fallbackOpen)
+		return routingDenied("approval is routed to another device")
 	}
 
 	// Two-person: the primary route owns the first decision. This prevents a
 	// cross-Subject GUI from satisfying the first signature just because it is
 	// approval-capable.
 	if len(approverSubjects) == 0 {
-		if routed != "" && routed == device.UUID {
-			route := approverSubjectRoutingDenial(req, device.SubjectUUID)
-			return route.DenialReason, route.Allowed()
+		if result, handled := firstApprovalRouting(req, device, routed, fallbackEnabled, fallbackOpen); handled {
+			return result
 		}
-		if fallbackSubjectAllowed(req, device.SubjectUUID) {
-			return approvalFallbackDenial(fallbackEnabled, fallbackOpen)
-		}
-		return "the first approval must come from the routed approver", false
+		return routingDenied("the first approval must come from the routed approver")
 	}
 
 	if !eligible {
-		return "second approver device is not routed for this request", false
+		return routingDenied("second approver device is not routed for this request")
 	}
-	return "", true
+	return routingAllowed()
 }
 
 func alreadyApprovedBy(approvals []domain.Approval, subjectUUID string) bool {
