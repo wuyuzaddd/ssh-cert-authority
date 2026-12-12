@@ -1,0 +1,167 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/audit"
+	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+	"github.com/cloudtools/ssh-cert-authority/internal/store/memory"
+)
+
+// T42: the S7 forwarder boundary must be able to take a real T29 decide-time
+// routing-denial outbox row, drop the internal fields and validate against the
+// frozen audit-event schema.
+func TestProjectedRoutingDenialEventMatchesContract(t *testing.T) {
+	h := newS5Harness(t, 1)
+	receipt := h.create(s5Approver1)
+	requestID := string(receipt.RequestID)
+
+	resp, payload := h.postDecision(requestID, "appr:"+s5Approver2,
+		h.signedDecision(s5Approver2, requestID, "APPROVE", 0), "t42-routing-projection")
+	requireProblemCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN")
+
+	events := routingDenialEvents(h.store.Events())
+	if len(events) != 1 {
+		t.Fatalf("APPROVAL_ROUTING_DENIED events = %d, want 1", len(events))
+	}
+	assertProjectsToContract(t, events[0])
+}
+
+// T42: a real CERTIFICATE_REVOKED outbox row carries the request audit context
+// required by the contract, so its projection validates end to end.
+func TestProjectedCertificateRevokedEventMatchesContract(t *testing.T) {
+	event := emitCertificateRevokedEvent(t)
+	assertProjectsToContract(t, event)
+}
+
+// T42: the projection allowlist must not drift from the frozen schema. The
+// schema remains the source of truth; ContractPayloadKeys only mirrors it so the
+// forwarder can filter internal outbox fields without reading the contract at
+// runtime.
+func TestAuditContractPayloadKeysMatchSchema(t *testing.T) {
+	docs := loadContractDocs(t)
+	schemaPath := filepath.Join(docs.root, "schemas", "audit-event.schema.json")
+	schema := docs.schemaFile(t, schemaPath)
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok || len(properties) == 0 {
+		t.Fatalf("audit-event.schema.json has no properties")
+	}
+	want := make([]string, 0, len(properties))
+	for key := range properties {
+		want = append(want, key)
+	}
+	sort.Strings(want)
+
+	if got := audit.ContractPayloadKeys(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("ContractPayloadKeys drifted from schema:\n got: %v\nwant: %v", got, want)
+	}
+}
+
+func assertProjectsToContract(t *testing.T, event audit.Event) {
+	t.Helper()
+
+	raw, err := audit.ProjectEvent(event)
+	if err != nil {
+		t.Fatalf("ProjectEvent(%s): %v", event.EventType, err)
+	}
+	docs := loadContractDocs(t)
+	schemaPath := filepath.Join(docs.root, "schemas", "audit-event.schema.json")
+	if failures := docs.validateRef(t, schemaPath, schemaPath, decodeJSONValue(t, raw)); len(failures) > 0 {
+		t.Fatalf("projected %s event is invalid:\n%s\npayload: %s", event.EventType, failures, raw)
+	}
+}
+
+// emitCertificateRevokedEvent drives the real S2 revocation cascade over the
+// in-memory repository so the assertion uses an emitted outbox row rather than
+// a handcrafted payload.
+func emitCertificateRevokedEvent(t *testing.T) audit.Event {
+	t.Helper()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	store := memory.New()
+	requests := domain.NewService(store, domain.DefaultConfig()).WithClock(func() time.Time { return now })
+	devices := domain.NewDeviceService(store, domain.DefaultDeviceConfig(), nil, nil).WithClock(func() time.Time { return now })
+
+	const (
+		deviceUUID  = "22222222-2222-4222-8222-222222222222"
+		subjectUUID = "11111111-1111-4111-8111-111111111111"
+	)
+	req := &domain.Request{
+		RequestedTTLSeconds: 300,
+		Principals:          []string{"alice"},
+		PublicKey:           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyMaterial alice@host",
+		Audit: domain.AuditContext{
+			ConnectionMode:    domain.ConnectionModeDirect,
+			SubjectUUID:       subjectUUID,
+			SubjectAccount:    "alice@corp.example.com",
+			SubjectType:       domain.SubjectTypeHuman,
+			InitiatorUUID:     deviceUUID,
+			InitiatorHostname: "win-alice-01",
+			InitiatorIP:       "10.10.20.15",
+			InitiatorPlatform: domain.PlatformWindows,
+			TargetUUID:        "33333333-3333-4333-8333-333333333333",
+			TargetHostname:    "prod-db-01",
+			TargetIP:          "10.0.30.8",
+			AppContext:        "ssh",
+			AppContextSource:  domain.AppContextSourceDeclared,
+		},
+		RequiredApprovals:  0,
+		AutoSignAuthorized: true, // fixture: issue without a human approval row
+	}
+	created, _, err := requests.CreateRequest(ctx, req, "t42-cert-create", "t42-cert-hash")
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	certJSON, err := json.Marshal(map[string]any{
+		"certificate":        "ssh-ed25519-cert-v01@openssh.com AAAA",
+		"ca_key_id":          "ca-t42-test",
+		"serial":             "4242",
+		"key_id":             "sshca:" + created.ID,
+		"principals":         []string{"alice"},
+		"valid_after":        now.Format(time.RFC3339),
+		"valid_before":       now.Add(5 * time.Minute).Format(time.RFC3339),
+		"fingerprint_sha256": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+		"certificate_type":   "user",
+		"issued_at":          now.Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := requests.MarkIssued(ctx, created.ID, created.Revision, certJSON); err != nil {
+		t.Fatalf("mark issued: %v", err)
+	}
+	if err := store.CreateDevice(ctx, &domain.Device{
+		UUID:            deviceUUID,
+		Hostname:        "win-alice-01",
+		Platform:        domain.PlatformWindows,
+		ClientType:      domain.ClientTypeWindowsGUI,
+		ApprovalCapable: true,
+		SubjectUUID:     subjectUUID,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}); err != nil {
+		t.Fatalf("create device: %v", err)
+	}
+	if _, _, err := devices.Revoke(ctx, deviceUUID, domain.RevokeInput{
+		Reason: "device stolen",
+		Actor:  "admin@corp.example.com",
+	}, "t42-revoke-0001", "t42-revoke-hash"); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+
+	for _, event := range store.Events() {
+		if event.EventType == audit.EventTypeCertificateRevoked {
+			return event
+		}
+	}
+	t.Fatal("no CERTIFICATE_REVOKED audit event emitted")
+	return audit.Event{}
+}

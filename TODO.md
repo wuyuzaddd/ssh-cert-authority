@@ -32,6 +32,9 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       read/written until S6.
 - [ ] **S7 audit forwarder** — `audit_events.outbox_state=PENDING` rows are not
       forwarded to WORM/SIEM yet. Add the forwarder and hash-chain verification.
+      The forwarder **must** call `audit.ProjectEvent` for every row: the stored
+      `payload` is an internal shape and the contract schema rejects it until the
+      envelope is merged and non-contract keys are dropped.
 - [ ] **S12 BreakGlass** — `break_glass_entitlements` and the
       `BREAK_GLASS_CACHE` domain validation exist; offline activation and
       entitlement issuance are S12.
