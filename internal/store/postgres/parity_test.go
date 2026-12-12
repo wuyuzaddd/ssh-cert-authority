@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -92,6 +93,61 @@ func TestIntegrationPendingInboxParityWithMemory(t *testing.T) {
 			compare(t, tc.want, memPage)
 			if ids := idsOf(pgPage); !equalIDs(ids, idsOf(memPage)) {
 				t.Fatalf("postgres = %v, memory = %v", ids, idsOf(memPage))
+			}
+		})
+	}
+}
+
+// T31: pagination cursors must advance identically in memory and Postgres,
+// including the (created_at, request_id) tie-breaker. This is a pagination-only
+// parity test; the inbox predicate itself is covered by T30 above.
+func TestIntegrationPendingPaginationParityWithMemory(t *testing.T) {
+	store, _ := integrationStore(t)
+	ctx := context.Background()
+	mem := memory.New()
+
+	const subject = "11111111-1111-4111-8111-111111111111"
+	requests := []*domain.Request{
+		parityRequest("00000000-0000-4000-8000-000000000001", subject, "", domain.SubjectTypeHuman, "", nil, 0),
+		parityRequest("00000000-0000-4000-8000-000000000002", subject, "", domain.SubjectTypeHuman, "", nil, 0),
+		parityRequest("00000000-0000-4000-8000-000000000003", subject, "", domain.SubjectTypeHuman, "", nil, 1),
+		parityRequest("00000000-0000-4000-8000-000000000004", subject, "", domain.SubjectTypeHuman, "", nil, 1),
+		parityRequest("00000000-0000-4000-8000-000000000005", subject, "", domain.SubjectTypeHuman, "", nil, 2),
+		parityRequest("00000000-0000-4000-8000-000000000006", subject, "", domain.SubjectTypeHuman, "", nil, 3),
+		parityRequest("00000000-0000-4000-8000-000000000007", subject, "", domain.SubjectTypeHuman, "", nil, 3),
+	}
+	for _, req := range requests {
+		if err := store.CreateRequest(ctx, req); err != nil {
+			t.Fatalf("seed postgres %s: %v", req.ID, err)
+		}
+		if err := mem.CreateRequest(ctx, req); err != nil {
+			t.Fatalf("seed memory %s: %v", req.ID, err)
+		}
+	}
+
+	for _, limit := range []int{1, 2, 3, 10} {
+		t.Run(fmt.Sprintf("limit-%d", limit), func(t *testing.T) {
+			var after *domain.RequestCursor
+			for pageNumber := 0; ; pageNumber++ {
+				if pageNumber > len(requests) {
+					t.Fatal("pagination did not terminate")
+				}
+				pgPage, err := store.ListPendingRequests(ctx, subject, "", after, limit)
+				if err != nil {
+					t.Fatalf("postgres page: %v", err)
+				}
+				memPage, err := mem.ListPendingRequests(ctx, subject, "", after, limit)
+				if err != nil {
+					t.Fatalf("memory page: %v", err)
+				}
+				if !equalIDs(idsOf(pgPage), idsOf(memPage)) {
+					t.Fatalf("postgres = %v, memory = %v", idsOf(pgPage), idsOf(memPage))
+				}
+				if len(pgPage) == 0 {
+					break
+				}
+				last := pgPage[len(pgPage)-1]
+				after = &domain.RequestCursor{CreatedAt: last.CreatedAt, RequestID: last.ID}
 			}
 		})
 	}

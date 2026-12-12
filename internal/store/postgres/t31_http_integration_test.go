@@ -1,0 +1,154 @@
+package postgres_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+	"time"
+
+	contract "sshca.local/contract"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/api"
+	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+)
+
+// T31: the Postgres-backed HTTP handler must scan past older ineligible and
+// already-approved SERVICE requests instead of returning an empty page with
+// next_cursor:null while a later eligible request exists.
+func TestIntegrationT31PendingPaginationScansPastFilteredCandidates(t *testing.T) {
+	store, svc := integrationStore(t)
+	now := time.Date(2026, 12, 9, 9, 0, 0, 0, time.UTC)
+	server := httptest.NewServer(api.NewHandlerWithServices(nil, slog.New(slog.NewTextHandler(io.Discard, nil)), api.DeviceOptions{}, api.CertificateOptions{
+		Requests:     svc,
+		Devices:      t30Devices{},
+		Policy:       t30Policy{},
+		Issuer:       t30Issuer{now: now},
+		ApproverAuth: t30ApproverAuth,
+		Clock:        fixedClock{now: now},
+	}))
+	t.Cleanup(server.Close)
+
+	base := now.Add(-time.Hour)
+	seeds := []struct {
+		requiredApprovals int
+		routed            string
+		fallbackEnabled   bool
+		approvedByOwner   bool
+		offset            time.Duration
+	}{
+		// Older candidates the owner cannot act on: routed elsewhere and the
+		// fallback is disabled by policy.
+		{requiredApprovals: 1, routed: t30ServiceDevice, fallbackEnabled: false, offset: 0},
+		{requiredApprovals: 1, routed: t30ServiceDevice, fallbackEnabled: false, offset: time.Second},
+		{requiredApprovals: 1, routed: t30ServiceDevice, fallbackEnabled: false, offset: 2 * time.Second},
+		// Visible and eligible, but already approved by this owner.
+		{requiredApprovals: 2, routed: t30OwnerDevice, fallbackEnabled: false, approvedByOwner: true, offset: 3 * time.Second},
+		// The later requests the owner can act on.
+		{requiredApprovals: 1, routed: t30OwnerDevice, fallbackEnabled: true, offset: 10 * time.Second},
+		{requiredApprovals: 1, routed: t30OwnerDevice, fallbackEnabled: true, offset: 11 * time.Second},
+		{requiredApprovals: 1, routed: t30OwnerDevice, fallbackEnabled: true, offset: 12 * time.Second},
+	}
+
+	ctx := context.Background()
+	ids := make([]string, 0, len(seeds))
+	for i, seed := range seeds {
+		req := t31IntegrationRequest(i+1, base.Add(seed.offset), seed.requiredApprovals, seed.routed, seed.fallbackEnabled)
+		if err := store.CreateRequest(ctx, req); err != nil {
+			t.Fatalf("seed request %d: %v", i+1, err)
+		}
+		if seed.approvedByOwner {
+			approval := &domain.Approval{
+				ID:                  fmt.Sprintf("10000000-0000-4000-8000-%012d", i+1),
+				RequestID:           req.ID,
+				ApproverSubjectUUID: t30OwnerSubject,
+				ApproverAccount:     t30OwnerAccount,
+				Decision:            domain.DecisionApprove,
+				DecidedAt:           req.CreatedAt,
+			}
+			if err := store.CreateApproval(ctx, approval); err != nil {
+				t.Fatalf("seed approval %d: %v", i+1, err)
+			}
+		}
+		ids = append(ids, req.ID)
+	}
+	want := ids[4:]
+
+	first := t31PendingPage(t, server.URL, "?limit=2")
+	if got := t31PendingIDs(first); !t31EqualIDs(got, want[:2]) {
+		t.Fatalf("first page = %v, want %v", got, want[:2])
+	}
+	if first.NextCursor == nil {
+		t.Fatal("first page must return a next cursor while raw candidates remain")
+	}
+
+	second := t31PendingPage(t, server.URL, "?limit=2&cursor="+url.QueryEscape(*first.NextCursor))
+	if got := t31PendingIDs(second); !t31EqualIDs(got, want[2:]) {
+		t.Fatalf("second page = %v, want %v", got, want[2:])
+	}
+	if second.NextCursor != nil {
+		t.Fatalf("second page next cursor = %q, want nil after exhaustion", *second.NextCursor)
+	}
+}
+
+func t31IntegrationRequest(n int, created time.Time, requiredApprovals int, routed string, fallbackEnabled bool) *domain.Request {
+	req := integrationRequest()
+	req.ID = fmt.Sprintf("00000000-0000-4000-8000-%012d", n)
+	req.Status = domain.StatusPending
+	req.Revision = 0
+	req.CreatedAt = created
+	req.UpdatedAt = created
+	req.ExpiresAt = created.Add(2 * time.Minute)
+	req.EffectiveTTLSeconds = req.RequestedTTLSeconds
+	req.CertificatePurpose = domain.PurposeStandard
+	req.RequiredApprovals = requiredApprovals
+	req.ApproverFallbackSeconds = 3600
+	req.ApproverFallbackEnabled = fallbackEnabled
+	req.Audit.SubjectUUID = t30ServiceSubject
+	req.Audit.SubjectAccount = t30ServiceAccount
+	req.Audit.SubjectType = domain.SubjectTypeService
+	req.Audit.SubjectOwnerUUID = t30OwnerSubject
+	req.Audit.ApproverDeviceUUID = routed
+	req.ApproverDeviceUUIDs = []string{routed}
+	req.PolicyID = "t31-integration-policy"
+	req.PolicyDecision = "ALLOW"
+	return req
+}
+
+func t31PendingPage(t *testing.T, serverURL, query string) contract.PendingApprovalList {
+	t.Helper()
+	status, payload := t30Get(t, serverURL+"/v1/approvals/pending"+query, "owner-token")
+	if status != http.StatusOK {
+		t.Fatalf("pending status=%d body=%s", status, payload)
+	}
+	var list contract.PendingApprovalList
+	if err := json.Unmarshal(payload, &list); err != nil {
+		t.Fatal(err)
+	}
+	return list
+}
+
+func t31PendingIDs(list contract.PendingApprovalList) []string {
+	out := make([]string, 0, len(list.Items))
+	for _, item := range list.Items {
+		out = append(out, string(item.RequestID))
+	}
+	return out
+}
+
+func t31EqualIDs(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
