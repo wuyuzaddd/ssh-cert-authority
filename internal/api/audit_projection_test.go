@@ -78,23 +78,41 @@ func assertProjectsToContract(t *testing.T, event audit.Event) {
 	}
 }
 
+// revokedEventFixture describes one real request/device pair driven through the
+// S2 revocation cascade. Conformance cases vary only the request shape; the
+// setup, certificate fixture and revocation path stay identical so the emitted
+// CERTIFICATE_REVOKED outbox row is the source of truth.
+type revokedEventFixture struct {
+	request     *domain.Request
+	deviceUUID  string
+	hostname    string
+	subjectUUID string
+	serial      string
+}
+
 // emitCertificateRevokedEvent drives the real S2 revocation cascade over the
 // in-memory repository so the assertion uses an emitted outbox row rather than
 // a handcrafted payload.
 func emitCertificateRevokedEvent(t *testing.T) audit.Event {
 	t.Helper()
 
-	ctx := context.Background()
-	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
-	store := memory.New()
-	requests := domain.NewService(store, domain.DefaultConfig()).WithClock(func() time.Time { return now })
-	devices := domain.NewDeviceService(store, domain.DefaultDeviceConfig(), nil, nil).WithClock(func() time.Time { return now })
-
 	const (
 		deviceUUID  = "22222222-2222-4222-8222-222222222222"
 		subjectUUID = "11111111-1111-4111-8111-111111111111"
 	)
-	req := &domain.Request{
+	return emitCertificateRevokedEventFor(t, revokedEventFixture{
+		request:     revokedRequestFixture(deviceUUID, subjectUUID),
+		deviceUUID:  deviceUUID,
+		hostname:    "win-alice-01",
+		subjectUUID: subjectUUID,
+		serial:      "4242",
+	})
+}
+
+// revokedRequestFixture is the shared DIRECT/HUMAN request shape. T43 cases
+// mutate the audit context or purpose instead of writing event payloads by hand.
+func revokedRequestFixture(deviceUUID, subjectUUID string) *domain.Request {
+	return &domain.Request{
 		RequestedTTLSeconds: 300,
 		Principals:          []string{"alice"},
 		PublicKey:           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyMaterial alice@host",
@@ -116,14 +134,25 @@ func emitCertificateRevokedEvent(t *testing.T) audit.Event {
 		RequiredApprovals:  0,
 		AutoSignAuthorized: true, // fixture: issue without a human approval row
 	}
-	created, _, err := requests.CreateRequest(ctx, req, "t42-cert-create", "t42-cert-hash")
+}
+
+func emitCertificateRevokedEventFor(t *testing.T, fixture revokedEventFixture) audit.Event {
+	t.Helper()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	store := memory.New()
+	requests := domain.NewService(store, domain.DefaultConfig()).WithClock(func() time.Time { return now })
+	devices := domain.NewDeviceService(store, domain.DefaultDeviceConfig(), nil, nil).WithClock(func() time.Time { return now })
+
+	created, _, err := requests.CreateRequest(ctx, fixture.request, "t42-cert-create", "t42-cert-hash")
 	if err != nil {
 		t.Fatalf("create request: %v", err)
 	}
 	certJSON, err := json.Marshal(map[string]any{
 		"certificate":        "ssh-ed25519-cert-v01@openssh.com AAAA",
 		"ca_key_id":          "ca-t42-test",
-		"serial":             "4242",
+		"serial":             fixture.serial,
 		"key_id":             "sshca:" + created.ID,
 		"principals":         []string{"alice"},
 		"valid_after":        now.Format(time.RFC3339),
@@ -139,18 +168,18 @@ func emitCertificateRevokedEvent(t *testing.T) audit.Event {
 		t.Fatalf("mark issued: %v", err)
 	}
 	if err := store.CreateDevice(ctx, &domain.Device{
-		UUID:            deviceUUID,
-		Hostname:        "win-alice-01",
+		UUID:            fixture.deviceUUID,
+		Hostname:        fixture.hostname,
 		Platform:        domain.PlatformWindows,
 		ClientType:      domain.ClientTypeWindowsGUI,
 		ApprovalCapable: true,
-		SubjectUUID:     subjectUUID,
+		SubjectUUID:     fixture.subjectUUID,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}); err != nil {
 		t.Fatalf("create device: %v", err)
 	}
-	if _, _, err := devices.Revoke(ctx, deviceUUID, domain.RevokeInput{
+	if _, _, err := devices.Revoke(ctx, fixture.deviceUUID, domain.RevokeInput{
 		Reason: "device stolen",
 		Actor:  "admin@corp.example.com",
 	}, "t42-revoke-0001", "t42-revoke-hash"); err != nil {
