@@ -271,14 +271,18 @@ func bindDeclaredTransportHop(ctx context.Context, audit *contract.AuditContext,
 	}
 	hop, err := devices.GetDevice(ctx, string(*audit.TransportHopUUID))
 	if err != nil {
-		// Unknown hops are a client declaration mismatch. Every other
-		// repository failure is an infrastructure error: let the create path's
-		// certificate problem mapper turn it into 500 INTERNAL_ERROR instead
-		// of mislabelling an outage as a 403.
-		if errors.Is(err, domain.ErrDeviceNotFound) {
+		// Unknown or revoked hops are client declaration mismatches. Alternate
+		// DeviceService implementations may report either not-found sentinel,
+		// so both must land on DEVICE_MISMATCH rather than 404 REQUEST_NOT_FOUND.
+		// Every other repository failure is an infrastructure error: let the
+		// create path's certificate problem mapper turn it into 500
+		// INTERNAL_ERROR instead of mislabelling an outage as a 403.
+		switch {
+		case errors.Is(err, domain.ErrDeviceNotFound), errors.Is(err, domain.ErrNotFound), errors.Is(err, domain.ErrDeviceRevoked):
 			return domain.ErrDeviceMismatch
+		default:
+			return err
 		}
-		return err
 	}
 	if hop.Revoked() {
 		// Rule 9 requires a valid registered hop; a revoked device is not one.
