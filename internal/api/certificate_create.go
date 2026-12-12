@@ -87,6 +87,10 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	}
 
 	req := requestFromContract(body)
+	// The server-validated fingerprint is authoritative and always persisted:
+	// S4 issuance audit needs the user key fingerprint even when the optional
+	// client-supplied value is absent.
+	req.PublicKeyFingerprintSHA256 = publicKeyFingerprint
 	if grantPresented && !grantValid {
 		// Keep the rejected grant id on the request so the denial audit can
 		// correlate it. Valid grants are only attached when they actually
