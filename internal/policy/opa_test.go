@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -186,6 +187,58 @@ func TestOPAProviderRequestHeaders(t *testing.T) {
 	}
 	if _, err := provider.Evaluate(context.Background(), baseInput()); err != nil {
 		t.Fatalf("evaluate: %v", err)
+	}
+}
+
+func TestOPAProviderIgnoresUnknownResponseFields(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"result":{"effect":"ALLOW","policy_id":"opa","ttl_cap_seconds":300,"required_approvals":0,"approver_fallback_after_seconds":15,"single_device_mode":false,"future_field":true}}`)
+	}))
+	defer server.Close()
+	provider, err := NewOPAProvider(OPAConfig{URL: server.URL})
+	if err != nil {
+		t.Fatalf("provider: %v", err)
+	}
+	decision, err := provider.Evaluate(context.Background(), baseInput())
+	if err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	if !decision.Allowed() {
+		t.Fatalf("decision = %+v", decision)
+	}
+}
+
+func TestOPAProviderRejectsOversizeResponse(t *testing.T) {
+	body := strings.Repeat(" ", 1024*1024) + `{"result":{"effect":"ALLOW","policy_id":"opa","ttl_cap_seconds":300,"required_approvals":0,"approver_fallback_after_seconds":15,"single_device_mode":false}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+	provider, err := NewOPAProvider(OPAConfig{URL: server.URL})
+	if err != nil {
+		t.Fatalf("provider: %v", err)
+	}
+	decision, err := provider.Evaluate(context.Background(), baseInput())
+	if err == nil {
+		t.Fatal("expected size limit error")
+	}
+	if !errors.Is(err, ErrProviderError) {
+		t.Fatalf("error = %v, want ErrProviderError", err)
+	}
+	assertDenied(t, decision, ReasonProviderUnavailable)
+}
+
+func TestOPAProviderZeroValueFailsClosed(t *testing.T) {
+	var provider OPAProvider
+	decision, err := provider.Evaluate(context.Background(), baseInput())
+	if err == nil {
+		t.Fatal("expected uninitialized provider error")
+	}
+	if !errors.Is(err, ErrProviderError) {
+		t.Fatalf("error = %v, want ErrProviderError", err)
+	}
+	if decision.Effect != EffectDeny || !contains(decision.Reasons, ReasonProviderUnavailable) {
+		t.Fatalf("decision = %+v", decision)
 	}
 }
 

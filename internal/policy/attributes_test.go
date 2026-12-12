@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -77,6 +78,51 @@ func TestHTTPAttributeProviderFailClosed(t *testing.T) {
 				t.Fatal("expected error")
 			}
 		})
+	}
+}
+
+func TestHTTPAttributeProviderAcceptsResponseAboveLegacyLimit(t *testing.T) {
+	// The HTTP attribute provider and OPA share one response limit of 1 MiB.
+	// 300 KiB used to be rejected by the attribute provider's 256 KiB limit.
+	body := strings.Repeat(" ", 300*1024) + `{"idp_groups":["team-a"]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+	provider, err := NewHTTPAttributeProvider(HTTPAttributeConfig{URL: server.URL})
+	if err != nil {
+		t.Fatalf("provider: %v", err)
+	}
+	attrs, err := provider.Lookup(context.Background(), baseInput())
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if len(attrs.IDPGroups) != 1 || attrs.IDPGroups[0] != "team-a" {
+		t.Fatalf("idp groups = %v", attrs.IDPGroups)
+	}
+}
+
+func TestHTTPAttributeProviderRejectsResponseOverSharedLimit(t *testing.T) {
+	body := strings.Repeat(" ", 1024*1024) + `{"idp_groups":["team-a"]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+	provider, err := NewHTTPAttributeProvider(HTTPAttributeConfig{URL: server.URL})
+	if err != nil {
+		t.Fatalf("provider: %v", err)
+	}
+	if _, err := provider.Lookup(context.Background(), baseInput()); err == nil {
+		t.Fatal("expected size limit error")
+	} else if !strings.Contains(err.Error(), "size limit") {
+		t.Fatalf("error = %v, want size limit", err)
+	}
+}
+
+func TestHTTPAttributeProviderZeroValueFailsClosed(t *testing.T) {
+	var provider HTTPAttributeProvider
+	if _, err := provider.Lookup(context.Background(), baseInput()); err == nil {
+		t.Fatal("expected uninitialized provider error")
 	}
 }
 
