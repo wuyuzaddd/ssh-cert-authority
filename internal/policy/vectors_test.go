@@ -3,10 +3,12 @@ package policy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -198,4 +200,117 @@ func newVectorOPA(t *testing.T, spec vectorOPA) *OPAProvider {
 		t.Fatalf("OPA provider: %v", err)
 	}
 	return provider
+}
+
+// TestAutoSignReasonVectors pins the complete Policy_Reasons slice for every
+// auto-sign / LocalGrant combination. The evaluator's branch shape may change,
+// but these reason lists are part of the request and audit contract.
+func TestAutoSignReasonVectors(t *testing.T) {
+	policyFor := func(t *testing.T, requiredApprovals int, autoSign bool) *YAMLProvider {
+		t.Helper()
+		doc := fmt.Sprintf(`version: "1"
+policy_id: auto-vector
+required_approvals: %d
+auto_sign_allowed: %t
+target_groups:
+  - name: prod
+    target_uuids: ["%s"]
+`, requiredApprovals, autoSign, targetUUID)
+		provider, err := ParseYAML([]byte(doc), nil)
+		if err != nil {
+			t.Fatalf("parse policy: %v", err)
+		}
+		return provider
+	}
+	inputFor := func(presented bool) Input {
+		in := baseInput()
+		in.TargetUUID = targetUUID
+		in.ApproverDeviceUUID = approver1
+		in.LocalGrantPresented = presented
+		in.LocalGrantValid = presented
+		return in
+	}
+
+	tests := []struct {
+		name              string
+		requiredApprovals int
+		autoSign          bool
+		grantPresented    bool
+		want              []string
+		wantAutoSign      bool
+		wantEffect        Effect
+	}{
+		{
+			name:              "auto sign allowed with grant",
+			requiredApprovals: 1,
+			autoSign:          true,
+			grantPresented:    true,
+			want:              []string{"TARGET_GROUP_MATCHED:prod", "AUTO_SIGN_ALLOWED", ApproverRoutingExplicit},
+			wantAutoSign:      true,
+			wantEffect:        EffectAllow,
+		},
+		{
+			name:              "auto sign allowed without grant",
+			requiredApprovals: 1,
+			autoSign:          true,
+			grantPresented:    false,
+			want:              []string{"TARGET_GROUP_MATCHED:prod", ReasonLocalGrantRequired, ApproverRoutingExplicit},
+			wantAutoSign:      false,
+			wantEffect:        EffectAllow,
+		},
+		{
+			name:              "auto sign disabled with grant",
+			requiredApprovals: 1,
+			autoSign:          false,
+			grantPresented:    true,
+			want:              []string{"TARGET_GROUP_MATCHED:prod", ApproverRoutingExplicit},
+			wantAutoSign:      false,
+			wantEffect:        EffectAllow,
+		},
+		{
+			name:              "auto sign disabled without grant",
+			requiredApprovals: 1,
+			autoSign:          false,
+			grantPresented:    false,
+			want:              []string{"TARGET_GROUP_MATCHED:prod", ApproverRoutingExplicit},
+			wantAutoSign:      false,
+			wantEffect:        EffectAllow,
+		},
+		{
+			name:              "zero approvals with grant",
+			requiredApprovals: 0,
+			autoSign:          true,
+			grantPresented:    true,
+			want:              []string{"TARGET_GROUP_MATCHED:prod", "AUTO_SIGN_ALLOWED"},
+			wantAutoSign:      true,
+			wantEffect:        EffectAllow,
+		},
+		{
+			name:              "zero approvals without grant",
+			requiredApprovals: 0,
+			autoSign:          true,
+			grantPresented:    false,
+			want:              []string{ReasonLocalGrantRequired},
+			wantAutoSign:      false,
+			wantEffect:        EffectDeny,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			decision, err := policyFor(t, test.requiredApprovals, test.autoSign).Evaluate(context.Background(), inputFor(test.grantPresented))
+			if err != nil {
+				t.Fatalf("evaluate: %v", err)
+			}
+			if decision.Effect != test.wantEffect {
+				t.Fatalf("effect = %s, want %s (reasons=%v)", decision.Effect, test.wantEffect, decision.Reasons)
+			}
+			if !slices.Equal(decision.Reasons, test.want) {
+				t.Fatalf("reasons = %v, want %v", decision.Reasons, test.want)
+			}
+			if decision.AutoSignAllowed != test.wantAutoSign {
+				t.Fatalf("auto sign = %v, want %v", decision.AutoSignAllowed, test.wantAutoSign)
+			}
+		})
+	}
 }

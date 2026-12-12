@@ -71,44 +71,17 @@ func (d *Document) normalizeAndValidate() error {
 	if d.Defaults.BreakGlassTTLCapSeconds == 0 {
 		d.Defaults.BreakGlassTTLCapSeconds = defaultBreakGlassTTLCap
 	}
-	if d.RequiredApprovals == nil {
-		one := 1
-		d.RequiredApprovals = &one
-	}
-	if d.AutoSignAllowed == nil {
-		falseValue := false
-		d.AutoSignAllowed = &falseValue
-	}
-	if d.BreakGlassAllowed == nil {
-		falseValue := false
-		d.BreakGlassAllowed = &falseValue
-	}
-	if d.RequireApprovalAssertion == nil {
-		trueValue := true
-		d.RequireApprovalAssertion = &trueValue
-	}
-	if d.ApprovalCapability.Allow == nil {
-		trueValue := true
-		d.ApprovalCapability.Allow = &trueValue
-	}
-	if d.ApproverRouting.DefaultSelf == nil {
-		trueValue := true
-		d.ApproverRouting.DefaultSelf = &trueValue
-	}
-	if d.ApproverRouting.FallbackAfterSeconds == nil {
-		fallback := 15
-		d.ApproverRouting.FallbackAfterSeconds = &fallback
-	}
-	if d.ApproverRouting.FallbackEnabled == nil {
-		enabled := true
-		d.ApproverRouting.FallbackEnabled = &enabled
-	}
-	if d.ApproverRouting.AllowCrossSubject == nil {
-		// Monotonic default: a policy that predates the key never widens the
-		// primary route beyond the request Subject or its SERVICE owner.
-		enabled := false
-		d.ApproverRouting.AllowCrossSubject = &enabled
-	}
+	defaultPointer(&d.RequiredApprovals, 1)
+	defaultPointer(&d.AutoSignAllowed, false)
+	defaultPointer(&d.BreakGlassAllowed, false)
+	defaultPointer(&d.RequireApprovalAssertion, true)
+	defaultPointer(&d.ApprovalCapability.Allow, true)
+	defaultPointer(&d.ApproverRouting.DefaultSelf, true)
+	defaultPointer(&d.ApproverRouting.FallbackAfterSeconds, 15)
+	defaultPointer(&d.ApproverRouting.FallbackEnabled, true)
+	// Monotonic default: a policy that predates the key never widens the
+	// primary route beyond the request Subject or its SERVICE owner.
+	defaultPointer(&d.ApproverRouting.AllowCrossSubject, false)
 	if d.ApproverRouting.Designated != "" && d.ApproverRouting.DesignatedDeviceUUID != "" &&
 		d.ApproverRouting.Designated != d.ApproverRouting.DesignatedDeviceUUID {
 		return errors.New("approver_routing.designated and designated_device_uuid disagree")
@@ -248,12 +221,8 @@ func validateMatch(m ApproverMatch) error {
 	if m.InitiatorClientType != "" && !domain.ClientType(m.InitiatorClientType).Valid() {
 		return errors.New("match.initiator_client_type is invalid")
 	}
-	if m.InitiatorPlatform != "" {
-		switch m.InitiatorPlatform {
-		case "LINUX", "WINDOWS", "MACOS", "OTHER":
-		default:
-			return errors.New("match.initiator_platform is invalid")
-		}
+	if m.InitiatorPlatform != "" && !domain.Platform(m.InitiatorPlatform).Valid() {
+		return errors.New("match.initiator_platform is invalid")
 	}
 	for _, pattern := range m.Principals {
 		if !validPrincipalPattern(pattern) {
@@ -266,6 +235,14 @@ func validateMatch(m ApproverMatch) error {
 		}
 	}
 	return nil
+}
+
+// defaultPointer fills dst with a pointer to value when the optional YAML key
+// was absent. Explicit zero/false values keep their pointer and stay meaningful.
+func defaultPointer[T any](dst **T, value T) {
+	if *dst == nil {
+		*dst = &value
+	}
 }
 
 func validateCap(field string, seconds, minimum, maximum int) error {

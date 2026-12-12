@@ -111,20 +111,16 @@ func (p *YAMLProvider) Evaluate(ctx context.Context, in Input) (Decision, error)
 	if requiredApprovals == 0 && !in.LocalGrantPresented {
 		return Denied(p.doc.PolicyID, ReasonLocalGrantRequired), nil
 	}
-	switch {
-	case requiredApprovals > 1:
+	if requiredApprovals > 1 {
 		autoSign = false
 		reasons = appendReason(reasons, ReasonTwoPersonAutoSignDeny)
-	case !autoSign:
-		// Named negative branch: the base policy or a matched target group
-		// forbids the LocalGrant fast path. Assign explicitly so this is not
-		// mistaken for an accidental no-op.
-		autoSign = false
-	case !in.LocalGrantPresented:
-		autoSign = false
-		reasons = appendReason(reasons, ReasonLocalGrantRequired)
-	default:
-		reasons = appendReason(reasons, "AUTO_SIGN_ALLOWED")
+	} else if autoSign {
+		if in.LocalGrantPresented {
+			reasons = appendReason(reasons, "AUTO_SIGN_ALLOWED")
+		} else {
+			autoSign = false
+			reasons = appendReason(reasons, ReasonLocalGrantRequired)
+		}
 	}
 
 	approver := ""

@@ -105,22 +105,42 @@ func handleGetPendingApproval(w http.ResponseWriter, r *http.Request, opts Certi
 	writeJSON(w, http.StatusOK, pendingFromDomain(req, opts.fallback()))
 }
 
-func loadApprovableRequest(w http.ResponseWriter, r *http.Request, opts CertificateOptions, device *domain.Device) (*domain.Request, bool) {
+func requestIDFromPath(w http.ResponseWriter, r *http.Request) (string, bool) {
 	requestID := r.PathValue("request_id")
 	if !domain.IsUUID(requestID) {
 		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_FAILED", "request_id must be a canonical UUID")
-		return nil, false
+		return "", false
 	}
+	return requestID, true
+}
+
+func loadRequest(w http.ResponseWriter, r *http.Request, opts CertificateOptions, requestID string) (*domain.Request, bool) {
 	req, err := opts.Requests.GetRequest(r.Context(), requestID)
 	if err != nil {
 		writeDomainProblem(w, r, err, problemCertificate)
+		return nil, false
+	}
+	return req, true
+}
+
+func loadRequestFromPath(w http.ResponseWriter, r *http.Request, opts CertificateOptions) (*domain.Request, bool) {
+	requestID, ok := requestIDFromPath(w, r)
+	if !ok {
+		return nil, false
+	}
+	return loadRequest(w, r, opts, requestID)
+}
+
+func loadApprovableRequest(w http.ResponseWriter, r *http.Request, opts CertificateOptions, device *domain.Device) (*domain.Request, bool) {
+	req, ok := loadRequestFromPath(w, r, opts)
+	if !ok {
 		return nil, false
 	}
 	if req.Status != domain.StatusPending {
 		writeProblem(w, r, http.StatusConflict, "APPROVAL_ALREADY_DECIDED", "request is no longer pending")
 		return nil, false
 	}
-	approvals, err := opts.Requests.ListApprovals(r.Context(), requestID)
+	approvals, err := opts.Requests.ListApprovals(r.Context(), req.ID)
 	if err != nil {
 		writeDomainProblem(w, r, err, problemCertificate)
 		return nil, false
@@ -132,7 +152,7 @@ func loadApprovableRequest(w http.ResponseWriter, r *http.Request, opts Certific
 		// reconstructable without inventing a non-contract event type.
 		if opts.Logger != nil {
 			opts.Logger.Warn("approval routing denied",
-				"request_id", requestID,
+				"request_id", req.ID,
 				"approver_subject_uuid", device.SubjectUUID,
 				"approver_device_uuid", device.UUID,
 				"reason", reason)
