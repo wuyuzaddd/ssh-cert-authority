@@ -54,4 +54,16 @@ var (
 	ErrNoActiveCAKey           = errors.New("bundle requires at least one ACTIVE CA key")
 	ErrTooManyCAKeys           = errors.New("bundle supports at most 16 CA keys")
 	ErrKRLInvalidRevocation    = errors.New("KRL revocation references an unknown CA key or invalid serial")
+
+	// S7 audit ingestion and WORM export.
+	ErrAuditBatchTooLarge         = errors.New("audit batch exceeds 500 events")
+	ErrAuditBatchInvalid          = errors.New("audit batch is invalid")
+	ErrAuditBatchHashMismatch     = errors.New("audit batch_hash does not match canonical bytes")
+	ErrAuditBatchSignatureInvalid = errors.New("audit batch signature is invalid")
+	ErrAuditBatchKeyMismatch      = errors.New("audit batch key_id does not match the authenticated device")
+	ErrAuditBatchDeviceMismatch   = errors.New("audit batch device_uuid does not match the authenticated device")
+	ErrAuditBatchConflict         = errors.New("audit batch_id was reused with different canonical bytes")
+	ErrAuditBatchNotFound         = errors.New("audit batch not found")
+	ErrAuditEventConflict         = errors.New("audit event_id was reused with a different payload or device")
+	ErrAuditExportFailed          = errors.New("audit WORM export failed")
 )

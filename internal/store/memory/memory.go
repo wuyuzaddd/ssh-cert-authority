@@ -36,6 +36,7 @@ type state struct {
 	bundles           []*domain.Bundle
 	krlVersions       []*domain.KRLVersion
 	trustEvents       []domain.TrustEvent
+	auditBatches      map[string]*domain.AuditBatch
 	nextBundleVersion int64
 	nextKRLVersion    int64
 }
@@ -64,6 +65,7 @@ func New() *Store {
 			pendingRevocations: make(map[string]*domain.PendingRevocation),
 			breakGlassCache:    make(map[string]*domain.BreakGlassCacheEntry),
 			caKeys:             make(map[string]*domain.CAKey),
+			auditBatches:       make(map[string]*domain.AuditBatch),
 		},
 	}
 }
@@ -103,8 +105,12 @@ func cloneState(in *state) *state {
 		bundles:            cloneBundles(in.bundles),
 		krlVersions:        cloneKRLVersions(in.krlVersions),
 		trustEvents:        cloneTrustEvents(in.trustEvents),
+		auditBatches:       make(map[string]*domain.AuditBatch, len(in.auditBatches)),
 		nextBundleVersion:  in.nextBundleVersion,
 		nextKRLVersion:     in.nextKRLVersion,
+	}
+	for k, v := range in.auditBatches {
+		out.auditBatches[k] = cloneAuditBatch(v)
 	}
 	for k, v := range in.requests {
 		out.requests[k] = cloneRequest(v)
@@ -371,6 +377,12 @@ func (s *Store) AppendAudit(_ context.Context, e audit.Event) error {
 	e.ChainSeq = s.state.chainLastSeq + 1
 	e.PrevRecordHash = prev
 	e.RecordHash = hash
+	if e.Source == "" {
+		e.Source = "CA"
+	}
+	if e.OutboxState == "" {
+		e.OutboxState = "PENDING"
+	}
 	s.state.events = append(s.state.events, e)
 	s.state.chainLastSeq = e.ChainSeq
 	s.state.chainLastHash = hash

@@ -516,10 +516,11 @@ func (b *baseRepo) appendAudit(ctx context.Context, event audit.Event) error {
 	if _, err := b.q.Exec(ctx, `
 		INSERT INTO audit_events
 			(event_id, schema_version, request_id, event_type, event_time, recorded_at,
-			 payload, chain_seq, prev_record_hash, record_hash, outbox_state)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'PENDING')`,
+			 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id, source)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'PENDING',$11,$12)`,
 		event.EventID, event.SchemaVersion, event.RequestID, string(event.EventType),
-		event.EventTime, event.RecordedAt, event.Payload, nextSeq, lastHash, recordHash); err != nil {
+		event.EventTime, event.RecordedAt, event.Payload, nextSeq, lastHash, recordHash,
+		nullableText(event.BatchID), auditSource(event.Source)); err != nil {
 		return fmt.Errorf("append audit outbox: %w", err)
 	}
 	if _, err := b.q.Exec(ctx, `

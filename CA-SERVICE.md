@@ -23,6 +23,7 @@ cmd/ca-migrate        apply embedded migrations and exit
 cmd/ca-admin          S6 management CLI: CA keys, bundles and KRL export
 cmd/ca-audit-verify   offline verifier for the S7 audit hash chain JSONL export
 internal/admin        S6 management planner and dry-run checks
+cmd/ca-audit-export   S7 audit WORM export/retry, retention purge and verification worker
 internal/api          contract-shaped HTTP routing; S2 device + S5 certificate/approval handlers
 internal/audit        audit event model + WORM/SIEM hook boundary
 internal/config       environment configuration
@@ -369,6 +370,38 @@ detached Ed25519/ECDSA-P256 device signature. `-expect-head-seq` and
 `audit_chain` head, which is what detects deletion of the last record. The
 first break is reported and the process exits non-zero.
 
+### Audit batch ingestion and WORM export (S7/T58)
+
+`POST /v1/audit/events` requires a device token plus mTLS, an
+`Idempotency-Key`, and a batch of 1-500 contract `AuditEvent` objects. The
+server recomputes the RFC 8785 canonical payload
+`{batch_id,device_uuid,sent_at,events}` (events in wire order, timestamps
+normalized to UTC `RFC3339Nano`) and verifies `signature.batch_hash` and the
+detached signature with the authenticated device's
+`devices.signing_public_key_pem`. `signature.key_id` must equal that device
+UUID and `batch.device_uuid` must match the authenticated token/mTLS identity.
+Schema/parse failures are `400`; an over-500 batch or oversized body is `413`;
+signature and identity/semantic failures are `422`. Reusing a `batch_id` with
+different canonical bytes is `409 IDEMPOTENCY_CONFLICT`.
+
+Migration `0012_s7_audit_ingest.sql` adds `audit_batches` (canonical bytes,
+signature and stored receipt) plus `audit_events.batch_id/source/worm_attempts/
+next_attempt_at/last_error`. Accepted events are appended through the existing
+`AppendAudit` hash-chain path; exact event replays increment `duplicates`,
+while the same `event_id` with a different payload or device is rejected per
+event and never written. A replayed batch returns its stored receipt.
+
+The worker (`cmd/ca-audit-export`, or ca-service when
+`SSHCA_AUDIT_EXPORT_DIR` is set) claims PENDING/retryable FAILED rows with
+`FOR UPDATE SKIP LOCKED`, joins `audit_batches`, writes the shared T57 JSONL
+envelope to a temp file, fsyncs it, atomically renames it, and writes a
+detached SHA-256 sidecar. Success marks rows `PUBLISHED`; a failed write marks
+them `FAILED` with an incremented attempt count, `last_error` and
+`next_attempt_at`, so a later run retries them. `-action purge` removes
+published hot rows after the one-year hot window and JSONL files after the
+seven-year WORM window; `-action verify` rechecks checksums, the chain and batch
+signatures offline.
+
 ## Run
 
 ```bash
@@ -396,6 +429,12 @@ service refuses to start without them. Environment variables:
 | `SSHCA_IDEMPOTENCY_TTL_SECONDS` | `86400` |
 | `SSHCA_REQUEST_RETENTION_SECONDS` | `86400` (EXPIRED request stays queryable, then 410) |
 | `SSHCA_CLEANUP_INTERVAL_SECONDS` | `3600` (purge worker cadence) |
+| `SSHCA_AUDIT_EXPORT_DIR` | empty: WORM export worker disabled |
+| `SSHCA_AUDIT_HOT_RETENTION_SECONDS` | `31536000` (purged audit rows; one year) |
+| `SSHCA_AUDIT_WORM_RETENTION_SECONDS` | `220752000` (immutable JSONL retention; seven years) |
+| `SSHCA_AUDIT_EXPORT_INTERVAL_SECONDS` | `60` |
+| `SSHCA_AUDIT_EXPORT_BACKOFF_SECONDS` | `30` (failed export retry delay) |
+| `SSHCA_AUDIT_EXPORT_LIMIT` | `1000` (rows per claim) |
 | `SSHCA_TRUSTED_PROXY_CIDRS` | empty: never trust `X-Forwarded-For` |
 | `SSHCA_VPN_EGRESS_CIDRS` | empty: no VPN egress classification |
 | `SSHCA_DEVICE_CA_CERT_FILE` / `SSHCA_DEVICE_CA_KEY_FILE` | empty: ephemeral dev CA |
@@ -426,8 +465,9 @@ service refuses to start without them. Environment variables:
 | `SSHCA_GCP_KMS_KEY_NAME` | GCP KMS key resource |
 
 `/healthz` is liveness; `/readyz` checks Postgres. S2 device, S5
-certificate/approval and S6 trust/KRL routes are implemented; S7 audit upload
-remains a contract-shaped `501` stub until its owning session.
+certificate/approval, S6 trust/KRL and S7 audit ingestion/WORM routes are
+implemented; the audit endpoint returns `501` only when no audit service is
+wired (as in the routing skeleton tests).
 
 An `EXPIRED` request remains readable through `SSHCA_REQUEST_RETENTION_SECONDS`;
 after the cleanup worker purges it, polling returns `410 REQUEST_EXPIRED`.

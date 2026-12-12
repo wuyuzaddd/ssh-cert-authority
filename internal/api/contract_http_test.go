@@ -14,6 +14,7 @@ import (
 
 	contract "sshca.local/contract"
 
+	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 	"github.com/cloudtools/ssh-cert-authority/internal/policy"
 )
@@ -358,10 +359,9 @@ func TestOpenAPIOperationsAreOwned(t *testing.T) {
 		"POST /v1/devices/{device_uuid}/revoke":    true,
 		"GET /v1/ca/public-keys":                   true,
 		"GET /v1/revocations/krl":                  true,
+		"POST /v1/audit/events":                    true,
 	}
-	unimplemented := map[string]bool{
-		"POST /v1/audit/events": true,
-	}
+	unimplemented := map[string]bool{}
 
 	certHandler := newS5Harness(t, 1).server.Config.Handler
 	deviceHandler := NewHandlerWithDevices(nil, nil, DeviceOptions{
@@ -371,6 +371,10 @@ func TestOpenAPIOperationsAreOwned(t *testing.T) {
 	trustHarness := newTrustAPIHarness(t, false)
 	trustHarness.addKey(t, "ca-2026-01")
 	trustHandler := trustHarness.handler
+	auditHandler := NewHandlerWithAll(nil, nil, DeviceOptions{}, CertificateOptions{}, TrustOptions{}, AuditOptions{
+		Service: contractAuditService{},
+		Devices: &fakeDevices{byUUID: map[string]*domain.Device{}},
+	})
 	stubHandler := NewHandler(nil, nil)
 
 	seen := make(map[string]bool)
@@ -385,6 +389,8 @@ func TestOpenAPIOperationsAreOwned(t *testing.T) {
 			handler = deviceHandler
 		case strings.HasPrefix(key, "GET /v1/ca/"), strings.HasPrefix(key, "GET /v1/revocations/"):
 			handler = trustHandler
+		case key == "POST /v1/audit/events":
+			handler = auditHandler
 		case implemented[key]:
 			handler = certHandler
 		default:
@@ -417,4 +423,10 @@ func TestOpenAPIOperationsAreOwned(t *testing.T) {
 	if len(seen) != len(implemented)+len(unimplemented) {
 		t.Fatalf("OpenAPI declares %d operations, classified %d", len(seen), len(implemented)+len(unimplemented))
 	}
+}
+
+type contractAuditService struct{}
+
+func (contractAuditService) IngestBatch(context.Context, *domain.Device, *audit.ParsedBatch) (*domain.AuditIngestResult, error) {
+	return &domain.AuditIngestResult{Receipt: domain.AuditBatchReceipt{Rejected: []domain.AuditRejection{}}}, nil
 }

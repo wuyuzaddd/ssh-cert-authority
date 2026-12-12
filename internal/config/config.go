@@ -60,6 +60,14 @@ type Config struct {
 	TrustedProxyCIDRs []string
 	VPNCIDRs          []string
 
+	// S7 audit WORM export and retention.
+	AuditExportDir      string
+	AuditHotRetention   time.Duration
+	AuditWORMRetention  time.Duration
+	AuditExportInterval time.Duration
+	AuditExportBackoff  time.Duration
+	AuditExportLimit    int
+
 	SignerBackend     string
 	SignerKeyID       string
 	SignerDevMode     bool
@@ -118,6 +126,14 @@ var intKeys = []intKey{
 	{"SSHCA_POLL_AFTER_SECONDS", 2, 0, noUpperBound, intField(func(c *Config) *int { return &c.PollAfterSeconds })},
 	{"SSHCA_POLICY_ATTRIBUTE_TIMEOUT_SECONDS", 2, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.PolicyAttributeTimeout })},
 	{"SSHCA_POLICY_OPA_TIMEOUT_SECONDS", 2, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.PolicyOPATimeout })},
+
+	// S7 audit retention/export defaults: hot rows one year, immutable WORM
+	// files seven years.
+	{"SSHCA_AUDIT_HOT_RETENTION_SECONDS", 365 * 24 * 3600, 0, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.AuditHotRetention })},
+	{"SSHCA_AUDIT_WORM_RETENTION_SECONDS", 7 * 365 * 24 * 3600, 0, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.AuditWORMRetention })},
+	{"SSHCA_AUDIT_EXPORT_INTERVAL_SECONDS", 60, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.AuditExportInterval })},
+	{"SSHCA_AUDIT_EXPORT_BACKOFF_SECONDS", 30, 1, noUpperBound, durationField(func(c *Config) *time.Duration { return &c.AuditExportBackoff })},
+	{"SSHCA_AUDIT_EXPORT_LIMIT", 1000, 1, 100000, intField(func(c *Config) *int { return &c.AuditExportLimit })},
 }
 
 func seconds(d time.Duration) int { return int(d / time.Second) }
@@ -159,6 +175,8 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 
 		TrustedProxyCIDRs: envList(getenv, "SSHCA_TRUSTED_PROXY_CIDRS"),
 		VPNCIDRs:          envList(getenv, "SSHCA_VPN_EGRESS_CIDRS"),
+
+		AuditExportDir: envString(getenv, "SSHCA_AUDIT_EXPORT_DIR", ""),
 
 		SignerBackend:     envString(getenv, "SSHCA_SIGNER_BACKEND", ""),
 		SignerKeyID:       envString(getenv, "SSHCA_SIGNER_KEY_ID", "ca-v1"),
