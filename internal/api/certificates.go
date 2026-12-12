@@ -72,8 +72,12 @@ type CertificateOptions struct {
 	// the declared endpoint IP. Nil means "transport peer only, no trusted
 	// proxy headers and no VPN CIDRs".
 	SourceIP *SourceIPResolver
-	Now      func() time.Time
-	Logger   *slog.Logger
+	// Now and After are the injectable wait clock. Nil means the real clock.
+	// Tests that advance time must inject both: mixing an injected Now with
+	// time.After leaves the deadline and the poll tick on different clocks.
+	Now    func() time.Time
+	After  func(time.Duration) <-chan time.Time
+	Logger *slog.Logger
 }
 
 func (o CertificateOptions) now() time.Time {
@@ -81,6 +85,15 @@ func (o CertificateOptions) now() time.Time {
 		return o.Now().UTC()
 	}
 	return time.Now().UTC()
+}
+
+// after returns the wait-loop tick channel. The default delegates to
+// time.After so production keeps the real timer.
+func (o CertificateOptions) after(d time.Duration) <-chan time.Time {
+	if o.After != nil {
+		return o.After(d)
+	}
+	return time.After(d)
 }
 
 func (o CertificateOptions) pollAfter() int {

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
@@ -486,16 +485,9 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 		req.Revision = 1
 	}
 	if !req.PolicyDenied && req.SingleDeviceMode {
-		req.PolicyReasons = appendUnique(req.PolicyReasons, PolicyReasonSingleDeviceException)
+		req.PolicyReasons = AppendUnique(req.PolicyReasons, PolicyReasonSingleDeviceException)
 	}
 	return nil
-}
-
-func appendUnique(values []string, value string) []string {
-	if slices.Contains(values, value) {
-		return values
-	}
-	return append(values, value)
 }
 
 func (s *Service) emit(ctx context.Context, repo Repository, req *Request, eventType audit.EventType, at time.Time, actor Actor, extra map[string]any) error {
