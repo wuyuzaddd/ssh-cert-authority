@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
@@ -169,7 +170,17 @@ func (s *Service) CreateRequest(ctx context.Context, req *Request, idempotencyKe
 				}
 			}
 			if req.Status == StatusApproved {
-				if err := s.emit(ctx, repo, req, audit.EventTypeApprovalGranted, now, Actor{Account: "system"}, map[string]any{
+				// The CA is the approver on the authorized auto-sign path. Name
+				// the request Subject as the approver and the initiating device
+				// as the decision device so the projected event satisfies the
+				// contract's approval fields without inventing a human actor.
+				autoSignActor := Actor{
+					SubjectUUID: req.Audit.SubjectUUID,
+					Account:     req.Audit.SubjectAccount,
+					DeviceUUID:  req.Audit.InitiatorUUID,
+					AuthMethod:  AuthMethodLocalGrant,
+				}
+				if err := s.emit(ctx, repo, req, audit.EventTypeApprovalGranted, now, autoSignActor, map[string]any{
 					"reason":         "AUTO_SIGN_AUTHORIZED",
 					"Request_Origin": "SYSTEM",
 				}); err != nil {
@@ -571,6 +582,17 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 		// server facts produced by the API IP resolver.
 		"Declared_Initiator_IP": req.Audit.InitiatorIP,
 	}
+	if eventType == audit.EventTypeCertificateIssued {
+		for key, value := range certificateIssuedAuditFields(req) {
+			payload[key] = value
+		}
+	}
+	// ApprovedAt records the accepted decision/event time. It is deliberately
+	// absent from APPROVAL_ROUTING_DENIED: a routing rejection is not an
+	// approval decision and the contract forbids the field there.
+	if eventType == audit.EventTypeApprovalGranted || eventType == audit.EventTypeApprovalDenied {
+		payload["ApprovedAt"] = at
+	}
 	if req.Audit.SubjectOwnerUUID != "" {
 		payload["Subject_Owner_UUID"] = req.Audit.SubjectOwnerUUID
 	}
@@ -668,6 +690,62 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 		RecordedAt:    s.clock().UTC(),
 		Payload:       encoded,
 	})
+}
+
+// certificateIssuedAuditFields flattens the stored contract IssuedCertificate
+// (req.Certificate) into the fields the frozen audit-event schema requires for
+// CERTIFICATE_ISSUED. Certificate_Purpose only overrides the request purpose
+// when the stored document actually carries one, so an older or partial
+// certificate document cannot blank the enum.
+func certificateIssuedAuditFields(req *Request) map[string]any {
+	fields := make(map[string]any, 7)
+
+	var cert struct {
+		Serial             string    `json:"serial"`
+		KeyID              string    `json:"key_id"`
+		CAKeyID            string    `json:"ca_key_id"`
+		ValidAfter         time.Time `json:"valid_after"`
+		ValidBefore        time.Time `json:"valid_before"`
+		CertificatePurpose string    `json:"certificate_purpose"`
+	}
+	if len(req.Certificate) > 0 && json.Unmarshal(req.Certificate, &cert) == nil {
+		if cert.Serial != "" {
+			fields["Certificate_Serial"] = cert.Serial
+		}
+		if cert.KeyID != "" {
+			fields["Certificate_Key_ID"] = cert.KeyID
+		}
+		if cert.CAKeyID != "" {
+			fields["CA_Key_ID"] = cert.CAKeyID
+		}
+		if !cert.ValidAfter.IsZero() {
+			fields["Certificate_Valid_After"] = cert.ValidAfter.UTC().Format(time.RFC3339Nano)
+		}
+		if !cert.ValidBefore.IsZero() {
+			fields["Certificate_Valid_Before"] = cert.ValidBefore.UTC().Format(time.RFC3339Nano)
+		}
+		if cert.CertificatePurpose != "" {
+			fields["Certificate_Purpose"] = cert.CertificatePurpose
+		}
+	}
+	if algorithm := requestPublicKeyAlgorithm(req.PublicKey); algorithm != "" {
+		fields["PublicKey_Algorithm"] = algorithm
+	}
+	// This is the requested user key fingerprint, never the certificate
+	// fingerprint: consumers correlate the approval to the key the client will
+	// present, not to the signed certificate blob.
+	if req.PublicKeyFingerprintSHA256 != "" {
+		fields["PublicKey_Fingerprint_SHA256"] = req.PublicKeyFingerprintSHA256
+	}
+	return fields
+}
+
+func requestPublicKeyAlgorithm(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
 }
 
 func originFor(eventType audit.EventType) string {

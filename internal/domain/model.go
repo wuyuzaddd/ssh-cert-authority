@@ -303,6 +303,11 @@ type Approval struct {
 	RequestRevision int64
 }
 
+// AuthMethodLocalGrant marks a CA-generated auto-sign decision. It is never a
+// client-supplied approval method; clients use the human methods (WINDOWS_HELLO,
+// FIDO2, ...) on ApprovalDecisionRequest.
+const AuthMethodLocalGrant = "LOCAL_GRANT"
+
 // Actor identifies the subject/device performing a state change. Every field
 // except AssertionVerified/AuthenticatedAt comes from authenticated inputs
 // (device token, device record, approver token), never from a request body.
