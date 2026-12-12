@@ -28,6 +28,13 @@ type state struct {
 	deviceEvents       []domain.DeviceEvent
 	pendingRevocations map[string]*domain.PendingRevocation
 	breakGlassCache    map[string]*domain.BreakGlassCacheEntry
+
+	caKeys            map[string]*domain.CAKey
+	bundles           []*domain.Bundle
+	krlVersions       []*domain.KRLVersion
+	trustEvents       []domain.TrustEvent
+	nextBundleVersion int64
+	nextKRLVersion    int64
 }
 
 // Store is a concurrency-safe in-memory repository.
@@ -52,6 +59,7 @@ func New() *Store {
 			enrollmentTokens:   make(map[string]*domain.EnrollmentToken),
 			pendingRevocations: make(map[string]*domain.PendingRevocation),
 			breakGlassCache:    make(map[string]*domain.BreakGlassCacheEntry),
+			caKeys:             make(map[string]*domain.CAKey),
 		},
 	}
 }
@@ -85,6 +93,12 @@ func cloneState(in *state) *state {
 		deviceEvents:       append([]domain.DeviceEvent(nil), in.deviceEvents...),
 		pendingRevocations: make(map[string]*domain.PendingRevocation, len(in.pendingRevocations)),
 		breakGlassCache:    make(map[string]*domain.BreakGlassCacheEntry, len(in.breakGlassCache)),
+		caKeys:             make(map[string]*domain.CAKey, len(in.caKeys)),
+		bundles:            cloneBundles(in.bundles),
+		krlVersions:        cloneKRLVersions(in.krlVersions),
+		trustEvents:        cloneTrustEvents(in.trustEvents),
+		nextBundleVersion:  in.nextBundleVersion,
+		nextKRLVersion:     in.nextKRLVersion,
 	}
 	for k, v := range in.requests {
 		out.requests[k] = cloneRequest(v)
@@ -109,6 +123,33 @@ func cloneState(in *state) *state {
 	}
 	for k, v := range in.breakGlassCache {
 		out.breakGlassCache[k] = clone(v)
+	}
+	for k, v := range in.caKeys {
+		out.caKeys[k] = clone(v)
+	}
+	return out
+}
+
+func cloneBundles(in []*domain.Bundle) []*domain.Bundle {
+	out := make([]*domain.Bundle, 0, len(in))
+	for _, bundle := range in {
+		out = append(out, cloneBundle(bundle))
+	}
+	return out
+}
+
+func cloneKRLVersions(in []*domain.KRLVersion) []*domain.KRLVersion {
+	out := make([]*domain.KRLVersion, 0, len(in))
+	for _, krl := range in {
+		out = append(out, cloneKRL(krl))
+	}
+	return out
+}
+
+func cloneTrustEvents(in []domain.TrustEvent) []domain.TrustEvent {
+	out := make([]domain.TrustEvent, 0, len(in))
+	for i := range in {
+		out = append(out, *clone(&in[i]))
 	}
 	return out
 }

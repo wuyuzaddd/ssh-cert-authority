@@ -1,10 +1,10 @@
 // Package api contains the S1 HTTP skeleton for the /v1 service.
 //
 // The routes and problem envelope match the frozen OpenAPI contract. Device
-// enrolment/revocation (S2) and certificate/approval flows (S5) are implemented;
-// trust bundle/KRL (S6) and audit ingestion (S7) still return 501 until their
-// owning sessions. Keeping the routing table here makes each handler implement
-// the contract directly instead of inventing a parallel API.
+// enrolment/revocation (S2), certificate/approval flows (S5) and trust
+// bundle/KRL (S6) are implemented; audit ingestion (S7) still returns 501 until
+// its owning session. Keeping the routing table here makes each handler
+// implement the contract directly instead of inventing a parallel API.
 package api
 
 import (
@@ -67,7 +67,15 @@ func NewHandlerWithDevices(ready func(context.Context) error, logger *slog.Logge
 
 // NewHandlerWithServices returns the routed handler with S2 device and S5
 // certificate/approval endpoints wired in when their services are configured.
+// S6 trust routes stay stubs; use NewHandlerWithAll to wire them.
 func NewHandlerWithServices(ready func(context.Context) error, logger *slog.Logger, devices DeviceOptions, certs CertificateOptions) http.Handler {
+	return NewHandlerWithAll(ready, logger, devices, certs, TrustOptions{})
+}
+
+// NewHandlerWithAll returns the routed handler with S2 device, S5
+// certificate/approval and S6 trust endpoints wired when their services are
+// configured.
+func NewHandlerWithAll(ready func(context.Context) error, logger *slog.Logger, devices DeviceOptions, certs CertificateOptions, trust TrustOptions) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -94,7 +102,7 @@ func NewHandlerWithServices(ready func(context.Context) error, logger *slog.Logg
 	// duplicate contract stub list or filter registered paths.
 	registerDeviceRoutes(mux, devices, logger)
 	registerCertificateRoutes(mux, certs)
-	registerTrustRoutes(mux)
+	registerTrustRoutes(mux, trust)
 	registerAuditRoutes(mux)
 
 	return requestIDMiddleware(mux)

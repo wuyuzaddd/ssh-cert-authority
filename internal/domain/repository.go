@@ -84,4 +84,33 @@ type Repository interface {
 	CreateBreakGlassCacheEntry(ctx context.Context, e *BreakGlassCacheEntry) error
 	ListBreakGlassCacheForDevice(ctx context.Context, deviceUUID string, now time.Time) ([]BreakGlassCacheEntry, error)
 	ClearBreakGlassCacheForDevice(ctx context.Context, deviceUUID string, at time.Time, reason string) (int, error)
+
+	// ------------------------------------------------------------- trust ---
+	// S6 CA key lifecycle, monotonic bundle/KRL versions and the internal
+	// trust audit stream. LockTrust serializes these operations inside the
+	// current transaction (Postgres advisory lock; memory global mutex).
+
+	LockTrust(ctx context.Context) error
+	NextBundleVersion(ctx context.Context) (int64, error)
+	NextKRLVersion(ctx context.Context) (int64, error)
+
+	CreateCAKey(ctx context.Context, key *CAKey) error
+	GetCAKey(ctx context.Context, keyID string) (*CAKey, error)
+	ListCAKeys(ctx context.Context) ([]*CAKey, error)
+	UpdateCAKey(ctx context.Context, key *CAKey) error
+
+	CreateTrustEvent(ctx context.Context, event *TrustEvent) error
+	ListTrustEvents(ctx context.Context, limit int) ([]TrustEvent, error)
+
+	CreateBundle(ctx context.Context, bundle *Bundle) error
+	GetLatestBundle(ctx context.Context) (*Bundle, error)
+
+	CreateKRLVersion(ctx context.Context, krl *KRLVersion) error
+	GetLatestKRLVersion(ctx context.Context) (*KRLVersion, error)
+	// AssignPendingRevocations stamps every krl_version IS NULL row with version
+	// and returns the number assigned. It must run in the KRL generation tx.
+	AssignPendingRevocations(ctx context.Context, version int64) (int64, error)
+	// ListRevocationsUpTo returns every revocation assigned to version or an
+	// earlier KRL. A KRL N is cumulative, not just the newly assigned rows.
+	ListRevocationsUpTo(ctx context.Context, version int64) ([]PendingRevocation, error)
 }

@@ -124,4 +124,28 @@ func TestRouteOwnersRegisterImplementedRoutes(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("device status = %d, want 401", rec.Code)
 	}
+
+	// Trust owner: no bearer token must reach the real bundle handler.
+	trustHandler := NewHandlerWithAll(nil, nil, DeviceOptions{}, CertificateOptions{}, TrustOptions{
+		Service: &fakeTrustService{},
+		Devices: &fakeDevices{},
+	})
+	rec = httptest.NewRecorder()
+	trustHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/ca/public-keys", nil))
+	if rec.Code == http.StatusNotImplemented {
+		t.Fatal("trust route was still registered as a stub")
+	}
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("trust status = %d, want 401", rec.Code)
+	}
+}
+
+type fakeTrustService struct{}
+
+func (fakeTrustService) GetBundle(context.Context) (*domain.Bundle, error) {
+	return &domain.Bundle{Version: 1, ETag: `"bundle-1"`, Payload: []byte(`{}`)}, nil
+}
+
+func (fakeTrustService) GetKRL(context.Context) (*domain.KRLVersion, error) {
+	return &domain.KRLVersion{Version: 1, ETag: `"krl-1"`, KRL: []byte("SSHKRL\n\x00")}, nil
 }

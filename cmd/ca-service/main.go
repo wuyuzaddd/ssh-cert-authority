@@ -89,6 +89,11 @@ func run(logger *slog.Logger) error {
 		IdempotencyTTL:      cfg.IdempotencyTTL,
 	}, deviceCA, tokenManager)
 
+	trustSvc := domain.NewTrustService(store, domain.TrustConfig{
+		MaxTTL:    cfg.MaxTTL,
+		ClockSkew: cfg.ClockSkew,
+	})
+
 	// Expiry worker: the S1 state machine expires PENDING requests past their
 	// approval deadline. It does not sign or issue certificates.
 	go func() {
@@ -204,7 +209,7 @@ func run(logger *slog.Logger) error {
 		requireApprovalAssertion = assertionPolicy.RequireApprovalAssertion()
 	}
 
-	handler := api.NewHandlerWithServices(store.Ping, logger, api.DeviceOptions{
+	handler := api.NewHandlerWithAll(store.Ping, logger, api.DeviceOptions{
 		Service: deviceSvc,
 		Admin: func(token string) (string, error) {
 			claims, err := tokenManager.VerifyAdminToken(token)
@@ -236,6 +241,10 @@ func run(logger *slog.Logger) error {
 		SourceIP:                 sourceIPResolver,
 		Logger:                   logger,
 		RequireApprovalAssertion: &requireApprovalAssertion,
+	}, api.TrustOptions{
+		Service:         trustSvc,
+		Devices:         deviceSvc,
+		RequirePeerCert: cfg.TLSCertFile != "",
 	})
 	srv := api.NewServerWithHandler(cfg.ListenAddr, handler)
 	if cfg.TLSCertFile != "" {

@@ -45,7 +45,7 @@ func integrationStore(t *testing.T) (*postgres.Store, *domain.Service) {
 	if _, err := store.Pool().Exec(ctx, `TRUNCATE audit_events, approvals, idempotency_keys,
 		certificate_requests, devices, subjects, ca_keys, bundles, krl_versions,
 		break_glass_entitlements, enrollment_tokens, device_events, pending_revocations,
-		break_glass_cache RESTART IDENTITY CASCADE`); err != nil {
+		break_glass_cache, trust_events RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	svc := domain.NewService(store, domain.DefaultConfig())
@@ -120,6 +120,7 @@ func TestIntegrationMigrationsAreRepeatable(t *testing.T) {
 		"certificate_requests", "approvals", "devices", "subjects", "idempotency_keys",
 		"audit_events", "ca_keys", "bundles", "krl_versions", "break_glass_entitlements",
 		"enrollment_tokens", "device_events", "pending_revocations", "break_glass_cache",
+		"trust_events",
 	} {
 		var exists bool
 		if err := store.Pool().QueryRow(ctx,

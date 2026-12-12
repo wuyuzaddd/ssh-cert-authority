@@ -41,4 +41,17 @@ var (
 	ErrCSRInvalid               = errors.New("certificate signing request is invalid")
 	ErrDeviceTokenInvalid       = errors.New("device token is invalid")
 	ErrForbidden                = errors.New("forbidden")
+
+	// S6 trust bundle / CA key lifecycle / KRL.
+	ErrCAKeyNotFound           = errors.New("CA key not found")
+	ErrCAKeyExists             = errors.New("CA key already exists")
+	ErrCAKeyFingerprintExists  = errors.New("CA key fingerprint already exists")
+	ErrCAKeyInvalid            = errors.New("invalid CA key")
+	ErrCAKeyLastActive         = errors.New("last ACTIVE CA key cannot be removed")
+	ErrCAKeyStateTransition    = errors.New("invalid CA key state transition")
+	ErrCAKeyGraceTooShort      = errors.New("CA key grace period is too short")
+	ErrCAKeyReplacementInvalid = errors.New("invalid CA key replacement")
+	ErrNoActiveCAKey           = errors.New("bundle requires at least one ACTIVE CA key")
+	ErrTooManyCAKeys           = errors.New("bundle supports at most 16 CA keys")
+	ErrKRLInvalidRevocation    = errors.New("KRL revocation references an unknown CA key or invalid serial")
 )
