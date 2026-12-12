@@ -55,21 +55,21 @@ type ApproverPrincipal struct {
 type ApproverAuthenticator func(token, mtlsFingerprint string) (ApproverPrincipal, error)
 
 // Clock is the injectable time source for certificate handlers. Production
-// uses SystemClock; tests substitute a fake to advance time without sleeping.
+// uses systemClock; tests substitute a fake to advance time without sleeping.
 type Clock interface {
 	Now() time.Time
 	After(time.Duration) <-chan time.Time
 }
 
-// SystemClock is the production Clock. Delegating both halves to the standard
+// systemClock is the production Clock. Delegating both halves to the standard
 // library keeps the status deadline and its poll tick on one clock.
-type SystemClock struct{}
+type systemClock struct{}
 
 // Now returns the real current time.
-func (SystemClock) Now() time.Time { return time.Now().UTC() }
+func (systemClock) Now() time.Time { return time.Now().UTC() }
 
 // After returns the real timer channel.
-func (SystemClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
+func (systemClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
 
 // CertificateOptions wires the S5 certificate/approval endpoints.
 type CertificateOptions struct {
@@ -97,7 +97,7 @@ type CertificateOptions struct {
 	// the declared endpoint IP. Nil means "transport peer only, no trusted
 	// proxy headers and no VPN CIDRs".
 	SourceIP *SourceIPResolver
-	// Clock is the injectable time source. Nil means SystemClock, the real
+	// Clock is the injectable time source. Nil means systemClock, the real
 	// clock.
 	Clock  Clock
 	Logger *slog.Logger
@@ -108,7 +108,7 @@ func (o CertificateOptions) clock() Clock {
 	if o.Clock != nil {
 		return o.Clock
 	}
-	return SystemClock{}
+	return systemClock{}
 }
 
 func (o CertificateOptions) now() time.Time {

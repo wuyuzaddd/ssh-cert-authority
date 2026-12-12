@@ -329,6 +329,9 @@ func TestCreateMapsTransportHopLookupErrors(t *testing.T) {
 			}
 			// A hop rejected during binding must never be persisted as a
 			// request or audit event.
+			if requests := h.store.Requests(); len(requests) != 0 {
+				t.Fatalf("%s wrote %d request row(s): %v", tc.name, len(requests), requests[0].ID)
+			}
 			for _, event := range h.store.Events() {
 				if event.EventType == audit.EventTypeRequestReceived {
 					t.Fatalf("%s produced a request audit event: %s", tc.name, event.Payload)

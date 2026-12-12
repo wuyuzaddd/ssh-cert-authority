@@ -197,6 +197,9 @@ func (s *Store) MarkRequestPurged(_ context.Context, id string, at time.Time) (b
 }
 
 func (s *Store) ListPendingRequests(_ context.Context, subjectUUID, deviceUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
+	if deviceUUID != "" && !domain.IsUUID(deviceUUID) {
+		return nil, domain.ErrInvalidRequest
+	}
 	defer s.lock()()
 	var out []*domain.Request
 	for _, r := range s.state.requests {
@@ -315,6 +318,19 @@ func (s *Store) Events() []audit.Event {
 	defer s.lock()()
 	out := make([]audit.Event, len(s.state.events))
 	copy(out, s.state.events)
+	return out
+}
+
+// Requests returns a copy of the stored requests for assertions. It is the
+// read-side proof that a rejected call did not write a request row, mirroring
+// Events for the audit outbox.
+func (s *Store) Requests() []*domain.Request {
+	defer s.lock()()
+	out := make([]*domain.Request, 0, len(s.state.requests))
+	for _, r := range s.state.requests {
+		out = append(out, cloneRequest(r))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 

@@ -114,6 +114,45 @@ func TestPrimaryRouteAuditAndFallbackShareOwnerPredicate(t *testing.T) {
 	}
 }
 
+// T38: approverSubjectRoute follows the T37 result convention. The zero value
+// is a denial, an allowed route always reports Matched, and only a missing
+// request is a no-match denial.
+func TestApproverSubjectRouteResultContract(t *testing.T) {
+	var zero approverSubjectRoute
+	if zero.Allowed() {
+		t.Fatal("zero-value approverSubjectRoute is allowed, want denied")
+	}
+	if zero.Matched {
+		t.Fatal("zero-value approverSubjectRoute matched, want no match")
+	}
+
+	sameSubject := &domain.Request{Audit: domain.AuditContext{SubjectUUID: s5Subject1, SubjectType: domain.SubjectTypeHuman}}
+	route := approverSubjectRoutingDenial(sameSubject, s5Subject1)
+	if !route.Allowed() || !route.Matched || route.DenialReason != "" {
+		t.Fatalf("own-Subject route = %+v, want Matched=true with no denial", route)
+	}
+
+	service := &domain.Request{Audit: domain.AuditContext{SubjectUUID: t20ServiceSubject, SubjectType: domain.SubjectTypeService, SubjectOwnerUUID: s5Subject1}}
+	owner := approverSubjectRoutingDenial(service, s5Subject1)
+	if !owner.Allowed() || !owner.Matched {
+		t.Fatalf("owner route = %+v, want Matched=true and allowed", owner)
+	}
+
+	cross := &domain.Request{
+		Audit:                domain.AuditContext{SubjectUUID: s5Subject1, SubjectType: domain.SubjectTypeHuman},
+		PrimaryApproverRoute: domain.ApproverRoute{Kind: domain.ApproverRouteRule, AllowCrossSubject: true},
+	}
+	crossRoute := approverSubjectRoutingDenial(cross, s5Subject2)
+	if !crossRoute.Allowed() || !crossRoute.Matched {
+		t.Fatalf("cross-Subject route = %+v, want Matched=true and allowed", crossRoute)
+	}
+
+	missing := approverSubjectRoutingDenial(nil, s5Subject1)
+	if missing.Allowed() || missing.Matched {
+		t.Fatalf("missing-request route = %+v, want unmatched denial", missing)
+	}
+}
+
 // T30/T37: approvalRoutingDenial returns one result type. Allowed is defined as
 // Matched && DenialReason == "", so callers can neither observe an empty denial
 // as a failure nor a non-empty denial as success, and a denial always carries a

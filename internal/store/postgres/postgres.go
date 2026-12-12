@@ -276,6 +276,12 @@ func (b *baseRepo) MarkRequestPurged(ctx context.Context, id string, at time.Tim
 }
 
 func (b *baseRepo) ListPendingRequests(ctx context.Context, subjectUUID, deviceUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
+	// Validate the device UUID in Go so a malformed value is an application
+	// error rather than a Postgres ::uuid cast failure, and so memory and
+	// Postgres return the same sentinel.
+	if deviceUUID != "" && !domain.IsUUID(deviceUUID) {
+		return nil, domain.ErrInvalidRequest
+	}
 	// The Subject/owner arm mirrors domain.AuditContext.SubjectIsRequesterOrOwner:
 	// a NULL subject or owner never matches, the owner fallback applies only to
 	// SERVICE requests, and an empty device UUID leaves only the Subject/owner
