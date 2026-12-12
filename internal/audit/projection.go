@@ -100,15 +100,31 @@ func ContractPayloadKeys() []string {
 func ProjectEvent(event Event) ([]byte, error) {
 	projected := make(map[string]any, len(contractPayloadKeys))
 	if len(event.Payload) > 0 {
-		var payload map[string]any
-		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+		value, err := decodeCanonicalValue(event.Payload)
+		if err != nil {
 			return nil, fmt.Errorf("decode audit payload for %s: %w", event.EventID, err)
+		}
+		payload, ok := value.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("decode audit payload for %s: payload is not an object", event.EventID)
 		}
 		for key, value := range payload {
 			if _, ok := contractPayloadKeySet[key]; ok {
 				projected[key] = value
 			}
 		}
+	}
+
+	// Chain metadata always comes from the stored columns. A client payload may
+	// carry stale values (or attempt to choose its own predecessor); the
+	// projection must never let those override the server chain.
+	delete(projected, "Prev_Record_Hash")
+	delete(projected, "Record_Hash")
+	if event.PrevRecordHash != "" {
+		projected["Prev_Record_Hash"] = event.PrevRecordHash
+	}
+	if event.RecordHash != "" {
+		projected["Record_Hash"] = event.RecordHash
 	}
 
 	schemaVersion := event.SchemaVersion
@@ -119,8 +135,11 @@ func ProjectEvent(event Event) ([]byte, error) {
 	projected["EventID"] = event.EventID
 	projected["RequestID"] = event.RequestID
 	projected["EventType"] = string(event.EventType)
-	projected["EventTime"] = event.EventTime.UTC().Format(time.RFC3339Nano)
-	projected["RecordedAt"] = event.RecordedAt.UTC().Format(time.RFC3339Nano)
+	// timestamptz stores microseconds. Hash and export the same precision the
+	// database can round-trip, otherwise a restart-time backfill would compute a
+	// different hash for a record written with nanosecond clock precision.
+	projected["EventTime"] = event.EventTime.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+	projected["RecordedAt"] = event.RecordedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 
 	encoded, err := json.Marshal(projected)
 	if err != nil {

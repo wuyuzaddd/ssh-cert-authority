@@ -469,14 +469,63 @@ func (b *baseRepo) PutIdempotency(ctx context.Context, rec *domain.IdempotencyRe
 	return nil
 }
 
+// AppendAudit writes to the audit outbox and serializes on the single
+// audit_chain row, so every transaction sees the same predecessor. Direct calls
+// on Store are wrapped in a transaction; calls inside WithTx reuse it.
+func (s *Store) AppendAudit(ctx context.Context, event audit.Event) error {
+	if s.baseRepo.inTx {
+		return s.baseRepo.appendAudit(ctx, event)
+	}
+	return s.WithTx(ctx, func(repo domain.Repository) error {
+		return repo.AppendAudit(ctx, event)
+	})
+}
+
 func (b *baseRepo) AppendAudit(ctx context.Context, event audit.Event) error {
-	_, err := b.q.Exec(ctx, `
-		INSERT INTO audit_events (event_id, schema_version, request_id, event_type, event_time, recorded_at, payload, outbox_state)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,'PENDING')`,
-		event.EventID, event.SchemaVersion, event.RequestID, string(event.EventType),
-		event.EventTime, event.RecordedAt, event.Payload)
+	return b.appendAudit(ctx, event)
+}
+
+func (b *baseRepo) appendAudit(ctx context.Context, event audit.Event) error {
+	if _, err := b.q.Exec(ctx, `
+		INSERT INTO audit_chain (id, last_seq, last_hash)
+		VALUES (1, 0, $1)
+		ON CONFLICT (id) DO NOTHING`, audit.GenesisHash); err != nil {
+		return fmt.Errorf("initialize audit chain: %w", err)
+	}
+
+	var (
+		lastSeq  int64
+		lastHash string
+	)
+	if err := b.q.QueryRow(ctx, `
+		SELECT last_seq, last_hash FROM audit_chain WHERE id = 1 FOR UPDATE`).
+		Scan(&lastSeq, &lastHash); err != nil {
+		return fmt.Errorf("lock audit chain head: %w", err)
+	}
+
+	projected, err := audit.ProjectEvent(event)
 	if err != nil {
+		return err
+	}
+	recordHash, err := audit.RecordHash(projected, lastHash)
+	if err != nil {
+		return err
+	}
+	nextSeq := lastSeq + 1
+
+	if _, err := b.q.Exec(ctx, `
+		INSERT INTO audit_events
+			(event_id, schema_version, request_id, event_type, event_time, recorded_at,
+			 payload, chain_seq, prev_record_hash, record_hash, outbox_state)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'PENDING')`,
+		event.EventID, event.SchemaVersion, event.RequestID, string(event.EventType),
+		event.EventTime, event.RecordedAt, event.Payload, nextSeq, lastHash, recordHash); err != nil {
 		return fmt.Errorf("append audit outbox: %w", err)
+	}
+	if _, err := b.q.Exec(ctx, `
+		UPDATE audit_chain SET last_seq = $1, last_hash = $2, updated_at = now() WHERE id = 1`,
+		nextSeq, recordHash); err != nil {
+		return fmt.Errorf("advance audit chain head: %w", err)
 	}
 	return nil
 }

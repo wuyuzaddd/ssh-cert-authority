@@ -20,6 +20,7 @@ status, and online signing through the S4 issuer.
 ```text
 cmd/ca-service        process entrypoint: migrate, HTTP/TLS server, expiry/device workers
 cmd/ca-migrate        apply embedded migrations and exit
+cmd/ca-audit-verify   offline verifier for the S7 audit hash chain JSONL export
 internal/api          contract-shaped HTTP routing; S2 device + S5 certificate/approval handlers
 internal/audit        audit event model + WORM/SIEM hook boundary
 internal/config       environment configuration
@@ -327,6 +328,44 @@ of exporting `payload` verbatim. The projection merges the envelope
 allowlist (`audit.ContractPayloadKeys()`); a drift test pins that list to the
 contract. The stored outbox format, state machine and emission timing are
 unchanged.
+
+### Audit hash chain (S7)
+
+Migration `0011_s7_audit_chain.sql` gives every `audit_events` row a unique,
+NOT NULL `chain_seq` (legacy rows are numbered by `recorded_at,event_id`) and
+adds the single-row `audit_chain` head seeded with 64 zeros. `AppendAudit`
+locks that head row, so concurrent transactions in both Postgres and the
+in-memory store extend one chain instead of forking it. The stored record hash
+is:
+
+```text
+record_hash = lowercase_hex(SHA256(JCS(projected_event + {"Prev_Record_Hash": prev})))
+```
+
+`Record_Hash` is removed from its own preimage. `payload` is never rewritten;
+`chain_seq`, `prev_record_hash` and `record_hash` are columns. On startup
+`postgres.BackfillAuditChain` fills hashes for pre-S7 rows in final `chain_seq`
+order, verifies already-hashed rows, and fails closed if the chain is not
+contiguous or the stored head shows a deleted tail.
+
+`cmd/ca-audit-verify -input export.jsonl -device-public-key device.pub.pem`
+verifies the S7/T58 JSONL envelope offline. One line per record:
+
+```json
+{"event":{...projected contract event...},"chain_seq":1,
+ "prev_record_hash":"0000...","record_hash":"ab12...",
+ "batch":{"batch_id":"...","device_uuid":"...",
+          "canonical_bytes":"<base64 RFC 8785 bytes>",
+          "signature":{"algorithm":"ED25519","key_id":"...",
+                       "signature":"<base64>","batch_hash":"..."}}}
+```
+
+The verifier checks sequence contiguity, every predecessor link and record
+hash, and (when a batch is present) canonical bytes, `batch_hash` and the
+detached Ed25519/ECDSA-P256 device signature. `-expect-head-seq` and
+`-expect-head-hash` compare the export tail with an independently stored
+`audit_chain` head, which is what detects deletion of the last record. The
+first break is reported and the process exits non-zero.
 
 ## Run
 

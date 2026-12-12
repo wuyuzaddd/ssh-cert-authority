@@ -22,6 +22,9 @@ type state struct {
 	idem      map[string]domain.IdempotencyRecord
 	events    []audit.Event
 
+	chainLastSeq  int64
+	chainLastHash string
+
 	subjects           map[string]*domain.Subject
 	devices            map[string]*domain.Device
 	enrollmentTokens   map[string]*domain.EnrollmentToken
@@ -47,6 +50,7 @@ func New() *Store {
 			requests:           make(map[string]*domain.Request),
 			approvals:          make(map[string][]domain.Approval),
 			idem:               make(map[string]domain.IdempotencyRecord),
+			chainLastHash:      audit.GenesisHash,
 			subjects:           make(map[string]*domain.Subject),
 			devices:            make(map[string]*domain.Device),
 			enrollmentTokens:   make(map[string]*domain.EnrollmentToken),
@@ -79,6 +83,8 @@ func cloneState(in *state) *state {
 		approvals:          make(map[string][]domain.Approval, len(in.approvals)),
 		idem:               make(map[string]domain.IdempotencyRecord, len(in.idem)),
 		events:             append([]audit.Event(nil), in.events...),
+		chainLastSeq:       in.chainLastSeq,
+		chainLastHash:      in.chainLastHash,
 		subjects:           make(map[string]*domain.Subject, len(in.subjects)),
 		devices:            make(map[string]*domain.Device, len(in.devices)),
 		enrollmentTokens:   make(map[string]*domain.EnrollmentToken, len(in.enrollmentTokens)),
@@ -309,8 +315,35 @@ func (s *Store) PutIdempotency(_ context.Context, rec *domain.IdempotencyRecord)
 
 func (s *Store) AppendAudit(_ context.Context, e audit.Event) error {
 	defer s.lock()()
+	projected, err := audit.ProjectEvent(e)
+	if err != nil {
+		return err
+	}
+	prev := s.state.chainLastHash
+	if prev == "" {
+		prev = audit.GenesisHash
+	}
+	hash, err := audit.RecordHash(projected, prev)
+	if err != nil {
+		return err
+	}
+	e.ChainSeq = s.state.chainLastSeq + 1
+	e.PrevRecordHash = prev
+	e.RecordHash = hash
 	s.state.events = append(s.state.events, e)
+	s.state.chainLastSeq = e.ChainSeq
+	s.state.chainLastHash = hash
 	return nil
+}
+
+// ChainHead returns the current in-memory audit chain anchor.
+func (s *Store) ChainHead() audit.ChainHead {
+	defer s.lock()()
+	hash := s.state.chainLastHash
+	if hash == "" {
+		hash = audit.GenesisHash
+	}
+	return audit.ChainHead{LastSeq: s.state.chainLastSeq, LastHash: hash}
 }
 
 // Events returns a copy of the audit outbox for assertions.
