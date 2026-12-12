@@ -258,8 +258,8 @@ longer matches a previously signed grant.
   the request Subject. For a `SERVICE` request it may also be a device of the
   service's `Subject_Owner_UUID`; this owner route is the default and does not
   require `allow_cross_subject`.
-- `approver_routing.allow_cross_subject` (default `false`) is a monotonic
-  switch. When `true`, a primary device that belongs to a different Subject is
+- `approver_routing.allow_cross_subject` (default `false`) is a policy-controlled
+  cross-subject switch. When `true`, it widens routing; a primary device that belongs to a different Subject is
   accepted only when policy resolved it through `approver_routing.rules[]` or
   `designated_device_uuid`. A device supplied directly in the request body
   (`Approver_Device_UUID`, reason `APPROVER_EXPLICIT`) is never policy
@@ -268,8 +268,8 @@ longer matches a previously signed grant.
 - The same rule is applied by create, the pending inbox and the decision
   endpoint (`approvalRoutingDenial` / `canApproveRequest`), so a successful
   create cannot turn into a `403` on list or decide. The create-time snapshot
-  is one typed `PrimaryApproverRoute` value (route kind plus the tighten-only
-  policy switch), persisted as `allow_cross_subject_approver` +
+  is one typed `PrimaryApproverRoute` value (route kind plus the policy-controlled
+  cross-subject switch), persisted as `allow_cross_subject_approver` +
   `approver_routing_reason` in `0009_s5_approver_owner_routing.sql`; rows
   created before the key existed keep `false`. The persisted reason string
   (`APPROVER_RULE[:name]`, `APPROVER_DESIGNATED`, …) is unchanged and parsed
@@ -296,7 +296,7 @@ longer matches a previously signed grant.
   These log records are the only denial record for the single-request paths
   today.
 - **T20 AC8 remains open.** The frozen `AuditEvent` enum has no routing-denial
-  event, so list/decide rejections are not written to the audit outbox. The
+  event, so single-request detail/decide rejections are not written to the audit outbox. The
   contract follow-up is
   https://github.com/wuyuzaddd/ssh-ca-center/issues/33 (T28) and the CA
   implementation is
