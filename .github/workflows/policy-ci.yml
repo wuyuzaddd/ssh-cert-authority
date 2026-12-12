@@ -6,12 +6,14 @@ on:
       - "**/*.go"
       - "go.mod"
       - "go.sum"
+      - "internal/store/postgres/migrations/**"
       - ".github/workflows/policy-ci.yml"
   pull_request:
     paths:
       - "**/*.go"
       - "go.mod"
       - "go.sum"
+      - "internal/store/postgres/migrations/**"
       - ".github/workflows/policy-ci.yml"
 
 permissions:
@@ -20,6 +22,24 @@ permissions:
 jobs:
   policy:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: sshca
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d sshca"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      # The service container makes the Postgres integration tests run instead
+      # of skipping. OpenBao live tests stay opt-in and are not configured here.
+      SSHCA_TEST_DATABASE_URL: postgres://test:test@localhost:5432/sshca?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       # The CA module imports the frozen contract models via
@@ -40,6 +60,18 @@ jobs:
         run: test -z "$(gofmt -l internal/policy internal/domain)"
       - name: Policy vectors
         run: go test ./internal/policy -run 'TestPolicyVectors|TestEvaluate|TestOPA|TestHTTPAttribute' -v
+      - name: Postgres integration tests (0 skips)
+        run: |
+          set -euo pipefail
+          go test ./internal/store/postgres -run Integration -count=1 -v | tee /tmp/postgres-integration.log
+          if grep -q -- '--- SKIP' /tmp/postgres-integration.log; then
+            echo "::error::Postgres integration tests were skipped; SSHCA_TEST_DATABASE_URL must reach the test process"
+            exit 1
+          fi
+          if ! grep -q -- '--- PASS' /tmp/postgres-integration.log; then
+            echo "::error::no Postgres integration tests ran"
+            exit 1
+          fi
       - name: Unit tests
         run: go test ./...
       - name: Vet

@@ -819,7 +819,7 @@ func (h *deviceHarness) createCacheRequest(requestID string) *domain.Request {
 		ID:                  requestID,
 		RequestedTTLSeconds: 300,
 		Principals:          []string{"alice"},
-		PublicKey:           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyMaterial alice@host",
+		PublicKey:           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFUEKYtKIbnZAfHzv1NPWoJwq9grjDpDKUGC1A0370Zg alice@host",
 		Audit: domain.AuditContext{
 			ConnectionMode:    domain.ConnectionModeDirect,
 			SubjectUUID:       subjHuman,
@@ -850,7 +850,7 @@ func (h *deviceHarness) issueCertificateForDevice(deviceUUID, serial string) *do
 	req := &domain.Request{
 		RequestedTTLSeconds: 300,
 		Principals:          []string{"alice"},
-		PublicKey:           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyMaterial alice@host",
+		PublicKey:           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFUEKYtKIbnZAfHzv1NPWoJwq9grjDpDKUGC1A0370Zg alice@host",
 		Audit: domain.AuditContext{
 			ConnectionMode:    domain.ConnectionModeDirect,
 			SubjectUUID:       subjHuman,

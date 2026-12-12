@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 	"github.com/cloudtools/ssh-cert-authority/internal/ttl"
 )
@@ -210,6 +212,9 @@ func (s *Service) CreateRequest(ctx context.Context, req *Request, idempotencyKe
 // idempotent per (request, Idempotency-Key).
 func (s *Service) Decide(ctx context.Context, requestID string, expectedRevision int64, actor Actor, decision Decision, reason, idempotencyKey, requestHash string) (result *Request, replayed bool, err error) {
 	if decision != DecisionApprove && decision != DecisionDeny {
+		return nil, false, ErrInvalidRequest
+	}
+	if !ValidDecisionReason(reason) {
 		return nil, false, ErrInvalidRequest
 	}
 	now := s.clock().UTC()
@@ -583,7 +588,11 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 		"Declared_Initiator_IP": req.Audit.InitiatorIP,
 	}
 	if eventType == audit.EventTypeCertificateIssued {
-		for key, value := range certificateIssuedAuditFields(req) {
+		issuedFields, err := certificateIssuedAuditFields(req)
+		if err != nil {
+			return err
+		}
+		for key, value := range issuedFields {
 			payload[key] = value
 		}
 	}
@@ -592,6 +601,13 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 	// approval decision and the contract forbids the field there.
 	if eventType == audit.EventTypeApprovalGranted || eventType == audit.EventTypeApprovalDenied {
 		payload["ApprovedAt"] = at
+		// Decision_Reason is the contract projection of the internal decision
+		// reason (human approve/deny or the CA's AUTO_SIGN_AUTHORIZED). An
+		// empty reason is omitted, and APPROVAL_ROUTING_DENIED never reaches
+		// this branch because routing rejection is not an accepted decision.
+		if reason, _ := extra["reason"].(string); reason != "" {
+			payload["Decision_Reason"] = reason
+		}
 	}
 	if req.Audit.SubjectOwnerUUID != "" {
 		payload["Subject_Owner_UUID"] = req.Audit.SubjectOwnerUUID
@@ -697,8 +713,14 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 // CERTIFICATE_ISSUED. Certificate_Purpose only overrides the request purpose
 // when the stored document actually carries one, so an older or partial
 // certificate document cannot blank the enum.
-func certificateIssuedAuditFields(req *Request) map[string]any {
-	fields := make(map[string]any, 7)
+//
+// PENDING rows persisted before T46 may have no stored fingerprint. The
+// fingerprint is then derived from the stored public key so issuance still
+// projects a schema-valid event. If the key is missing or unparseable the
+// issuance fails closed: emitting a CERTIFICATE_ISSUED event without the
+// contract-required fingerprint would poison the S7 forwarder.
+func certificateIssuedAuditFields(req *Request) (map[string]any, error) {
+	fields := make(map[string]any, 8)
 
 	var cert struct {
 		Serial             string    `json:"serial"`
@@ -734,10 +756,16 @@ func certificateIssuedAuditFields(req *Request) map[string]any {
 	// This is the requested user key fingerprint, never the certificate
 	// fingerprint: consumers correlate the approval to the key the client will
 	// present, not to the signed certificate blob.
-	if req.PublicKeyFingerprintSHA256 != "" {
-		fields["PublicKey_Fingerprint_SHA256"] = req.PublicKeyFingerprintSHA256
+	fingerprint := req.PublicKeyFingerprintSHA256
+	if fingerprint == "" {
+		key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(strings.TrimSpace(req.PublicKey)))
+		if err != nil {
+			return nil, fmt.Errorf("certificate issued audit: request %s has no public key fingerprint and its stored public key cannot be parsed: %w", req.ID, err)
+		}
+		fingerprint = ssh.FingerprintSHA256(key)
 	}
-	return fields
+	fields["PublicKey_Fingerprint_SHA256"] = fingerprint
+	return fields, nil
 }
 
 func requestPublicKeyAlgorithm(raw string) string {

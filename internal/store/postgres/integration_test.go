@@ -56,7 +56,7 @@ func integrationRequest() *domain.Request {
 	return &domain.Request{
 		RequestedTTLSeconds: 300,
 		Principals:          []string{"alice"},
-		PublicKey:           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyMaterial alice@host",
+		PublicKey:           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFUEKYtKIbnZAfHzv1NPWoJwq9grjDpDKUGC1A0370Zg alice@host",
 		Audit: domain.AuditContext{
 			ConnectionMode:    domain.ConnectionModeDirect,
 			SubjectUUID:       "11111111-1111-4111-8111-111111111111",

@@ -47,9 +47,9 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       entitlement issuance are S12.
 - [ ] **Idempotency cleanup** — records carry `expires_at` but S1 has no delete
       job. Add a periodic cleanup task with a safe grace period.
-- [ ] **CI Postgres** — `internal/store/postgres/integration_test.go` is skipped
-      unless `SSHCA_TEST_DATABASE_URL` is set. Add a CI service container and
-      run the `Integration` tests as a required job.
+- [x] **CI Postgres** — `policy-ci.yml` runs a `postgres:16-alpine` service with
+      `SSHCA_TEST_DATABASE_URL` and fails when an `Integration` test is skipped.
+      (2026-12-12 T52)
 - [ ] **OpenAPI generated types** — S2 device endpoints import the frozen
       contract module (`sshca.local/contract`) instead of hand-writing DTOs.
       When S5 exposes the remaining HTTP routes, use the fixed OpenAPI Generator
@@ -112,12 +112,19 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
 - [x] **Wire signer into startup (S5)** — `cmd/ca-service` calls
       `signer.Open` and `signer.NewIssuer` at startup and refuses to start when
       the signer configuration is invalid. (2026-12-10 S5)
-- [ ] **Live KMS integration tests** — OpenBao Transit and GCP KMS are covered
-      by protocol-level unit tests (and the retained upstream client); add
-      opt-in integration tests against real/containerised endpoints.
+- [x] **Live KMS integration tests** — OpenBao Transit and GCP KMS have opt-in
+      live tests (`SSHCA_TEST_OPENBAO_*`, `SSHCA_TEST_GCP_KMS_KEY_NAME`) in
+      addition to the protocol-level unit tests; CI still skips them unless the
+      environment is supplied. (2026-12-12 T52)
 - [ ] **PKCS#11 backend** — not exposed as a `signer.Backend` value today; an
       unknown `"pkcs11"` value fails closed. Implement the backend and its
       configuration together in a later session.
+- [ ] **OpenBao ECDSA Transit signing** — the ECDSA path sends
+      `hash_algorithm=none` with a prehashed digest. OpenBao 2.7 rejects that
+      request (`hash_algorithm=none requires both prehashed=true and
+      signature_algorithm=pkcs1v15`), so the opt-in live test covers ed25519
+      only for now. Revisit the Transit request shape with a real ECDSA key
+      before claiming ECDSA live coverage. (2026-12-12 T52)
 - [ ] **OpenBao key refresh** — the OpenBao signer caches the latest key version
       at startup. Define restart or hot-refresh behaviour before CA key rotation
       automation (S6) is enabled.

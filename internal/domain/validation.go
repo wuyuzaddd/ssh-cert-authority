@@ -2,7 +2,12 @@ package domain
 
 import (
 	"regexp"
+	"unicode/utf8"
 )
+
+// MaxDecisionReasonRunes is the Decision_Reason/ApprovalDecisionRequest.reason
+// maxLength from the frozen contract. The limit counts Unicode code points.
+const MaxDecisionReasonRunes = 1024
 
 var (
 	principalPattern   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9._-]{0,63}$`)
@@ -18,6 +23,13 @@ var (
 // accepted by the contract's Routing_Denial_Reason field.
 func ValidMachineCode(value string) bool {
 	return machineCodePattern.MatchString(value)
+}
+
+// ValidDecisionReason reports whether an approval decision reason fits the
+// contract's maxLength. An absent reason is valid for approvals; denial
+// non-emptiness remains a state-machine rule.
+func ValidDecisionReason(reason string) bool {
+	return utf8.RuneCountInString(reason) <= MaxDecisionReasonRunes
 }
 
 // ValidPrincipalAccount reports whether name is a syntactically valid SSH
