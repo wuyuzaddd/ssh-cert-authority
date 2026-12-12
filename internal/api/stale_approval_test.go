@@ -120,7 +120,7 @@ func TestStaleApprovalCapabilityReturns403(t *testing.T) {
 		ApproverAuth: func(string, string) (ApproverPrincipal, error) {
 			return ApproverPrincipal{Account: "alice", DeviceUUID: deviceUUID, AuthMethod: "WINDOWS_HELLO"}, nil
 		},
-		Now: func() time.Time { return now },
+		Clock: testClock{now: func() time.Time { return now }},
 	})
 	server := httptest.NewServer(handler)
 	defer server.Close()

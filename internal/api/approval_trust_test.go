@@ -47,7 +47,9 @@ func (h *s5Harness) postDecision(requestID, token string, body contract.Approval
 	return h.request(http.MethodPost, "/v1/approvals/"+requestID+"/decision", token, body, map[string]string{"Idempotency-Key": idemKey})
 }
 
-func requireProblemCode(t *testing.T, resp *http.Response, payload []byte, status int, code string) {
+// requireProblemCode asserts the contract-level problem status and code, and
+// returns the decoded envelope so callers can also inspect details and errors.
+func requireProblemCode(t *testing.T, resp *http.Response, payload []byte, status int, code string) Problem {
 	t.Helper()
 	if resp.StatusCode != status {
 		t.Fatalf("status = %d, want %d: %s", resp.StatusCode, status, payload)
@@ -59,6 +61,7 @@ func requireProblemCode(t *testing.T, resp *http.Response, payload []byte, statu
 	if problem.Code != code {
 		t.Fatalf("problem code = %s, want %s (%s)", problem.Code, code, payload)
 	}
+	return problem
 }
 
 // requireProblemFieldCode asserts the contract-level code plus the precise
@@ -66,11 +69,7 @@ func requireProblemCode(t *testing.T, resp *http.Response, payload []byte, statu
 // ASSERTION_* top-level codes, so the taxonomy lives at field level.
 func requireProblemFieldCode(t *testing.T, resp *http.Response, payload []byte, status int, code, field, fieldCode string) Problem {
 	t.Helper()
-	requireProblemCode(t, resp, payload, status, code)
-	var problem Problem
-	if err := json.Unmarshal(payload, &problem); err != nil {
-		t.Fatalf("decode problem: %v (%s)", err, payload)
-	}
+	problem := requireProblemCode(t, resp, payload, status, code)
 	for _, item := range problem.Errors {
 		if item.Field == field && item.Code == fieldCode {
 			return problem

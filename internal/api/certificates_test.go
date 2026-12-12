@@ -157,6 +157,23 @@ func (f *fakeIssuer) Issue(_ context.Context, req signer.IssueRequest) (*signer.
 	}, nil
 }
 
+// testClock adapts test time functions to CertificateOptions.Clock. An absent
+// after function keeps the real timer, so a test that only freezes Now still
+// gets a usable wait clock.
+type testClock struct {
+	now   func() time.Time
+	after func(time.Duration) <-chan time.Time
+}
+
+func (c testClock) Now() time.Time { return c.now() }
+
+func (c testClock) After(d time.Duration) <-chan time.Time {
+	if c.after != nil {
+		return c.after(d)
+	}
+	return time.After(d)
+}
+
 type s5Harness struct {
 	t      *testing.T
 	store  *memory.Store
@@ -239,7 +256,7 @@ func newS5HarnessWithOptions(t *testing.T, requiredApprovals int, mutate func(*C
 		RequirePeerCert:  false,
 		PollAfterSeconds: 1,
 		ApproverFallback: 15 * time.Second,
-		Now:              func() time.Time { return h.now },
+		Clock:            testClock{now: func() time.Time { return h.now }},
 	}
 	if mutate != nil {
 		mutate(&opts)

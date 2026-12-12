@@ -30,6 +30,7 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	if !ok {
 		return
 	}
+	requestHash := hashRequest(raw, []byte(device.UUID))
 	// The authenticated device and its stored Subject are authoritative. A
 	// TransportHop is only a declared hop; it can never stand in for the
 	// Initiator or authenticate the caller.
@@ -130,14 +131,12 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	req.PolicyID = decision.PolicyID
 	req.PolicyReasons = append([]string(nil), decision.Reasons...)
 	if policyErr != nil || !decision.Allowed() {
-		req.PolicyDecision = string(policy.EffectDeny)
-		req.PolicyDenied = true
 		if policyErr == nil {
 			policyErr = errors.New("policy denied issuance")
 		}
 		// Persist the denial so Policy_ID / Policy_Reasons reach the audit
 		// outbox even though the HTTP caller receives an error.
-		if !persistDenied(w, r, opts, req, idempotencyKey, hashRequest(raw, []byte(device.UUID))) {
+		if !persistDenied(w, r, opts, req, idempotencyKey, requestHash) {
 			return
 		}
 		writePolicyProblem(w, r, decision, policyErr)
@@ -189,9 +188,7 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 			denied := policy.Denied(decision.PolicyID,
 				append(append([]string(nil), req.PolicyReasons...), policy.ReasonApproverRoutingDenied, routeAudit.DenialReason)...)
 			req.PolicyReasons = denied.Reasons
-			req.PolicyDecision = string(policy.EffectDeny)
-			req.PolicyDenied = true
-			if !persistDenied(w, r, opts, req, idempotencyKey, hashRequest(raw, []byte(device.UUID))) {
+			if !persistDenied(w, r, opts, req, idempotencyKey, requestHash) {
 				return
 			}
 			writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", routeAudit.DenialReason)
@@ -202,7 +199,7 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		}
 	}
 
-	created, replayed, err := opts.Requests.CreateRequest(r.Context(), req, idempotencyKey, hashRequest(raw, []byte(device.UUID)))
+	created, replayed, err := opts.Requests.CreateRequest(r.Context(), req, idempotencyKey, requestHash)
 	if err != nil {
 		writeDomainProblem(w, r, err, problemCertificate)
 		return
@@ -239,6 +236,11 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 // whether the denial was persisted; false means the problem response has
 // already been written and the caller must stop.
 func persistDenied(w http.ResponseWriter, r *http.Request, opts CertificateOptions, req *domain.Request, idempotencyKey, requestHash string) bool {
+	// Every denial is persisted as a policy denial, whether it came from the
+	// policy provider or from routing. Keeping the two fields here stops the
+	// call sites from drifting apart.
+	req.PolicyDecision = string(policy.EffectDeny)
+	req.PolicyDenied = true
 	if _, _, err := opts.Requests.CreateRequest(r.Context(), req, idempotencyKey, requestHash); err != nil {
 		writeDomainProblem(w, r, err, problemCertificate)
 		return false

@@ -376,7 +376,7 @@ func buildTLSConfig(cfg config.Config, deviceCA *deviceca.Authority, store *post
 			if err != nil {
 				return fmt.Errorf("unknown device certificate: %w", err)
 			}
-			if device.RevokedAt != nil {
+			if device.Revoked() {
 				return errors.New("device is revoked")
 			}
 			return nil
