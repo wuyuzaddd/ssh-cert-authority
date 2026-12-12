@@ -1,15 +1,18 @@
 package signer
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -113,22 +116,35 @@ func TestOpenBaoTransitECDSAP256(t *testing.T) {
 		case "/v1/transit/keys/ca":
 			writeJSON(t, w, http.StatusOK, openBaoKeyMetadata(t, "ecdsa-p256", publicKey))
 		case "/v1/transit/sign/ca":
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read sign request: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if bytes.Contains(raw, []byte(`"prehashed"`)) {
+				t.Errorf("ecdsa sign request must omit prehashed: %s", raw)
+			}
 			var req openBaoSignRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			if err := json.Unmarshal(raw, &req); err != nil {
 				t.Errorf("decode sign request: %v", err)
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			if req.HashAlgorithm != "none" || !req.Prehashed {
+			if req.HashAlgorithm != "sha2-256" || req.Prehashed {
 				t.Errorf("unexpected ecdsa sign options: %+v", req)
 			}
-			digest, err := base64.StdEncoding.DecodeString(req.Input)
+			input, err := base64.StdEncoding.DecodeString(req.Input)
 			if err != nil {
 				t.Errorf("decode input: %v", err)
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			sig, err := ecdsa.SignASN1(rand.Reader, privateKey, digest)
+			if string(input) != "certificate bytes" {
+				t.Errorf("ecdsa input = %q, want raw certificate bytes", input)
+			}
+			digest := sha256.Sum256(input)
+			sig, err := ecdsa.SignASN1(rand.Reader, privateKey, digest[:])
 			if err != nil {
 				t.Errorf("sign: %v", err)
 				w.WriteHeader(http.StatusInternalServerError)

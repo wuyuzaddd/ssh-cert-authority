@@ -21,8 +21,7 @@ import (
 //	  go test ./internal/signer -run TestOpenBaoTransitIntegration -v
 //
 // SSHCA_TEST_OPENBAO_KEY maps to Config.OpenBaoKeyName. The live test signs and
-// verifies with an ed25519 Transit key; ECDSA live coverage stays pending while
-// the Transit request shape is revisited (see TODO.md).
+// verifies with either an ed25519 or ECDSA P-256 Transit key.
 func TestOpenBaoTransitIntegration(t *testing.T) {
 	address := strings.TrimSpace(os.Getenv("SSHCA_TEST_OPENBAO_ADDR"))
 	token := strings.TrimSpace(os.Getenv("SSHCA_TEST_OPENBAO_TOKEN"))
@@ -42,11 +41,17 @@ func TestOpenBaoTransitIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open openbao transit signer with key %q: %v", keyName, err)
 	}
-	if got := s.(*openBaoTransitSigner).keyName; got != keyName {
+	transit, ok := s.(*openBaoTransitSigner)
+	if !ok {
+		t.Fatalf("openbao signer has type %T, want *openBaoTransitSigner", s)
+	}
+	if got := transit.keyName; got != keyName {
 		t.Fatalf("signer key name = %q, want SSHCA_TEST_OPENBAO_KEY %q", got, keyName)
 	}
-	if s.Algorithm() != ssh.KeyAlgoED25519 {
-		t.Skipf("live test currently signs with ed25519; Transit key %q is %s", keyName, s.Algorithm())
+	switch s.Algorithm() {
+	case ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256:
+	default:
+		t.Fatalf("unsupported live Transit key algorithm %q", s.Algorithm())
 	}
 	assertSignerRoundTrip(t, s)
 }
