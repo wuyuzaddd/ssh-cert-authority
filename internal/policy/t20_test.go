@@ -21,7 +21,7 @@ func TestApproverRoutingAllowCrossSubjectDefaultsFalse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("evaluate: %v", err)
 	}
-	if decision.AllowCrossSubject {
+	if decision.PrimaryApproverRoute.AllowCrossSubject {
 		t.Fatal("decision enabled cross-Subject routing without the policy key")
 	}
 }
@@ -40,7 +40,7 @@ func TestApproverRoutingAllowCrossSubjectEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("evaluate: %v", err)
 	}
-	if !decision.AllowCrossSubject {
+	if !decision.PrimaryApproverRoute.AllowCrossSubject {
 		t.Fatal("decision did not carry allow_cross_subject=true")
 	}
 }
@@ -85,8 +85,8 @@ func TestApproverRoutingReasonClassifiesPrimaryRoute(t *testing.T) {
 			if decision.ApproverDeviceUUID != tc.device {
 				t.Fatalf("approver = %q, want %q", decision.ApproverDeviceUUID, tc.device)
 			}
-			if got := PolicyResolvedApprover(decision.ApproverRoutingReason); got != tc.wantClass {
-				t.Fatalf("reason %q policy-resolved=%t, want %t", decision.ApproverRoutingReason, got, tc.wantClass)
+			if got := decision.PrimaryApproverRoute.PolicyAuthorized(); got != tc.wantClass {
+				t.Fatalf("route %+v policy-authorized=%t, want %t", decision.PrimaryApproverRoute, got, tc.wantClass)
 			}
 		})
 	}

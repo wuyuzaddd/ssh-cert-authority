@@ -157,8 +157,7 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	req.ApproverFallbackSeconds = int(decision.ApproverFallback / time.Second)
 	req.ApproverFallbackEnabled = decision.ApproverFallbackEnabled
 	req.PolicyDecision = string(decision.Effect)
-	req.AllowCrossSubjectApprover = decision.AllowCrossSubject
-	req.ApproverRoutingReason = decision.ApproverRoutingReason
+	req.PrimaryApproverRoute = decision.PrimaryApproverRoute
 	if req.RequiredApprovals == 0 {
 		// approvalSemanticsDenial guarantees this zero-approval path has both
 		// an explicit policy allowance and a verified LocalGrant. Without it the
@@ -183,7 +182,10 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		// Rule 18b: the primary route must belong to the request Subject, the
 		// SERVICE owner, or (with the policy switch on) a policy-resolved
 		// device. A body-supplied Approver_Device_UUID is not authorization.
-		if reason, ok := approverSubjectRoutingDenial(req, approver.SubjectUUID); !ok {
+		// The routing function returns the route kind and its audit reason, so
+		// create never re-derives eligibility.
+		route, reason, ok := approverSubjectRoutingDenial(req, approver.SubjectUUID)
+		if !ok {
 			// Persist the denial so the authenticated Subject, resolved
 			// Approver_Device_UUID and reason reach the audit outbox.
 			denied := policy.Denied(decision.PolicyID,
@@ -198,12 +200,8 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 			writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", reason)
 			return
 		}
-		switch {
-		case approver.SubjectUUID == req.Audit.SubjectUUID:
-		case req.Audit.SubjectType == domain.SubjectTypeService && approver.SubjectUUID == req.Audit.SubjectOwnerUUID:
-			req.PolicyReasons = appendReasonOnce(req.PolicyReasons, policy.ReasonApproverOwnerRoute)
-		default:
-			req.PolicyReasons = appendReasonOnce(req.PolicyReasons, policy.ReasonApproverCrossSubject)
+		if route.AuditReason != "" {
+			req.PolicyReasons = appendReasonOnce(req.PolicyReasons, route.AuditReason)
 		}
 	}
 

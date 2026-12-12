@@ -393,8 +393,11 @@ func TestIntegrationApproverRoutingSnapshot(t *testing.T) {
 	req := integrationRequest()
 	req.PolicyID = "integration-policy"
 	req.PolicyDecision = "ALLOW"
-	req.AllowCrossSubjectApprover = true
-	req.ApproverRoutingReason = "APPROVER_RULE:cross-team"
+	req.PrimaryApproverRoute = domain.ApproverRoute{
+		Kind:              domain.ApproverRouteRule,
+		RuleName:          "cross-team",
+		AllowCrossSubject: true,
+	}
 	created, _, err := svc.CreateRequest(ctx, req, "create-t20-routing", "hash-t20-routing")
 	if err != nil {
 		t.Fatal(err)
@@ -403,11 +406,14 @@ func TestIntegrationApproverRoutingSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.AllowCrossSubjectApprover {
+	if !got.PrimaryApproverRoute.AllowCrossSubject {
 		t.Fatal("allow_cross_subject snapshot was not persisted")
 	}
-	if got.ApproverRoutingReason != "APPROVER_RULE:cross-team" {
-		t.Fatalf("routing reason = %q", got.ApproverRoutingReason)
+	if got.PrimaryApproverRoute.Reason() != "APPROVER_RULE:cross-team" {
+		t.Fatalf("routing reason = %q", got.PrimaryApproverRoute.Reason())
+	}
+	if !got.PrimaryApproverRoute.PolicyAuthorized() {
+		t.Fatal("rule route lost its typed policy authorization on round trip")
 	}
 
 	// A policy that predates the switch must round-trip as false.
@@ -422,8 +428,48 @@ func TestIntegrationApproverRoutingSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if legacyGot.AllowCrossSubjectApprover || legacyGot.ApproverRoutingReason != "" {
-		t.Fatalf("legacy routing fields = %t/%q, want false/empty", legacyGot.AllowCrossSubjectApprover, legacyGot.ApproverRoutingReason)
+	if legacyGot.PrimaryApproverRoute.AllowCrossSubject || legacyGot.PrimaryApproverRoute.Reason() != "" {
+		t.Fatalf("legacy routing route = %+v, want zero value", legacyGot.PrimaryApproverRoute)
+	}
+}
+
+// T24: a SERVICE request's pending inbox must include the service owner's
+// devices, otherwise the owner never sees a request the fallback would allow.
+func TestIntegrationServiceOwnerFallbackPendingVisibility(t *testing.T) {
+	_, svc := integrationStore(t)
+	ctx := context.Background()
+
+	owner := "11111111-1111-4111-8111-111111111111"
+	ownerDevice := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	service := "99999999-9999-4999-8999-999999999999"
+
+	req := integrationRequest()
+	req.PolicyID = "integration-policy"
+	req.PolicyDecision = "ALLOW"
+	req.Audit.SubjectUUID = service
+	req.Audit.SubjectType = domain.SubjectTypeService
+	req.Audit.SubjectOwnerUUID = owner
+	created, _, err := svc.CreateRequest(ctx, req, "create-t24-owner-inbox", "hash-t24-owner-inbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := svc.ListPendingRequestsForApprover(ctx, owner, ownerDevice, nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page) != 1 || page[0].ID != created.ID {
+		t.Fatalf("owner inbox = %+v, want request %s", page, created.ID)
+	}
+
+	// The owner fallback never widens visibility to an unrelated Subject.
+	other, err := svc.ListPendingRequestsForApprover(ctx, "22222222-2222-4222-8222-222222222222",
+		"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(other) != 0 {
+		t.Fatalf("unrelated Subject inbox = %+v, want empty", other)
 	}
 }
 

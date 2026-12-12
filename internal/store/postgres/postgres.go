@@ -155,7 +155,7 @@ func (b *baseRepo) CreateRequest(ctx context.Context, r *domain.Request) error {
 		string(r.Audit.ConnectionMode), r.Audit.AppContext, string(r.Audit.AppContextSource),
 		nullableText(r.Audit.TransportHopUUID), r.Audit.TransportHopHostname, r.Audit.TransportHopIP, r.Audit.TransportHopSessionID,
 		r.RequiredApprovals, r.SingleDeviceMode, r.ApproverFallbackSeconds, r.ApproverFallbackEnabled, approverUUIDs,
-		r.AllowCrossSubjectApprover, r.ApproverRoutingReason,
+		r.PrimaryApproverRoute.AllowCrossSubject, r.PrimaryApproverRoute.Reason(),
 		r.PolicyID, reasons, r.PolicyDecision, r.PolicyDenied,
 		options, decision, failure, certificate, r.PurgedAt,
 		r.Audit.ObservedSourceIP, r.Audit.EffectivePublicIP, string(r.Audit.IPResolution), string(r.Audit.DeclaredIPClass), string(r.Audit.ObservedIPClass))
@@ -280,6 +280,7 @@ func (b *baseRepo) ListPendingRequests(ctx context.Context, subjectUUID, deviceU
 		FROM certificate_requests
 		WHERE status = 'PENDING'
 		  AND (subject_uuid = $1
+		       OR (subject_type = 'SERVICE' AND subject_owner_uuid = $1::uuid)
 		       OR approver_device_uuid = $2::uuid
 		       OR approver_device_uuids ? $2::text)
 		  AND ($3::timestamptz IS NULL
@@ -441,6 +442,9 @@ func scanRequest(row pgx.Row) (*domain.Request, error) {
 
 		observedSourceIP, effectivePublicIP            string
 		ipResolution, declaredIPClass, observedIPClass string
+
+		allowCrossSubject bool
+		routingReason     string
 	)
 	err := row.Scan(
 		&r.ID, &status, &r.Revision, &r.CreatedAt, &r.UpdatedAt, &r.ExpiresAt,
@@ -452,7 +456,7 @@ func scanRequest(row pgx.Row) (*domain.Request, error) {
 		&connectionMode, &appContext, &appContextSource,
 		&transportHopUUID, &r.Audit.TransportHopHostname, &r.Audit.TransportHopIP, &r.Audit.TransportHopSessionID,
 		&r.RequiredApprovals, &r.SingleDeviceMode, &r.ApproverFallbackSeconds, &r.ApproverFallbackEnabled, &approverUUIDs,
-		&r.AllowCrossSubjectApprover, &r.ApproverRoutingReason,
+		&allowCrossSubject, &routingReason,
 		&r.PolicyID, &policyReasons, &r.PolicyDecision, &r.PolicyDenied,
 		&options, &decision, &failure, &certJSON, &purgedAt,
 		&observedSourceIP, &effectivePublicIP, &ipResolution, &declaredIPClass, &observedIPClass,
@@ -462,6 +466,7 @@ func scanRequest(row pgx.Row) (*domain.Request, error) {
 	}
 
 	r.Status = domain.Status(status)
+	r.PrimaryApproverRoute = domain.ParseApproverRoute(routingReason, allowCrossSubject)
 	r.CertificatePurpose = domain.CertificatePurpose(purpose)
 	r.Audit.SubjectType = domain.SubjectType(subjectType)
 	r.Audit.ConnectionMode = domain.ConnectionMode(connectionMode)

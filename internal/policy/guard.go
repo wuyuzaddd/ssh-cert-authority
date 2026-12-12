@@ -3,6 +3,8 @@ package policy
 import (
 	"context"
 	"fmt"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 )
 
 // GuardedProvider evaluates a primary provider (the built-in YAML policy) and
@@ -96,8 +98,7 @@ func tighten(primary, guard Decision) (Decision, error) {
 			// A guard-supplied approver is not one of the policy rule /
 			// designated routes, and a guard may never widen routing. Keep the
 			// primary-route subject check fail closed.
-			merged.ApproverRoutingReason = ApproverRoutingGuard
-			merged.AllowCrossSubject = false
+			merged.PrimaryApproverRoute = domain.ApproverRoute{Kind: domain.ApproverRouteGuard}
 		}
 	}
 	if !guard.AutoSignAllowed {

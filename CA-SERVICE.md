@@ -227,21 +227,27 @@ longer matches a previously signed grant.
 - `required_approvals=2` keeps the S1 rule: two distinct Subject UUIDs and at
   least one non-initiator. The second approval is additionally gated by the
   policy-routed approver set, not by GUI capability alone.
-- The first decision must come from the request's primary routed device (or a
-  same-Subject fallback after the policy window). A different-Subject GUI
-  cannot jump in as the first signature.
+- The first decision must come from the request's primary routed device, or a
+  fallback GUI after the policy window: same-Subject devices by default, and
+  for a `SERVICE` request also devices owned by `Subject_Owner_UUID`. A
+  different-Subject GUI cannot jump in as the first signature.
 - The second approver must be in `Decision.ApproverDeviceUUIDs` (persisted as
   `approver_device_uuids`, primary first). That set combines the primary route,
   every matching `approver_routing.rules[]` device and explicit
-  `approver_routing.secondary_device_uuids`. An unlisted GUI gets `403`.
+  `approver_routing.secondary_device_uuids`. An unlisted GUI gets `403`. The
+  fallback window never widens this set, so neither a same-Subject nor a
+  SERVICE-owner fallback device can fill the second slot unless policy routed
+  it (rule 20 / T12 unchanged).
 - `approver_routing.fallback_enabled` (default true) is the kill switch for the
-  fallback window. When false, a non-routed same-Subject device is rejected with
-  `403` even after `fallback_after_seconds`; when true, it may decide only after
-  the window. The window itself defaults to 15 seconds when
-  `fallback_after_seconds` is omitted.
-- The pending inbox includes requests for the approver's Subject, requests it is
-  the primary route for, and two-person requests where it is a routed secondary
-  approver. Postgres stores the routed set as JSONB (`0008_s5_two_person_fallback.sql`).
+  fallback window. When false, a non-routed same-Subject (or SERVICE-owner)
+  device is rejected with `403` even after `fallback_after_seconds`; when true,
+  it may decide only after the window. The window itself defaults to 15 seconds
+  when `fallback_after_seconds` is omitted.
+- The pending inbox includes requests for the approver's Subject, `SERVICE`
+  requests owned by the approver's Subject (`Subject_Owner_UUID`), requests it
+  is the primary route for, and two-person requests where it is a routed
+  secondary approver. Postgres stores the routed set as JSONB
+  (`0008_s5_two_person_fallback.sql`).
 - Each accepted approval still emits its own `APPROVAL_GRANTED`/`APPROVAL_DENIED`
   event with the authenticated approver Subject, device, method and reason, so
   both signatures are independently auditable.
@@ -262,9 +268,17 @@ longer matches a previously signed grant.
 - The same rule is applied by create, the pending inbox and the decision
   endpoint (`approvalRoutingDenial` / `canApproveRequest`), so a successful
   create cannot turn into a `403` on list or decide. The create-time snapshot
-  (`allow_cross_subject_approver`, `approver_routing_reason`) is persisted in
-  `0009_s5_approver_owner_routing.sql`; rows created before the key existed
-  keep `false`.
+  is one typed `PrimaryApproverRoute` value (route kind plus the monotonic
+  switch), persisted as `allow_cross_subject_approver` +
+  `approver_routing_reason` in `0009_s5_approver_owner_routing.sql`; rows
+  created before the key existed keep `false`. The persisted reason string
+  (`APPROVER_RULE[:name]`, `APPROVER_DESIGNATED`, …) is unchanged and parsed
+  once at the storage boundary.
+- After the fallback window the primary decision also opens to a device of the
+  service's `Subject_Owner_UUID`, so an offline service device does not block
+  the owner. This owner fallback applies to the first/primary decision only and
+  is never added to `ApproverDeviceUUIDs`; the second approver still requires a
+  policy-routed device.
 - Rule 18a is unchanged: every approval's device must still belong to that
   approval's authenticated Subject. `allow_cross_subject` only affects the
   primary routing target and never gates the second approver (rule 20 / T12).
@@ -377,10 +391,11 @@ SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disa
 
 Evaluation never signs a certificate. The S5 API layer applies the returned
 `TTLCap`, `RequiredApprovals`, `AutoSignAllowed`, `ApproverDeviceUUID`,
-`ApproverRoutingReason`, `AllowCrossSubject`, `ApproverDeviceUUIDs`,
-`ApproverFallback`, `ApproverFallbackEnabled` and `SingleDeviceMode`, then
-stores `PolicyID` / `PolicyReasons` on the request. The audit outbox writes
-`Policy_ID`, `Policy_Decision` and `Policy_Reasons` with `REQUEST_RECEIVED`.
+`PrimaryApproverRoute` (typed route + `allow_cross_subject` snapshot),
+`ApproverDeviceUUIDs`, `ApproverFallback`, `ApproverFallbackEnabled` and
+`SingleDeviceMode`, then stores `PolicyID` / `PolicyReasons` on the request.
+The audit outbox writes `Policy_ID`, `Policy_Decision` and `Policy_Reasons`
+with `REQUEST_RECEIVED`.
 
 YAML fields (top level unless noted):
 
@@ -394,7 +409,7 @@ YAML fields (top level unless noted):
 | `approver_routing.default_self` | GUI initiator is its own default approver |
 | `approver_routing.designated` / `designated_device_uuid` | Fallback GUI device when self-approval/rules do not resolve |
 | `approver_routing.fallback_after_seconds` | Policy-controlled fallback window, `1–300`, default 15; returned as `Decision.ApproverFallback` (no hard-coded 15s in S5) |
-| `approver_routing.fallback_enabled` | Fallback kill switch, default `true`; `false` blocks non-routed same-Subject devices with `403` instead of opening the request |
+| `approver_routing.fallback_enabled` | Fallback kill switch, default `true`; `false` blocks non-routed same-Subject devices (and SERVICE-owner devices) with `403` instead of opening the request |
 | `approver_routing.allow_cross_subject` | Monotonic primary-route switch, default `false`; when `true`, a different-Subject primary device is accepted only if resolved by `rules[]` or `designated_device_uuid` (never a body-supplied device). Does not affect the second approver |
 | `approver_routing.secondary_device_uuids[]` | Additional routed approvers for two-person requests; merged with primary and matching rule devices into `Decision.ApproverDeviceUUIDs` |
 | `approver_routing.rules[]` | Ordered routing rules; match `target_groups`, `cmdb_groups`, `idp_groups`, platform, client type, app context, connection mode, principals |
@@ -501,7 +516,8 @@ by being too permissive.
   Headless devices are rejected with 403. The routed GUI has a
   policy-controlled exclusive window (`Decision.ApproverFallback`), after which
   same-Subject GUI devices may see the request when
-  `Decision.ApproverFallbackEnabled` is true. The inbox also includes routed
+  `Decision.ApproverFallbackEnabled` is true; for a `SERVICE` request the
+  service owner's devices are included too. The inbox also includes routed
   secondary approvers, is ordered by `(created_at, request_id)`, and uses an
   opaque cursor. Pending snapshots map audit facts to risk: when
   `IP_Resolution=AMBIGUOUS` (declared and observed public addresses cannot be
