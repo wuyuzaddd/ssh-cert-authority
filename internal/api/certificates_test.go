@@ -35,8 +35,9 @@ const (
 )
 
 type fakeDevices struct {
-	byUUID   map[string]*domain.Device
-	subjects map[string]*domain.Subject
+	byUUID       map[string]*domain.Device
+	subjects     map[string]*domain.Subject
+	getDeviceErr error
 }
 
 func (f *fakeDevices) Enroll(context.Context, domain.EnrollInput, string, string, string) (*domain.EnrollResult, bool, error) {
@@ -70,6 +71,9 @@ func (f *fakeDevices) GetSubject(_ context.Context, subjectUUID string) (*domain
 // GetDevice mirrors the domain boundary used by TransportHop binding: it reads
 // any enrolled device, not only approval-capable GUI devices.
 func (f *fakeDevices) GetDevice(_ context.Context, deviceUUID string) (*domain.Device, error) {
+	if f.getDeviceErr != nil {
+		return nil, f.getDeviceErr
+	}
 	device, ok := f.byUUID[deviceUUID]
 	if !ok {
 		return nil, domain.ErrDeviceNotFound
