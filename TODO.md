@@ -119,12 +119,11 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
 - [ ] **PKCS#11 backend** — not exposed as a `signer.Backend` value today; an
       unknown `"pkcs11"` value fails closed. Implement the backend and its
       configuration together in a later session.
-- [ ] **OpenBao ECDSA Transit signing** — the ECDSA path sends
-      `hash_algorithm=none` with a prehashed digest. OpenBao 2.7 rejects that
-      request (`hash_algorithm=none requires both prehashed=true and
-      signature_algorithm=pkcs1v15`), so the opt-in live test covers ed25519
-      only for now. Revisit the Transit request shape with a real ECDSA key
-      before claiming ECDSA live coverage. (2026-12-12 T52)
+- [x] **OpenBao ECDSA Transit signing** — the ECDSA path now sends the raw
+      message with `hash_algorithm=sha2-256` (no `prehashed`), so Transit hashes
+      it once before signing and SSH ECDSA verifies over SHA-256(data). The
+      opt-in live test round-trips both ed25519 and ECDSA P-256 keys. (2026-12-12
+      T54)
 - [ ] **OpenBao key refresh** — the OpenBao signer caches the latest key version
       at startup. Define restart or hot-refresh behaviour before CA key rotation
       automation (S6) is enabled.

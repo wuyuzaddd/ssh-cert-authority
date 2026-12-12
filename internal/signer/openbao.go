@@ -7,7 +7,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/asn1"
 	"encoding/base64"
@@ -205,11 +204,10 @@ func (s *openBaoTransitSigner) Sign(ctx context.Context, data []byte) ([]byte, e
 		req.Input = base64.StdEncoding.EncodeToString(data)
 		req.HashAlgorithm = "none"
 	case ssh.KeyAlgoECDSA256:
-		// SSH verifies ECDSA over SHA-256(data); Transit receives the digest.
-		digest := sha256.Sum256(data)
-		req.Input = base64.StdEncoding.EncodeToString(digest[:])
-		req.HashAlgorithm = "none"
-		req.Prehashed = true
+		// Transit hashes the raw input with SHA-256 before signing ECDSA. SSH
+		// verifies ECDSA over SHA-256(data), so send the message, not a digest.
+		req.Input = base64.StdEncoding.EncodeToString(data)
+		req.HashAlgorithm = "sha2-256"
 	default:
 		return nil, wrap(CodeInternal, false, fmt.Errorf("unsupported signing algorithm %q", s.algorithm))
 	}

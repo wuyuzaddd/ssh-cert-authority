@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,6 +62,47 @@ func TestAuditContractPayloadKeysMatchSchema(t *testing.T) {
 
 	if got := audit.ContractPayloadKeys(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("ContractPayloadKeys drifted from schema:\n got: %v\nwant: %v", got, want)
+	}
+}
+
+// T53: a decision reason at the inclusive 1024-rune contract boundary must
+// survive the decision path and still project to a schema-valid approval event.
+// The overlong (1025-rune) side is pinned in reason_length_test.go, including
+// the guarantee that no audit event is emitted.
+func TestProjectedApprovalReasonAtRuneLimitMatchesContract(t *testing.T) {
+	reason := strings.Repeat("界", 1024)
+	cases := []struct {
+		name      string
+		decision  string
+		eventType audit.EventType
+	}{
+		{name: "granted", decision: "APPROVE", eventType: audit.EventTypeApprovalGranted},
+		{name: "denied", decision: "DENY", eventType: audit.EventTypeApprovalDenied},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newS5Harness(t, 1)
+			receipt := h.create(s5Approver1)
+			requestID := string(receipt.RequestID)
+
+			body := h.signedDecision(s5Approver1, requestID, tc.decision, receipt.Revision)
+			body.Reason = reason
+			resp, payload := h.postDecision(requestID, "appr:"+s5Approver1, body, "t53-reason-at-limit")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("decision status=%d body=%s", resp.StatusCode, payload)
+			}
+
+			events := t46EventsOfType(h.store.Events(), tc.eventType)
+			if len(events) != 1 {
+				t.Fatalf("%s events = %d, want 1", tc.eventType, len(events))
+			}
+			event := events[0]
+			bodyPayload := t46Payload(t, event)
+			if got, _ := bodyPayload["Decision_Reason"].(string); got != reason {
+				t.Fatalf("Decision_Reason was not preserved at the rune limit: got %d runes", len([]rune(got)))
+			}
+			assertProjectsToContract(t, event)
+		})
 	}
 }
 
