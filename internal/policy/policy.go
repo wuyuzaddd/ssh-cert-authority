@@ -224,12 +224,8 @@ func validateInput(in Input) error {
 	if !domain.ValidAppContext(in.AppContext) {
 		return fmt.Errorf("AppContext is invalid")
 	}
-	if in.InitiatorPlatform != "" {
-		switch in.InitiatorPlatform {
-		case "LINUX", "WINDOWS", "MACOS", "OTHER":
-		default:
-			return fmt.Errorf("InitiatorPlatform is invalid")
-		}
+	if in.InitiatorPlatform != "" && !domain.Platform(in.InitiatorPlatform).Valid() {
+		return fmt.Errorf("InitiatorPlatform is invalid")
 	}
 	clientType := domain.ClientType(in.InitiatorClientType)
 	if clientType != "" && !clientType.Valid() {

@@ -131,7 +131,7 @@ func TestReconcileIPFollowsDataDictionary(t *testing.T) {
 			declared:      "203.0.113.10",
 			observed:      "198.51.100.20",
 			effective:     "203.0.113.10",
-			resolution:    domain.IPResolutionVPNEGressResolved,
+			resolution:    domain.IPResolutionVPNegressResolved,
 			declaredClass: domain.IPClassPublic,
 			observedClass: domain.IPClassVPN,
 		},

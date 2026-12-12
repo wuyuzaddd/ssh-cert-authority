@@ -1,6 +1,7 @@
 package api
 
 import (
+	"slices"
 	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
@@ -20,7 +21,7 @@ func normalizeApproverDeviceUUIDs(routed []string, primary string) []string {
 		out = append(out, primary)
 	}
 	for _, uuid := range routed {
-		if uuid == "" || containsString(out, uuid) {
+		if uuid == "" || slices.Contains(out, uuid) {
 			continue
 		}
 		out = append(out, uuid)
@@ -28,24 +29,18 @@ func normalizeApproverDeviceUUIDs(routed []string, primary string) []string {
 	return out
 }
 
-func containsString(values []string, value string) bool {
-	for _, existing := range values {
-		if existing == value {
-			return true
-		}
-	}
-	return false
-}
-
 // appendReasonOnce keeps audit reason lists free of duplicates while preserving
 // the policy provider's original order.
 func appendReasonOnce(reasons []string, reason string) []string {
-	if containsString(reasons, reason) {
+	if slices.Contains(reasons, reason) {
 		return reasons
 	}
 	return append(reasons, reason)
 }
 
+// canApproveRequest is the single eligibility entry for listing pending
+// approvals. It delegates to approvalRoutingDenial so listing and deciding an
+// approval can never diverge.
 func canApproveRequest(req *domain.Request, device *domain.Device, approvals []domain.Approval, now time.Time, fallback time.Duration, fallbackEnabled bool) bool {
 	_, ok := approvalRoutingDenial(req, device, approvals, now, fallback, fallbackEnabled)
 	return ok
@@ -89,6 +84,18 @@ func approverSubjectRoutingDenial(req *domain.Request, approverSubjectUUID strin
 	return "", true
 }
 
+// approvalFallbackDenial applies the shared kill-switch and window checks for a
+// same-Subject fallback approver.
+func approvalFallbackDenial(fallbackEnabled, fallbackOpen bool) (string, bool) {
+	if !fallbackEnabled {
+		return "approval fallback is disabled by policy", false
+	}
+	if !fallbackOpen {
+		return "the routed approver still has an exclusive approval window", false
+	}
+	return "", true
+}
+
 // approvalRoutingDenial is the single eligibility decision for listing and
 // deciding approvals. It enforces:
 //
@@ -110,7 +117,7 @@ func approvalRoutingDenial(req *domain.Request, device *domain.Device, approvals
 	fallback = requestFallback(req, fallback)
 	fallbackOpen := fallbackEnabled && !now.Before(req.CreatedAt.Add(fallback))
 	routed := req.Audit.ApproverDeviceUUID
-	eligible := containsString(req.ApproverDeviceUUIDs, device.UUID) || (routed != "" && routed == device.UUID)
+	eligible := slices.Contains(req.ApproverDeviceUUIDs, device.UUID) || (routed != "" && routed == device.UUID)
 
 	approverSubjects := make(map[string]struct{}, len(approvals))
 	for _, approval := range approvals {
@@ -126,13 +133,7 @@ func approvalRoutingDenial(req *domain.Request, device *domain.Device, approvals
 		if device.SubjectUUID != req.Audit.SubjectUUID {
 			return "approval is routed to another device", false
 		}
-		if !fallbackEnabled {
-			return "approval fallback is disabled by policy", false
-		}
-		if !fallbackOpen {
-			return "the routed approver still has an exclusive approval window", false
-		}
-		return "", true
+		return approvalFallbackDenial(fallbackEnabled, fallbackOpen)
 	}
 
 	// Two-person: the primary route owns the first decision. This prevents a
@@ -143,13 +144,7 @@ func approvalRoutingDenial(req *domain.Request, device *domain.Device, approvals
 			return approverSubjectRoutingDenial(req, device.SubjectUUID)
 		}
 		if device.SubjectUUID == req.Audit.SubjectUUID {
-			if !fallbackEnabled {
-				return "approval fallback is disabled by policy", false
-			}
-			if !fallbackOpen {
-				return "the routed approver still has an exclusive approval window", false
-			}
-			return "", true
+			return approvalFallbackDenial(fallbackEnabled, fallbackOpen)
 		}
 		return "the first approval must come from the routed approver", false
 	}

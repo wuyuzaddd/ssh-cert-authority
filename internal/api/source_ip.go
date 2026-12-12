@@ -106,10 +106,10 @@ func (s *SourceIPResolver) Reconcile(declared, observed string) IPReconciliation
 		result.Resolution = domain.IPResolutionDeclaredPublicOverObservedPrivate
 	case declaredClass == domain.IPClassPublic && observedClass == domain.IPClassVPN:
 		result.EffectivePublicIP = declared
-		result.Resolution = domain.IPResolutionVPNEGressResolved
+		result.Resolution = domain.IPResolutionVPNegressResolved
 	case declaredClass == domain.IPClassVPN && observedClass == domain.IPClassPublic:
 		result.EffectivePublicIP = observed
-		result.Resolution = domain.IPResolutionVPNEGressResolved
+		result.Resolution = domain.IPResolutionVPNegressResolved
 	case declaredClass == domain.IPClassPublic && observedClass == domain.IPClassPublic:
 		if declared == observed {
 			result.EffectivePublicIP = declared

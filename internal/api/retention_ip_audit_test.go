@@ -220,8 +220,8 @@ func TestTransportHopDeclaredIPMayDifferFromObservedSource(t *testing.T) {
 	assertAuditIP(t, event, "Declared_TransportHop_IP", "10.8.0.5")
 	assertAuditIP(t, event, "Observed_Source_IP", "203.0.113.44")
 	assertAuditIP(t, event, "Effective_Public_IP", "203.0.113.44")
-	if event["IP_Resolution"] != string(domain.IPResolutionVPNEGressResolved) {
-		t.Fatalf("IP_Resolution = %v, want %s", event["IP_Resolution"], domain.IPResolutionVPNEGressResolved)
+	if event["IP_Resolution"] != string(domain.IPResolutionVPNegressResolved) {
+		t.Fatalf("IP_Resolution = %v, want %s", event["IP_Resolution"], domain.IPResolutionVPNegressResolved)
 	}
 	if event["Declared_IP_Class"] != string(domain.IPClassVPN) || event["Observed_IP_Class"] != string(domain.IPClassPublic) {
 		t.Fatalf("IP classes = %v/%v, want VPN/PUBLIC", event["Declared_IP_Class"], event["Observed_IP_Class"])

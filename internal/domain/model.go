@@ -96,6 +96,16 @@ const (
 	PlatformOther   Platform = "OTHER"
 )
 
+// Valid reports whether p is a platform value defined by the contract enum.
+func (p Platform) Valid() bool {
+	switch p {
+	case PlatformLinux, PlatformWindows, PlatformMacOS, PlatformOther:
+		return true
+	default:
+		return false
+	}
+}
+
 // PolicyReasonSingleDeviceException is appended to Policy_Reasons for every
 // request and audit event produced in single-device mode, so the exception is
 // searchable in WORM/SIEM storage without a new contract field.
@@ -108,7 +118,7 @@ const (
 	IPResolutionMatch                             IPResolution = "MATCH"
 	IPResolutionObservedPublicOverPrivate         IPResolution = "OBSERVED_PUBLIC_OVER_PRIVATE"
 	IPResolutionDeclaredPublicOverObservedPrivate IPResolution = "DECLARED_PUBLIC_OVER_OBSERVED_PRIVATE"
-	IPResolutionVPNEGressResolved                 IPResolution = "VPN_EGRESS_RESOLVED"
+	IPResolutionVPNegressResolved                 IPResolution = "VPN_EGRESS_RESOLVED"
 	IPResolutionAmbiguous                         IPResolution = "AMBIGUOUS"
 	IPResolutionDeclaredOnly                      IPResolution = "DECLARED_ONLY"
 )

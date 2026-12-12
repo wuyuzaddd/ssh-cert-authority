@@ -33,8 +33,8 @@ func handleDecideApproval(w http.ResponseWriter, r *http.Request, opts Certifica
 		return
 	}
 	requestID := req.ID
-	assertionVerified, ok := verifyApprovalAssertion(w, r, opts, device, body, requestID)
-	if !ok {
+	assertionVerified, err := verifyApprovalAssertion(w, r, opts, device, body, requestID)
+	if err != nil {
 		return
 	}
 
@@ -83,12 +83,18 @@ func handleDecideApproval(w http.ResponseWriter, r *http.Request, opts Certifica
 	})
 }
 
+// errApprovalAssertionRejected reports that verifyApprovalAssertion already
+// wrote the problem response and the caller must stop. A nil error means the
+// decision may proceed; the bool then records whether the device signature was
+// verified (false is the policy-approved token-only path).
+var errApprovalAssertionRejected = errors.New("approval assertion rejected")
+
 // verifyApprovalAssertion enforces the approval trust chain. The policy gate
 // only decides whether an absent assertion is acceptable: any presented
 // assertion is verified for this exact request_id, expected_revision and
 // decision, and authenticated_at freshness is always checked. The body account
 // and auth_method are display-only and never used as evidence.
-func verifyApprovalAssertion(w http.ResponseWriter, r *http.Request, opts CertificateOptions, device *domain.Device, body contract.ApprovalDecisionRequest, requestID string) (bool, bool) {
+func verifyApprovalAssertion(w http.ResponseWriter, r *http.Request, opts CertificateOptions, device *domain.Device, body contract.ApprovalDecisionRequest, requestID string) (bool, error) {
 	payload := approvalassert.CanonicalPayload(requestID, int64(body.ExpectedRevision), string(body.Decision))
 	err := approvalassert.Verify(device.SigningPublicKeyPEM, payload, body.Approver.Assertion)
 	verified := false
@@ -100,7 +106,7 @@ func verifyApprovalAssertion(w http.ResponseWriter, r *http.Request, opts Certif
 			writeProblemWithErrors(w, r, http.StatusForbidden, "FORBIDDEN",
 				"a device-signed approval assertion is required",
 				ProblemField{Field: "approver.assertion", Code: "ASSERTION_REQUIRED", Message: "approval assertion is missing"})
-			return false, false
+			return false, errApprovalAssertionRejected
 		}
 		// Policy explicitly allows a token-only decision: the audit records
 		// Approval_Assertion_Verified=false instead of claiming verification.
@@ -108,7 +114,7 @@ func verifyApprovalAssertion(w http.ResponseWriter, r *http.Request, opts Certif
 		writeProblemWithErrors(w, r, http.StatusForbidden, "FORBIDDEN",
 			"approval assertion does not verify for this request_id, revision and decision",
 			ProblemField{Field: "approver.assertion", Code: "ASSERTION_INVALID", Message: "device signature does not match the canonical payload"})
-		return false, false
+		return false, errApprovalAssertionRejected
 	default:
 		verified = true
 	}
@@ -121,7 +127,7 @@ func verifyApprovalAssertion(w http.ResponseWriter, r *http.Request, opts Certif
 		writeProblemWithErrors(w, r, http.StatusForbidden, "FORBIDDEN",
 			"approver.authenticated_at is missing, stale or in the future",
 			ProblemField{Field: "approver.authenticated_at", Code: "ASSERTION_EXPIRED", Message: "authenticated_at is missing, older than 5 minutes or ahead of server time"})
-		return false, false
+		return false, errApprovalAssertionRejected
 	}
-	return verified, true
+	return verified, nil
 }

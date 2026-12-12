@@ -13,9 +13,8 @@ func handleGetCertificate(w http.ResponseWriter, r *http.Request, opts Certifica
 	if !ok {
 		return
 	}
-	requestID := r.PathValue("request_id")
-	if !domain.IsUUID(requestID) {
-		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_FAILED", "request_id must be a canonical UUID")
+	requestID, ok := requestIDFromPath(w, r)
+	if !ok {
 		return
 	}
 	waitSeconds, ok := parseWaitSeconds(w, r)
@@ -23,9 +22,8 @@ func handleGetCertificate(w http.ResponseWriter, r *http.Request, opts Certifica
 		return
 	}
 
-	req, err := opts.Requests.GetRequest(r.Context(), requestID)
-	if err != nil {
-		writeDomainProblem(w, r, err, problemCertificate)
+	req, ok := loadRequest(w, r, opts, requestID)
+	if !ok {
 		return
 	}
 	if !requestVisibleToDevice(req, device.UUID) {
@@ -33,12 +31,12 @@ func handleGetCertificate(w http.ResponseWriter, r *http.Request, opts Certifica
 		return
 	}
 
-	deadline := time.Now().Add(time.Duration(waitSeconds) * time.Second)
+	deadline := opts.now().Add(time.Duration(waitSeconds) * time.Second)
 	for {
 		if req.Status != domain.StatusPending && req.Status != domain.StatusApproved {
 			break
 		}
-		if waitSeconds == 0 || !time.Now().Before(deadline) {
+		if waitSeconds == 0 || !opts.now().Before(deadline) {
 			break
 		}
 		select {
@@ -46,7 +44,7 @@ func handleGetCertificate(w http.ResponseWriter, r *http.Request, opts Certifica
 			return
 		case <-time.After(250 * time.Millisecond):
 		}
-		next, err := opts.Requests.GetRequest(r.Context(), requestID)
+		next, err := opts.Requests.GetRequest(r.Context(), req.ID)
 		if err != nil {
 			writeDomainProblem(w, r, err, problemCertificate)
 			return
