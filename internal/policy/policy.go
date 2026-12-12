@@ -44,6 +44,9 @@ const (
 	ReasonBreakGlassNotAllowed  = "BREAK_GLASS_NOT_ALLOWED"
 	ReasonApproverNotResolved   = "APPROVER_NOT_RESOLVED"
 	ReasonTwoPersonAutoSignDeny = "AUTO_SIGN_DISABLED_FOR_TWO_PERSON"
+	// ReasonAutoSignAllowed records that policy allows the LocalGrant
+	// auto-sign path for this request.
+	ReasonAutoSignAllowed       = "AUTO_SIGN_ALLOWED"
 	ReasonProviderUnavailable   = "POLICY_PROVIDER_UNAVAILABLE"
 	ReasonAttributesUnavailable = "POLICY_ATTRIBUTES_UNAVAILABLE"
 	ReasonLocalGrantRequired    = "AUTO_SIGN_REQUIRES_LOCAL_GRANT"

@@ -198,7 +198,7 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 			return
 		}
 		if route.AuditReason != "" {
-			req.PolicyReasons = appendReasonOnce(req.PolicyReasons, route.AuditReason)
+			req.PolicyReasons = domain.AppendUnique(req.PolicyReasons, route.AuditReason)
 		}
 	}
 

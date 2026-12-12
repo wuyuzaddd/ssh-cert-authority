@@ -116,7 +116,7 @@ func (p *YAMLProvider) Evaluate(ctx context.Context, in Input) (Decision, error)
 		reasons = appendReason(reasons, ReasonTwoPersonAutoSignDeny)
 	} else if autoSign {
 		if in.LocalGrantPresented {
-			reasons = appendReason(reasons, "AUTO_SIGN_ALLOWED")
+			reasons = appendReason(reasons, ReasonAutoSignAllowed)
 		} else {
 			autoSign = false
 			reasons = appendReason(reasons, ReasonLocalGrantRequired)

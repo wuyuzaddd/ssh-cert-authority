@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,5 +41,78 @@ func TestStatusLongPollUsesInjectedClock(t *testing.T) {
 	}
 	if status.Status != "PENDING" {
 		t.Fatalf("status = %s, want PENDING", status.Status)
+	}
+}
+
+// TestStatusLongPollUsesInjectedAfter drives both halves of the wait clock: Now
+// never reaches the deadline on its own, and After fires immediately. The third
+// tick moves the injected Now past wait_seconds, so the loop can only exit if it
+// reads the tick channel from CertificateOptions.After instead of time.After.
+func TestStatusLongPollUsesInjectedAfter(t *testing.T) {
+	base := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	current := base
+	ticks := 0
+	h := newS5HarnessWithOptions(t, 1, func(opts *CertificateOptions) {
+		opts.Now = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return current
+		}
+		opts.After = func(time.Duration) <-chan time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			ticks++
+			if ticks == 3 {
+				current = base.Add(2 * time.Second)
+			}
+			ch := make(chan time.Time, 1)
+			ch <- current
+			return ch
+		}
+	})
+	receipt := h.create(s5Approver1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		h.server.URL+"/v1/certificates/"+string(receipt.RequestID)+"?wait_seconds=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer dev:"+s5Initiator)
+
+	started := time.Now()
+	resp, err := http.DefaultClient.Do(req)
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("status poll did not return through the injected clock: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d, want 200", resp.StatusCode)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("status poll took %v; the tick was not taken from opts.After", elapsed)
+	}
+	mu.Lock()
+	gotTicks := ticks
+	mu.Unlock()
+	if gotTicks < 3 {
+		t.Fatalf("After calls = %d, want at least 3 injected ticks", gotTicks)
+	}
+}
+
+// TestCertificateOptionsDefaultClockDelegatesToTime keeps the production path
+// honest: an unconfigured CertificateOptions must use the real clock.
+func TestCertificateOptionsDefaultClockDelegatesToTime(t *testing.T) {
+	var opts CertificateOptions
+	if delta := time.Since(opts.now()); delta < -time.Minute || delta > time.Minute {
+		t.Fatalf("default now() = %v, want the real clock", opts.now())
+	}
+	select {
+	case <-opts.after(5 * time.Millisecond):
+	case <-time.After(2 * time.Second):
+		t.Fatal("default after() did not delegate to time.After")
 	}
 }

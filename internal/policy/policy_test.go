@@ -545,7 +545,7 @@ func TestEvaluateLocalGrantCombination(t *testing.T) {
 		if !decision.AutoSignAllowed {
 			t.Fatalf("auto sign = false, reasons=%v", decision.Reasons)
 		}
-		if !contains(decision.Reasons, "AUTO_SIGN_ALLOWED") {
+		if !contains(decision.Reasons, ReasonAutoSignAllowed) {
 			t.Fatalf("reasons = %v", decision.Reasons)
 		}
 	})

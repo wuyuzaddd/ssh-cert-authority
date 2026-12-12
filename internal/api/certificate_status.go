@@ -8,6 +8,9 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 )
 
+// statusPollInterval is how long the status long-poll waits between reloads.
+const statusPollInterval = 250 * time.Millisecond
+
 func handleGetCertificate(w http.ResponseWriter, r *http.Request, opts CertificateOptions) {
 	device, ok := requireDevice(w, r, opts)
 	if !ok {
@@ -42,7 +45,7 @@ func handleGetCertificate(w http.ResponseWriter, r *http.Request, opts Certifica
 		select {
 		case <-r.Context().Done():
 			return
-		case <-time.After(250 * time.Millisecond):
+		case <-opts.after(statusPollInterval):
 		}
 		next, err := opts.Requests.GetRequest(r.Context(), req.ID)
 		if err != nil {

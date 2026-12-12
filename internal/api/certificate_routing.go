@@ -29,15 +29,6 @@ func normalizeApproverDeviceUUIDs(routed []string, primary string) []string {
 	return out
 }
 
-// appendReasonOnce keeps audit reason lists free of duplicates while preserving
-// the policy provider's original order.
-func appendReasonOnce(reasons []string, reason string) []string {
-	if slices.Contains(reasons, reason) {
-		return reasons
-	}
-	return append(reasons, reason)
-}
-
 // canApproveRequest is the single eligibility entry for listing pending
 // approvals. It delegates to approvalRoutingDenial so listing and deciding an
 // approval can never diverge.
