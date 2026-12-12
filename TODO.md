@@ -139,19 +139,17 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       HMAC approver token as a local/dev implementation. Production must
       federate the `approverToken` from the IdP/Windows Hello flow and validate
       `amr`/`auth_time` there.
-- [ ] **Approval fallback policy** — S5 opens the routed request to same-Subject
-      GUI devices after a fixed `SSHCA_APPROVER_FALLBACK_SECONDS` (default 15s).
-      The S3 policy document has no explicit fallback flag; add one instead of
-      treating the timeout as an unconditional policy.
+- [x] **Approval fallback policy** — policy `approver_routing.fallback_after_seconds`
+      and `fallback_enabled` drive the fallback window; T12/T20 wire the kill
+      switch, owner fallback and pending visibility.
 - [ ] **Second-approver routing** — for `required_approvals=2`, S5 allows a
       different-Subject GUI to decide so the two-person rule can be met. The
       approval inbox still lists by the request Subject, and the contract has no
       explicit second-approver routing field. Define policy/CMDB routing before
       production.
-- [ ] **Filtered-inbox pagination** — the pending list fetches one raw page and
-      filters by routing/risk/approval state. If many filtered items are
-      skipped, the page can be short before the next cursor. Add a loop or a
-      store-level approver query for large deployments.
+- [x] **Filtered-inbox pagination** — the pending list scans raw candidates in
+      pages, advances the cursor by raw candidate position, and probes the batch
+      boundary so heavily filtered inboxes do not skip eligible items (T31).
 - [x] **410 Gone retention** — S5 keeps `EXPIRED` requests queryable through
       a configurable retention window, then the cleanup worker sets a purge
       tombstone so polling returns `410 REQUEST_EXPIRED`; unknown ids stay 404.
