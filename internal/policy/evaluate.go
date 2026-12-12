@@ -151,6 +151,7 @@ func (p *YAMLProvider) Evaluate(ctx context.Context, in Input) (Decision, error)
 		ApproverFallback:        p.approverFallback(),
 		ApproverFallbackEnabled: p.fallbackEnabled(),
 		SingleDeviceMode:        singleDeviceMode,
+		BreakGlassAllowed:       p.breakGlassAllowed(matched),
 	}, nil
 }
 

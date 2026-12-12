@@ -1,12 +1,10 @@
 package policy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -34,42 +32,30 @@ type OPAConfig struct {
 
 // OPAProvider evaluates policy through OPA's HTTP API.
 type OPAProvider struct {
-	url        string
-	client     *http.Client
-	headers    map[string]string
+	transport  *httpProviderClient
 	policyID   string
 	attributes AttributeProvider
 }
-
-const maxOPAResponseBytes = 1024 * 1024
 
 // NewOPAProvider validates configuration and returns an evaluator.
 func NewOPAProvider(cfg OPAConfig) (*OPAProvider, error) {
 	if strings.TrimSpace(cfg.URL) == "" {
 		return nil, errors.New("OPA URL is required")
 	}
-	client := cfg.Client
-	if client == nil {
-		timeout := cfg.Timeout
-		if timeout <= 0 {
-			timeout = 2 * time.Second
-		}
-		client = &http.Client{Timeout: timeout}
-	}
 	policyID := strings.TrimSpace(cfg.PolicyID)
 	if policyID == "" {
 		policyID = "opa"
 	}
-	headers := make(map[string]string, len(cfg.Headers))
-	for k, v := range cfg.Headers {
-		headers[k] = v
-	}
-	return &OPAProvider{url: cfg.URL, client: client, headers: headers, policyID: policyID, attributes: cfg.Attributes}, nil
+	return &OPAProvider{
+		transport:  newHTTPProviderClient("OPA", cfg.URL, cfg.Timeout, cfg.Client, cfg.Headers),
+		policyID:   policyID,
+		attributes: cfg.Attributes,
+	}, nil
 }
 
 // Evaluate implements Provider.
 func (p *OPAProvider) Evaluate(ctx context.Context, in Input) (Decision, error) {
-	if p == nil {
+	if p == nil || p.transport == nil {
 		return Denied("", ReasonProviderUnavailable), fmt.Errorf("%w: uninitialized OPA provider", ErrProviderError)
 	}
 	if err := validateInput(in); err != nil {
@@ -89,37 +75,11 @@ func (p *OPAProvider) Evaluate(ctx context.Context, in Input) (Decision, error) 
 	if err != nil {
 		return p.fail(fmt.Errorf("encode OPA request: %w", err))
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.url, bytes.NewReader(payload))
-	if err != nil {
-		return p.fail(fmt.Errorf("build OPA request: %w", err))
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	for k, v := range p.headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return p.fail(fmt.Errorf("OPA request: %w", err))
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return p.fail(fmt.Errorf("OPA returned HTTP %d", resp.StatusCode))
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOPAResponseBytes+1))
-	if err != nil {
-		return p.fail(fmt.Errorf("read OPA response: %w", err))
-	}
-	if len(body) > maxOPAResponseBytes {
-		return p.fail(errors.New("OPA response exceeds size limit"))
-	}
 	var envelope struct {
 		Result *opaResult `json:"result"`
 	}
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	if err := decoder.Decode(&envelope); err != nil {
-		return p.fail(fmt.Errorf("decode OPA response: %w", err))
+	if err := p.transport.doJSON(ctx, payload, &envelope, false); err != nil {
+		return p.fail(err)
 	}
 	if envelope.Result == nil {
 		return p.fail(errors.New("OPA response has no result"))

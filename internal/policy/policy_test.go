@@ -300,6 +300,64 @@ func TestEvaluateBreakGlass(t *testing.T) {
 	})
 }
 
+func TestEvaluateReportsBreakGlassAllowed(t *testing.T) {
+	provider := loadDefaultPolicy(t, nil)
+
+	t.Run("default denies when no group overrides", func(t *testing.T) {
+		in := baseInput()
+		in.TargetUUID = idpTarget
+		in.IDPGroups = []string{"team-a"}
+		decision, err := provider.Evaluate(context.Background(), in)
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if !decision.Allowed() {
+			t.Fatalf("effect = %s, reasons=%v", decision.Effect, decision.Reasons)
+		}
+		if decision.BreakGlassAllowed {
+			t.Fatal("BreakGlassAllowed = true, want the disabled default")
+		}
+	})
+
+	t.Run("group override enables break glass", func(t *testing.T) {
+		in := baseInput()
+		in.TargetUUID = devTarget
+		in.CMDBGroups = []string{"dev"}
+		decision, err := provider.Evaluate(context.Background(), in)
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if !decision.Allowed() {
+			t.Fatalf("effect = %s, reasons=%v", decision.Effect, decision.Reasons)
+		}
+		if !decision.BreakGlassAllowed {
+			t.Fatal("BreakGlassAllowed = false, want the dev group override")
+		}
+	})
+
+	t.Run("group override cannot widen an enabled default", func(t *testing.T) {
+		doc := copyDocument(t, provider)
+		allow := true
+		doc.BreakGlassAllowed = &allow
+		override, err := NewYAMLProvider(doc, nil)
+		if err != nil {
+			t.Fatalf("provider: %v", err)
+		}
+		in := baseInput()
+		in.TargetUUID = noBreakGlass
+		decision, err := override.Evaluate(context.Background(), in)
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if !decision.Allowed() {
+			t.Fatalf("effect = %s, reasons=%v", decision.Effect, decision.Reasons)
+		}
+		if decision.BreakGlassAllowed {
+			t.Fatal("BreakGlassAllowed = true, want the per-group false override")
+		}
+	})
+}
+
 func TestEvaluateSingleDeviceModeFromPolicy(t *testing.T) {
 	provider := loadDefaultPolicy(t, nil)
 	doc := copyDocument(t, provider)

@@ -4,6 +4,13 @@ This file tracks follow-ups for the new `/v1` service built on top of the
 `wuyuzaddd/ssh-cert-authority` fork. The legacy `sign_certd` package remains for
 signer/certificate-encoding reuse only; it is not the `/v1` API.
 
+## v2 follow-ups
+
+- [ ] **Strong process binding** — LocalGrant `process_identity` is
+      client-enforced in v1; the CA only verifies the signature and has no
+      request-side process field. Add OS/TPM-signed process measurement and
+      request-side binding in v2.
+
 ## S1 follow-ups
 
 - [x] **S5 HTTP handlers** — certificate create/poll, approval

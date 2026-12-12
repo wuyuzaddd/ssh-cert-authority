@@ -33,12 +33,17 @@ type fakeCertIssuer struct {
 	now func() time.Time
 }
 
-func (f fakeCertIssuer) IssueClientCertificate(csrPEM []byte, deviceUUID, hostname string, ttl time.Duration) (string, []string, string, time.Time, error) {
+func (f fakeCertIssuer) IssueClientCertificate(csrPEM []byte, deviceUUID, hostname string, ttl time.Duration) (domain.IssuedDeviceCertificate, error) {
 	if len(csrPEM) == 0 {
-		return "", nil, "", time.Time{}, domain.ErrCSRInvalid
+		return domain.IssuedDeviceCertificate{}, domain.ErrCSRInvalid
 	}
 	sum := sha256HexTest(csrPEM)
-	return "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----", []string{"ca-pem"}, sum, f.now().Add(ttl), nil
+	return domain.IssuedDeviceCertificate{
+		CertPEM:     "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----",
+		ChainPEM:    []string{"ca-pem"},
+		Fingerprint: sum,
+		NotAfter:    f.now().Add(ttl),
+	}, nil
 }
 
 const fakeDeviceSigningKeyPEM = "-----BEGIN PUBLIC KEY-----\nfake-device-signing-key\n-----END PUBLIC KEY-----\n"

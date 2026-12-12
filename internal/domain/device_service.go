@@ -20,7 +20,7 @@ import (
 // DeviceCertificateIssuer is the internal device mTLS CA. It is implemented by
 // internal/deviceca in production and by a fake in tests.
 type DeviceCertificateIssuer interface {
-	IssueClientCertificate(csrPEM []byte, deviceUUID, hostname string, ttl time.Duration) (certPEM string, chainPEM []string, fingerprint string, notAfter time.Time, err error)
+	IssueClientCertificate(csrPEM []byte, deviceUUID, hostname string, ttl time.Duration) (IssuedDeviceCertificate, error)
 	// SigningPublicKeyPEM returns the PKIX PEM public key carried by a valid
 	// CSR. It is registered as the device signing key for approval assertions.
 	SigningPublicKeyPEM(csrPEM []byte) (string, error)
@@ -280,7 +280,7 @@ func (s *DeviceService) Enroll(ctx context.Context, in EnrollInput, enrollmentTo
 				return 0, nil, err
 			}
 
-			certPEM, chainPEM, fingerprint, notAfter, err := s.certs.IssueClientCertificate(in.CSRPEM, in.DeviceUUID, in.Hostname, s.cfg.DeviceCertTTL)
+			issued, err := s.certs.IssueClientCertificate(in.CSRPEM, in.DeviceUUID, in.Hostname, s.cfg.DeviceCertTTL)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -296,8 +296,8 @@ func (s *DeviceService) Enroll(ctx context.Context, in EnrollInput, enrollmentTo
 				ClientType:            token.ClientType,
 				ApprovalCapable:       approvalCapable,
 				SubjectUUID:           token.SubjectUUID,
-				MTLSFingerprintSHA256: fingerprint,
-				MTLSNotAfter:          &notAfter,
+				MTLSFingerprintSHA256: issued.Fingerprint,
+				MTLSNotAfter:          &issued.NotAfter,
 				SigningPublicKeyPEM:   signingKeyPEM,
 				Revision:              0,
 				CreatedAt:             now,
@@ -307,7 +307,7 @@ func (s *DeviceService) Enroll(ctx context.Context, in EnrollInput, enrollmentTo
 				return 0, nil, err
 			}
 
-			deviceToken, tokenExpiresAt, err := s.tokens.IssueDeviceToken(device.UUID, fingerprint)
+			deviceToken, tokenExpiresAt, err := s.tokens.IssueDeviceToken(device.UUID, issued.Fingerprint)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -345,8 +345,8 @@ func (s *DeviceService) Enroll(ctx context.Context, in EnrollInput, enrollmentTo
 				DeviceUUID:         device.UUID,
 				ClientType:         device.ClientType,
 				ApprovalCapable:    device.ApprovalCapable,
-				MTLSCertificatePEM: certPEM,
-				MTLSCAChainPEM:     chainPEM,
+				MTLSCertificatePEM: issued.CertPEM,
+				MTLSCAChainPEM:     issued.ChainPEM,
 				DeviceToken:        deviceToken,
 				TokenExpiresAt:     tokenExpiresAt,
 				RegisteredAt:       now,
