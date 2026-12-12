@@ -67,6 +67,16 @@ func (f *fakeDevices) GetSubject(_ context.Context, subjectUUID string) (*domain
 	return subject, nil
 }
 
+// GetDevice mirrors the domain boundary used by TransportHop binding: it reads
+// any enrolled device, not only approval-capable GUI devices.
+func (f *fakeDevices) GetDevice(_ context.Context, deviceUUID string) (*domain.Device, error) {
+	device, ok := f.byUUID[deviceUUID]
+	if !ok {
+		return nil, domain.ErrDeviceNotFound
+	}
+	return device, nil
+}
+
 func (f *fakeDevices) AuthorizeApprover(_ context.Context, deviceUUID string) (*domain.Device, error) {
 	device, ok := f.byUUID[deviceUUID]
 	if !ok {

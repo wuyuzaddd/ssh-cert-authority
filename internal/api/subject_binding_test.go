@@ -169,6 +169,84 @@ func TestCreateAllowsGUIDeclaredTransportHop(t *testing.T) {
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("status=%d body=%s", resp.StatusCode, payload)
 	}
+
+	event := firstEvent(t, h, audit.EventTypeRequestReceived)
+	if event["TransportHop_UUID"] != s5Headless {
+		t.Fatalf("TransportHop_UUID = %v, want registered hop %s", event["TransportHop_UUID"], s5Headless)
+	}
+	if event["TransportHop_Hostname"] != "linux-01" {
+		t.Fatalf("TransportHop_Hostname = %v, want registered hostname", event["TransportHop_Hostname"])
+	}
+	if event["Initiator_UUID"] != s5Initiator {
+		t.Fatalf("Initiator_UUID = %v, want authenticated initiator", event["Initiator_UUID"])
+	}
+}
+
+func TestCreateRejectsUnknownTransportHop(t *testing.T) {
+	h := newS5Harness(t, 1)
+	body := createBodyForDevice(s5Initiator, s5Subject1, s5Subject1Account)
+	body.Audit.ConnectionMode = "VIA_TRANSPORT_HOP"
+	// Shape is complete, but the hop UUID is not an enrolled device.
+	hop := contract.UUID("99999999-9999-4999-8999-999999999999")
+	body.Audit.TransportHopUUID = &hop
+	body.Audit.TransportHopHostname = "unknown-bastion"
+	body.Audit.TransportHopIP = "10.10.20.99"
+
+	resp, payload := h.postCertificate("unknown-hop-000001", body, "dev:"+s5Initiator)
+	requireDeviceMismatch(t, resp, payload)
+}
+
+func TestCreateRejectsForgedTransportHopHostname(t *testing.T) {
+	h := newS5Harness(t, 1)
+	body := createBodyForDevice(s5Initiator, s5Subject1, s5Subject1Account)
+	body.Audit.ConnectionMode = "VIA_TRANSPORT_HOP"
+	// The UUID resolves to an enrolled device, but the declared hostname is
+	// forged. The registered hostname is authoritative.
+	hop := contract.UUID(s5Headless)
+	body.Audit.TransportHopUUID = &hop
+	body.Audit.TransportHopHostname = "rogue-bastion"
+	body.Audit.TransportHopIP = "10.10.20.99"
+
+	resp, payload := h.postCertificate("forged-hop-host-001", body, "dev:"+s5Initiator)
+	requireDeviceMismatch(t, resp, payload)
+}
+
+func TestCreateRejectsHopUUIDAsInitiator(t *testing.T) {
+	h := newS5Harness(t, 1)
+	body := createBodyForDevice(s5Initiator, s5Subject1, s5Subject1Account)
+	body.Audit.ConnectionMode = "VIA_TRANSPORT_HOP"
+	// The hop is enrolled, but a hop declaration can never stand in for the
+	// authenticated Initiator.
+	hop := contract.UUID(s5Headless)
+	body.Audit.TransportHopUUID = &hop
+	body.Audit.TransportHopHostname = "linux-01"
+	body.Audit.TransportHopIP = "10.10.20.99"
+	body.Audit.InitiatorUUID = contract.UUID(s5Headless)
+
+	resp, payload := h.postCertificate("hop-as-initiator-002", body, "dev:"+s5Initiator)
+	requireDeviceMismatch(t, resp, payload)
+}
+
+func TestCreateRejectsTransportHopFieldsInDirectMode(t *testing.T) {
+	h := newS5Harness(t, 1)
+	body := createBodyForDevice(s5Initiator, s5Subject1, s5Subject1Account)
+	// DIRECT must not carry any TransportHop_* field (data dictionary rule 9).
+	hop := contract.UUID(s5Headless)
+	body.Audit.TransportHopUUID = &hop
+	body.Audit.TransportHopHostname = "linux-01"
+	body.Audit.TransportHopIP = "10.10.20.99"
+
+	resp, payload := h.postCertificate("direct-with-hop-0001", body, "dev:"+s5Initiator)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("status=%d body=%s, want 422", resp.StatusCode, payload)
+	}
+	var problem Problem
+	if err := json.Unmarshal(payload, &problem); err != nil {
+		t.Fatalf("decode problem: %v (%s)", err, payload)
+	}
+	if problem.Code != "VALIDATION_FAILED" {
+		t.Fatalf("problem code = %s, want VALIDATION_FAILED", problem.Code)
+	}
 }
 
 func firstEvent(t *testing.T, h *s5Harness, eventType audit.EventType) map[string]any {

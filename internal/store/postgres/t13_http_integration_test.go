@@ -55,6 +55,10 @@ func (t13Devices) GetSubject(context.Context, string) (*domain.Subject, error) {
 	return &domain.Subject{UUID: t13SubjectUUID, Account: "alice@corp.example.com", Type: domain.SubjectTypeHuman}, nil
 }
 
+func (t13Devices) GetDevice(context.Context, string) (*domain.Device, error) {
+	return nil, domain.ErrDeviceNotFound
+}
+
 func (t13Devices) AuthorizeApprover(context.Context, string) (*domain.Device, error) {
 	return &domain.Device{
 		UUID:            t13ApproverUUID,

@@ -47,6 +47,10 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		return
 	}
 	bindAuthenticatedIdentity(&body.Audit, device, subject)
+	if err := bindDeclaredTransportHop(r.Context(), &body.Audit, opts.Devices); err != nil {
+		writeDomainProblem(w, r, err, problemCertificate)
+		return
+	}
 	requestKey, err := signer.ValidatePublicKey(body.PublicKey, body.PublicKeyFingerprintSHA256)
 	if err != nil {
 		writeProblem(w, r, http.StatusUnprocessableEntity, "PUBLIC_KEY_INVALID", err.Error())
