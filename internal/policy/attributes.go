@@ -1,12 +1,10 @@
 package policy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -90,72 +88,31 @@ type HTTPAttributeConfig struct {
 // endpoint and decodes idp_groups/cmdb_groups. It never interprets a decision
 // field.
 type HTTPAttributeProvider struct {
-	url     string
-	client  *http.Client
-	headers map[string]string
+	transport *httpProviderClient
 }
-
-const maxAttributeResponseBytes = 256 * 1024
 
 // NewHTTPAttributeProvider validates configuration and returns an adapter.
 func NewHTTPAttributeProvider(cfg HTTPAttributeConfig) (*HTTPAttributeProvider, error) {
 	if strings.TrimSpace(cfg.URL) == "" {
 		return nil, errors.New("attribute provider URL is required")
 	}
-	client := cfg.Client
-	if client == nil {
-		timeout := cfg.Timeout
-		if timeout <= 0 {
-			timeout = 2 * time.Second
-		}
-		client = &http.Client{Timeout: timeout}
-	}
-	headers := make(map[string]string, len(cfg.Headers))
-	for k, v := range cfg.Headers {
-		headers[k] = v
-	}
-	return &HTTPAttributeProvider{url: cfg.URL, client: client, headers: headers}, nil
+	return &HTTPAttributeProvider{
+		transport: newHTTPProviderClient("attribute", cfg.URL, cfg.Timeout, cfg.Client, cfg.Headers),
+	}, nil
 }
 
 // Lookup implements AttributeProvider.
 func (p *HTTPAttributeProvider) Lookup(ctx context.Context, input Input) (Attributes, error) {
-	if p == nil {
+	if p == nil || p.transport == nil {
 		return Attributes{}, errors.New("attribute provider is nil")
 	}
 	payload, err := json.Marshal(opaInputFrom(input))
 	if err != nil {
 		return Attributes{}, fmt.Errorf("encode attribute request: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.url, bytes.NewReader(payload))
-	if err != nil {
-		return Attributes{}, fmt.Errorf("build attribute request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	for k, v := range p.headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return Attributes{}, fmt.Errorf("attribute provider request: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return Attributes{}, fmt.Errorf("attribute provider returned HTTP %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAttributeResponseBytes+1))
-	if err != nil {
-		return Attributes{}, fmt.Errorf("read attribute response: %w", err)
-	}
-	if len(body) > maxAttributeResponseBytes {
-		return Attributes{}, errors.New("attribute response exceeds size limit")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
 	var attrs Attributes
-	if err := decoder.Decode(&attrs); err != nil {
-		return Attributes{}, fmt.Errorf("decode attribute response: %w", err)
+	if err := p.transport.doJSON(ctx, payload, &attrs, true); err != nil {
+		return Attributes{}, err
 	}
 	if err := validateAttributes(attrs); err != nil {
 		return Attributes{}, err
