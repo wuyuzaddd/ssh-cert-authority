@@ -268,8 +268,8 @@ longer matches a previously signed grant.
 - The same rule is applied by create, the pending inbox and the decision
   endpoint (`approvalRoutingDenial` / `canApproveRequest`), so a successful
   create cannot turn into a `403` on list or decide. The create-time snapshot
-  is one typed `PrimaryApproverRoute` value (route kind plus the monotonic
-  switch), persisted as `allow_cross_subject_approver` +
+  is one typed `PrimaryApproverRoute` value (route kind plus the tighten-only
+  policy switch), persisted as `allow_cross_subject_approver` +
   `approver_routing_reason` in `0009_s5_approver_owner_routing.sql`; rows
   created before the key existed keep `false`. The persisted reason string
   (`APPROVER_RULE[:name]`, `APPROVER_DESIGNATED`, …) is unchanged and parsed
@@ -286,12 +286,15 @@ longer matches a previously signed grant.
   plus the resolution reason for audit. Allowed owner/cross-Subject routes add
   `APPROVER_OWNER_ROUTE` / `APPROVER_CROSS_SUBJECT_ALLOWED` to
   `Policy_Reasons`.
-- Pending-list and decide routing rejections do not create or mutate a request.
-  They return `403 FORBIDDEN` and emit one structured `Warn` log record with
-  `request_id`, the authenticated `approver_subject_uuid` /
-  `approver_device_uuid`, a stable `reason_code` (`APPROVER_ROUTING_DENIED`)
-  and the human-readable `reason`. These log records are the only denial record
-  for list/decide today.
+- Single-request approval detail (`GET /v1/approvals/{id}`) and decision
+  routing rejections do not create or mutate a request. They return
+  `403 FORBIDDEN` and emit one structured `Warn` log record with `request_id`,
+  the authenticated `approver_subject_uuid` / `approver_device_uuid`, a stable
+  `reason_code` (`APPROVER_ROUTING_DENIED`) and the human-readable `reason`.
+  The bulk pending endpoint (`GET /v1/approvals/pending`) does not reject and
+  does not log: it silently filters out requests the caller cannot approve.
+  These log records are the only denial record for the single-request paths
+  today.
 - **T20 AC8 remains open.** The frozen `AuditEvent` enum has no routing-denial
   event, so list/decide rejections are not written to the audit outbox. The
   contract follow-up is
@@ -504,8 +507,11 @@ every request fixture, every implemented success/error response, and the
 contract's own valid and invalid examples, so the schema evaluator cannot pass
 by being too permissive.
 
-- `POST /v1/certificates` requires a device token plus mTLS. The authenticated
-  device must equal `Initiator_UUID` or `TransportHop_UUID`. The public key is
+- `POST /v1/certificates` requires a device token plus mTLS. In v1 the
+  authenticated device must equal `Initiator_UUID`; `TransportHop_UUID` is a
+  declared forwarding peer that must resolve to an enrolled, non-revoked
+  device with a matching hostname. v1 does not support hop-authenticated
+  requests. The public key is
   parsed and, when supplied, its SHA-256 fingerprint is recomputed. `Idempotency-Key`
   is mandatory and scoped to the device.
 - Policy is evaluated before persistence. A provider error or `DENY` is
