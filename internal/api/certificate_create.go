@@ -137,9 +137,7 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		}
 		// Persist the denial so Policy_ID / Policy_Reasons reach the audit
 		// outbox even though the HTTP caller receives an error.
-		_, _, createErr := opts.Requests.CreateRequest(r.Context(), req, idempotencyKey, hashRequest(raw, []byte(device.UUID)))
-		if createErr != nil {
-			writeDomainProblem(w, r, createErr, problemCertificate)
+		if !persistDenied(w, r, opts, req, idempotencyKey, hashRequest(raw, []byte(device.UUID))) {
 			return
 		}
 		writePolicyProblem(w, r, decision, policyErr)
@@ -193,8 +191,7 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 			req.PolicyReasons = denied.Reasons
 			req.PolicyDecision = string(policy.EffectDeny)
 			req.PolicyDenied = true
-			if _, _, createErr := opts.Requests.CreateRequest(r.Context(), req, idempotencyKey, hashRequest(raw, []byte(device.UUID))); createErr != nil {
-				writeDomainProblem(w, r, createErr, problemCertificate)
+			if !persistDenied(w, r, opts, req, idempotencyKey, hashRequest(raw, []byte(device.UUID))) {
 				return
 			}
 			writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", reason)
@@ -234,6 +231,19 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		PollAfterSeconds: opts.pollAfter(),
 		PollURL:          "/v1/certificates/" + created.ID,
 	})
+}
+
+// persistDenied stores a denied request through the same CreateRequest path as
+// an accepted one, so Policy_ID / Policy_Decision / Policy_Reasons reach the
+// audit outbox even though the HTTP caller receives an error. It reports
+// whether the denial was persisted; false means the problem response has
+// already been written and the caller must stop.
+func persistDenied(w http.ResponseWriter, r *http.Request, opts CertificateOptions, req *domain.Request, idempotencyKey, requestHash string) bool {
+	if _, _, err := opts.Requests.CreateRequest(r.Context(), req, idempotencyKey, requestHash); err != nil {
+		writeDomainProblem(w, r, err, problemCertificate)
+		return false
+	}
+	return true
 }
 
 // validateCertificateRequestOptions adapts the frozen contract DTO to the

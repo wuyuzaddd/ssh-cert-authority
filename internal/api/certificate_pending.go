@@ -8,6 +8,7 @@ import (
 	contract "sshca.local/contract"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+	"github.com/cloudtools/ssh-cert-authority/internal/policy"
 )
 
 func handleListPendingApprovals(w http.ResponseWriter, r *http.Request, opts CertificateOptions) {
@@ -148,13 +149,15 @@ func loadApprovableRequest(w http.ResponseWriter, r *http.Request, opts Certific
 	if reason, ok := approvalRoutingDenial(req, device, approvals, opts.now(), opts.fallback(), req.ApproverFallbackEnabled); !ok {
 		// There is no contract audit event for a routing rejection (the frozen
 		// enum only carries decisions). Record the authenticated approver
-		// Subject/device and the reason in the service log so the denial is
-		// reconstructable without inventing a non-contract event type.
+		// Subject/device, a stable reason code and the human-readable detail in
+		// the service log so the denial is reconstructable without inventing a
+		// non-contract event type. The code matches the reason create persists.
 		if opts.Logger != nil {
 			opts.Logger.Warn("approval routing denied",
 				"request_id", req.ID,
 				"approver_subject_uuid", device.SubjectUUID,
 				"approver_device_uuid", device.UUID,
+				"reason_code", policy.ReasonApproverRoutingDenied,
 				"reason", reason)
 		}
 		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", reason)
