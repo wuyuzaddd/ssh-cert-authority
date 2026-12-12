@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -268,11 +269,19 @@ func bindDeclaredTransportHop(ctx context.Context, audit *contract.AuditContext,
 	if err := domain.ValidateAudit(auditFromContract(*audit)); err != nil {
 		return err
 	}
-	if audit.TransportHopUUID == nil {
-		return domain.ErrInvalidRequest
-	}
 	hop, err := devices.GetDevice(ctx, string(*audit.TransportHopUUID))
 	if err != nil {
+		// Unknown hops are a client declaration mismatch. Every other
+		// repository failure is an infrastructure error: let the create path's
+		// certificate problem mapper turn it into 500 INTERNAL_ERROR instead
+		// of mislabelling an outage as a 403.
+		if errors.Is(err, domain.ErrDeviceNotFound) {
+			return domain.ErrDeviceMismatch
+		}
+		return err
+	}
+	if hop.RevokedAt != nil {
+		// Rule 9 requires a valid registered hop; a revoked device is not one.
 		return domain.ErrDeviceMismatch
 	}
 	if audit.TransportHopHostname != hop.Hostname {

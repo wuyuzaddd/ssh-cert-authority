@@ -2,8 +2,10 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	contract "sshca.local/contract"
 
@@ -209,6 +211,60 @@ func TestCreateRejectsForgedTransportHopHostname(t *testing.T) {
 
 	resp, payload := h.postCertificate("forged-hop-host-001", body, "dev:"+s5Initiator)
 	requireDeviceMismatch(t, resp, payload)
+}
+
+func TestCreateRejectsRevokedTransportHop(t *testing.T) {
+	h := newS5Harness(t, 1)
+	// Data dictionary rule 9: a revoked device is not a valid registered hop,
+	// even though GetDevice itself keeps plain identity semantics.
+	revokedAt := time.Date(2026, 12, 9, 7, 0, 0, 0, time.UTC)
+	h.devs.byUUID[s5Headless].RevokedAt = &revokedAt
+	body := createBodyForDevice(s5Initiator, s5Subject1, s5Subject1Account)
+	body.Audit.ConnectionMode = "VIA_TRANSPORT_HOP"
+	hop := contract.UUID(s5Headless)
+	body.Audit.TransportHopUUID = &hop
+	body.Audit.TransportHopHostname = "linux-01"
+	body.Audit.TransportHopIP = "10.10.20.99"
+
+	resp, payload := h.postCertificate("revoked-hop-000001", body, "dev:"+s5Initiator)
+	requireDeviceMismatch(t, resp, payload)
+
+	// A rejected hop must never be recorded as a valid request hop.
+	for _, event := range h.store.Events() {
+		if event.EventType == audit.EventTypeRequestReceived {
+			t.Fatalf("revoked hop produced a request audit event: %s", event.Payload)
+		}
+	}
+}
+
+func TestCreateMapsTransportHopRepositoryFailureToInternalError(t *testing.T) {
+	h := newS5Harness(t, 1)
+	// A repository/DB failure is not a declaration mismatch: the client gets a
+	// 500 INTERNAL_ERROR from the certificate problem mapper, never 403 or 503.
+	h.devs.getDeviceErr = errors.New("database unavailable")
+	body := createBodyForDevice(s5Initiator, s5Subject1, s5Subject1Account)
+	body.Audit.ConnectionMode = "VIA_TRANSPORT_HOP"
+	hop := contract.UUID(s5Headless)
+	body.Audit.TransportHopUUID = &hop
+	body.Audit.TransportHopHostname = "linux-01"
+	body.Audit.TransportHopIP = "10.10.20.99"
+
+	resp, payload := h.postCertificate("hop-repo-failure-1", body, "dev:"+s5Initiator)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status=%d body=%s, want 500", resp.StatusCode, payload)
+	}
+	var problem Problem
+	if err := json.Unmarshal(payload, &problem); err != nil {
+		t.Fatalf("decode problem: %v (%s)", err, payload)
+	}
+	if problem.Code != "INTERNAL_ERROR" {
+		t.Fatalf("problem code = %s, want INTERNAL_ERROR (%s)", problem.Code, payload)
+	}
+	for _, event := range h.store.Events() {
+		if event.EventType == audit.EventTypeRequestReceived {
+			t.Fatalf("failed hop lookup produced a request audit event: %s", event.Payload)
+		}
+	}
 }
 
 func TestCreateRejectsHopUUIDAsInitiator(t *testing.T) {
