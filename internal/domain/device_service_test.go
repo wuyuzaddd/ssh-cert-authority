@@ -1047,3 +1047,79 @@ func TestRevokeStaleApprovalCapability(t *testing.T) {
 		}
 	}
 }
+
+// missingRequestRepository delegates to the real store but hides one request
+// from GetRequest so the revocation audit path can be driven into its
+// fail-closed branch.
+type missingRequestRepository struct {
+	domain.Repository
+	missingRequestID string
+}
+
+func (r missingRequestRepository) WithTx(ctx context.Context, fn func(domain.Repository) error) error {
+	return r.Repository.WithTx(ctx, func(tx domain.Repository) error {
+		return fn(missingRequestRepository{Repository: tx, missingRequestID: r.missingRequestID})
+	})
+}
+
+func (r missingRequestRepository) GetRequest(ctx context.Context, id string) (*domain.Request, error) {
+	if id == r.missingRequestID {
+		return nil, domain.ErrNotFound
+	}
+	return r.Repository.GetRequest(ctx, id)
+}
+
+// TestRevokeFailsClosedWhenRequestMissing covers the T42 gap: revocation loads
+// the request aggregate to build the CERTIFICATE_REVOKED audit event. If that
+// request is missing the whole revocation must fail closed instead of queueing
+// a serial with no forwardable audit trail.
+func TestRevokeFailsClosedWhenRequestMissing(t *testing.T) {
+	h := newDeviceHarness(t)
+	h.enroll(devGUI, string(domain.ClientTypeWindowsGUI), subjHuman, h.issueToken(humanSpec(devGUI, domain.ClientTypeWindowsGUI)))
+	issued := h.issueCertificateForDevice(devGUI, "42")
+
+	before, err := h.store.GetDevice(context.Background(), devGUI)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repo := missingRequestRepository{Repository: h.store, missingRequestID: issued.ID}
+	dev := domain.NewDeviceService(repo, domain.DefaultDeviceConfig(), fakeCertIssuer{now: func() time.Time { return h.now }}, fakeTokenIssuer{now: func() time.Time { return h.now }}).
+		WithClock(func() time.Time { return h.now })
+
+	_, _, err = dev.Revoke(context.Background(), devGUI, domain.RevokeInput{
+		Reason: "device stolen",
+		Actor:  "admin@corp.example.com",
+	}, "idem-revoke-missing", "hash-revoke-missing")
+	if err == nil {
+		t.Fatal("Revoke must fail closed when the referenced request is missing")
+	}
+	if !strings.Contains(err.Error(), issued.ID) {
+		t.Fatalf("Revoke error = %v, want it to name missing request %s", err, issued.ID)
+	}
+
+	// enqueue/emit run before UpdateDevice, and runIdempotent wraps the whole
+	// cascade in a transaction, so the device record is untouched rather than
+	// rolled back from an already-applied revocation.
+	if pending := h.store.PendingRevocations(); len(pending) != 0 {
+		t.Fatalf("pending revocations = %d, want 0 after fail-closed revoke", len(pending))
+	}
+	for _, event := range h.store.Events() {
+		if event.EventType == audit.EventTypeCertificateRevoked {
+			t.Fatalf("unexpected CERTIFICATE_REVOKED event after fail-closed revoke: %+v", event)
+		}
+	}
+	for _, event := range h.store.DeviceEvents() {
+		if event.EventType == domain.DeviceEventRevoked {
+			t.Fatalf("unexpected DEVICE_REVOKED event after fail-closed revoke: %+v", event)
+		}
+	}
+
+	after, err := h.store.GetDevice(context.Background(), devGUI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("device record changed after fail-closed revoke:\nbefore: %+v\nafter:  %+v", before, after)
+	}
+}
