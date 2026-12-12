@@ -163,6 +163,17 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       `APPROVED` before signing; a crash between the two leaves a request stuck
       in `APPROVED`. Add a reconciliation worker that retries or fails stale
       approved requests with the same stable failure codes.
+- [ ] **T20 AC8 routing-denial audit event** — create-time routing denials are
+      persisted as `DENIED`, but pending-list/decide routing denials are only
+      structured service logs (`request_id`, authenticated
+      `approver_subject_uuid` / `approver_device_uuid`, stable
+      `reason_code=APPROVER_ROUTING_DENIED`, plus the prose `reason`). The
+      frozen `AuditEvent` enum has no routing-denial event, so T20 AC8 remains
+      unclosed. Contract work is
+      https://github.com/wuyuzaddd/ssh-ca-center/issues/33 (T28); CA
+      implementation is
+      https://github.com/wuyuzaddd/ssh-ca-center/issues/34 (T29). T25 does not
+      close AC8.
 
 ## Test-only compatibility note
 

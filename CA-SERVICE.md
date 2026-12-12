@@ -286,6 +286,20 @@ longer matches a previously signed grant.
   plus the resolution reason for audit. Allowed owner/cross-Subject routes add
   `APPROVER_OWNER_ROUTE` / `APPROVER_CROSS_SUBJECT_ALLOWED` to
   `Policy_Reasons`.
+- Pending-list and decide routing rejections do not create or mutate a request.
+  They return `403 FORBIDDEN` and emit one structured `Warn` log record with
+  `request_id`, the authenticated `approver_subject_uuid` /
+  `approver_device_uuid`, a stable `reason_code` (`APPROVER_ROUTING_DENIED`)
+  and the human-readable `reason`. These log records are the only denial record
+  for list/decide today.
+- **T20 AC8 remains open.** The frozen `AuditEvent` enum has no routing-denial
+  event, so list/decide rejections are not written to the audit outbox. The
+  contract follow-up is
+  https://github.com/wuyuzaddd/ssh-ca-center/issues/33 (T28) and the CA
+  implementation is
+  https://github.com/wuyuzaddd/ssh-ca-center/issues/34 (T29). T25 adds the
+  structured log and tests above; it does not close AC8 and does not add a
+  contract event type.
 
 ## Run
 
