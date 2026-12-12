@@ -6,9 +6,12 @@ import (
 )
 
 func TestDeviceRevoked(t *testing.T) {
+	// A missing device cannot be proven live, so the zero value is revoked
+	// (fail-closed). Callers that already guard a lookup error never observe a
+	// nil device being treated as usable.
 	var nilDevice *Device
-	if nilDevice.Revoked() {
-		t.Fatal("nil device reported revoked")
+	if !nilDevice.Revoked() {
+		t.Fatal("nil device reported not revoked, want fail-closed true")
 	}
 
 	device := &Device{}

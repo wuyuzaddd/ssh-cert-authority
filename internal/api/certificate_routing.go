@@ -71,15 +71,18 @@ func routingDeniedNoMatch(reason string) approvalRoutingResult {
 // policy-authorized cross-Subject route. The branch that admitted the device is
 // not stored; the audit reason is its only consumer.
 //
-// DenialReason is non-empty exactly when the route is denied, so Allowed and
-// the denial detail can never disagree.
+// DenialReason is non-empty whenever an evaluated route is denied, so Allowed
+// and the denial detail can never disagree. Matched mirrors
+// approvalRoutingResult: the zero value is an unmatched denial, and every real
+// outcome of evaluating a request/approver pair sets Matched.
 type approverSubjectRoute struct {
+	Matched      bool
 	AuditReason  string
 	DenialReason string
 }
 
 // Allowed reports whether the primary route admitted the approver.
-func (r approverSubjectRoute) Allowed() bool { return r.DenialReason == "" }
+func (r approverSubjectRoute) Allowed() bool { return r.Matched && r.DenialReason == "" }
 
 // approverSubjectRoutingDenial enforces data-dictionary §10 rule 18b for the
 // primary routing target. An approver device is eligible when:
@@ -101,21 +104,21 @@ func approverSubjectRoutingDenial(req *domain.Request, approverSubjectUUID strin
 		return approverSubjectRoute{DenialReason: "request is missing"}
 	}
 	if approverSubjectUUID == "" {
-		return approverSubjectRoute{DenialReason: "approver device has no stored Subject"}
+		return approverSubjectRoute{Matched: true, DenialReason: "approver device has no stored Subject"}
 	}
 	if req.Audit.SubjectIsRequesterOrOwner(approverSubjectUUID) {
 		if approverSubjectUUID == req.Audit.SubjectUUID {
-			return approverSubjectRoute{}
+			return approverSubjectRoute{Matched: true}
 		}
-		return approverSubjectRoute{AuditReason: policy.ReasonApproverOwnerRoute}
+		return approverSubjectRoute{Matched: true, AuditReason: policy.ReasonApproverOwnerRoute}
 	}
 	if !req.PrimaryApproverRoute.AllowCrossSubject {
-		return approverSubjectRoute{DenialReason: "cross-Subject approval routing is disabled by policy"}
+		return approverSubjectRoute{Matched: true, DenialReason: "cross-Subject approval routing is disabled by policy"}
 	}
 	if !req.PrimaryApproverRoute.PolicyAuthorized() {
-		return approverSubjectRoute{DenialReason: "cross-Subject approval routing requires a policy rule or designated approver device"}
+		return approverSubjectRoute{Matched: true, DenialReason: "cross-Subject approval routing requires a policy rule or designated approver device"}
 	}
-	return approverSubjectRoute{AuditReason: policy.ReasonApproverCrossSubject}
+	return approverSubjectRoute{Matched: true, AuditReason: policy.ReasonApproverCrossSubject}
 }
 
 // fallbackSubjectAllowed reports whether subjectUUID may use the post-window

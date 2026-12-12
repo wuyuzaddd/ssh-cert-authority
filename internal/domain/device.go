@@ -89,11 +89,12 @@ type Device struct {
 	UpdatedAt time.Time
 }
 
-// Revoked reports whether the device has been revoked. Every guard that treats
-// a revoked device as unusable goes through this method instead of testing the
+// Revoked reports whether the device has been revoked. A nil device is treated
+// as revoked so a missing lookup can never fail open. Every guard that treats a
+// revoked device as unusable goes through this method instead of testing the
 // timestamp field directly.
 func (d *Device) Revoked() bool {
-	return d != nil && d.RevokedAt != nil
+	return d == nil || d.RevokedAt != nil
 }
 
 // EnrollmentToken is a one-time, pre-provisioned token issued out-of-band by

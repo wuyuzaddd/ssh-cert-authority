@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -150,6 +151,56 @@ func TestIntegrationPendingPaginationParityWithMemory(t *testing.T) {
 				after = &domain.RequestCursor{CreatedAt: last.CreatedAt, RequestID: last.ID}
 			}
 		})
+	}
+}
+
+// T38: a non-UUID device UUID is rejected by the shared domain.IsUUID guard in
+// both stores with the same error, instead of memory silently matching strings
+// while Postgres fails on the ::uuid cast. An empty device keeps its "no device
+// arm" meaning.
+func TestIntegrationPendingInboxRejectsNonUUIDDeviceParity(t *testing.T) {
+	store, _ := integrationStore(t)
+	ctx := context.Background()
+	mem := memory.New()
+
+	const subject = "11111111-1111-4111-8111-111111111111"
+	for _, req := range []*domain.Request{
+		parityRequest("00000000-0000-4000-8000-000000000001", subject, "", domain.SubjectTypeHuman, "", nil, 0),
+		parityRequest("00000000-0000-4000-8000-000000000002", subject, "", domain.SubjectTypeHuman, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", []string{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}, 1),
+	} {
+		if err := store.CreateRequest(ctx, req); err != nil {
+			t.Fatalf("seed postgres %s: %v", req.ID, err)
+		}
+		if err := mem.CreateRequest(ctx, req); err != nil {
+			t.Fatalf("seed memory %s: %v", req.ID, err)
+		}
+	}
+
+	for i, invalid := range []string{"not-a-uuid", "../../etc/passwd", "aaaaaaaa-aaaa-4aaa-8aaa"} {
+		t.Run(fmt.Sprintf("invalid-%d", i), func(t *testing.T) {
+			pgPage, pgErr := store.ListPendingRequests(ctx, subject, invalid, nil, 50)
+			memPage, memErr := mem.ListPendingRequests(ctx, subject, invalid, nil, 50)
+			for name, err := range map[string]error{"postgres": pgErr, "memory": memErr} {
+				if !errors.Is(err, domain.ErrInvalidRequest) {
+					t.Fatalf("%s error = %v, want ErrInvalidRequest", name, err)
+				}
+			}
+			if pgPage != nil || memPage != nil {
+				t.Fatalf("invalid device returned rows: postgres=%v memory=%v", idsOf(pgPage), idsOf(memPage))
+			}
+		})
+	}
+
+	pgPage, err := store.ListPendingRequests(ctx, subject, "", nil, 50)
+	if err != nil {
+		t.Fatalf("postgres empty device: %v", err)
+	}
+	memPage, err := mem.ListPendingRequests(ctx, subject, "", nil, 50)
+	if err != nil {
+		t.Fatalf("memory empty device: %v", err)
+	}
+	if !equalIDs(idsOf(pgPage), idsOf(memPage)) {
+		t.Fatalf("empty-device parity: postgres=%v memory=%v", idsOf(pgPage), idsOf(memPage))
 	}
 }
 

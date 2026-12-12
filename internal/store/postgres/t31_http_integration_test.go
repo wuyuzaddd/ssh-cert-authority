@@ -96,6 +96,109 @@ func TestIntegrationT31PendingPaginationScansPastFilteredCandidates(t *testing.T
 	}
 }
 
+// T38: the Postgres-backed inbox must apply the target/app/mode/risk filters
+// while paginating. This is the Postgres counterpart of the memory filter and
+// pagination tests: matching rows are interleaved with non-matching rows so a
+// filter that is applied after the page boundary would skip an eligible item.
+func TestIntegrationT31PendingFilterPaginationMatrix(t *testing.T) {
+	store, svc := integrationStore(t)
+	now := time.Date(2026, 12, 9, 9, 0, 0, 0, time.UTC)
+	server := httptest.NewServer(api.NewHandlerWithServices(nil, slog.New(slog.NewTextHandler(io.Discard, nil)), api.DeviceOptions{}, api.CertificateOptions{
+		Requests:     svc,
+		Devices:      t30Devices{},
+		Policy:       t30Policy{},
+		Issuer:       t30Issuer{now: now},
+		ApproverAuth: t30ApproverAuth,
+		Clock:        fixedClock{now: now},
+	}))
+	t.Cleanup(server.Close)
+
+	const (
+		targetA      = t30Target
+		targetB      = "55555555-5555-4555-8555-555555555555"
+		nowhere      = "66666666-6666-4666-8666-666666666666"
+		t31HopDevice = "77777777-7777-4777-8777-777777777777"
+		appSSH       = "ssh"
+		appOther     = "postgres"
+		modeDirect   = domain.ConnectionModeDirect
+		modeHop      = domain.ConnectionModeViaTransportHop
+	)
+
+	seeds := []struct {
+		target string
+		app    string
+		mode   domain.ConnectionMode
+		risk   domain.IPResolution
+	}{
+		{target: targetA, app: appSSH, mode: modeDirect, risk: domain.IPResolutionMatch},
+		{target: targetB, app: appSSH, mode: modeDirect, risk: domain.IPResolutionMatch},
+		{target: targetA, app: appOther, mode: modeDirect, risk: domain.IPResolutionMatch},
+		{target: targetA, app: appSSH, mode: modeHop, risk: domain.IPResolutionMatch},
+		{target: targetA, app: appSSH, mode: modeDirect, risk: domain.IPResolutionAmbiguous},
+		{target: targetB, app: appOther, mode: modeHop, risk: domain.IPResolutionAmbiguous},
+		{target: targetA, app: appSSH, mode: modeDirect, risk: domain.IPResolutionMatch},
+		{target: targetA, app: appSSH, mode: modeDirect, risk: domain.IPResolutionAmbiguous},
+	}
+
+	ctx := context.Background()
+	base := now.Add(-time.Hour)
+	ids := make([]string, len(seeds))
+	for i, seed := range seeds {
+		req := t31IntegrationRequest(i+1, base.Add(time.Duration(i)*time.Second), 1, t30OwnerDevice, true)
+		req.Audit.TargetUUID = seed.target
+		req.Audit.AppContext = seed.app
+		req.Audit.ConnectionMode = seed.mode
+		req.Audit.IPResolution = seed.risk
+		if seed.mode == modeHop {
+			req.Audit.TransportHopUUID = t31HopDevice
+			req.Audit.TransportHopHostname = "linux-01"
+			req.Audit.TransportHopIP = "10.10.20.99"
+		}
+		if err := store.CreateRequest(ctx, req); err != nil {
+			t.Fatalf("seed request %d: %v", i+1, err)
+		}
+		ids[i] = req.ID
+	}
+
+	cases := []struct {
+		name  string
+		query string
+		want  []int
+	}{
+		{name: "target", query: "?target_uuid=" + targetA, want: []int{0, 2, 3, 4, 6, 7}},
+		{name: "target no match", query: "?target_uuid=" + nowhere},
+		{name: "app context", query: "?app_context=" + appSSH, want: []int{0, 1, 3, 4, 6, 7}},
+		{name: "connection mode", query: "?connection_mode=" + string(modeHop), want: []int{3, 5}},
+		{name: "risk level", query: "?risk_level=HIGH", want: []int{4, 5, 7}},
+		{name: "combined filters", query: "?target_uuid=" + targetA + "&app_context=" + appSSH + "&connection_mode=" + string(modeDirect) + "&risk_level=LOW", want: []int{0, 6}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := make([]string, 0, len(tc.want))
+			for _, i := range tc.want {
+				want = append(want, ids[i])
+			}
+			var got []string
+			query := tc.query + "&limit=1"
+			for pageNumber := 0; ; pageNumber++ {
+				if pageNumber > len(seeds) {
+					t.Fatal("pagination did not terminate")
+				}
+				page := t31PendingPage(t, server.URL, query)
+				got = append(got, t31PendingIDs(page)...)
+				if page.NextCursor == nil {
+					break
+				}
+				query = tc.query + "&limit=1&cursor=" + url.QueryEscape(*page.NextCursor)
+			}
+			if !t31EqualIDs(got, want) {
+				t.Fatalf("filtered pages = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func t31IntegrationRequest(n int, created time.Time, requiredApprovals int, routed string, fallbackEnabled bool) *domain.Request {
 	req := integrationRequest()
 	req.ID = fmt.Sprintf("00000000-0000-4000-8000-%012d", n)

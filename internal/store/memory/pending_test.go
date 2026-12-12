@@ -2,6 +2,7 @@ package memory_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -73,6 +74,26 @@ func TestListPendingRequestsSubjectOwnerAndRouting(t *testing.T) {
 				t.Fatalf("visible requests = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// T38: a non-UUID device is an application error, not a silent non-match, so
+// the memory store returns the same sentinel as Postgres before any SQL cast.
+func TestListPendingRequestsRejectsNonUUIDDevice(t *testing.T) {
+	store := memory.New()
+	ctx := context.Background()
+	const subject = "11111111-1111-4111-8111-111111111111"
+	if err := store.CreateRequest(ctx, pendingRequest("00000000-0000-4000-8000-000000000001", subject, "", domain.SubjectTypeHuman, "", nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, device := range []string{"not-a-uuid", "../../etc/passwd", "aaaaaaaa-aaaa-4aaa-8aaa"} {
+		if _, err := store.ListPendingRequests(ctx, subject, device, nil, 50); !errors.Is(err, domain.ErrInvalidRequest) {
+			t.Fatalf("device %q error = %v, want ErrInvalidRequest", device, err)
+		}
+	}
+	if page, err := store.ListPendingRequests(ctx, subject, "", nil, 50); err != nil || len(page) != 1 {
+		t.Fatalf("empty device = %v, %v; want the one visible request", requestIDs(page), err)
 	}
 }
 
