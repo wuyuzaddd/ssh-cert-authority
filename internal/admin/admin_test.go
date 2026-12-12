@@ -338,6 +338,44 @@ func TestKRLDryRunDoesNotAssignPendingRevocations(t *testing.T) {
 	}
 }
 
+func TestFailedMutationRollsBackKeyBundleAndTrustEvents(t *testing.T) {
+	h := newAdminHarness(t)
+	h.addKey(t, "ca-2026-01")
+	h.addKey(t, "ca-2026-02")
+	events := h.store.TrustEvents()
+	if len(events) == 0 {
+		t.Fatal("seed keys did not write trust events")
+	}
+	duplicateID := events[0].EventID
+	failingTrust := domain.NewTrustService(h.store, h.trust.Config()).
+		WithClock(func() time.Time { return h.now }).
+		WithIDGenerator(func() (string, error) { return duplicateID, nil })
+	failing := admin.NewService(h.store, failingTrust).WithClock(func() time.Time { return h.now })
+
+	bundlesBefore := len(h.store.Bundles())
+	eventsBefore := len(h.store.TrustEvents())
+	_, err := failing.DeprecateKey(t.Context(), admin.DeprecateKeyRequest{
+		KeyID:             "ca-2026-01",
+		ReplacedByKeyID:   "ca-2026-02",
+		DeprecatedAt:      h.now,
+		GracePeriodEndsAt: h.now.Add(61 * time.Minute),
+		Actor:             "test-admin",
+		Reason:            "forced rollback",
+	})
+	if err == nil {
+		t.Fatal("deprecate unexpectedly succeeded")
+	}
+	if got := h.key(t, "ca-2026-01").Status; got != domain.CAKeyActive {
+		t.Fatalf("failed mutation left key in %s", got)
+	}
+	if len(h.store.Bundles()) != bundlesBefore {
+		t.Fatalf("failed mutation wrote bundle versions: %d -> %d", bundlesBefore, len(h.store.Bundles()))
+	}
+	if len(h.store.TrustEvents()) != eventsBefore {
+		t.Fatalf("failed mutation wrote trust events: %d -> %d", eventsBefore, len(h.store.TrustEvents()))
+	}
+}
+
 func TestKRLDryRunRejectsUnknownCAKey(t *testing.T) {
 	h := newAdminHarness(t)
 	h.addKey(t, "ca-2026-01")
