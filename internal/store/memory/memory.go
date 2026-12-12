@@ -255,6 +255,20 @@ func (s *Store) ListApprovals(_ context.Context, requestID string) ([]domain.App
 	return out, nil
 }
 
+// ListApprovalsForRequests is the batched form used by the pending inbox. It
+// returns one entry per requested ID, including empty slices.
+func (s *Store) ListApprovalsForRequests(_ context.Context, requestIDs []string) (map[string][]domain.Approval, error) {
+	defer s.lock()()
+	out := make(map[string][]domain.Approval, len(requestIDs))
+	for _, requestID := range requestIDs {
+		stored := s.state.approvals[requestID]
+		approvals := make([]domain.Approval, len(stored))
+		copy(approvals, stored)
+		out[requestID] = approvals
+	}
+	return out, nil
+}
+
 func (s *Store) CreateApproval(_ context.Context, a *domain.Approval) error {
 	defer s.lock()()
 	for _, existing := range s.state.approvals[a.RequestID] {

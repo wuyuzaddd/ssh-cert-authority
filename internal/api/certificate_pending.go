@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,101 +18,157 @@ func handleListPendingApprovals(w http.ResponseWriter, r *http.Request, opts Cer
 	if !ok {
 		return
 	}
-
-	limit, ok := parseLimit(w, r)
+	query, ok := parsePendingListRequest(w, r)
 	if !ok {
 		return
+	}
+	now := opts.now()
+	items, next, err := scanPendingCandidates(r.Context(), opts, device, query, now)
+	if err != nil {
+		writeDomainProblem(w, r, err, problemCertificate)
+		return
+	}
+	writePendingApprovalList(w, items, next, now, opts.pollAfter())
+}
+
+// pendingListRequest is the parsed cursor and filter set for one inbox page.
+type pendingListRequest struct {
+	limit        int
+	after        *domain.RequestCursor
+	targetFilter string
+	appFilter    string
+	modeFilter   string
+	riskFilter   string
+}
+
+// parsePendingListRequest validates the cursor, limit and request filters.
+func parsePendingListRequest(w http.ResponseWriter, r *http.Request) (pendingListRequest, bool) {
+	limit, ok := parseLimit(w, r)
+	if !ok {
+		return pendingListRequest{}, false
 	}
 	after, err := decodeCursor(r.URL.Query().Get("cursor"))
 	if err != nil {
 		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_FAILED", "cursor is invalid")
-		return
+		return pendingListRequest{}, false
 	}
-	targetFilter := strings.TrimSpace(r.URL.Query().Get("target_uuid"))
-	appFilter := strings.TrimSpace(r.URL.Query().Get("app_context"))
-	modeFilter := strings.TrimSpace(r.URL.Query().Get("connection_mode"))
-	riskFilter := strings.TrimSpace(r.URL.Query().Get("risk_level"))
-	if targetFilter != "" && !domain.IsUUID(targetFilter) {
+	query := pendingListRequest{
+		limit:        limit,
+		after:        after,
+		targetFilter: strings.TrimSpace(r.URL.Query().Get("target_uuid")),
+		appFilter:    strings.TrimSpace(r.URL.Query().Get("app_context")),
+		modeFilter:   strings.TrimSpace(r.URL.Query().Get("connection_mode")),
+		riskFilter:   strings.TrimSpace(r.URL.Query().Get("risk_level")),
+	}
+	if query.targetFilter != "" && !domain.IsUUID(query.targetFilter) {
 		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_FAILED", "target_uuid must be a canonical UUID")
-		return
+		return pendingListRequest{}, false
 	}
-	if modeFilter != "" && modeFilter != string(domain.ConnectionModeDirect) && modeFilter != string(domain.ConnectionModeViaTransportHop) {
+	if query.modeFilter != "" && query.modeFilter != string(domain.ConnectionModeDirect) && query.modeFilter != string(domain.ConnectionModeViaTransportHop) {
 		writeProblem(w, r, http.StatusBadRequest, "VALIDATION_FAILED", "connection_mode is invalid")
-		return
+		return pendingListRequest{}, false
 	}
+	return query, true
+}
 
-	// Eligibility cannot be pushed into the store query: it depends on the
-	// approval rows, the policy fallback clock and the request's primary-route
-	// snapshot, while the same decision also gates a decision POST. Duplicating
-	// approvalRoutingDenial in both memory and Postgres SQL would let the two
-	// stores drift. Instead scan raw candidates page by page and advance the
-	// cursor by scanned candidate position (not by filtered items), so a page
-	// of ineligible or already-approved rows cannot end the inbox early.
-	listPending := func(after *domain.RequestCursor, pageSize int) ([]*domain.Request, error) {
-		if routed, ok := opts.Requests.(RoutedPendingApprovalLister); ok {
-			return routed.ListPendingRequestsForApprover(r.Context(), device.SubjectUUID, device.UUID, after, pageSize)
+// writePendingApprovalList is the single response writer for both inbox return
+// paths: a page filled to limit and full candidate exhaustion.
+func writePendingApprovalList(w http.ResponseWriter, items []contract.PendingApproval, next *string, now time.Time, pollAfter int) {
+	writeJSON(w, http.StatusOK, contract.PendingApprovalList{
+		Items:            items,
+		NextCursor:       next,
+		ServerTime:       now,
+		PollAfterSeconds: pollAfter,
+	})
+}
+
+// listPendingCandidates returns one raw candidate page. Eligibility is not a
+// store predicate: it depends on approval rows, the fallback clock and the
+// primary-route snapshot, and the same decision also gates a decision POST.
+// Duplicating approvalRoutingDenial in both memory and Postgres SQL would let
+// the two stores drift, so the handler scans raw candidates and advances the
+// cursor by raw position instead of by filtered items.
+func listPendingCandidates(ctx context.Context, requests RequestService, device *domain.Device, after *domain.RequestCursor, pageSize int) ([]*domain.Request, error) {
+	if routed, ok := requests.(RoutedPendingApprovalLister); ok {
+		return routed.ListPendingRequestsForApprover(ctx, device.SubjectUUID, device.UUID, after, pageSize)
+	}
+	return requests.ListPendingRequests(ctx, device.SubjectUUID, after, pageSize)
+}
+
+// loadPendingApprovals loads approval rows for one raw candidate page. It uses
+// the optional batch capability when available so a page costs one lookup
+// instead of one per candidate, and otherwise falls back to ListApprovals.
+func loadPendingApprovals(ctx context.Context, requests RequestService, candidates []*domain.Request) (map[string][]domain.Approval, error) {
+	if batch, ok := requests.(PendingApprovalBatchLoader); ok {
+		requestIDs := make([]string, len(candidates))
+		for i, req := range candidates {
+			requestIDs[i] = req.ID
 		}
-		return opts.Requests.ListPendingRequests(r.Context(), device.SubjectUUID, after, pageSize)
+		return batch.ListApprovalsForRequests(ctx, requestIDs)
 	}
+	out := make(map[string][]domain.Approval, len(candidates))
+	for _, req := range candidates {
+		approvals, err := requests.ListApprovals(ctx, req.ID)
+		if err != nil {
+			return nil, err
+		}
+		out[req.ID] = approvals
+	}
+	return out, nil
+}
 
-	now := opts.now()
-	pageSize := limit + 1
-	cursor := after
-	items := make([]contract.PendingApproval, 0, limit)
-	var next *string
+// pendingEligible applies the eligibility pipeline for one raw candidate:
+// request filters first, then the shared routing decision, then the
+// already-approved-by-this-Subject check.
+func pendingEligible(req *domain.Request, device *domain.Device, approvals []domain.Approval, query pendingListRequest, risk contract.RiskAssessment, now time.Time, fallback time.Duration) bool {
+	if !pendingCandidateMatchesFilters(req, query, risk.Level) {
+		return false
+	}
+	if !canApproveRequest(req, device, approvals, now, fallback, req.ApproverFallbackEnabled) {
+		return false
+	}
+	return !alreadyApprovedBy(approvals, device.SubjectUUID)
+}
+
+// scanPendingCandidates walks raw candidate pages until it has limit eligible
+// items or exhausts the candidate set. The cursor advances by raw candidate
+// position so a page of ineligible or already-approved rows cannot end the
+// inbox early.
+func scanPendingCandidates(ctx context.Context, opts CertificateOptions, device *domain.Device, query pendingListRequest, now time.Time) ([]contract.PendingApproval, *string, error) {
+	fallback := opts.fallback()
+	pageSize := query.limit + 1
+	cursor := query.after
+	items := make([]contract.PendingApproval, 0, query.limit)
 
 	for {
-		candidates, err := listPending(cursor, pageSize)
+		candidates, err := listPendingCandidates(ctx, opts.Requests, device, cursor, pageSize)
 		if err != nil {
-			writeDomainProblem(w, r, err, problemCertificate)
-			return
+			return nil, nil, err
 		}
 		if len(candidates) == 0 {
 			break
 		}
+		approvalsByRequest, err := loadPendingApprovals(ctx, opts.Requests, candidates)
+		if err != nil {
+			return nil, nil, err
+		}
 
 		for i, req := range candidates {
-			position := domain.RequestCursor{CreatedAt: req.CreatedAt, RequestID: req.ID}
-			if !pendingCandidateMatchesFilters(req, targetFilter, appFilter, modeFilter, riskFilter, opts.fallback()) {
+			// The risk assessment feeds both the risk filter and the projected
+			// item, so it is computed once per candidate.
+			risk := pendingRiskAssessment(req)
+			if !pendingEligible(req, device, approvalsByRequest[req.ID], query, risk, now, fallback) {
 				continue
 			}
-			approvals, err := opts.Requests.ListApprovals(r.Context(), req.ID)
+			items = append(items, pendingFromDomainWithRisk(req, fallback, risk))
+			if len(items) < query.limit {
+				continue
+			}
+			next, err := pendingNextCursor(ctx, opts.Requests, device, candidates, i)
 			if err != nil {
-				writeDomainProblem(w, r, err, problemCertificate)
-				return
+				return nil, nil, err
 			}
-			if !canApproveRequest(req, device, approvals, now, opts.fallback(), req.ApproverFallbackEnabled) {
-				continue
-			}
-			if alreadyApprovedBy(approvals, device.SubjectUUID) {
-				continue
-			}
-			items = append(items, pendingFromDomain(req, opts.fallback()))
-			if len(items) < limit {
-				continue
-			}
-
-			// The page is full. If this batch already contains a following raw
-			// candidate, the cursor points at the last item we consumed. At the
-			// batch boundary, probe once so a full raw page does not report
-			// exhaustion prematurely.
-			if i+1 < len(candidates) {
-				encoded := encodeCursor(position)
-				next = &encoded
-			} else if more, probeErr := listPending(&position, 1); probeErr != nil {
-				writeDomainProblem(w, r, probeErr, problemCertificate)
-				return
-			} else if len(more) > 0 {
-				encoded := encodeCursor(position)
-				next = &encoded
-			}
-			writeJSON(w, http.StatusOK, contract.PendingApprovalList{
-				Items:            items,
-				NextCursor:       next,
-				ServerTime:       now,
-				PollAfterSeconds: opts.pollAfter(),
-			})
-			return
+			return items, next, nil
 		}
 
 		if len(candidates) < pageSize {
@@ -120,28 +177,44 @@ func handleListPendingApprovals(w http.ResponseWriter, r *http.Request, opts Cer
 		last := candidates[len(candidates)-1]
 		cursor = &domain.RequestCursor{CreatedAt: last.CreatedAt, RequestID: last.ID}
 	}
+	return items, nil, nil
+}
 
-	writeJSON(w, http.StatusOK, contract.PendingApprovalList{
-		Items:            items,
-		NextCursor:       next,
-		ServerTime:       now,
-		PollAfterSeconds: opts.pollAfter(),
-	})
+// pendingNextCursor computes the cursor after the last consumed candidate. When
+// the page filled inside a batch, the cursor points at that raw position. At a
+// batch boundary it probes once for a following candidate so a full raw page
+// does not report exhaustion prematurely.
+func pendingNextCursor(ctx context.Context, requests RequestService, device *domain.Device, candidates []*domain.Request, index int) (*string, error) {
+	consumed := candidates[index]
+	position := domain.RequestCursor{CreatedAt: consumed.CreatedAt, RequestID: consumed.ID}
+	if index+1 < len(candidates) {
+		encoded := encodeCursor(position)
+		return &encoded, nil
+	}
+	more, err := listPendingCandidates(ctx, requests, device, &position, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(more) == 0 {
+		return nil, nil
+	}
+	encoded := encodeCursor(position)
+	return &encoded, nil
 }
 
 // pendingCandidateMatchesFilters applies the request filters that define the
 // raw candidate set before eligibility and alreadyApprovedBy filtering.
-func pendingCandidateMatchesFilters(req *domain.Request, targetFilter, appFilter, modeFilter, riskFilter string, fallback time.Duration) bool {
-	if targetFilter != "" && req.Audit.TargetUUID != targetFilter {
+func pendingCandidateMatchesFilters(req *domain.Request, query pendingListRequest, riskLevel contract.RiskLevel) bool {
+	if query.targetFilter != "" && req.Audit.TargetUUID != query.targetFilter {
 		return false
 	}
-	if appFilter != "" && req.Audit.AppContext != appFilter {
+	if query.appFilter != "" && req.Audit.AppContext != query.appFilter {
 		return false
 	}
-	if modeFilter != "" && string(req.Audit.ConnectionMode) != modeFilter {
+	if query.modeFilter != "" && string(req.Audit.ConnectionMode) != query.modeFilter {
 		return false
 	}
-	if riskFilter != "" && string(pendingFromDomain(req, fallback).Risk.Level) != riskFilter {
+	if query.riskFilter != "" && string(riskLevel) != query.riskFilter {
 		return false
 	}
 	return true
@@ -199,7 +272,7 @@ func loadApprovableRequest(w http.ResponseWriter, r *http.Request, opts Certific
 		writeDomainProblem(w, r, err, problemCertificate)
 		return nil, false
 	}
-	if reason, ok := approvalRoutingDenial(req, device, approvals, opts.now(), opts.fallback(), req.ApproverFallbackEnabled); !ok {
+	if denial := approvalRoutingDenial(req, device, approvals, opts.now(), opts.fallback(), req.ApproverFallbackEnabled); !denial.Allowed() {
 		// There is no contract audit event for a routing rejection (the frozen
 		// enum only carries decisions). Record the authenticated approver
 		// Subject/device, a stable reason code and the human-readable detail in
@@ -211,9 +284,9 @@ func loadApprovableRequest(w http.ResponseWriter, r *http.Request, opts Certific
 				"approver_subject_uuid", device.SubjectUUID,
 				"approver_device_uuid", device.UUID,
 				"reason_code", policy.ReasonApproverRoutingDenied,
-				"reason", reason)
+				"reason", denial.DenialReason)
 		}
-		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", reason)
+		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", denial.DenialReason)
 		return nil, false
 	}
 	return req, true

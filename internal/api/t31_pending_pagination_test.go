@@ -31,6 +31,53 @@ type t31Seed struct {
 	appContextSource  domain.AppContextSource
 }
 
+// t31SeedOption adjusts the fixture for one scenario instead of spelling all
+// nine request fields at every call site.
+type t31SeedOption func(*t31Seed)
+
+// t31SeedAt returns the common fixture: a one-approval request routed to the
+// owner's approver device with the fallback window open by policy.
+func t31SeedAt(at time.Time, opts ...t31SeedOption) t31Seed {
+	seed := t31Seed{
+		createdAt:         at,
+		requiredApprovals: 1,
+		routed:            s5Approver1,
+		fallbackEnabled:   true,
+	}
+	for _, opt := range opts {
+		opt(&seed)
+	}
+	return seed
+}
+
+// t31Unrouted marks a candidate the owner cannot act on: no route and the
+// fallback closed by policy.
+func t31Unrouted() t31SeedOption {
+	return func(seed *t31Seed) {
+		seed.routed = ""
+		seed.fallbackEnabled = false
+	}
+}
+
+// t31TwoPerson switches the fixture to a two-person request. The fallback stays
+// closed so the routed device owns the first decision.
+func t31TwoPerson() t31SeedOption {
+	return func(seed *t31Seed) {
+		seed.requiredApprovals = 2
+		seed.fallbackEnabled = false
+	}
+}
+
+// t31ApprovedBy records an existing APPROVE decision by the given Subject.
+func t31ApprovedBy(subjectUUID string) t31SeedOption {
+	return func(seed *t31Seed) { seed.approvedBy = subjectUUID }
+}
+
+// t31Target overrides the request's target device.
+func t31Target(targetUUID string) t31SeedOption {
+	return func(seed *t31Seed) { seed.target = targetUUID }
+}
+
 func t31ID(n int) string { return fmt.Sprintf("00000000-0000-4000-8000-%012d", n) }
 
 func t31ApprovalID(n int) string { return fmt.Sprintf("10000000-0000-4000-8000-%012d", n) }
@@ -160,16 +207,16 @@ func TestPendingPaginationScansPastFilteredCandidates(t *testing.T) {
 	seeds := []t31Seed{
 		// Three older candidates the approver cannot act on: no route and the
 		// fallback is closed by policy.
-		{createdAt: base.Add(0 * time.Second), requiredApprovals: 1, fallbackEnabled: false},
-		{createdAt: base.Add(1 * time.Second), requiredApprovals: 1, fallbackEnabled: false},
-		{createdAt: base.Add(2 * time.Second), requiredApprovals: 1, fallbackEnabled: false},
+		t31SeedAt(base.Add(0*time.Second), t31Unrouted()),
+		t31SeedAt(base.Add(1*time.Second), t31Unrouted()),
+		t31SeedAt(base.Add(2*time.Second), t31Unrouted()),
 		// An older two-person request this Subject already approved. It is
 		// visible and eligible but must be filtered by alreadyApprovedBy.
-		{createdAt: base.Add(3 * time.Second), requiredApprovals: 2, routed: s5Approver1, fallbackEnabled: false, approvedBy: s5Subject1},
+		t31SeedAt(base.Add(3*time.Second), t31TwoPerson(), t31ApprovedBy(s5Subject1)),
 		// The later requests the owner can actually act on.
-		{createdAt: base.Add(10 * time.Second), requiredApprovals: 1, routed: s5Approver1, fallbackEnabled: true},
-		{createdAt: base.Add(11 * time.Second), requiredApprovals: 1, routed: s5Approver1, fallbackEnabled: true},
-		{createdAt: base.Add(12 * time.Second), requiredApprovals: 1, routed: s5Approver1, fallbackEnabled: true},
+		t31SeedAt(base.Add(10 * time.Second)),
+		t31SeedAt(base.Add(11 * time.Second)),
+		t31SeedAt(base.Add(12 * time.Second)),
 	}
 	requests := t31CreateAll(t, h, seeds)
 	want := []string{requests[4].ID, requests[5].ID, requests[6].ID}
@@ -198,9 +245,9 @@ func TestPendingPaginationFilterNoMatchExhausts(t *testing.T) {
 	h.now, _ = time.Parse(time.RFC3339, t31Now)
 	base := h.now.Add(-time.Hour)
 	t31CreateAll(t, h, []t31Seed{
-		{createdAt: base, requiredApprovals: 1, routed: s5Approver1, fallbackEnabled: true},
-		{createdAt: base.Add(time.Second), requiredApprovals: 1, routed: s5Approver1, fallbackEnabled: true},
-		{createdAt: base.Add(2 * time.Second), requiredApprovals: 1, routed: s5Approver1, fallbackEnabled: true},
+		t31SeedAt(base),
+		t31SeedAt(base.Add(time.Second)),
+		t31SeedAt(base.Add(2 * time.Second)),
 	})
 
 	cases := []struct {
@@ -234,13 +281,13 @@ func TestPendingPaginationFiltersDoNotSkipEligibleCandidates(t *testing.T) {
 	base := h.now.Add(-time.Hour)
 
 	seeds := []t31Seed{
-		{createdAt: base.Add(0 * time.Second), requiredApprovals: 1, fallbackEnabled: false},
-		{createdAt: base.Add(1 * time.Second), requiredApprovals: 1, routed: s5Approver1, fallbackEnabled: true, target: s5Target},
-		{createdAt: base.Add(2 * time.Second), requiredApprovals: 1, routed: s5Approver1, fallbackEnabled: true, target: t31OtherTarget},
-		{createdAt: base.Add(3 * time.Second), requiredApprovals: 1, routed: s5Approver1, fallbackEnabled: true, target: t31FilterTarget},
-		{createdAt: base.Add(4 * time.Second), requiredApprovals: 1, routed: s5Approver1, fallbackEnabled: true, target: s5Target},
-		{createdAt: base.Add(5 * time.Second), requiredApprovals: 2, routed: s5Approver1, fallbackEnabled: false, approvedBy: s5Subject1, target: s5Target},
-		{createdAt: base.Add(6 * time.Second), requiredApprovals: 1, routed: s5Approver1, fallbackEnabled: true, target: s5Target},
+		t31SeedAt(base.Add(0*time.Second), t31Unrouted()),
+		t31SeedAt(base.Add(1*time.Second), t31Target(s5Target)),
+		t31SeedAt(base.Add(2*time.Second), t31Target(t31OtherTarget)),
+		t31SeedAt(base.Add(3*time.Second), t31Target(t31FilterTarget)),
+		t31SeedAt(base.Add(4*time.Second), t31Target(s5Target)),
+		t31SeedAt(base.Add(5*time.Second), t31TwoPerson(), t31ApprovedBy(s5Subject1), t31Target(s5Target)),
+		t31SeedAt(base.Add(6*time.Second), t31Target(s5Target)),
 	}
 	requests := t31CreateAll(t, h, seeds)
 	want := []string{requests[1].ID, requests[4].ID, requests[6].ID}
@@ -260,5 +307,108 @@ func TestPendingPaginationFiltersDoNotSkipEligibleCandidates(t *testing.T) {
 	}
 	if !t31EqualIDs(got, want) {
 		t.Fatalf("filtered pages = %v, want %v", got, want)
+	}
+}
+
+// T37: the inbox keeps the SERVICE-owner fallback arm: the owner's device sees
+// the request only after the policy window, even though a routed field is
+// empty. This is the owner scenario the pending page must not drop.
+func TestPendingInboxIncludesServiceOwnerAfterFallback(t *testing.T) {
+	h := newS5Harness(t, 1)
+	h.now, _ = time.Parse(time.RFC3339, t31Now)
+	req := &domain.Request{
+		ID:                      t31ID(1),
+		Status:                  domain.StatusPending,
+		CreatedAt:               h.now,
+		UpdatedAt:               h.now,
+		ExpiresAt:               h.now.Add(2 * time.Minute),
+		RequestedTTLSeconds:     300,
+		EffectiveTTLSeconds:     300,
+		CertificatePurpose:      domain.PurposeStandard,
+		Principals:              []string{"alice"},
+		PublicKey:               s5PublicKey,
+		RequiredApprovals:       1,
+		ApproverFallbackEnabled: true,
+		Audit: domain.AuditContext{
+			ConnectionMode:    domain.ConnectionModeDirect,
+			SubjectUUID:       t20ServiceSubject,
+			SubjectType:       domain.SubjectTypeService,
+			SubjectOwnerUUID:  s5Subject1,
+			InitiatorUUID:     s5Initiator,
+			InitiatorHostname: "win-alice-01",
+			InitiatorPlatform: domain.PlatformWindows,
+			TargetUUID:        s5Target,
+			TargetHostname:    "prod-db-01",
+			AppContext:        "ssh",
+			AppContextSource:  domain.AppContextSourceDeclared,
+		},
+	}
+	if err := h.store.CreateRequest(t.Context(), req); err != nil {
+		t.Fatalf("seed service-owner request: %v", err)
+	}
+
+	closed := t31PendingPage(t, h, "")
+	if len(closed.Items) != 0 {
+		t.Fatalf("items before the fallback window = %v, want none", t31PendingIDs(closed))
+	}
+
+	h.advance(16 * time.Second)
+	open := t31PendingPage(t, h, "")
+	if got := t31PendingIDs(open); !t31EqualIDs(got, []string{req.ID}) {
+		t.Fatalf("owner inbox = %v, want %v", got, []string{req.ID})
+	}
+}
+
+// T37: the risk filter and the projected item consume one assessment per
+// candidate. A HIGH-risk candidate must pass risk_level=HIGH and be projected
+// as HIGH in the same response.
+func TestPendingRiskFilterMatchesProjectedRisk(t *testing.T) {
+	h := newS5Harness(t, 1)
+	h.now, _ = time.Parse(time.RFC3339, t31Now)
+	base := h.now.Add(-time.Hour)
+	req := &domain.Request{
+		ID:                      t31ID(1),
+		Status:                  domain.StatusPending,
+		CreatedAt:               base,
+		UpdatedAt:               base,
+		ExpiresAt:               base.Add(2 * time.Minute),
+		RequestedTTLSeconds:     300,
+		EffectiveTTLSeconds:     300,
+		CertificatePurpose:      domain.PurposeStandard,
+		Principals:              []string{"alice"},
+		PublicKey:               s5PublicKey,
+		RequiredApprovals:       1,
+		ApproverFallbackEnabled: true,
+		Audit: domain.AuditContext{
+			ConnectionMode:     domain.ConnectionModeDirect,
+			SubjectUUID:        s5Subject1,
+			SubjectType:        domain.SubjectTypeHuman,
+			ApproverDeviceUUID: s5Approver1,
+			InitiatorUUID:      s5Initiator,
+			InitiatorHostname:  "win-alice-01",
+			InitiatorPlatform:  domain.PlatformWindows,
+			TargetUUID:         s5Target,
+			TargetHostname:     "prod-db-01",
+			AppContext:         "ssh",
+			AppContextSource:   domain.AppContextSourceDeclared,
+			IPResolution:       domain.IPResolutionAmbiguous,
+		},
+	}
+	req.ApproverDeviceUUIDs = []string{s5Approver1}
+	if err := h.store.CreateRequest(t.Context(), req); err != nil {
+		t.Fatalf("seed high-risk request: %v", err)
+	}
+
+	high := t31PendingPage(t, h, "?risk_level=HIGH")
+	if got := t31PendingIDs(high); !t31EqualIDs(got, []string{req.ID}) {
+		t.Fatalf("high-risk page = %v, want %v", got, []string{req.ID})
+	}
+	if high.Items[0].Risk.Level != contract.RiskLevelHigh {
+		t.Fatalf("projected risk = %s, want HIGH", high.Items[0].Risk.Level)
+	}
+
+	low := t31PendingPage(t, h, "?risk_level=LOW")
+	if len(low.Items) != 0 {
+		t.Fatalf("LOW-risk page = %v, want empty", t31PendingIDs(low))
 	}
 }

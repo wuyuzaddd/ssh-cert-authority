@@ -30,6 +30,14 @@ type RoutedPendingApprovalLister interface {
 	ListPendingRequestsForApprover(ctx context.Context, subjectUUID, deviceUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error)
 }
 
+// PendingApprovalBatchLoader is implemented by request services that can load
+// the approval rows for a whole raw candidate page in one call. It is optional
+// like RoutedPendingApprovalLister: a service that only exposes ListApprovals
+// keeps working through the per-candidate fallback.
+type PendingApprovalBatchLoader interface {
+	ListApprovalsForRequests(ctx context.Context, requestIDs []string) (map[string][]domain.Approval, error)
+}
+
 // CertificateIssuer is the S4 signing boundary. It is an interface so S5 tests
 // can use a fake signer without a KMS.
 type CertificateIssuer interface {

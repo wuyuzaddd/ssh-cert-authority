@@ -118,6 +118,31 @@ func (s *Service) ListApprovals(ctx context.Context, requestID string) ([]Approv
 	return s.repo.ListApprovals(ctx, requestID)
 }
 
+// approvalBatchRepository is an optional repository capability used by the
+// pending inbox. Keeping it out of Repository means stores and test doubles
+// that only implement ListApprovals still satisfy the interface.
+type approvalBatchRepository interface {
+	ListApprovalsForRequests(ctx context.Context, requestIDs []string) (map[string][]Approval, error)
+}
+
+// ListApprovalsForRequests loads decision rows for a whole candidate page in
+// one call when the repository supports batching, so the inbox does not issue
+// one query per candidate. Other repositories keep the per-request path.
+func (s *Service) ListApprovalsForRequests(ctx context.Context, requestIDs []string) (map[string][]Approval, error) {
+	if batch, ok := s.repo.(approvalBatchRepository); ok {
+		return batch.ListApprovalsForRequests(ctx, requestIDs)
+	}
+	out := make(map[string][]Approval, len(requestIDs))
+	for _, requestID := range requestIDs {
+		approvals, err := s.repo.ListApprovals(ctx, requestID)
+		if err != nil {
+			return nil, err
+		}
+		out[requestID] = approvals
+	}
+	return out, nil
+}
+
 // CreateRequest validates and persists a new request. The caller supplies a
 // canonical request hash and Idempotency-Key; replays return the first stored
 // response and set replayed=true.
