@@ -246,6 +246,33 @@ longer matches a previously signed grant.
   event with the authenticated approver Subject, device, method and reason, so
   both signatures are independently auditable.
 
+### SERVICE owner and policy-approved cross-Subject primary routing (T20)
+
+- The primary routing target (`Approver_Device_UUID`) is normally a device of
+  the request Subject. For a `SERVICE` request it may also be a device of the
+  service's `Subject_Owner_UUID`; this owner route is the default and does not
+  require `allow_cross_subject`.
+- `approver_routing.allow_cross_subject` (default `false`) is a monotonic
+  switch. When `true`, a primary device that belongs to a different Subject is
+  accepted only when policy resolved it through `approver_routing.rules[]` or
+  `designated_device_uuid`. A device supplied directly in the request body
+  (`Approver_Device_UUID`, reason `APPROVER_EXPLICIT`) is never policy
+  authorization; it is rejected with `403 FORBIDDEN` (data-dictionary §10 rule
+  18b, not `DEVICE_MISMATCH`).
+- The same rule is applied by create, the pending inbox and the decision
+  endpoint (`approvalRoutingDenial` / `canApproveRequest`), so a successful
+  create cannot turn into a `403` on list or decide. The create-time snapshot
+  (`allow_cross_subject_approver`, `approver_routing_reason`) is persisted in
+  `0009_s5_approver_owner_routing.sql`; rows created before the key existed
+  keep `false`.
+- Rule 18a is unchanged: every approval's device must still belong to that
+  approval's authenticated Subject. `allow_cross_subject` only affects the
+  primary routing target and never gates the second approver (rule 20 / T12).
+- Create rejections are persisted as `DENIED` with `APPROVER_ROUTING_DENIED`
+  plus the resolution reason for audit. Allowed owner/cross-Subject routes add
+  `APPROVER_OWNER_ROUTE` / `APPROVER_CROSS_SUBJECT_ALLOWED` to
+  `Policy_Reasons`.
+
 ## Run
 
 ```bash
@@ -350,9 +377,10 @@ SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disa
 
 Evaluation never signs a certificate. The S5 API layer applies the returned
 `TTLCap`, `RequiredApprovals`, `AutoSignAllowed`, `ApproverDeviceUUID`,
-`ApproverDeviceUUIDs`, `ApproverFallback`, `ApproverFallbackEnabled` and
-`SingleDeviceMode`, then stores `PolicyID` / `PolicyReasons` on the request. The audit outbox writes `Policy_ID`,
-`Policy_Decision` and `Policy_Reasons` with `REQUEST_RECEIVED`.
+`ApproverRoutingReason`, `AllowCrossSubject`, `ApproverDeviceUUIDs`,
+`ApproverFallback`, `ApproverFallbackEnabled` and `SingleDeviceMode`, then
+stores `PolicyID` / `PolicyReasons` on the request. The audit outbox writes
+`Policy_ID`, `Policy_Decision` and `Policy_Reasons` with `REQUEST_RECEIVED`.
 
 YAML fields (top level unless noted):
 
@@ -367,6 +395,7 @@ YAML fields (top level unless noted):
 | `approver_routing.designated` / `designated_device_uuid` | Fallback GUI device when self-approval/rules do not resolve |
 | `approver_routing.fallback_after_seconds` | Policy-controlled fallback window, `1–300`, default 15; returned as `Decision.ApproverFallback` (no hard-coded 15s in S5) |
 | `approver_routing.fallback_enabled` | Fallback kill switch, default `true`; `false` blocks non-routed same-Subject devices with `403` instead of opening the request |
+| `approver_routing.allow_cross_subject` | Monotonic primary-route switch, default `false`; when `true`, a different-Subject primary device is accepted only if resolved by `rules[]` or `designated_device_uuid` (never a body-supplied device). Does not affect the second approver |
 | `approver_routing.secondary_device_uuids[]` | Additional routed approvers for two-person requests; merged with primary and matching rule devices into `Decision.ApproverDeviceUUIDs` |
 | `approver_routing.rules[]` | Ordered routing rules; match `target_groups`, `cmdb_groups`, `idp_groups`, platform, client type, app context, connection mode, principals |
 | `target_groups[].cmdb_groups` | Match CMDB target attributes |

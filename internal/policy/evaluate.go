@@ -131,7 +131,7 @@ func (p *YAMLProvider) Evaluate(ctx context.Context, in Input) (Decision, error)
 	approverReason := ""
 	if requiredApprovals > 0 {
 		approver = in.ApproverDeviceUUID
-		approverReason = "APPROVER_EXPLICIT"
+		approverReason = ApproverRoutingExplicit
 		if approver == "" {
 			approver, approverReason = p.resolveApprover(in, groupNames)
 		}
@@ -149,11 +149,22 @@ func (p *YAMLProvider) Evaluate(ctx context.Context, in Input) (Decision, error)
 		RequiredApprovals:       requiredApprovals,
 		AutoSignAllowed:         autoSign,
 		ApproverDeviceUUID:      approver,
+		ApproverRoutingReason:   approverReason,
+		AllowCrossSubject:       p.allowCrossSubject(),
 		ApproverDeviceUUIDs:     p.approverDeviceUUIDs(in, approver, groupNames),
 		ApproverFallback:        p.approverFallback(),
 		ApproverFallbackEnabled: p.fallbackEnabled(),
 		SingleDeviceMode:        singleDeviceMode,
 	}, nil
+}
+
+// allowCrossSubject returns the monotonic primary-route switch. Normalization
+// always sets the pointer; a nil document keeps the secure default.
+func (p *YAMLProvider) allowCrossSubject() bool {
+	if p == nil || p.doc == nil || p.doc.ApproverRouting.AllowCrossSubject == nil {
+		return false
+	}
+	return *p.doc.ApproverRouting.AllowCrossSubject
 }
 
 func (p *YAMLProvider) fallbackEnabled() bool {
@@ -363,17 +374,17 @@ func (p *YAMLProvider) resolveApprover(in Input, matchedGroups []string) (string
 	for _, rule := range p.doc.ApproverRouting.Rules {
 		if rule.matches(in, groupSet) {
 			if rule.Name != "" {
-				return rule.DeviceUUID, "APPROVER_RULE:" + rule.Name
+				return rule.DeviceUUID, ApproverRoutingRule + ":" + rule.Name
 			}
-			return rule.DeviceUUID, "APPROVER_RULE"
+			return rule.DeviceUUID, ApproverRoutingRule
 		}
 	}
 	defaultSelf := p.doc.ApproverRouting.DefaultSelf == nil || *p.doc.ApproverRouting.DefaultSelf
 	if defaultSelf && in.InitiatorApprovalCapable && domain.ClientType(in.InitiatorClientType).IsGUI() {
-		return in.InitiatorUUID, "SELF_APPROVAL"
+		return in.InitiatorUUID, ApproverRoutingSelf
 	}
 	if designated := p.designatedApprover(); designated != "" {
-		return designated, "APPROVER_DESIGNATED"
+		return designated, ApproverRoutingDesignated
 	}
 	return "", ""
 }

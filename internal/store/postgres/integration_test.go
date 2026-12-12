@@ -386,6 +386,47 @@ func TestIntegrationRetentionPurgeAndGone(t *testing.T) {
 	}
 }
 
+func TestIntegrationApproverRoutingSnapshot(t *testing.T) {
+	_, svc := integrationStore(t)
+	ctx := context.Background()
+
+	req := integrationRequest()
+	req.PolicyID = "integration-policy"
+	req.PolicyDecision = "ALLOW"
+	req.AllowCrossSubjectApprover = true
+	req.ApproverRoutingReason = "APPROVER_RULE:cross-team"
+	created, _, err := svc.CreateRequest(ctx, req, "create-t20-routing", "hash-t20-routing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.GetRequest(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.AllowCrossSubjectApprover {
+		t.Fatal("allow_cross_subject snapshot was not persisted")
+	}
+	if got.ApproverRoutingReason != "APPROVER_RULE:cross-team" {
+		t.Fatalf("routing reason = %q", got.ApproverRoutingReason)
+	}
+
+	// A policy that predates the switch must round-trip as false.
+	legacy := integrationRequest()
+	legacy.PolicyID = "integration-policy"
+	legacy.PolicyDecision = "ALLOW"
+	legacyCreated, _, err := svc.CreateRequest(ctx, legacy, "create-t20-routing-legacy", "hash-t20-routing-legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyGot, err := svc.GetRequest(ctx, legacyCreated.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacyGot.AllowCrossSubjectApprover || legacyGot.ApproverRoutingReason != "" {
+		t.Fatalf("legacy routing fields = %t/%q, want false/empty", legacyGot.AllowCrossSubjectApprover, legacyGot.ApproverRoutingReason)
+	}
+}
+
 func TestIntegrationAuditPersistsObservedIP(t *testing.T) {
 	store, svc := integrationStore(t)
 	ctx := context.Background()

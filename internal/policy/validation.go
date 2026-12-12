@@ -103,6 +103,12 @@ func (d *Document) normalizeAndValidate() error {
 		enabled := true
 		d.ApproverRouting.FallbackEnabled = &enabled
 	}
+	if d.ApproverRouting.AllowCrossSubject == nil {
+		// Monotonic default: a policy that predates the key never widens the
+		// primary route beyond the request Subject or its SERVICE owner.
+		enabled := false
+		d.ApproverRouting.AllowCrossSubject = &enabled
+	}
 	if d.ApproverRouting.Designated != "" && d.ApproverRouting.DesignatedDeviceUUID != "" &&
 		d.ApproverRouting.Designated != d.ApproverRouting.DesignatedDeviceUUID {
 		return errors.New("approver_routing.designated and designated_device_uuid disagree")

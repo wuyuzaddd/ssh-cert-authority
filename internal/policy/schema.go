@@ -77,6 +77,12 @@ type ApproverRouting struct {
 	// routed device that misses the window blocks approval instead of opening
 	// the request to another GUI device.
 	FallbackEnabled *bool `yaml:"fallback_enabled"`
+	// AllowCrossSubject is the monotonic switch for the primary routing target.
+	// It defaults to false, so a policy written before this key existed keeps
+	// the same-Subject/owner rule. When true, a different-Subject primary device
+	// is still accepted only when a policy rule or designated_device_uuid
+	// resolved it; a body-supplied Approver_Device_UUID never qualifies.
+	AllowCrossSubject *bool `yaml:"allow_cross_subject"`
 	// SecondaryDeviceUUIDs are additional routed approvers for two-person
 	// requests. S5 accepts them only as a later approval, never as an
 	// arbitrary GUI substitute for the primary route.

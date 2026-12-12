@@ -153,6 +153,8 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	req.ApproverFallbackSeconds = int(decision.ApproverFallback / time.Second)
 	req.ApproverFallbackEnabled = decision.ApproverFallbackEnabled
 	req.PolicyDecision = string(decision.Effect)
+	req.AllowCrossSubjectApprover = decision.AllowCrossSubject
+	req.ApproverRoutingReason = decision.ApproverRoutingReason
 	if req.RequiredApprovals == 0 {
 		// approvalSemanticsDenial guarantees this zero-approval path has both
 		// an explicit policy allowance and a verified LocalGrant. Without it the
@@ -172,12 +174,33 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 			writeDomainProblem(w, r, err, problemDevice)
 			return
 		}
-		if approver.SubjectUUID != req.Audit.SubjectUUID {
-			writeProblem(w, r, http.StatusForbidden, "DEVICE_MISMATCH", "approver device does not belong to the request Subject")
-			return
-		}
 		req.Audit.ApproverDeviceUUID = approverUUID
 		req.ApproverDeviceUUIDs = normalizeApproverDeviceUUIDs(decision.ApproverDeviceUUIDs, approverUUID)
+		// Rule 18b: the primary route must belong to the request Subject, the
+		// SERVICE owner, or (with the policy switch on) a policy-resolved
+		// device. A body-supplied Approver_Device_UUID is not authorization.
+		if reason, ok := approverSubjectRoutingDenial(req, approver.SubjectUUID); !ok {
+			// Persist the denial so the authenticated Subject, resolved
+			// Approver_Device_UUID and reason reach the audit outbox.
+			denied := policy.Denied(decision.PolicyID,
+				append(append([]string(nil), req.PolicyReasons...), policy.ReasonApproverRoutingDenied, reason)...)
+			req.PolicyReasons = denied.Reasons
+			req.PolicyDecision = string(policy.EffectDeny)
+			req.PolicyDenied = true
+			if _, _, createErr := opts.Requests.CreateRequest(r.Context(), req, idempotencyKey, hashRequest(raw, []byte(device.UUID))); createErr != nil {
+				writeDomainProblem(w, r, createErr, problemCertificate)
+				return
+			}
+			writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", reason)
+			return
+		}
+		switch {
+		case approver.SubjectUUID == req.Audit.SubjectUUID:
+		case req.Audit.SubjectType == domain.SubjectTypeService && approver.SubjectUUID == req.Audit.SubjectOwnerUUID:
+			req.PolicyReasons = appendReasonOnce(req.PolicyReasons, policy.ReasonApproverOwnerRoute)
+		default:
+			req.PolicyReasons = appendReasonOnce(req.PolicyReasons, policy.ReasonApproverCrossSubject)
+		}
 	}
 
 	created, replayed, err := opts.Requests.CreateRequest(r.Context(), req, idempotencyKey, hashRequest(raw, []byte(device.UUID)))

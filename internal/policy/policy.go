@@ -57,7 +57,45 @@ const (
 	ReasonZeroApprovalsRequiresAutoSign = "ZERO_APPROVALS_REQUIRES_AUTO_SIGN"
 
 	ReasonApprovalCapabilityDenied = "APPROVAL_CAPABILITY_DENIED_BY_POLICY"
+
+	// ReasonApproverRoutingDenied is recorded when the resolved primary
+	// approver device violates data-dictionary rule 18b.
+	ReasonApproverRoutingDenied = "APPROVER_ROUTING_DENIED"
+	// ReasonApproverOwnerRoute records the default SERVICE owner route.
+	ReasonApproverOwnerRoute = "APPROVER_OWNER_ROUTE"
+	// ReasonApproverCrossSubject records a policy-authorized cross-Subject
+	// primary route.
+	ReasonApproverCrossSubject = "APPROVER_CROSS_SUBJECT_ALLOWED"
 )
+
+// Primary approver routing reasons. ApproverRoutingReason on Decision records
+// how policy resolved the primary device so the API can distinguish a
+// policy-authorized route from a caller-supplied one.
+const (
+	ApproverRoutingExplicit   = "APPROVER_EXPLICIT"
+	ApproverRoutingSelf       = "SELF_APPROVAL"
+	ApproverRoutingRule       = "APPROVER_RULE"
+	ApproverRoutingDesignated = "APPROVER_DESIGNATED"
+	// ApproverRoutingGuard marks an approver supplied by an OPA/guard layer.
+	// Guards may tighten policy but never authorize a cross-Subject route.
+	ApproverRoutingGuard = "APPROVER_GUARD"
+)
+
+// PolicyResolvedApprover reports whether reason names a device that policy
+// resolved independently of the request body. Only these reasons can authorize
+// a cross-Subject primary route when allow_cross_subject is enabled.
+func PolicyResolvedApprover(reason string) bool {
+	switch {
+	case reason == ApproverRoutingRule:
+		return true
+	case strings.HasPrefix(reason, ApproverRoutingRule+":"):
+		return true
+	case reason == ApproverRoutingDesignated:
+		return true
+	default:
+		return false
+	}
+}
 
 // Input is the complete decision input. Devices/Subjects are opaque IDs from
 // the CA registry; no device UUID is ever a certificate principal.
@@ -104,6 +142,15 @@ type Decision struct {
 	RequiredApprovals  int
 	AutoSignAllowed    bool
 	ApproverDeviceUUID string
+	// ApproverRoutingReason records how the primary approver was resolved:
+	// APPROVER_RULE[:name], APPROVER_DESIGNATED, APPROVER_EXPLICIT or
+	// SELF_APPROVAL. The API only treats rule/designated as policy
+	// authorization for a cross-Subject primary route.
+	ApproverRoutingReason string
+	// AllowCrossSubject is the create-time snapshot of
+	// approver_routing.allow_cross_subject. It only affects the primary
+	// routing target; the second approver remains gated by route eligibility.
+	AllowCrossSubject bool
 	// ApproverDeviceUUIDs lists every device the routing rules consider a
 	// valid approver for this request, primary first. Two-person approval uses
 	// it to reject an arbitrary GUI device as the second approver.
