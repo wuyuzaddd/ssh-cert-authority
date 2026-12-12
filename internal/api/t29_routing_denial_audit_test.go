@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,8 +47,12 @@ func TestDecideTimeRoutingDenialEmitsOneAuditEvent(t *testing.T) {
 	receipt := h.create(s5Approver1)
 	requestID := string(receipt.RequestID)
 
-	resp, payload := h.postDecision(requestID, "appr:"+s5Approver2,
-		h.signedDecision(s5Approver2, requestID, "APPROVE", 0), "t29-decide-denial")
+	// The body auth method is display-only and must not win over the
+	// authenticated approver token. This makes the two values independent.
+	decision := h.signedDecision(s5Approver2, requestID, "APPROVE", 0)
+	decision.Approver.AuthMethod = "PASSWORD"
+
+	resp, payload := h.postDecision(requestID, "appr:"+s5Approver2, decision, "t29-decide-denial")
 	problem := requireProblemCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN")
 	if problem.Detail == "" {
 		t.Fatal("problem detail is empty, want the routing denial detail")
@@ -79,7 +84,7 @@ func TestDecideTimeRoutingDenialEmitsOneAuditEvent(t *testing.T) {
 		t.Fatalf("Approver_Device_UUID = %v, want authenticated device %s", body["Approver_Device_UUID"], s5Approver2)
 	}
 	if body["Approval_Method"] != "WINDOWS_HELLO" {
-		t.Fatalf("Approval_Method = %v, want WINDOWS_HELLO", body["Approval_Method"])
+		t.Fatalf("Approval_Method = %v, want authenticated WINDOWS_HELLO (body said PASSWORD)", body["Approval_Method"])
 	}
 	if body["Routing_Denial_Reason"] != policy.ReasonApproverRoutingDenied {
 		t.Fatalf("Routing_Denial_Reason = %v, want stable code %s", body["Routing_Denial_Reason"], policy.ReasonApproverRoutingDenied)
@@ -143,7 +148,15 @@ func TestSingleApprovalDetailRoutingDenialDoesNotEmitAuditEvent(t *testing.T) {
 // T29: the bulk pending inbox silently filters ineligible requests; it must not
 // write one routing-denial event per candidate.
 func TestPendingListRoutingDenialDoesNotEmitAuditEvent(t *testing.T) {
-	h := newS5Harness(t, 1)
+	var lister *recordingRoutedPendingLister
+	h := newS5HarnessWithOptions(t, 1, func(opts *CertificateOptions) {
+		routed, ok := opts.Requests.(RoutedPendingApprovalLister)
+		if !ok {
+			t.Fatalf("request service does not implement RoutedPendingApprovalLister")
+		}
+		lister = &recordingRoutedPendingLister{RequestService: opts.Requests, routed: routed}
+		opts.Requests = lister
+	})
 	receipt := h.create(s5Approver1)
 	requestID := string(receipt.RequestID)
 
@@ -167,9 +180,45 @@ func TestPendingListRoutingDenialDoesNotEmitAuditEvent(t *testing.T) {
 	if len(list.Items) != 0 {
 		t.Fatalf("pending items = %d, want 0 (denied candidate filtered)", len(list.Items))
 	}
+	// Prove the store really returned this request as a raw candidate. Without
+	// this, a store-level filter would make the "no event" assertion pass for
+	// the wrong reason.
+	if !lister.saw(requestID) {
+		t.Fatalf("pending lister never returned request %s as a raw candidate", requestID)
+	}
 	if events := routingDenialEvents(h.store.Events()); len(events) != 0 {
 		t.Fatalf("pending list emitted %d APPROVAL_ROUTING_DENIED events, want 0", len(events))
 	}
+}
+
+// recordingRoutedPendingLister wraps the real routed lister and records every
+// raw candidate it returned, so the pending-list test can prove the eligibility
+// pipeline (not the store) filtered the request.
+type recordingRoutedPendingLister struct {
+	RequestService
+	routed RoutedPendingApprovalLister
+
+	mu   sync.Mutex
+	seen map[string]bool
+}
+
+func (r *recordingRoutedPendingLister) ListPendingRequestsForApprover(ctx context.Context, subjectUUID, deviceUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
+	candidates, err := r.routed.ListPendingRequestsForApprover(ctx, subjectUUID, deviceUUID, after, limit)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.seen == nil {
+		r.seen = make(map[string]bool)
+	}
+	for _, candidate := range candidates {
+		r.seen[candidate.ID] = true
+	}
+	return candidates, err
+}
+
+func (r *recordingRoutedPendingLister) saw(requestID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.seen[requestID]
 }
 
 // canApproveRequestForTest proves the pending-list fixture performs a real

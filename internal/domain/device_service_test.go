@@ -604,11 +604,11 @@ func TestRevokeQueuesCertificatesAndClearsBreakGlass(t *testing.T) {
 	h.enroll(devGUI, string(domain.ClientTypeWindowsGUI), subjHuman, h.issueToken(humanSpec(devGUI, domain.ClientTypeWindowsGUI)))
 
 	issued := h.issueCertificateForDevice(devGUI, "42")
-	cacheRequest := "e0000000-0000-4000-8000-000000000001"
+	cacheRequest := h.createCacheRequest("e0000000-0000-4000-8000-000000000001")
 	if err := h.store.CreateBreakGlassCacheEntry(context.Background(), &domain.BreakGlassCacheEntry{
 		ID:         "f0000000-0000-4000-8000-000000000001",
 		DeviceUUID: devGUI,
-		RequestID:  cacheRequest,
+		RequestID:  cacheRequest.ID,
 		Serial:     "43",
 		CAKeyID:    caKeyID,
 		ExpiresAt:  h.now.Add(24 * time.Hour),
@@ -721,10 +721,11 @@ func TestRevokeIsIdempotentAcrossRetries(t *testing.T) {
 	h := newDeviceHarness(t)
 	h.enroll(devGUI, string(domain.ClientTypeWindowsGUI), subjHuman, h.issueToken(humanSpec(devGUI, domain.ClientTypeWindowsGUI)))
 	h.issueCertificateForDevice(devGUI, "42")
+	cacheRequest := h.createCacheRequest("e0000000-0000-4000-8000-000000000002")
 	if err := h.store.CreateBreakGlassCacheEntry(context.Background(), &domain.BreakGlassCacheEntry{
 		ID:         "f0000000-0000-4000-8000-000000000002",
 		DeviceUUID: devGUI,
-		RequestID:  "e0000000-0000-4000-8000-000000000002",
+		RequestID:  cacheRequest.ID,
 		Serial:     "43",
 		CAKeyID:    caKeyID,
 		ExpiresAt:  h.now.Add(24 * time.Hour),
@@ -803,6 +804,40 @@ func assertRevocationState(t *testing.T, h *deviceHarness, wantPending, wantCert
 	if revokedEvents != wantDeviceEvents {
 		t.Fatalf("DEVICE_REVOKED events = %d, want %d", revokedEvents, wantDeviceEvents)
 	}
+}
+
+// createCacheRequest persists the request that a BreakGlass cache entry refers
+// to. Revocation audit loads this aggregate for the contract-required context.
+func (h *deviceHarness) createCacheRequest(requestID string) *domain.Request {
+	h.t.Helper()
+	req := &domain.Request{
+		ID:                  requestID,
+		RequestedTTLSeconds: 300,
+		Principals:          []string{"alice"},
+		PublicKey:           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyMaterial alice@host",
+		Audit: domain.AuditContext{
+			ConnectionMode:    domain.ConnectionModeDirect,
+			SubjectUUID:       subjHuman,
+			SubjectAccount:    "alice@corp.example.com",
+			SubjectType:       domain.SubjectTypeHuman,
+			InitiatorUUID:     devGUI,
+			InitiatorHostname: "win-gui-01",
+			InitiatorIP:       "10.10.20.15",
+			InitiatorPlatform: domain.PlatformWindows,
+			TargetUUID:        "33333333-3333-4333-8333-333333333333",
+			TargetHostname:    "prod-db-01",
+			TargetIP:          "10.0.30.8",
+			AppContext:        "ssh",
+			AppContextSource:  domain.AppContextSourceDeclared,
+		},
+		RequiredApprovals:  0,
+		AutoSignAuthorized: true,
+	}
+	created, _, err := h.req.CreateRequest(context.Background(), req, "cache-create-"+requestID, "cache-hash-"+requestID)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return created
 }
 
 func (h *deviceHarness) issueCertificateForDevice(deviceUUID, serial string) *domain.Request {
