@@ -198,7 +198,10 @@ Verification rejects a grant when:
 - `public_key_fingerprint_sha256` is not the request public key's SHA256
   fingerprint;
 - `process_identity` is empty or outside the contract limits (it is bound by
-  the signature; the CA has no server-side process registry);
+  the signature; the CA has no server-side process registry). In v1 this field
+  is client-enforced: the GUI only reuses a grant for the same process
+  instance, and the CA cannot attest the process. Strong OS/TPM process
+  attestation is a v2 item;
 - `expires_at - issued_at` is outside the server-enforced 1–1440 minute
   (inclusive) window. Exactly 1 minute and exactly 1440 minutes are accepted;
   59 seconds and 1441 minutes are rejected with `LIFETIME_INVALID`. The bound
