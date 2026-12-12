@@ -49,7 +49,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: wuyuzaddd/ssh-ca-center
-          ref: contract-v1.2.1
+          ref: contract-v1.3.0
           path: .contract
       - name: Link frozen contract models
         run: ln -sfn "$GITHUB_WORKSPACE/.contract" "$GITHUB_WORKSPACE/../sshCA-center"

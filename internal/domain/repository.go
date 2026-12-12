@@ -49,6 +49,31 @@ type Repository interface {
 	// does not forward to WORM/SIEM.
 	AppendAudit(ctx context.Context, event audit.Event) error
 
+	// -------------------------------------------------------- S7 audit -----
+	// Audit batch idempotency and WORM export bookkeeping. Batch and event
+	// writes participate in the current transaction so a receipt is only
+	// committed together with the events it describes.
+
+	CreateAuditBatch(ctx context.Context, batch *AuditBatch) error
+	GetAuditBatch(ctx context.Context, batchID string) (*AuditBatch, error)
+	UpdateAuditBatchReceipt(ctx context.Context, batchID string, receipt []byte) error
+
+	// GetAuditEvent returns the stored event and its batch provenance. It
+	// returns ErrNotFound when the event_id is new.
+	GetAuditEvent(ctx context.Context, eventID string) (*audit.Event, *AuditBatch, error)
+
+	// ListPendingAuditExports claims PENDING rows due for export, in chain
+	// order, with FOR UPDATE SKIP LOCKED. It must only be called inside a
+	// transaction that also marks the rows PUBLISHED or FAILED.
+	ListPendingAuditExports(ctx context.Context, now time.Time, limit int) ([]AuditExportRecord, error)
+	MarkAuditExportPublished(ctx context.Context, eventIDs []string, at time.Time) error
+	MarkAuditExportFailed(ctx context.Context, eventIDs []string, at, nextAttempt time.Time, reason string) error
+
+	// PurgePublishedAuditEvents drops hot audit rows that were already exported
+	// to WORM and whose hot retention window ended. WORM files are purged
+	// separately by the export worker.
+	PurgePublishedAuditEvents(ctx context.Context, publishedBefore time.Time, limit int) (int, error)
+
 	// ------------------------------------------------------------ devices ---
 	// S2 device identity, enrolment and revocation. All methods participate in
 	// the current transaction so enrolment/revocation and their audit records

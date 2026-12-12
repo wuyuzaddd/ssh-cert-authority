@@ -1,10 +1,10 @@
 // Package api contains the S1 HTTP skeleton for the /v1 service.
 //
 // The routes and problem envelope match the frozen OpenAPI contract. Device
-// enrolment/revocation (S2), certificate/approval flows (S5) and trust
-// bundle/KRL (S6) are implemented; audit ingestion (S7) still returns 501 until
-// its owning session. Keeping the routing table here makes each handler
-// implement the contract directly instead of inventing a parallel API.
+// enrolment/revocation (S2), certificate/approval flows (S5), trust
+// bundle/KRL (S6) and audit ingestion/WORM (S7) are implemented. Keeping the
+// routing table here makes each handler implement the contract directly instead
+// of inventing a parallel API.
 package api
 
 import (
@@ -74,10 +74,15 @@ func NewHandlerWithServices(ready func(context.Context) error, logger *slog.Logg
 
 // NewHandlerWithAll returns the routed handler with S2 device, S5
 // certificate/approval and S6 trust endpoints wired when their services are
-// configured.
-func NewHandlerWithAll(ready func(context.Context) error, logger *slog.Logger, devices DeviceOptions, certs CertificateOptions, trust TrustOptions) http.Handler {
+// configured. The optional S7 AuditOptions wires POST /v1/audit/events; without
+// it the route stays a contract stub.
+func NewHandlerWithAll(ready func(context.Context) error, logger *slog.Logger, devices DeviceOptions, certs CertificateOptions, trust TrustOptions, auditOptions ...AuditOptions) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	var auditOpts AuditOptions
+	if len(auditOptions) > 0 {
+		auditOpts = auditOptions[0]
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -103,7 +108,7 @@ func NewHandlerWithAll(ready func(context.Context) error, logger *slog.Logger, d
 	registerDeviceRoutes(mux, devices, logger)
 	registerCertificateRoutes(mux, certs)
 	registerTrustRoutes(mux, trust)
-	registerAuditRoutes(mux)
+	registerAuditRoutes(mux, auditOpts, logger)
 
 	return requestIDMiddleware(mux)
 }

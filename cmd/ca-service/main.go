@@ -21,6 +21,7 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/policy"
 	"github.com/cloudtools/ssh-cert-authority/internal/signer"
 	"github.com/cloudtools/ssh-cert-authority/internal/store/postgres"
+	"github.com/cloudtools/ssh-cert-authority/internal/worm"
 )
 
 func main() {
@@ -93,6 +94,49 @@ func run(logger *slog.Logger) error {
 		MaxTTL:    cfg.MaxTTL,
 		ClockSkew: cfg.ClockSkew,
 	})
+	auditSvc := domain.NewAuditService(store)
+
+	// S7 WORM worker: exports PENDING/FAILED-retry audit rows to append-only
+	// JSONL files. Disabled unless a target directory is configured.
+	if cfg.AuditExportDir != "" {
+		exporter := worm.NewExporter(store, worm.Config{
+			Directory: cfg.AuditExportDir,
+			Limit:     cfg.AuditExportLimit,
+			Backoff:   cfg.AuditExportBackoff,
+		})
+		go func() {
+			ticker := time.NewTicker(cfg.AuditExportInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					result, err := exporter.ExportPending(ctx)
+					if err != nil {
+						logger.Error("export audit WORM batch", "error", err)
+					} else if result.Exported > 0 || result.Failed > 0 {
+						logger.Info("exported audit WORM batch", "exported", result.Exported,
+							"failed", result.Failed, "path", result.Path, "checksum", result.Checksum,
+							"error", result.Err)
+					}
+					if removed, err := exporter.PurgeHot(ctx, cfg.AuditHotRetention, cfg.AuditExportLimit); err != nil {
+						logger.Error("purge hot audit rows", "error", err)
+					} else if removed > 0 {
+						logger.Info("purged hot audit rows", "count", removed)
+					}
+					if cfg.AuditWORMRetention > 0 {
+						if removed, err := worm.PurgeFiles(cfg.AuditExportDir,
+							time.Now().UTC().Add(-cfg.AuditWORMRetention)); err != nil {
+							logger.Error("purge WORM audit files", "error", err)
+						} else if removed > 0 {
+							logger.Info("purged WORM audit files", "count", removed)
+						}
+					}
+				}
+			}
+		}()
+	}
 
 	// Expiry worker: the S1 state machine expires PENDING requests past their
 	// approval deadline. It does not sign or issue certificates.
@@ -243,6 +287,10 @@ func run(logger *slog.Logger) error {
 		RequireApprovalAssertion: &requireApprovalAssertion,
 	}, api.TrustOptions{
 		Service:         trustSvc,
+		Devices:         deviceSvc,
+		RequirePeerCert: cfg.TLSCertFile != "",
+	}, api.AuditOptions{
+		Service:         auditSvc,
 		Devices:         deviceSvc,
 		RequirePeerCert: cfg.TLSCertFile != "",
 	})

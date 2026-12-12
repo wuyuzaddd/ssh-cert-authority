@@ -138,6 +138,20 @@ func TestRouteOwnersRegisterImplementedRoutes(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("trust status = %d, want 401", rec.Code)
 	}
+
+	// Audit owner: no bearer token must reach the real ingestion handler.
+	auditHandler := NewHandlerWithAll(nil, nil, DeviceOptions{}, CertificateOptions{}, TrustOptions{}, AuditOptions{
+		Service: contractAuditService{},
+		Devices: &fakeDevices{byUUID: map[string]*domain.Device{}},
+	})
+	rec = httptest.NewRecorder()
+	auditHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/audit/events", nil))
+	if rec.Code == http.StatusNotImplemented {
+		t.Fatal("audit route was still registered as a stub")
+	}
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("audit status = %d, want 401", rec.Code)
+	}
 }
 
 type fakeTrustService struct{}
