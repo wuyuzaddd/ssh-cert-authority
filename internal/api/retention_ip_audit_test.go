@@ -187,6 +187,47 @@ func TestObservedIPReconcilesTransportHopEndpoint(t *testing.T) {
 	}
 }
 
+// TestTransportHopDeclaredIPMayDifferFromObservedSource proves T19 does not
+// require TransportHop_IP to equal the registry or the observed source. A hop
+// behind NAT/VPN egress legitimately declares its private/VPN address while the
+// CA observes a different public source; §3.5 reconciliation records the
+// difference instead of rejecting the request.
+func TestTransportHopDeclaredIPMayDifferFromObservedSource(t *testing.T) {
+	resolver, err := NewSourceIPResolver([]string{"127.0.0.1/32"}, []string{"10.8.0.0/16"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newS5HarnessWithOptions(t, 1, func(opts *CertificateOptions) {
+		opts.SourceIP = resolver
+	})
+	body := createBody(s5Approver1)
+	body.Audit.ConnectionMode = "VIA_TRANSPORT_HOP"
+	hop := contract.UUID(s5Headless)
+	body.Audit.TransportHopUUID = &hop
+	body.Audit.TransportHopHostname = "linux-01"
+	// Declared hop address is on the VPN network; the CA observes the VPN
+	// egress public address. They differ and the request must still be accepted.
+	body.Audit.TransportHopIP = "10.8.0.5"
+	resp, payload := h.request(http.MethodPost, "/v1/certificates", "dev:"+s5Initiator, body, map[string]string{
+		"Idempotency-Key": "hop-nat-vpn-000001",
+		"X-Forwarded-For": "203.0.113.44",
+	})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s, want 202 for NAT/VPN hop", resp.StatusCode, payload)
+	}
+
+	event := firstEvent(t, h, audit.EventTypeRequestReceived)
+	assertAuditIP(t, event, "Declared_TransportHop_IP", "10.8.0.5")
+	assertAuditIP(t, event, "Observed_Source_IP", "203.0.113.44")
+	assertAuditIP(t, event, "Effective_Public_IP", "203.0.113.44")
+	if event["IP_Resolution"] != string(domain.IPResolutionVPNEGressResolved) {
+		t.Fatalf("IP_Resolution = %v, want %s", event["IP_Resolution"], domain.IPResolutionVPNEGressResolved)
+	}
+	if event["Declared_IP_Class"] != string(domain.IPClassVPN) || event["Observed_IP_Class"] != string(domain.IPClassPublic) {
+		t.Fatalf("IP classes = %v/%v, want VPN/PUBLIC", event["Declared_IP_Class"], event["Observed_IP_Class"])
+	}
+}
+
 // TestAuditCarriesPolicyApproverAndPurpose checks the reconstructable audit
 // fields required by T13 on every event type.
 func TestAuditCarriesPolicyApproverAndPurpose(t *testing.T) {
