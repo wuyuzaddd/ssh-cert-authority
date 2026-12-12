@@ -1,6 +1,6 @@
 // Package ttl is the single source of truth for certificate lifetime limits.
 //
-// The contract fixes standard certificates at a 5 minute default and a 15
+// The contract fixes standard certificates at a 5 minute default and a 60
 // minute hard maximum, and BreakGlass cache certificates at a 24 hour default
 // and a 7 day hard maximum. Config parsing, policy evaluation, domain clamping
 // and certificate encoding must all reference these values instead of repeating
@@ -15,7 +15,7 @@ const (
 	// StandardMin is the minimum accepted standard certificate lifetime.
 	StandardMin = 60 * time.Second
 	// StandardMax is the absolute contract maximum for standard certificates.
-	StandardMax = 15 * time.Minute
+	StandardMax = 60 * time.Minute
 
 	// BreakGlassDefault is the default pre-issued offline cache lifetime (24h).
 	BreakGlassDefault = 24 * time.Hour

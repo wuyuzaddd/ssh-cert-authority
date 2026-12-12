@@ -78,9 +78,23 @@ type Device struct {
 	MTLSFingerprintSHA256 string
 	MTLSNotAfter          *time.Time
 
+	// SigningPublicKeyPEM is the PKIX PEM public key registered at enrolment
+	// from the CSR. Approval assertions must verify against this key; it is
+	// the same key as the mTLS client certificate, so a device cannot approve
+	// with a key it did not enrol.
+	SigningPublicKeyPEM string
+
 	Revision  int64
 	CreatedAt time.Time
 	UpdatedAt time.Time
+}
+
+// Revoked reports whether the device has been revoked. A nil device is treated
+// as revoked so a missing lookup can never fail open. Every guard that treats a
+// revoked device as unusable goes through this method instead of testing the
+// timestamp field directly.
+func (d *Device) Revoked() bool {
+	return d == nil || d.RevokedAt != nil
 }
 
 // EnrollmentToken is a one-time, pre-provisioned token issued out-of-band by
@@ -171,25 +185,25 @@ func ValidateHostname(s string) bool {
 }
 
 // ValidateSubjectBinding enforces rule 17: SERVICE subjects must have an owner
-// subject UUID; HUMAN subjects must not.
+// subject UUID; HUMAN subjects must not. Exactly one rule applies per type,
+// after the shared identity/type guard, so there is no catch-all branch with
+// unreachable outcomes.
 func ValidateSubjectBinding(s Subject) error {
-	if !IsUUID(s.UUID) || strings.TrimSpace(s.Account) == "" {
+	if !IsUUID(s.UUID) || strings.TrimSpace(s.Account) == "" || !s.Type.Valid() {
 		return ErrSubjectInvalid
 	}
 	switch s.Type {
+	case SubjectTypeHuman:
+		// Humans must not carry an owner binding.
+		if s.OwnerSubjectUUID != "" {
+			return ErrSubjectInvalid
+		}
 	case SubjectTypeService:
 		// A workload must have an accountable human owner, and that owner can
 		// never be the workload itself.
 		if !IsUUID(s.OwnerSubjectUUID) || s.OwnerSubjectUUID == s.UUID {
 			return ErrSubjectInvalid
 		}
-	case SubjectTypeHuman:
-		// Humans must not carry an owner binding.
-		if s.OwnerSubjectUUID != "" {
-			return ErrSubjectInvalid
-		}
-	default:
-		return ErrSubjectInvalid
 	}
 	return nil
 }

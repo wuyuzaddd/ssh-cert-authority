@@ -23,10 +23,17 @@ type Repository interface {
 	GetRequest(ctx context.Context, id string) (*Request, error)
 	UpdateRequest(ctx context.Context, r *Request, expectedRevision int64) error
 	ListExpiredRequests(ctx context.Context, now time.Time, limit int) ([]*Request, error)
-	// ListPendingRequests returns PENDING requests for one Subject ordered by
-	// (created_at, request_id). A non-nil after cursor starts strictly after
-	// that position. S5 uses it for the approval inbox.
-	ListPendingRequests(ctx context.Context, subjectUUID string, after *RequestCursor, limit int) ([]*Request, error)
+	// ListExpiredRequestsForPurge returns EXPIRED requests whose retention
+	// window ended at or before expiredBefore. Purged rows are excluded.
+	ListExpiredRequestsForPurge(ctx context.Context, expiredBefore time.Time, limit int) ([]*Request, error)
+	// MarkRequestPurged installs the 410 tombstone for one EXPIRED request. It
+	// is idempotent: an already-purged row is not counted again.
+	MarkRequestPurged(ctx context.Context, id string, at time.Time) (bool, error)
+	// ListPendingRequests returns PENDING requests visible to an approver
+	// device (its Subject, its primary route, or a routed secondary approver),
+	// ordered by (created_at, request_id). A non-nil after cursor starts
+	// strictly after that position. S5 uses it for the approval inbox.
+	ListPendingRequests(ctx context.Context, subjectUUID, deviceUUID string, after *RequestCursor, limit int) ([]*Request, error)
 
 	ListApprovals(ctx context.Context, requestID string) ([]Approval, error)
 	CreateApproval(ctx context.Context, a *Approval) error

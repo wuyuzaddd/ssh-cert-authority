@@ -25,7 +25,14 @@ approval_capability:
 approver_routing:
   default_self: true
   designated: bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb
+  fallback_enabled: true
   fallback_after_seconds: 15
+  # Monotonic primary-route switch. Keep false unless a policy rule or
+  # designated_device_uuid must route to a different Subject's device.
+  allow_cross_subject: false
+  # Routed second approvers for targets that require two-person approval.
+  secondary_device_uuids:
+    - bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb
   rules:
     - name: prod-windows
       match:

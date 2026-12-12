@@ -2,6 +2,7 @@ package domain_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -207,10 +208,24 @@ func TestRequiredApprovalsTwo(t *testing.T) {
 	}
 }
 
-func TestRequiredApprovalsZeroAutoApproves(t *testing.T) {
+func TestRequiredApprovalsZeroRequiresAutoSignAuthorization(t *testing.T) {
 	h := newHarness(t)
 	req := baseRequest()
 	req.RequiredApprovals = 0
+	_, _, err := h.svc.CreateRequest(context.Background(), req, "k", "h")
+	if !errors.Is(err, domain.ErrAutoSignNotAuthorized) {
+		t.Fatalf("got %v, want ErrAutoSignNotAuthorized", err)
+	}
+	if events := h.store.Events(); len(events) != 0 {
+		t.Fatalf("unauthorized zero-approval request must not be persisted: %+v", events)
+	}
+}
+
+func TestRequiredApprovalsZeroAutoApprovesOnlyWhenAuthorized(t *testing.T) {
+	h := newHarness(t)
+	req := baseRequest()
+	req.RequiredApprovals = 0
+	req.AutoSignAuthorized = true
 	req = h.create(req)
 	if req.Status != domain.StatusApproved || req.Revision != 1 {
 		t.Fatalf("got %s/%d, want APPROVED/1", req.Status, req.Revision)
@@ -232,23 +247,72 @@ func TestSingleDeviceModeCannotRequireTwo(t *testing.T) {
 	}
 }
 
-func TestStandardTTLHardMaxIndependentOfConfig(t *testing.T) {
+func TestSingleDeviceModeCannotRequireZero(t *testing.T) {
+	h := newHarness(t)
+	req := baseRequest()
+	req.RequiredApprovals = 0
+	req.SingleDeviceMode = true
+	req.AutoSignAuthorized = true
+	_, _, err := h.svc.CreateRequest(context.Background(), req, "k", "h")
+	if !errors.Is(err, domain.ErrSingleDeviceMode) {
+		t.Fatalf("got %v, want ErrSingleDeviceMode", err)
+	}
+}
+
+func TestSingleDeviceApprovalIsMarkedInAudit(t *testing.T) {
+	h := newHarness(t)
+	req := baseRequest()
+	req.SingleDeviceMode = true
+	req = h.create(req)
+
+	if _, _, err := h.svc.Decide(context.Background(), req.ID, req.Revision, actor(approver1UUID, "alice"), domain.DecisionApprove, "", "single-device-approve", "hash-sd"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	var approvalEvent *audit.Event
+	for i := range h.store.Events() {
+		event := h.store.Events()[i]
+		if event.EventType == audit.EventTypeApprovalGranted {
+			approvalEvent = &event
+			break
+		}
+	}
+	if approvalEvent == nil {
+		t.Fatal("missing APPROVAL_GRANTED audit event")
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(approvalEvent.Payload, &payload); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	reasons, _ := payload["Policy_Reasons"].([]any)
+	found := false
+	for _, reason := range reasons {
+		if reason == domain.PolicyReasonSingleDeviceException {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("Policy_Reasons = %#v, want %s", payload["Policy_Reasons"], domain.PolicyReasonSingleDeviceException)
+	}
+}
+
+func TestStandardTTLHardMaxCapsConfigAboveContract(t *testing.T) {
 	store := memory.New()
 	svc := domain.NewService(store, domain.Config{
 		DefaultTTL:       5 * time.Minute,
-		MaxTTL:           30 * time.Minute,
+		MaxTTL:           2 * time.Hour,
 		BreakGlassMaxTTL: 7 * 24 * time.Hour,
 		ApprovalWindow:   2 * time.Minute,
 		IdempotencyTTL:   time.Hour,
 	})
 	req := baseRequest()
-	req.RequestedTTLSeconds = 3600
+	req.RequestedTTLSeconds = 7200
 	created, _, err := svc.CreateRequest(context.Background(), req, "k", "h")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created.EffectiveTTLSeconds != 900 {
-		t.Fatalf("effective ttl = %d, want hard max 900", created.EffectiveTTLSeconds)
+	if created.EffectiveTTLSeconds != 3600 {
+		t.Fatalf("effective ttl = %d, want hard max 3600", created.EffectiveTTLSeconds)
 	}
 }
 
@@ -276,10 +340,10 @@ func TestPrincipalCannotBeDeviceUUID(t *testing.T) {
 func TestTTLClamping(t *testing.T) {
 	h := newHarness(t)
 	req := baseRequest()
-	req.RequestedTTLSeconds = 3600
+	req.RequestedTTLSeconds = 7200
 	created := h.create(req)
-	if created.EffectiveTTLSeconds != 900 {
-		t.Fatalf("effective ttl = %d, want 900", created.EffectiveTTLSeconds)
+	if created.EffectiveTTLSeconds != 3600 {
+		t.Fatalf("effective ttl = %d, want hard max 3600", created.EffectiveTTLSeconds)
 	}
 
 	defaulted := baseRequest()

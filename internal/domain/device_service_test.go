@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
+	"github.com/cloudtools/ssh-cert-authority/internal/devicetoken"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 	"github.com/cloudtools/ssh-cert-authority/internal/store/memory"
 )
@@ -37,6 +39,15 @@ func (f fakeCertIssuer) IssueClientCertificate(csrPEM []byte, deviceUUID, hostna
 	}
 	sum := sha256HexTest(csrPEM)
 	return "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----", []string{"ca-pem"}, sum, f.now().Add(ttl), nil
+}
+
+const fakeDeviceSigningKeyPEM = "-----BEGIN PUBLIC KEY-----\nfake-device-signing-key\n-----END PUBLIC KEY-----\n"
+
+func (f fakeCertIssuer) SigningPublicKeyPEM(csrPEM []byte) (string, error) {
+	if len(csrPEM) == 0 {
+		return "", domain.ErrCSRInvalid
+	}
+	return fakeDeviceSigningKeyPEM, nil
 }
 
 type fakeApprovalPolicy struct {
@@ -90,12 +101,17 @@ type deviceHarness struct {
 
 func newDeviceHarness(t *testing.T) *deviceHarness {
 	t.Helper()
+	return newDeviceHarnessWithConfig(t, domain.DefaultDeviceConfig())
+}
+
+func newDeviceHarnessWithConfig(t *testing.T, cfg domain.DeviceConfig) *deviceHarness {
+	t.Helper()
 	h := &deviceHarness{
 		t:     t,
 		store: memory.New(),
 		now:   time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC),
 	}
-	h.dev = domain.NewDeviceService(h.store, domain.DefaultDeviceConfig(), fakeCertIssuer{now: func() time.Time { return h.now }}, fakeTokenIssuer{now: func() time.Time { return h.now }}).
+	h.dev = domain.NewDeviceService(h.store, cfg, fakeCertIssuer{now: func() time.Time { return h.now }}, fakeTokenIssuer{now: func() time.Time { return h.now }}).
 		WithClock(func() time.Time { return h.now })
 	h.req = domain.NewService(h.store, domain.DefaultConfig()).WithClock(func() time.Time { return h.now })
 	return h
@@ -134,6 +150,19 @@ func humanSpec(deviceUUID string, clientType domain.ClientType) domain.Enrollmen
 		SubjectUUID:    subjHuman,
 		SubjectAccount: "alice@corp.example.com",
 		SubjectType:    domain.SubjectTypeHuman,
+	}
+}
+
+func TestEnrollStoresDeviceSigningPublicKey(t *testing.T) {
+	h := newDeviceHarness(t)
+	h.enroll(devGUI, string(domain.ClientTypeWindowsGUI), subjHuman, h.issueToken(humanSpec(devGUI, domain.ClientTypeWindowsGUI)))
+
+	device, err := h.store.GetDevice(context.Background(), devGUI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if device.SigningPublicKeyPEM != fakeDeviceSigningKeyPEM {
+		t.Fatalf("stored signing key = %q, want the CSR-derived device key", device.SigningPublicKeyPEM)
 	}
 }
 
@@ -425,9 +454,71 @@ func TestRevocationAuditUsesStoredSubject(t *testing.T) {
 			event.Details["subject_account"] != "alice@corp.example.com" {
 			t.Fatalf("revocation audit did not use the stored subject: %+v", event.Details)
 		}
+		if event.Details["approval_capable"] != false {
+			t.Fatalf("revocation audit must record approval_capable=false: %+v", event.Details)
+		}
+		if got := auditSeconds(t, event.Details, "approver_token_ttl_seconds"); got != 300 {
+			t.Fatalf("approver token ttl in revocation audit = %d, want 300", got)
+		}
 		return
 	}
 	t.Fatal("DEVICE_REVOKED event not found")
+}
+
+// TestApprovalCapabilityAuditRecordsApproverTokenTTL covers user story 12: the
+// approver token lifetime that applies to a capability grant/change, together
+// with the capability value itself, is visible in the device audit trail.
+func TestApprovalCapabilityAuditRecordsApproverTokenTTL(t *testing.T) {
+	cfg := domain.DefaultDeviceConfig()
+	cfg.ApproverTokenTTL = 7 * time.Minute
+	h := newDeviceHarnessWithConfig(t, cfg)
+
+	h.enroll(devGUI, string(domain.ClientTypeWindowsGUI), subjHuman,
+		h.issueToken(humanSpec(devGUI, domain.ClientTypeWindowsGUI)))
+	enrolled := h.store.DeviceEvents()[0]
+	if enrolled.EventType != domain.DeviceEventEnrolled {
+		t.Fatalf("unexpected event: %+v", enrolled)
+	}
+	if enrolled.Details["approval_capable"] != true {
+		t.Fatalf("enrolment audit approval_capable = %v, want true", enrolled.Details["approval_capable"])
+	}
+	if got := auditSeconds(t, enrolled.Details, "approver_token_ttl_seconds"); got != 420 {
+		t.Fatalf("enrolment audit approver token ttl = %d, want 420", got)
+	}
+
+	h.now = h.now.Add(31 * 24 * time.Hour)
+	if _, err := h.dev.RevokeStaleApprovalCapability(context.Background(), 10); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range h.store.DeviceEvents() {
+		if event.EventType != domain.DeviceEventApprovalCapabilityRevoked {
+			continue
+		}
+		if event.Details["approval_capable"] != false {
+			t.Fatalf("capability change audit approval_capable = %v, want false", event.Details["approval_capable"])
+		}
+		if event.Details["subject_uuid"] != subjHuman {
+			t.Fatalf("capability change audit did not use the stored subject: %+v", event.Details)
+		}
+		if got := auditSeconds(t, event.Details, "approver_token_ttl_seconds"); got != 420 {
+			t.Fatalf("capability change audit approver token ttl = %d, want 420", got)
+		}
+		return
+	}
+	t.Fatal("APPROVAL_CAPABILITY_REVOKED event not found")
+}
+
+func auditSeconds(t *testing.T, details map[string]any, key string) int {
+	t.Helper()
+	switch v := details[key].(type) {
+	case int:
+		return v
+	case float64:
+		return int(v)
+	default:
+		t.Fatalf("audit detail %q missing or not numeric: %#v", key, details[key])
+		return 0
+	}
 }
 
 func TestValidateSubjectBindingRules(t *testing.T) {
@@ -453,6 +544,18 @@ func TestValidateSubjectBindingRules(t *testing.T) {
 	serviceNoOwner.OwnerSubjectUUID = ""
 	if !errors.Is(domain.ValidateSubjectBinding(serviceNoOwner), domain.ErrSubjectInvalid) {
 		t.Fatal("SERVICE without owner must be rejected")
+	}
+
+	unknownType := valid
+	unknownType.Type = domain.SubjectType("MACHINE")
+	if !errors.Is(domain.ValidateSubjectBinding(unknownType), domain.ErrSubjectInvalid) {
+		t.Fatal("unknown SubjectType must be rejected")
+	}
+
+	blankAccount := valid
+	blankAccount.Account = "   "
+	if !errors.Is(domain.ValidateSubjectBinding(blankAccount), domain.ErrSubjectInvalid) {
+		t.Fatal("blank account must be rejected")
 	}
 }
 
@@ -543,23 +646,65 @@ func TestRevokeQueuesCertificatesAndClearsBreakGlass(t *testing.T) {
 	}
 
 	var certRevokedEvents int
+	auditedSerials := map[string]bool{}
 	for _, event := range h.store.Events() {
-		if event.EventType == audit.EventTypeCertificateRevoked {
-			certRevokedEvents++
+		if event.EventType != audit.EventTypeCertificateRevoked {
+			continue
+		}
+		certRevokedEvents++
+		var payload map[string]any
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatalf("decode certificate audit payload: %v", err)
+		}
+		serial, _ := payload["Certificate_Serial"].(string)
+		auditedSerials[serial] = true
+		if payload["Reason"] != "device stolen" {
+			t.Fatalf("certificate audit reason = %v, want device stolen", payload["Reason"])
 		}
 	}
 	if certRevokedEvents != 2 {
 		t.Fatalf("CERTIFICATE_REVOKED audit events = %d, want 2", certRevokedEvents)
 	}
+	if !auditedSerials["42"] || !auditedSerials["43"] {
+		t.Fatalf("certificate audit missing affected serials: %+v", auditedSerials)
+	}
 
 	var revokedDeviceEvents int
-	for _, event := range h.store.DeviceEvents() {
-		if event.EventType == domain.DeviceEventRevoked {
+	var revokedEvent *domain.DeviceEvent
+	deviceEvents := h.store.DeviceEvents()
+	for i := range deviceEvents {
+		if deviceEvents[i].EventType == domain.DeviceEventRevoked {
 			revokedDeviceEvents++
+			revokedEvent = &deviceEvents[i]
 		}
 	}
 	if revokedDeviceEvents != 1 {
 		t.Fatalf("DEVICE_REVOKED events = %d, want 1", revokedDeviceEvents)
+	}
+	if revokedEvent == nil {
+		t.Fatal("DEVICE_REVOKED event not found")
+	}
+	if revokedEvent.Details["subject_uuid"] != subjHuman ||
+		revokedEvent.Details["subject_account"] != "alice@corp.example.com" {
+		t.Fatalf("device audit did not record the stored subject: %+v", revokedEvent.Details)
+	}
+	detailSerials := map[string]bool{}
+	switch serials := revokedEvent.Details["certificate_serials"].(type) {
+	case []any:
+		for _, item := range serials {
+			if serial, ok := item.(string); ok {
+				detailSerials[serial] = true
+			}
+		}
+	case []string:
+		for _, serial := range serials {
+			detailSerials[serial] = true
+		}
+	default:
+		t.Fatalf("device audit certificate_serials has unexpected type %T: %+v", revokedEvent.Details["certificate_serials"], revokedEvent.Details)
+	}
+	if !detailSerials["42"] || !detailSerials["43"] {
+		t.Fatalf("device audit missing affected serials: %+v", revokedEvent.Details)
 	}
 
 	device, err := h.store.GetDevice(context.Background(), devGUI)
@@ -570,6 +715,94 @@ func TestRevokeQueuesCertificatesAndClearsBreakGlass(t *testing.T) {
 		t.Fatalf("device revocation not persisted: %+v", device)
 	}
 	_ = issued
+}
+
+func TestRevokeIsIdempotentAcrossRetries(t *testing.T) {
+	h := newDeviceHarness(t)
+	h.enroll(devGUI, string(domain.ClientTypeWindowsGUI), subjHuman, h.issueToken(humanSpec(devGUI, domain.ClientTypeWindowsGUI)))
+	h.issueCertificateForDevice(devGUI, "42")
+	if err := h.store.CreateBreakGlassCacheEntry(context.Background(), &domain.BreakGlassCacheEntry{
+		ID:         "f0000000-0000-4000-8000-000000000002",
+		DeviceUUID: devGUI,
+		RequestID:  "e0000000-0000-4000-8000-000000000002",
+		Serial:     "43",
+		CAKeyID:    caKeyID,
+		ExpiresAt:  h.now.Add(24 * time.Hour),
+		CreatedAt:  h.now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	input := domain.RevokeInput{Reason: "device stolen", Actor: "admin@corp.example.com"}
+	first, replayed, err := h.dev.Revoke(context.Background(), devGUI, input, "idem-revoke-repeat-01", "hash-repeat-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayed {
+		t.Fatal("first revocation must not be a replay")
+	}
+	if first.CertificatesRevoked != 2 || !first.KRLVersionPending {
+		t.Fatalf("unexpected first revocation result: %+v", first)
+	}
+	assertRevocationState(t, h, 2, 2, 1)
+
+	// A retry with the same Idempotency-Key replays the first response verbatim
+	// and performs no second queue or audit write.
+	replay, replayed, err := h.dev.Revoke(context.Background(), devGUI, input, "idem-revoke-repeat-01", "hash-repeat-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !replayed {
+		t.Fatal("same-key retry must be reported as a replay")
+	}
+	if !replay.RevokedAt.Equal(first.RevokedAt) ||
+		replay.CertificatesRevoked != first.CertificatesRevoked ||
+		replay.KRLVersionPending != first.KRLVersionPending {
+		t.Fatalf("replay result = %+v, want %+v", replay, first)
+	}
+	assertRevocationState(t, h, 2, 2, 1)
+
+	// A new key for an already revoked device is still a no-op: the KRL queue
+	// and audit trail must not gain duplicate entries.
+	repeated, replayed, err := h.dev.Revoke(context.Background(), devGUI, input, "idem-revoke-repeat-02", "hash-repeat-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayed {
+		t.Fatal("a new key must execute rather than replay")
+	}
+	if repeated.CertificatesRevoked != 0 || repeated.KRLVersionPending {
+		t.Fatalf("repeat revocation reported new work: %+v", repeated)
+	}
+	if !repeated.RevokedAt.Equal(first.RevokedAt) {
+		t.Fatalf("repeat revocation changed revoked_at: %s -> %s", first.RevokedAt, repeated.RevokedAt)
+	}
+	assertRevocationState(t, h, 2, 2, 1)
+}
+
+func assertRevocationState(t *testing.T, h *deviceHarness, wantPending, wantCertAudit, wantDeviceEvents int) {
+	t.Helper()
+	if got := len(h.store.PendingRevocations()); got != wantPending {
+		t.Fatalf("pending revocations = %d, want %d", got, wantPending)
+	}
+	var certAudits int
+	for _, event := range h.store.Events() {
+		if event.EventType == audit.EventTypeCertificateRevoked {
+			certAudits++
+		}
+	}
+	if certAudits != wantCertAudit {
+		t.Fatalf("CERTIFICATE_REVOKED audit events = %d, want %d", certAudits, wantCertAudit)
+	}
+	var revokedEvents int
+	for _, event := range h.store.DeviceEvents() {
+		if event.EventType == domain.DeviceEventRevoked {
+			revokedEvents++
+		}
+	}
+	if revokedEvents != wantDeviceEvents {
+		t.Fatalf("DEVICE_REVOKED events = %d, want %d", revokedEvents, wantDeviceEvents)
+	}
 }
 
 func (h *deviceHarness) issueCertificateForDevice(deviceUUID, serial string) *domain.Request {
@@ -593,7 +826,8 @@ func (h *deviceHarness) issueCertificateForDevice(deviceUUID, serial string) *do
 			AppContext:        "ssh",
 			AppContextSource:  domain.AppContextSourceDeclared,
 		},
-		RequiredApprovals: 0,
+		RequiredApprovals:  0,
+		AutoSignAuthorized: true, // fixture: exercise issuance without a human approval row
 	}
 	created, _, err := h.req.CreateRequest(context.Background(), req, "cert-create-"+serial, "cert-hash-"+serial)
 	if err != nil {
@@ -605,6 +839,29 @@ func (h *deviceHarness) issueCertificateForDevice(deviceUUID, serial string) *do
 		h.t.Fatal(err)
 	}
 	return created
+}
+
+// TestGetDeviceReadsEnrolledDeviceWithoutApprovalFilter locks the T19 lookup
+// boundary: TransportHop resolution must see non-approval-capable devices, and
+// unknown/invalid UUIDs stay device-not-found rather than surfacing the raw repo
+// error.
+func TestGetDeviceReadsEnrolledDeviceWithoutApprovalFilter(t *testing.T) {
+	h := newDeviceHarness(t)
+	h.enroll(devHeadless, string(domain.ClientTypeLinuxHeadless), subjHuman, h.issueToken(humanSpec(devHeadless, domain.ClientTypeLinuxHeadless)))
+
+	device, err := h.dev.GetDevice(context.Background(), devHeadless)
+	if err != nil {
+		t.Fatalf("GetDevice(%s) = %v, want enrolled headless device", devHeadless, err)
+	}
+	if device.UUID != devHeadless || device.Hostname == "" {
+		t.Fatalf("GetDevice = %+v, want stored device identity", device)
+	}
+	if _, err := h.dev.GetDevice(context.Background(), "99999999-9999-4999-8999-999999999999"); !errors.Is(err, domain.ErrDeviceNotFound) {
+		t.Fatalf("unknown GetDevice = %v, want ErrDeviceNotFound", err)
+	}
+	if _, err := h.dev.GetDevice(context.Background(), "not-a-uuid"); !errors.Is(err, domain.ErrDeviceNotFound) {
+		t.Fatalf("invalid GetDevice = %v, want ErrDeviceNotFound", err)
+	}
 }
 
 func TestAuthorizeApproverRejectsHeadlessAndRevoked(t *testing.T) {
@@ -644,6 +901,87 @@ func TestAuthenticateDeviceBindsTokenToFingerprint(t *testing.T) {
 	}
 	if device.UUID != devGUI {
 		t.Fatalf("device uuid = %s", device.UUID)
+	}
+}
+
+// TestApprovalCapableDeviceTokenVerification wires the real HMAC token manager
+// to an enrolled GUI device: the device token authenticates, an approver token
+// issued for the same device/fingerprint verifies, and revocation invalidates
+// both the device token and the approval capability at the service boundary.
+func TestApprovalCapableDeviceTokenVerification(t *testing.T) {
+	store := memory.New()
+	now := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	tokens, err := devicetoken.NewManager([]byte("0123456789abcdef0123456789abcdef"), devicetoken.TTLs{
+		Device:   15 * time.Minute,
+		Admin:    15 * time.Minute,
+		Approver: 5 * time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens = tokens.WithClock(clock)
+	svc := domain.NewDeviceService(store, domain.DefaultDeviceConfig(), fakeCertIssuer{now: clock}, tokens).
+		WithClock(clock)
+
+	csr := []byte("-----BEGIN CERTIFICATE REQUEST-----\nfake\n-----END CERTIFICATE REQUEST-----")
+	enrollmentToken, err := svc.IssueEnrollmentToken(context.Background(), humanSpec(devGUI, domain.ClientTypeWindowsGUI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, _, err := svc.Enroll(context.Background(), domain.EnrollInput{
+		DeviceUUID:     devGUI,
+		Hostname:       "win-gui-01",
+		Platform:       domain.PlatformWindows,
+		ClientType:     domain.ClientTypeWindowsGUI,
+		SubjectUUID:    subjHuman,
+		SubjectAccount: "alice@corp.example.com",
+		CSRPEM:         csr,
+	}, enrollmentToken, "idem-approver-0000001", "hash-approver-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.ApprovalCapable {
+		t.Fatal("GUI device should be approval capable")
+	}
+
+	fingerprint := sha256HexTest(csr)
+	if _, err := svc.AuthenticateDevice(context.Background(), result.DeviceToken, fingerprint); err != nil {
+		t.Fatalf("device token verification failed: %v", err)
+	}
+
+	approverToken, expiresAt, err := tokens.IssueApproverToken("CORP\\alice", devGUI, "WINDOWS_HELLO", fingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := expiresAt.Sub(now); got != 5*time.Minute {
+		t.Fatalf("approver token lifetime = %s, want the approver TTL 5m", got)
+	}
+	claims, err := tokens.VerifyApproverToken(approverToken, fingerprint)
+	if err != nil {
+		t.Fatalf("approver token verification failed: %v", err)
+	}
+	if claims.DeviceUUID != devGUI || claims.Subject != "CORP\\alice" {
+		t.Fatalf("unexpected approver claims: %+v", claims)
+	}
+	if _, err := svc.AuthorizeApprover(context.Background(), claims.DeviceUUID); err != nil {
+		t.Fatalf("approval-capable device rejected: %v", err)
+	}
+	if _, err := tokens.VerifyApproverToken(approverToken, strings.Repeat("0", 64)); err == nil {
+		t.Fatal("approver token accepted with a different mTLS fingerprint")
+	}
+
+	if _, _, err := svc.Revoke(context.Background(), devGUI, domain.RevokeInput{
+		Reason: "lost",
+		Actor:  "admin@corp.example.com",
+	}, "idem-approver-revoke-0001", "hash-approver-revoke-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AuthorizeApprover(context.Background(), devGUI); !errors.Is(err, domain.ErrDeviceRevoked) {
+		t.Fatalf("approver guard after revocation = %v, want ErrDeviceRevoked", err)
+	}
+	if _, err := svc.AuthenticateDevice(context.Background(), result.DeviceToken, fingerprint); !errors.Is(err, domain.ErrDeviceRevoked) {
+		t.Fatalf("device token after revocation = %v, want ErrDeviceRevoked", err)
 	}
 }
 

@@ -24,7 +24,7 @@ internal/api          contract-shaped HTTP routing; S2 device + S5 certificate/a
 internal/audit        audit event model + WORM/SIEM hook boundary
 internal/config       environment configuration
 internal/deviceca     internal X.509 device CA for mTLS client certificates
-internal/devicetoken  HMAC-SHA256 device/admin JWTs bound to the mTLS fingerprint
+internal/devicetoken  HMAC-SHA256 device/admin/approver JWTs bound to the mTLS fingerprint
 internal/domain       request aggregate, state machine, approvals, devices, idempotency
 internal/policy       PolicyProvider: YAML rules, optional OPA, IdP/CMDB attributes
 internal/signer       Signer interface (S4)
@@ -59,7 +59,7 @@ explicitly true. Signing failures are classified as `KMS_UNAVAILABLE`,
 `INTERNAL_ERROR` so S5 can map them to the contract failure/problem codes.
 
 `signer.Issuer` enforces `KeyID=sshca:<RequestID>`, ValidAfter=`now-30s`,
-ValidBefore=`now+TTL`, standard TTL ≤15 minutes, BreakGlass TTL ≤7 days,
+ValidBefore=`now+TTL`, standard TTL ≤60 minutes, BreakGlass TTL ≤7 days,
 BreakGlass single-principal/no-forwarding, and rejects UUID principals. Tests
 include `ssh-keygen -L` parsing for Ed25519 and ECDSA P-256.
 
@@ -92,6 +92,15 @@ to the SHA-256 of the DER certificate.
   (`device_uuid`, `subject_uuid`, `subject_type`, `client_type`). The enrolment
   body `platform` is registration metadata and is never passed to the policy,
   so a forged body platform cannot change approval capability.
+- Device, admin and approver tokens share claim construction but not lifetimes
+  (`devicetoken.TTLs`). `SSHCA_APPROVER_TOKEN_TTL_SECONDS` defaults to `300`;
+  admin tokens stay at a fixed 15 minutes, so an approval session can no longer
+  inherit the admin lifetime. Device and approver token verification share one
+  constant-time fingerprint comparison (`securecompare.FingerprintEqual`).
+- Approval-capability changes are auditable: `DEVICE_ENROLLED`,
+  `DEVICE_REVOKED` and `APPROVAL_CAPABILITY_REVOKED` record
+  `approval_capable`, the stored `subject_uuid`/`subject_account`, and
+  `approver_token_ttl_seconds` (the lifetime that applies to that capability).
 - `POST /v1/devices/{uuid}/revoke` requires `adminToken` and, when TLS is
   configured, a peer device certificate. It clears approval capability, marks
   the device revoked, queues every unexpired certificate serial (including
@@ -123,8 +132,177 @@ PENDING ──approve──▶ APPROVED ──MarkIssued──▶ ISSUED
 
 `revision` increments on every accepted mutation and drives optimistic
 concurrency. `required_approvals` may be 0/1/2; two-person approval requires two
-distinct Subject UUIDs and denies `SINGLE_DEVICE` mode. `required_approvals=0`
-goes straight to `APPROVED` but still requires a separate signing step.
+distinct Subject UUIDs and is incompatible with `SINGLE_DEVICE` mode.
+`SINGLE_DEVICE` mode requires exactly one approval. `required_approvals=0` is an
+auto-sign candidate only when policy sets `auto_sign_allowed=true` **and** a
+valid LocalGrant assertion is verified (see below); zero approvals never issue
+a certificate on their own.
+
+### Approval trust chain (T10)
+
+Every decision (`POST /v1/approvals/{request_id}/decision`) requires a
+device-signed assertion by default (policy `require_approval_assertion=true`);
+a stolen approver token alone cannot decide. The contract field stays optional
+so a deployment can set `require_approval_assertion=false`; an assertion that
+is presented is still verified, and `authenticated_at` freshness is always
+enforced.
+
+- The approver account, Subject UUID, device and auth method come from the
+  authenticated approver token plus the registered device record. Body
+  `approver.account`, `hostname`, `ip` and `auth_method` are display-only and
+  never override audit identity.
+- Only devices enrolled as a GUI client with `approval_capable=true` may list
+  or decide approvals. A headless or policy-demoted device gets `403`.
+- The canonical signed payload is UTF-8
+  `request_id + "\n" + decimal(expected_revision) + "\n" + decision`.
+  `approver.assertion` is standard base64 of the detached signature (Ed25519,
+  ECDSA P-256/384/521 with SHA-256, or RSA PKCS#1 v1.5 with SHA-256, key size
+  2048+), verified with the PKIX public key the device enrolled through its CSR
+  (`devices.signing_public_key_pem`).
+- Missing or invalid assertions return `403 FORBIDDEN` with
+  `errors[].code=ASSERTION_REQUIRED` / `ASSERTION_INVALID`; a stale/future
+  `approver.authenticated_at` (5 minute window, 30 second skew) returns
+  `403 FORBIDDEN` with `errors[].code=ASSERTION_EXPIRED`. When policy disables
+  the assertion gate, a missing assertion is accepted but an invalid one is
+  still rejected, and the freshness check still runs. The frozen
+  `problem.schema.json` enum has no `ASSERTION_*` top-level codes, so the
+  stable contract code stays `FORBIDDEN` and the precise code is carried in the
+  standard field-error array. A stale body `expected_revision` still returns
+  `409 REVISION_CONFLICT`.
+- `APPROVAL_GRANTED`/`APPROVAL_DENIED` audit records `Approver_UUID`,
+  `Approver_Account`, `Approver_Device_UUID`, `Approval_Method`, `reason`,
+  `Approval_Assertion_Verified` and `Approval_Authenticated_At`. The
+  assertion flag is written for every approval, including `false` on the
+  policy-gated token-only path.
+- Devices enrolled before migration `0006_s5_device_signing_key.sql` have no
+  registered signing key and fail closed until re-enrolled.
+
+### LocalGrant auto-sign (T11)
+
+`required_approvals=0` issues without a human only when all three hold: the
+policy returns `auto_sign_allowed=true`, the request carries `local_grant`, and
+the CA verifies that grant (`internal/localgrant`). The signed payload is UTF-8
+`grant_id|device_uuid|process_identity|target_uuid|principal|public_key_fingerprint_sha256|issued_at|expires_at`,
+with timestamps canonicalized to UTC and rendered as `time.RFC3339Nano`
+(`2026-12-09T08:00:00Z`). The signature is standard base64 of a detached
+signature verified with the enrolled device key
+(`devices.signing_public_key_pem`) — the same key used for approval assertions.
+
+Verification rejects a grant when:
+
+- the signature is missing or does not cover the canonical payload;
+- `device_uuid` is not the authenticated device;
+- `target_uuid` is not the request `Target_UUID`;
+- `principal` is not the request's single principal (multi-principal requests
+  cannot be satisfied by one grant);
+- `public_key_fingerprint_sha256` is not the request public key's SHA256
+  fingerprint;
+- `process_identity` is empty or outside the contract limits (it is bound by
+  the signature; the CA has no server-side process registry);
+- `expires_at - issued_at` is outside the server-enforced 1–1440 minute
+  (inclusive) window. Exactly 1 minute and exactly 1440 minutes are accepted;
+  59 seconds and 1441 minutes are rejected with `LIFETIME_INVALID`. The bound
+  is derived from the signed timestamps, so a client cannot turn a remembered
+  authorization into a long-lived credential;
+- the grant is expired, or `issued_at` is in the future beyond the 30 second
+  clock skew.
+
+A rejected grant returns `403 FORBIDDEN` with `LOCAL_GRANT_INVALID` plus a stable
+subreason in the detail (`EXPIRED`, `DEVICE_MISMATCH`, `TARGET_MISMATCH`,
+`PRINCIPAL_MISMATCH`, `FINGERPRINT_MISMATCH`, `SIGNATURE_MISSING`,
+`SIGNATURE_INVALID`, `LIFETIME_INVALID`, `NOT_YET_VALID`, `MALFORMED`). The
+request is persisted as `DENIED` and the audit outbox records `Grant_ID` and
+`Local_Grant_Status=REJECTED:<reason>`.
+
+A valid grant never widens policy: the policy TTL cap still applies, a policy
+`DENY` still wins, and single-device/two-person rules are unchanged. On success
+the request is auto-approved, signed and issued; `APPROVAL_GRANTED` carries
+`Grant_ID`, `Grant_Type=LOCAL_GRANT`, `Auto_Sign=true` and
+`Remembered_Authorization=true`, followed by `CERTIFICATE_ISSUED`. The CA cannot
+observe a client restart or screen lock; the client must drop the grant on
+restart/lock and present a new signature, and a changed process identity no
+longer matches a previously signed grant.
+### Two-person approval and policy-gated fallback (T12)
+
+- `required_approvals=2` keeps the S1 rule: two distinct Subject UUIDs and at
+  least one non-initiator. The second approval is additionally gated by the
+  policy-routed approver set, not by GUI capability alone.
+- The first decision must come from the request's primary routed device, or a
+  fallback GUI after the policy window: same-Subject devices by default, and
+  for a `SERVICE` request also devices owned by `Subject_Owner_UUID`. A
+  different-Subject GUI cannot jump in as the first signature.
+- The second approver must be in `Decision.ApproverDeviceUUIDs` (persisted as
+  `approver_device_uuids`, primary first). That set combines the primary route,
+  every matching `approver_routing.rules[]` device and explicit
+  `approver_routing.secondary_device_uuids`. An unlisted GUI gets `403`. The
+  fallback window never widens this set, so neither a same-Subject nor a
+  SERVICE-owner fallback device can fill the second slot unless policy routed
+  it (rule 20 / T12 unchanged).
+- `approver_routing.fallback_enabled` (default true) is the kill switch for the
+  fallback window. When false, a non-routed same-Subject (or SERVICE-owner)
+  device is rejected with `403` even after `fallback_after_seconds`; when true,
+  it may decide only after the window. The window itself defaults to 15 seconds
+  when `fallback_after_seconds` is omitted.
+- The pending inbox includes requests for the approver's Subject, `SERVICE`
+  requests owned by the approver's Subject (`Subject_Owner_UUID`), requests it
+  is the primary route for, and two-person requests where it is a routed
+  secondary approver. Postgres stores the routed set as JSONB
+  (`0008_s5_two_person_fallback.sql`).
+- Each accepted approval still emits its own `APPROVAL_GRANTED`/`APPROVAL_DENIED`
+  event with the authenticated approver Subject, device, method and reason, so
+  both signatures are independently auditable.
+
+### SERVICE owner and policy-approved cross-Subject primary routing (T20)
+
+- The primary routing target (`Approver_Device_UUID`) is normally a device of
+  the request Subject. For a `SERVICE` request it may also be a device of the
+  service's `Subject_Owner_UUID`; this owner route is the default and does not
+  require `allow_cross_subject`.
+- `approver_routing.allow_cross_subject` (default `false`) is a policy-controlled
+  cross-subject switch. When `true`, it widens routing; a primary device that belongs to a different Subject is
+  accepted only when policy resolved it through `approver_routing.rules[]` or
+  `designated_device_uuid`. A device supplied directly in the request body
+  (`Approver_Device_UUID`, reason `APPROVER_EXPLICIT`) is never policy
+  authorization; it is rejected with `403 FORBIDDEN` (data-dictionary §10 rule
+  18b, not `DEVICE_MISMATCH`).
+- The same rule is applied by create, the pending inbox and the decision
+  endpoint (`approvalRoutingDenial` / `canApproveRequest`), so a successful
+  create cannot turn into a `403` on list or decide. The create-time snapshot
+  is one typed `PrimaryApproverRoute` value (route kind plus the policy-controlled
+  cross-subject switch), persisted as `allow_cross_subject_approver` +
+  `approver_routing_reason` in `0009_s5_approver_owner_routing.sql`; rows
+  created before the key existed keep `false`. The persisted reason string
+  (`APPROVER_RULE[:name]`, `APPROVER_DESIGNATED`, …) is unchanged and parsed
+  once at the storage boundary.
+- After the fallback window the primary decision also opens to a device of the
+  service's `Subject_Owner_UUID`, so an offline service device does not block
+  the owner. This owner fallback applies to the first/primary decision only and
+  is never added to `ApproverDeviceUUIDs`; the second approver still requires a
+  policy-routed device.
+- Rule 18a is unchanged: every approval's device must still belong to that
+  approval's authenticated Subject. `allow_cross_subject` only affects the
+  primary routing target and never gates the second approver (rule 20 / T12).
+- Create rejections are persisted as `DENIED` with `APPROVER_ROUTING_DENIED`
+  plus the resolution reason for audit. Allowed owner/cross-Subject routes add
+  `APPROVER_OWNER_ROUTE` / `APPROVER_CROSS_SUBJECT_ALLOWED` to
+  `Policy_Reasons`.
+- Single-request approval detail (`GET /v1/approvals/{id}`) and decision
+  routing rejections do not create or mutate a request. They return
+  `403 FORBIDDEN` and emit one structured `Warn` log record with `request_id`,
+  the authenticated `approver_subject_uuid` / `approver_device_uuid`, a stable
+  `reason_code` (`APPROVER_ROUTING_DENIED`) and the human-readable `reason`.
+  The bulk pending endpoint (`GET /v1/approvals/pending`) does not reject and
+  does not log: it silently filters out requests the caller cannot approve.
+  These log records are the only denial record for the single-request paths
+  today.
+- **T20 AC8 remains open.** The frozen `AuditEvent` enum has no routing-denial
+  event, so single-request detail/decide rejections are not written to the audit outbox. The
+  contract follow-up is
+  https://github.com/wuyuzaddd/ssh-ca-center/issues/33 (T28) and the CA
+  implementation is
+  https://github.com/wuyuzaddd/ssh-ca-center/issues/34 (T29). T25 adds the
+  structured log and tests above; it does not close AC8 and does not add a
+  contract event type.
 
 ## Run
 
@@ -145,17 +323,22 @@ service refuses to start without them. Environment variables:
 |---|---|
 | `SSHCA_LISTEN_ADDR` | `127.0.0.1:8443` |
 | `SSHCA_DEFAULT_TTL_SECONDS` | `300` |
-| `SSHCA_MAX_TTL_SECONDS` | `900` |
+| `SSHCA_MAX_TTL_SECONDS` | `3600` |
 | `SSHCA_BREAK_GLASS_MAX_TTL_SECONDS` | `604800` |
 | `SSHCA_APPROVAL_WINDOW_SECONDS` | `120` |
 | `SSHCA_CLOCK_SKEW_SECONDS` | `30` |
 | `SSHCA_EXPIRY_INTERVAL_SECONDS` | `15` |
 | `SSHCA_IDEMPOTENCY_TTL_SECONDS` | `86400` |
+| `SSHCA_REQUEST_RETENTION_SECONDS` | `86400` (EXPIRED request stays queryable, then 410) |
+| `SSHCA_CLEANUP_INTERVAL_SECONDS` | `3600` (purge worker cadence) |
+| `SSHCA_TRUSTED_PROXY_CIDRS` | empty: never trust `X-Forwarded-For` |
+| `SSHCA_VPN_EGRESS_CIDRS` | empty: no VPN egress classification |
 | `SSHCA_DEVICE_CA_CERT_FILE` / `SSHCA_DEVICE_CA_KEY_FILE` | empty: ephemeral dev CA |
 | `SSHCA_TLS_CERT_FILE` / `SSHCA_TLS_KEY_FILE` | empty: plain HTTP (dev only) |
 | `SSHCA_TOKEN_HMAC_SECRET` | empty: ephemeral dev secret |
 | `SSHCA_DEVICE_CERT_TTL_SECONDS` | `7776000` (90d) |
 | `SSHCA_DEVICE_TOKEN_TTL_SECONDS` | `900` |
+| `SSHCA_APPROVER_TOKEN_TTL_SECONDS` | `300` |
 | `SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS` | `86400` |
 | `SSHCA_APPROVAL_IDLE_REVOKE_SECONDS` | `5184000` (60d) |
 | `SSHCA_HEARTBEAT_IDLE_REVOKE_SECONDS` | `2592000` (30d) |
@@ -180,6 +363,13 @@ service refuses to start without them. Environment variables:
 `/healthz` is liveness; `/readyz` checks Postgres. S2 device and S5
 certificate/approval routes are implemented; S6 trust/KRL and S7 audit upload
 remain contract-shaped `501` stubs until their owning sessions.
+
+An `EXPIRED` request remains readable through `SSHCA_REQUEST_RETENTION_SECONDS`;
+after the cleanup worker purges it, polling returns `410 REQUEST_EXPIRED`.
+Unknown request ids remain `404 REQUEST_NOT_FOUND`. Only peers inside
+`SSHCA_TRUSTED_PROXY_CIDRS` may supply the observed client address through
+`X-Forwarded-For`; otherwise the transport remote address is authoritative. The
+declared, observed and effective public IP are all retained in the audit event.
 
 When TLS is configured, the server presents `SSHCA_TLS_*`, requests a client
 certificate if one is supplied (`VerifyClientCertIfGiven`, so enrolment can use
@@ -218,21 +408,27 @@ SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disa
 
 Evaluation never signs a certificate. The S5 API layer applies the returned
 `TTLCap`, `RequiredApprovals`, `AutoSignAllowed`, `ApproverDeviceUUID`,
-`ApproverFallback` and `SingleDeviceMode`, then stores `PolicyID` /
-`PolicyReasons` on the request. The audit outbox writes `Policy_ID`,
-`Policy_Decision` and `Policy_Reasons` with `REQUEST_RECEIVED`.
+`PrimaryApproverRoute` (typed route + `allow_cross_subject` snapshot),
+`ApproverDeviceUUIDs`, `ApproverFallback`, `ApproverFallbackEnabled` and
+`SingleDeviceMode`, then stores `PolicyID` / `PolicyReasons` on the request.
+The audit outbox writes `Policy_ID`, `Policy_Decision` and `Policy_Reasons`
+with `REQUEST_RECEIVED`.
 
 YAML fields (top level unless noted):
 
 | Field | Meaning |
 |---|---|
-| `single_device_mode` | Deployment is single-GUI-device; approvals are capped at 1 and the decision echoes the flag |
-| `required_approvals` | `0/1/2`, default 1; target groups may raise it |
-| `auto_sign_allowed` | Policy permits the LocalGrant fast path; final auto-sign also requires a verified LocalGrant assertion |
+| `single_device_mode` | Deployment is single-GUI-device; requires exactly 1 approval and the decision echoes the flag. Load-time validation rejects `required_approvals` 0/2 globally or in any target group |
+| `required_approvals` | `0/1/2`, default 1; target groups may raise it (but must stay 1 in single-device mode). `0` requires `auto_sign_allowed=true` |
+| `auto_sign_allowed` | Policy permits the LocalGrant fast path; final auto-sign also requires a verified LocalGrant assertion (T11). A zero-approval request without a valid grant is rejected |
 | `break_glass_allowed` | Policy permits pre-issued BreakGlass cache certificates |
+| `require_approval_assertion` | Gate for the device-signed approval assertion, default `true`. `false` allows a token-only decision when no assertion is presented; a presented assertion is still verified and `authenticated_at` freshness is unchanged |
 | `approver_routing.default_self` | GUI initiator is its own default approver |
 | `approver_routing.designated` / `designated_device_uuid` | Fallback GUI device when self-approval/rules do not resolve |
-| `approver_routing.fallback_after_seconds` | Policy-controlled fallback window, `1–300`; returned as `Decision.ApproverFallback` (no hard-coded 15s in S5) |
+| `approver_routing.fallback_after_seconds` | Policy-controlled fallback window, `1–300`, default 15; returned as `Decision.ApproverFallback` (no hard-coded 15s in S5) |
+| `approver_routing.fallback_enabled` | Fallback kill switch, default `true`; `false` blocks non-routed same-Subject devices (and SERVICE-owner devices) with `403` instead of opening the request |
+| `approver_routing.allow_cross_subject` | Monotonic primary-route switch, default `false`; when `true`, a different-Subject primary device is accepted only if resolved by `rules[]` or `designated_device_uuid` (never a body-supplied device). Does not affect the second approver |
+| `approver_routing.secondary_device_uuids[]` | Additional routed approvers for two-person requests; merged with primary and matching rule devices into `Decision.ApproverDeviceUUIDs` |
 | `approver_routing.rules[]` | Ordered routing rules; match `target_groups`, `cmdb_groups`, `idp_groups`, platform, client type, app context, connection mode, principals |
 | `target_groups[].cmdb_groups` | Match CMDB target attributes |
 | `target_groups[].idp_groups` | Additionally require an IdP subject group |
@@ -246,6 +442,15 @@ remains the base policy, OPA can only deny/tighten, and every OPA timeout or
 error fails closed. OPA receives the same IdP/CMDB groups as the YAML provider. `SSHCA_POLICY_OPA_TOKEN` / `SSHCA_POLICY_ATTRIBUTE_TOKEN`
 set a Bearer token; timeouts are configured in seconds.
 
+An OPA `ALLOW` never replaces the YAML decision. It may only tighten it: lower
+`TTLCap`, raise `RequiredApprovals` (supplying an approver when it does), or
+disable `AutoSignAllowed`. It cannot raise the cap, lower approvals, enable
+auto-sign, or grant device approval capability. The YAML policy source is split
+into `schema.go` (types and defaults), `validation.go` (load-time rules) and
+`evaluate.go` (request evaluation); validation reuses `internal/domain` for
+UUID, principal account, app-context, client-type and certificate-purpose
+rules.
+
 Fail-closed rules:
 
 - Invalid input, unknown target, principal outside the allowlist, disallowed
@@ -255,13 +460,20 @@ Fail-closed rules:
 - Auto-sign is only reported when both the policy allows it and a verified
   LocalGrant assertion is present; otherwise the request follows the normal
   approval count. The CA never signs offline.
+- Zero approvals never bypass single-device mode: `single_device_mode=true`
+  returns exactly one required approval or DENY. A policy that combines zero
+  approvals with `auto_sign_allowed=false` is rejected at load, and a matched
+  target group that disables auto-sign yields DENY rather than an unapproved
+  ALLOW.
 - A `LINUX_HEADLESS` initiator is never approval-capable. It must carry
   `Approver_Device_UUID` or match an approver rule; GUI self-approval is only
   applied when the registered client type is a GUI and approval-capable.
-- Two-person approval (`required_approvals=2`) disables auto-sign; single-device
-  mode caps approvals at one and records the exception reason.
+- Two-person approval (`required_approvals=2`) disables auto-sign and requires
+  the second device to be policy-routed (`Decision.ApproverDeviceUUIDs`), not
+  merely GUI-capable; single-device mode requires exactly one approval and every
+  request/audit record carries `SINGLE_DEVICE_EXCEPTION` in `Policy_Reasons`.
 - BreakGlass must be explicitly enabled by defaults or a matching target group;
-  cache TTL is capped at 7 days and standard certificates at 15 minutes.
+  cache TTL is capped at 7 days and standard certificates at 60 minutes.
 
 YAML test vectors live in `internal/policy/testdata/` and run in CI:
 
@@ -273,27 +485,49 @@ go vet ./...
 
 The YAML schema is strict: unknown keys, a target group that matches every
 target (no `target_uuids`/`cmdb_groups`), invalid UUIDs, TTL caps outside the
-contract range and `required_approvals` outside 0–2 are rejected at load time.
+contract range, `required_approvals` outside 0–2, `required_approvals=0` without
+`auto_sign_allowed=true`, and any approval count other than 1 in
+`single_device_mode` are rejected at load time.
 
 ## Certificate and approval API (S5)
 
-`internal/api/certificates.go` implements the frozen contract routes and maps
-every response into the generated `sshca.local/contract` types. The handlers
+`internal/api/certificates.go` owns the S5 route registration and options;
+handlers are split by use case: `certificate_create.go`, `certificate_status.go`,
+`certificate_pending.go`, `certificate_decision.go`, with wire mapping in
+`certificate_mapping.go`, approval routing in `certificate_routing.go`, cursor
+encoding in `certificate_cursor.go`, and error mapping in `problem.go`. Every
+response is mapped into the generated `sshca.local/contract` types. The handlers
 never hand-write a parallel wire DTO.
 
-- `POST /v1/certificates` requires a device token plus mTLS. The authenticated
-  device must equal `Initiator_UUID` or `TransportHop_UUID`. The public key is
+Contract tests in `internal/api/contract_*_test.go` load the real
+`api/openapi.yaml` and `schemas/*.schema.json` from the contract checkout
+(`SSHCA_CONTRACT_DIR`, or the sibling `../sshCA-center` layout). They validate
+every request fixture, every implemented success/error response, and the
+`problem.schema.json` code enum. `contract_examples_test.go` also validates the
+contract's own valid and invalid examples, so the schema evaluator cannot pass
+by being too permissive.
+
+- `POST /v1/certificates` requires a device token plus mTLS. In v1 the
+  authenticated device must equal `Initiator_UUID`; `TransportHop_UUID` is a
+  declared forwarding peer that must resolve to an enrolled, non-revoked
+  device with a matching hostname. v1 does not support hop-authenticated
+  requests. The public key is
   parsed and, when supplied, its SHA-256 fingerprint is recomputed. `Idempotency-Key`
   is mandatory and scoped to the device.
 - Policy is evaluated before persistence. A provider error or `DENY` is
   fail-closed: the request is persisted as `DENIED` with
   `Policy_ID`/`Policy_Decision`/`Policy_Reasons` (so the audit outbox records
   the denial) and the caller receives an RFC 9457 problem.
-- On `ALLOW`, S5 applies `Decision.EffectiveTTL`, `RequiredApprovals`,
-  `SingleDeviceMode`, `ApproverFallback` and `ApproverDeviceUUID`; the routed
-  approver is re-checked against the S2 device table for GUI +
-  `approval_capable` + Subject ownership. `required_approvals=0` auto-approves
-  and signs online; the CA never signs offline.
+- On `ALLOW`, S5 validates the approval semantics before applying anything:
+  single-device mode must return exactly 1 approval; zero approvals must carry
+  `AutoSignAllowed=true` **and** a verified LocalGrant assertion, otherwise the
+  request is rejected with `FORBIDDEN`. S5 then applies
+  `Decision.EffectiveTTL`, `RequiredApprovals`, `SingleDeviceMode`,
+  `ApproverFallback`, `ApproverFallbackEnabled`, `ApproverDeviceUUID` and
+  `ApproverDeviceUUIDs`; the routed approver is re-checked against the S2 device
+  table for GUI + `approval_capable` + Subject ownership.
+  The CA never signs offline and never issues a zero-approval request without
+  verified auto-sign authorization.
 - `GET /v1/certificates/{id}` returns the current status, supports
   `If-None-Match`/`ETag` 304 and `wait_seconds` long polling up to 25 seconds.
   A certificate is returned only for `ISSUED`.
@@ -301,13 +535,23 @@ never hand-write a parallel wire DTO.
   approver token and call `DeviceService.AuthorizeApprover` before reading.
   Headless devices are rejected with 403. The routed GUI has a
   policy-controlled exclusive window (`Decision.ApproverFallback`), after which
-  same-Subject GUI devices may see the request. The inbox is ordered by
-  `(created_at, request_id)` with an opaque cursor.
+  same-Subject GUI devices may see the request when
+  `Decision.ApproverFallbackEnabled` is true; for a `SERVICE` request the
+  service owner's devices are included too. The inbox also includes routed
+  secondary approvers, is ordered by `(created_at, request_id)`, and uses an
+  opaque cursor. Pending snapshots map audit facts to risk: when
+  `IP_Resolution=AMBIGUOUS` (declared and observed public addresses cannot be
+  reconciled), `risk.flags` carries both `SOURCE_IP_MISMATCH` and
+  `IP_AMBIGUOUS` and `risk.level` is `HIGH`. `HIGH` rather than `CRITICAL` is
+  deliberate: the device/approval chain is authenticated, but the network
+  origin is unverifiable, so the approver must inspect the request.
 - `POST /v1/approvals/{id}/decision` requires `expected_revision`, matches the
   body device UUID to the authenticated approver device, records the decision
   through the S1 state machine, then signs on `APPROVED`. `RecordApprovalActivity`
   runs after a successful decision. Two-person approval uses the S1 invariant of
-  two distinct Subject UUIDs with at least one non-initiator.
+  two distinct Subject UUIDs with at least one non-initiator, plus the API rule
+  that the first decision is the primary route and the second is a routed
+  approver device from `Decision.ApproverDeviceUUIDs`.
 - Signing uses `signer.Issuer`; failures are stored as terminal `FAILED` with a
   contract failure code (`KMS_UNAVAILABLE`, `KMS_POLICY_DENIED`,
   `SIGNING_TIMEOUT`, `INVALID_PUBLIC_KEY`, `INTERNAL_ERROR`). The issued
@@ -320,6 +564,11 @@ never hand-write a parallel wire DTO.
 Approver tokens are verified through `ApproverAuthenticator`. `cmd/ca-service`
 wires the internal HMAC manager as the development/local verifier; production
 IdP federation and assertion verification remain follow-ups in `TODO.md`.
+The internal manager issues approver tokens with their own
+`SSHCA_APPROVER_TOKEN_TTL_SECONDS` lifetime (default 300s), bound to the GUI
+device UUID, AMR and mTLS fingerprint. S5 must keep calling
+`DeviceService.AuthorizeApprover` after token verification so a revoked or
+non-approval-capable device cannot use an otherwise valid token.
 
 ## Security invariants
 

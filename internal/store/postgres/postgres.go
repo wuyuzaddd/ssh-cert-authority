@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -110,11 +111,18 @@ const requestColumns = `
 	target_uuid, target_hostname, target_ip,
 	connection_mode, app_context, app_context_source,
 	transport_hop_uuid, transport_hop_hostname, transport_hop_ip, transport_hop_session_id,
-	required_approvals, single_device_mode, approver_fallback_seconds, policy_id, policy_reasons, policy_decision, policy_denied,
-	certificate_options, decision, failure, certificate`
+	required_approvals, single_device_mode, approver_fallback_seconds, approver_fallback_enabled, approver_device_uuids,
+	allow_cross_subject_approver, approver_routing_reason,
+	policy_id, policy_reasons, policy_decision, policy_denied,
+	certificate_options, decision, failure, certificate, purged_at,
+	observed_source_ip, effective_public_ip, ip_resolution, declared_ip_class, observed_ip_class`
 
 func (b *baseRepo) CreateRequest(ctx context.Context, r *domain.Request) error {
 	reasons, err := encodeJSON(r.PolicyReasons, []byte("[]"))
+	if err != nil {
+		return err
+	}
+	approverUUIDs, err := encodeJSON(r.ApproverDeviceUUIDs, []byte("[]"))
 	if err != nil {
 		return err
 	}
@@ -135,7 +143,8 @@ func (b *baseRepo) CreateRequest(ctx context.Context, r *domain.Request) error {
 	_, err = b.q.Exec(ctx, `
 		INSERT INTO certificate_requests (`+requestColumns+`)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
-		        $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44)`,
+		        $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,
+		        $41,$42,$43,$44,$45,$46,$47,$48,$49,$50,$51,$52,$53,$54)`,
 		r.ID, string(r.Status), r.Revision, r.CreatedAt, r.UpdatedAt, r.ExpiresAt,
 		r.RequestedTTLSeconds, r.EffectiveTTLSeconds, string(r.CertificatePurpose), r.BreakGlassEntitlementID,
 		r.Principals, r.PublicKey, r.PublicKeyFingerprintSHA256,
@@ -146,8 +155,11 @@ func (b *baseRepo) CreateRequest(ctx context.Context, r *domain.Request) error {
 		r.Audit.TargetUUID, r.Audit.TargetHostname, r.Audit.TargetIP,
 		string(r.Audit.ConnectionMode), r.Audit.AppContext, string(r.Audit.AppContextSource),
 		nullableText(r.Audit.TransportHopUUID), r.Audit.TransportHopHostname, r.Audit.TransportHopIP, r.Audit.TransportHopSessionID,
-		r.RequiredApprovals, r.SingleDeviceMode, r.ApproverFallbackSeconds, r.PolicyID, reasons, r.PolicyDecision, r.PolicyDenied,
-		options, decision, failure, certificate)
+		r.RequiredApprovals, r.SingleDeviceMode, r.ApproverFallbackSeconds, r.ApproverFallbackEnabled, approverUUIDs,
+		r.PrimaryApproverRoute.AllowCrossSubject, r.PrimaryApproverRoute.Reason(),
+		r.PolicyID, reasons, r.PolicyDecision, r.PolicyDenied,
+		options, decision, failure, certificate, r.PurgedAt,
+		r.Audit.ObservedSourceIP, r.Audit.EffectivePublicIP, string(r.Audit.IPResolution), string(r.Audit.DeclaredIPClass), string(r.Audit.ObservedIPClass))
 	if err != nil {
 		return fmt.Errorf("insert certificate request: %w", err)
 	}
@@ -219,27 +231,13 @@ func (b *baseRepo) ListExpiredRequests(ctx context.Context, now time.Time, limit
 	return out, rows.Err()
 }
 
-func (b *baseRepo) ListPendingRequests(ctx context.Context, subjectUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
-	var (
-		rows pgx.Rows
-		err  error
-	)
-	if after == nil {
-		rows, err = b.q.Query(ctx, `
-			SELECT `+requestColumns+`
-			FROM certificate_requests
-			WHERE status = 'PENDING' AND subject_uuid = $1
-			ORDER BY created_at, request_id
-			LIMIT $2`, subjectUUID, limit)
-	} else {
-		rows, err = b.q.Query(ctx, `
-			SELECT `+requestColumns+`
-			FROM certificate_requests
-			WHERE status = 'PENDING' AND subject_uuid = $1
-			  AND (created_at, request_id) > ($2::timestamptz, $3::uuid)
-			ORDER BY created_at, request_id
-			LIMIT $4`, subjectUUID, after.CreatedAt, after.RequestID, limit)
-	}
+func (b *baseRepo) ListExpiredRequestsForPurge(ctx context.Context, expiredBefore time.Time, limit int) ([]*domain.Request, error) {
+	rows, err := b.q.Query(ctx, `
+		SELECT `+requestColumns+`
+		FROM certificate_requests
+		WHERE status = 'EXPIRED' AND purged_at IS NULL AND updated_at <= $1
+		ORDER BY updated_at, request_id
+		LIMIT $2`, expiredBefore, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -254,6 +252,85 @@ func (b *baseRepo) ListPendingRequests(ctx context.Context, subjectUUID string, 
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (b *baseRepo) MarkRequestPurged(ctx context.Context, id string, at time.Time) (bool, error) {
+	tag, err := b.q.Exec(ctx, `
+		UPDATE certificate_requests
+		SET purged_at = $2
+		WHERE request_id = $1 AND status = 'EXPIRED' AND purged_at IS NULL`, id, at)
+	if err != nil {
+		return false, fmt.Errorf("mark certificate request purged: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		return true, nil
+	}
+	var exists bool
+	if err := b.q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM certificate_requests WHERE request_id = $1)`, id).Scan(&exists); err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, domain.ErrNotFound
+	}
+	return false, nil
+}
+
+func (b *baseRepo) ListPendingRequests(ctx context.Context, subjectUUID, deviceUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
+	// Validate the device UUID in Go so a malformed value is an application
+	// error rather than a Postgres ::uuid cast failure, and so memory and
+	// Postgres return the same sentinel.
+	if deviceUUID != "" && !domain.IsUUID(deviceUUID) {
+		return nil, domain.ErrInvalidRequest
+	}
+	// The Subject/owner arm mirrors domain.AuditContext.SubjectIsRequesterOrOwner:
+	// a NULL subject or owner never matches, the owner fallback applies only to
+	// SERVICE requests, and an empty device UUID leaves only the Subject/owner
+	// arms. SQL cannot call the Go helper, so the null/empty guards are explicit
+	// here and covered by a memory/Postgres parity test.
+	rows, err := b.q.Query(ctx, `
+		SELECT `+requestColumns+`
+		FROM certificate_requests
+		WHERE status = 'PENDING'
+		  AND (subject_uuid = $1::uuid
+		       OR (subject_type = 'SERVICE'
+		           AND subject_owner_uuid IS NOT NULL
+		           AND subject_owner_uuid = $1::uuid)
+		       OR ($2::uuid IS NOT NULL
+		           AND (approver_device_uuid = $2::uuid
+		                OR approver_device_uuids ? $2::text)))
+		  AND ($3::timestamptz IS NULL
+		       OR (created_at, request_id) > ($3::timestamptz, $4::uuid))
+		ORDER BY created_at, request_id
+		LIMIT $5`,
+		nullableText(subjectUUID), nullableText(deviceUUID), cursorCreatedAt(after), cursorRequestID(after), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*domain.Request
+	for rows.Next() {
+		r, err := scanRequest(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func cursorCreatedAt(after *domain.RequestCursor) *time.Time {
+	if after == nil {
+		return nil
+	}
+	return &after.CreatedAt
+}
+
+func cursorRequestID(after *domain.RequestCursor) *string {
+	if after == nil {
+		return nil
+	}
+	return &after.RequestID
 }
 
 func (b *baseRepo) ListApprovals(ctx context.Context, requestID string) ([]domain.Approval, error) {
@@ -284,6 +361,50 @@ func (b *baseRepo) ListApprovals(ctx context.Context, requestID string) ([]domai
 			a.ApproverDeviceUUID = *approverDev
 		}
 		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ListApprovalsForRequests is the batched form used by the pending inbox: one
+// query serves a whole candidate page. Unknown IDs simply have no rows.
+func (b *baseRepo) ListApprovalsForRequests(ctx context.Context, requestIDs []string) (map[string][]domain.Approval, error) {
+	out := make(map[string][]domain.Approval, len(requestIDs))
+	if len(requestIDs) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, len(requestIDs))
+	args := make([]any, len(requestIDs))
+	for i, requestID := range requestIDs {
+		placeholders[i] = fmt.Sprintf("$%d", i+1)
+		args[i] = requestID
+		out[requestID] = nil
+	}
+	rows, err := b.q.Query(ctx, `
+		SELECT approval_id, request_id, approver_subject_uuid, approver_account, approver_device_uuid,
+		       decision, reason, auth_method, decided_at, request_revision
+		FROM approvals
+		WHERE request_id IN (`+strings.Join(placeholders, ", ")+`)
+		ORDER BY request_id, decided_at, approval_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			a           domain.Approval
+			decision    string
+			approverDev *string
+		)
+		if err := rows.Scan(&a.ID, &a.RequestID, &a.ApproverSubjectUUID, &a.ApproverAccount,
+			&approverDev, &decision, &a.Reason, &a.AuthMethod, &a.DecidedAt, &a.RequestRevision); err != nil {
+			return nil, err
+		}
+		a.Decision = domain.Decision(decision)
+		if approverDev != nil {
+			a.ApproverDeviceUUID = *approverDev
+		}
+		out[a.RequestID] = append(out[a.RequestID], a)
 	}
 	return out, rows.Err()
 }
@@ -373,8 +494,16 @@ func scanRequest(row pgx.Row) (*domain.Request, error) {
 		transportHopUUID             *string
 
 		policyReasons     []byte
+		approverUUIDs     []byte
 		options, decision []byte
 		failure, certJSON []byte
+		purgedAt          *time.Time
+
+		observedSourceIP, effectivePublicIP            string
+		ipResolution, declaredIPClass, observedIPClass string
+
+		allowCrossSubject bool
+		routingReason     string
 	)
 	err := row.Scan(
 		&r.ID, &status, &r.Revision, &r.CreatedAt, &r.UpdatedAt, &r.ExpiresAt,
@@ -385,14 +514,18 @@ func scanRequest(row pgx.Row) (*domain.Request, error) {
 		&r.Audit.TargetUUID, &r.Audit.TargetHostname, &r.Audit.TargetIP,
 		&connectionMode, &appContext, &appContextSource,
 		&transportHopUUID, &r.Audit.TransportHopHostname, &r.Audit.TransportHopIP, &r.Audit.TransportHopSessionID,
-		&r.RequiredApprovals, &r.SingleDeviceMode, &r.ApproverFallbackSeconds, &r.PolicyID, &policyReasons, &r.PolicyDecision, &r.PolicyDenied,
-		&options, &decision, &failure, &certJSON,
+		&r.RequiredApprovals, &r.SingleDeviceMode, &r.ApproverFallbackSeconds, &r.ApproverFallbackEnabled, &approverUUIDs,
+		&allowCrossSubject, &routingReason,
+		&r.PolicyID, &policyReasons, &r.PolicyDecision, &r.PolicyDenied,
+		&options, &decision, &failure, &certJSON, &purgedAt,
+		&observedSourceIP, &effectivePublicIP, &ipResolution, &declaredIPClass, &observedIPClass,
 	)
 	if err != nil {
 		return nil, err
 	}
 
 	r.Status = domain.Status(status)
+	r.PrimaryApproverRoute = domain.ParseApproverRoute(routingReason, allowCrossSubject)
 	r.CertificatePurpose = domain.CertificatePurpose(purpose)
 	r.Audit.SubjectType = domain.SubjectType(subjectType)
 	r.Audit.ConnectionMode = domain.ConnectionMode(connectionMode)
@@ -415,6 +548,11 @@ func scanRequest(row pgx.Row) (*domain.Request, error) {
 	if len(policyReasons) > 0 {
 		if err := json.Unmarshal(policyReasons, &r.PolicyReasons); err != nil {
 			return nil, fmt.Errorf("decode policy reasons: %w", err)
+		}
+	}
+	if len(approverUUIDs) > 0 {
+		if err := json.Unmarshal(approverUUIDs, &r.ApproverDeviceUUIDs); err != nil {
+			return nil, fmt.Errorf("decode approver device UUIDs: %w", err)
 		}
 	}
 	if len(options) > 0 {
@@ -441,6 +579,14 @@ func scanRequest(row pgx.Row) (*domain.Request, error) {
 	if len(certJSON) > 0 {
 		r.Certificate = certJSON
 	}
+	if purgedAt != nil {
+		r.PurgedAt = purgedAt
+	}
+	r.Audit.ObservedSourceIP = observedSourceIP
+	r.Audit.EffectivePublicIP = effectivePublicIP
+	r.Audit.IPResolution = domain.IPResolution(ipResolution)
+	r.Audit.DeclaredIPClass = domain.IPClass(declaredIPClass)
+	r.Audit.ObservedIPClass = domain.IPClass(observedIPClass)
 	return &r, nil
 }
 

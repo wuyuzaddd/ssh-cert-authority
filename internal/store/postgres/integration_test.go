@@ -85,12 +85,36 @@ func TestIntegrationMigrationsAreRepeatable(t *testing.T) {
 	if err := postgres.Migrate(ctx, store.Pool()); err != nil {
 		t.Fatalf("third migrate: %v", err)
 	}
-	var count int
-	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&count); err != nil {
+	entries, err := os.ReadDir("migrations")
+	if err != nil {
+		t.Fatalf("read embedded migrations: %v", err)
+	}
+	var count, distinct int
+	if err := store.Pool().QueryRow(ctx,
+		`SELECT count(*), count(DISTINCT version) FROM schema_migrations`).Scan(&count, &distinct); err != nil {
 		t.Fatal(err)
 	}
-	if count != 5 {
-		t.Fatalf("schema_migrations rows = %d, want 5", count)
+	if count != distinct {
+		t.Fatalf("schema_migrations has duplicate versions: total=%d distinct=%d", count, distinct)
+	}
+	if count < len(entries) {
+		t.Fatalf("schema_migrations rows = %d, want at least %d", count, len(entries))
+	}
+	// Every embedded migration must be recorded. Extra rows can come from
+	// another branch sharing the integration database; the repeatability check
+	// does not depend on an exact global count.
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		var applied bool
+		if err := store.Pool().QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, entry.Name()).Scan(&applied); err != nil {
+			t.Fatal(err)
+		}
+		if !applied {
+			t.Fatalf("migration %s was not recorded", entry.Name())
+		}
 	}
 	for _, table := range []string{
 		"certificate_requests", "approvals", "devices", "subjects", "idempotency_keys",
@@ -142,6 +166,9 @@ func TestIntegrationS5RequestOptionsAndPendingList(t *testing.T) {
 	req.PolicyReasons = []string{"TARGET_GROUP_MATCHED:test"}
 	req.PolicyTTLCapSeconds = 300
 	req.ApproverFallbackSeconds = 42
+	req.ApproverFallbackEnabled = true
+	req.Audit.ApproverDeviceUUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	req.ApproverDeviceUUIDs = []string{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}
 	permitPTY := true
 	req.CertificateOptions = &domain.CertificateOptions{PermitPTY: &permitPTY, SourceAddress: []string{"10.0.0.0/8"}}
 	created, _, err := svc.CreateRequest(ctx, req, "create-s5", "hash-s5")
@@ -152,8 +179,12 @@ func TestIntegrationS5RequestOptionsAndPendingList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.PolicyID != "policy-test" || got.PolicyDecision != "ALLOW" || len(got.PolicyReasons) != 1 || got.ApproverFallbackSeconds != 42 {
+	if got.PolicyID != "policy-test" || got.PolicyDecision != "ALLOW" || len(got.PolicyReasons) != 1 ||
+		got.ApproverFallbackSeconds != 42 || !got.ApproverFallbackEnabled {
 		t.Fatalf("policy metadata not persisted: %+v", got)
+	}
+	if len(got.ApproverDeviceUUIDs) != 2 || got.ApproverDeviceUUIDs[1] != "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" {
+		t.Fatalf("routed approvers not persisted: %v", got.ApproverDeviceUUIDs)
 	}
 	if got.CertificateOptions == nil || len(got.CertificateOptions.SourceAddress) != 1 || got.CertificateOptions.PermitPTY == nil || !*got.CertificateOptions.PermitPTY {
 		t.Fatalf("certificate options not persisted: %+v", got.CertificateOptions)
@@ -164,6 +195,29 @@ func TestIntegrationS5RequestOptionsAndPendingList(t *testing.T) {
 	}
 	if len(page) != 1 || page[0].ID != got.ID {
 		t.Fatalf("unexpected pending page: %+v", page)
+	}
+	// The optional cursor must work through the same query as the first page:
+	// paging past the only request returns an empty page, not the request again.
+	past, err := svc.ListPendingRequests(ctx, got.Audit.SubjectUUID, &domain.RequestCursor{CreatedAt: got.CreatedAt, RequestID: got.ID}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(past) != 0 {
+		t.Fatalf("cursor page = %+v, want empty", past)
+	}
+	routed, err := svc.ListPendingRequestsForApprover(ctx, "99999999-9999-4999-8999-999999999999", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(routed) != 1 || routed[0].ID != got.ID {
+		t.Fatalf("secondary routed approver inbox = %+v, want request %s", routed, got.ID)
+	}
+	unrouted, err := svc.ListPendingRequestsForApprover(ctx, "99999999-9999-4999-8999-999999999999", "cccccccc-cccc-4ccc-8ccc-cccccccccccc", nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unrouted) != 0 {
+		t.Fatalf("unrouted device inbox = %+v, want empty", unrouted)
 	}
 }
 
@@ -281,6 +335,224 @@ func TestIntegrationExpiry(t *testing.T) {
 	}
 }
 
+func TestIntegrationRetentionPurgeAndGone(t *testing.T) {
+	store, svc := integrationStore(t)
+	ctx := context.Background()
+	req, _, err := svc.CreateRequest(ctx, integrationRequest(), "create-purge-1", "hash-purge-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Pool().Exec(ctx,
+		`UPDATE certificate_requests SET expires_at = now() - interval '1 second' WHERE request_id = $1`, req.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := svc.ExpireDue(ctx, 10); err != nil || n != 1 {
+		t.Fatalf("ExpireDue = %d, %v; want 1, nil", n, err)
+	}
+
+	// Inside retention the expired request is still readable (EXPIRED, not 410).
+	if n, err := svc.PurgeExpired(ctx, time.Hour, 10); err != nil || n != 0 {
+		t.Fatalf("purge inside retention = %d, %v; want 0, nil", n, err)
+	}
+	got, err := svc.GetRequest(ctx, req.ID)
+	if err != nil {
+		t.Fatalf("expired request should be readable before purge: %v", err)
+	}
+	if got.Status != domain.StatusExpired || got.PurgedAt != nil {
+		t.Fatalf("request before purge = %s/%v, want EXPIRED/nil", got.Status, got.PurgedAt)
+	}
+	if _, err := svc.GetRequest(ctx, "99999999-9999-4999-8999-999999999999"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("unknown request error = %v, want ErrNotFound", err)
+	}
+
+	// Once the retention window elapsed, the tombstone makes polling Gone.
+	if _, err := store.Pool().Exec(ctx,
+		`UPDATE certificate_requests SET updated_at = now() - interval '2 hours' WHERE request_id = $1`, req.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := svc.PurgeExpired(ctx, time.Hour, 10); err != nil || n != 1 {
+		t.Fatalf("PurgeExpired = %d, %v; want 1, nil", n, err)
+	}
+	if _, err := svc.GetRequest(ctx, req.ID); !errors.Is(err, domain.ErrRequestExpired) {
+		t.Fatalf("purged request error = %v, want ErrRequestExpired", err)
+	}
+	var purged bool
+	if err := store.Pool().QueryRow(ctx,
+		`SELECT purged_at IS NOT NULL FROM certificate_requests WHERE request_id = $1`, req.ID).Scan(&purged); err != nil {
+		t.Fatal(err)
+	}
+	if !purged {
+		t.Fatal("purged_at was not persisted")
+	}
+}
+
+func TestIntegrationApproverRoutingSnapshot(t *testing.T) {
+	_, svc := integrationStore(t)
+	ctx := context.Background()
+
+	req := integrationRequest()
+	req.PolicyID = "integration-policy"
+	req.PolicyDecision = "ALLOW"
+	req.PrimaryApproverRoute = domain.ApproverRoute{
+		Kind:              domain.ApproverRouteRule,
+		RuleName:          "cross-team",
+		AllowCrossSubject: true,
+	}
+	created, _, err := svc.CreateRequest(ctx, req, "create-t20-routing", "hash-t20-routing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.GetRequest(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.PrimaryApproverRoute.AllowCrossSubject {
+		t.Fatal("allow_cross_subject snapshot was not persisted")
+	}
+	if got.PrimaryApproverRoute.Reason() != "APPROVER_RULE:cross-team" {
+		t.Fatalf("routing reason = %q", got.PrimaryApproverRoute.Reason())
+	}
+	if !got.PrimaryApproverRoute.PolicyAuthorized() {
+		t.Fatal("rule route lost its typed policy authorization on round trip")
+	}
+
+	// A policy that predates the switch must round-trip as false.
+	legacy := integrationRequest()
+	legacy.PolicyID = "integration-policy"
+	legacy.PolicyDecision = "ALLOW"
+	legacyCreated, _, err := svc.CreateRequest(ctx, legacy, "create-t20-routing-legacy", "hash-t20-routing-legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyGot, err := svc.GetRequest(ctx, legacyCreated.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacyGot.PrimaryApproverRoute.AllowCrossSubject || legacyGot.PrimaryApproverRoute.Reason() != "" {
+		t.Fatalf("legacy routing route = %+v, want zero value", legacyGot.PrimaryApproverRoute)
+	}
+}
+
+// T24: a SERVICE request's pending inbox must include the service owner's
+// devices, otherwise the owner never sees a request the fallback would allow.
+func TestIntegrationServiceOwnerFallbackPendingVisibility(t *testing.T) {
+	_, svc := integrationStore(t)
+	ctx := context.Background()
+
+	owner := "11111111-1111-4111-8111-111111111111"
+	ownerDevice := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	service := "99999999-9999-4999-8999-999999999999"
+
+	req := integrationRequest()
+	req.PolicyID = "integration-policy"
+	req.PolicyDecision = "ALLOW"
+	req.Audit.SubjectUUID = service
+	req.Audit.SubjectType = domain.SubjectTypeService
+	req.Audit.SubjectOwnerUUID = owner
+	created, _, err := svc.CreateRequest(ctx, req, "create-t24-owner-inbox", "hash-t24-owner-inbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := svc.ListPendingRequestsForApprover(ctx, owner, ownerDevice, nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page) != 1 || page[0].ID != created.ID {
+		t.Fatalf("owner inbox = %+v, want request %s", page, created.ID)
+	}
+
+	// The owner fallback never widens visibility to an unrelated Subject.
+	other, err := svc.ListPendingRequestsForApprover(ctx, "22222222-2222-4222-8222-222222222222",
+		"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(other) != 0 {
+		t.Fatalf("unrelated Subject inbox = %+v, want empty", other)
+	}
+
+	// The owner must be able to decide the request it can see, and the decision
+	// must persist the owner's authenticated Subject/device. This exercises the
+	// Postgres create/list/decide path, not only the inbox predicate.
+	decided, _, err := svc.Decide(ctx, created.ID, created.Revision, domain.Actor{
+		SubjectUUID:       owner,
+		Account:           "owner@corp.example.com",
+		DeviceUUID:        ownerDevice,
+		AuthMethod:        "DEVICE_ASSERTION",
+		AssertionVerified: true,
+	}, domain.DecisionApprove, "", "decide-t24-owner-inbox", "hash-decide-t24-owner-inbox")
+	if err != nil {
+		t.Fatalf("owner decide: %v", err)
+	}
+	if decided.Status != domain.StatusApproved {
+		t.Fatalf("decided status = %s, want APPROVED", decided.Status)
+	}
+	approvals, err := svc.ListApprovals(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(approvals) != 1 || approvals[0].ApproverSubjectUUID != owner || approvals[0].ApproverDeviceUUID != ownerDevice {
+		t.Fatalf("owner approval = %+v, want subject %s device %s", approvals, owner, ownerDevice)
+	}
+	after, err := svc.ListPendingRequestsForApprover(ctx, owner, ownerDevice, nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != 0 {
+		t.Fatalf("owner inbox after decision = %+v, want empty", after)
+	}
+}
+
+func TestIntegrationAuditPersistsObservedIP(t *testing.T) {
+	store, svc := integrationStore(t)
+	ctx := context.Background()
+	req := integrationRequest()
+	req.Audit.ObservedSourceIP = "203.0.113.10"
+	req.Audit.EffectivePublicIP = "203.0.113.10"
+	req.Audit.IPResolution = domain.IPResolutionObservedPublicOverPrivate
+	req.Audit.DeclaredIPClass = domain.IPClassPrivate
+	req.Audit.ObservedIPClass = domain.IPClassPublic
+	req.PolicyID = "integration-policy"
+	req.PolicyDecision = "ALLOW"
+	req.PolicyReasons = []string{"TARGET_GROUP_MATCHED:integration"}
+	req.CertificatePurpose = domain.PurposeStandard
+	created, _, err := svc.CreateRequest(ctx, req, "create-ip-1", "hash-ip-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Audit.ObservedSourceIP != "203.0.113.10" || created.Audit.EffectivePublicIP != "203.0.113.10" {
+		t.Fatalf("round-trip audit IP = %+v", created.Audit)
+	}
+
+	var observed, declared, effective, resolution, declaredClass, observedClass, purpose string
+	if err := store.Pool().QueryRow(ctx, `
+		SELECT payload->>'Observed_Source_IP', payload->>'Declared_Initiator_IP',
+		       payload->>'Effective_Public_IP', payload->>'IP_Resolution',
+		       payload->>'Declared_IP_Class', payload->>'Observed_IP_Class',
+		       payload->>'Certificate_Purpose'
+		FROM audit_events
+		WHERE request_id = $1 AND event_type = 'REQUEST_RECEIVED'`, created.ID).
+		Scan(&observed, &declared, &effective, &resolution, &declaredClass, &observedClass, &purpose); err != nil {
+		t.Fatal(err)
+	}
+	if observed != "203.0.113.10" {
+		t.Fatalf("Observed_Source_IP = %q, want observed transport fact", observed)
+	}
+	if declared != "10.10.20.15" {
+		t.Fatalf("Declared_Initiator_IP = %q, want body value preserved", declared)
+	}
+	if effective != "203.0.113.10" || resolution != string(domain.IPResolutionObservedPublicOverPrivate) {
+		t.Fatalf("effective/resolution = %q/%q", effective, resolution)
+	}
+	if declaredClass != "PRIVATE" || observedClass != "PUBLIC" {
+		t.Fatalf("classes = %q/%q", declaredClass, observedClass)
+	}
+	if purpose != "STANDARD" {
+		t.Fatalf("Certificate_Purpose = %q", purpose)
+	}
+}
+
 // ---------------------------------------------------------------- S2 devices --
 
 func integrationDeviceService(t *testing.T, store *postgres.Store) *domain.DeviceService {
@@ -289,7 +561,7 @@ func integrationDeviceService(t *testing.T, store *postgres.Store) *domain.Devic
 	if err != nil {
 		t.Fatal(err)
 	}
-	tokens, err := devicetoken.NewManager([]byte("0123456789abcdef0123456789abcdef"), time.Minute, time.Minute)
+	tokens, err := devicetoken.NewManager([]byte("0123456789abcdef0123456789abcdef"), devicetoken.TTLs{Device: time.Minute, Admin: time.Minute, Approver: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,6 +579,15 @@ func integrationCSR(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
+}
+
+func deviceSigningDER(t *testing.T, keyPEM string) []byte {
+	t.Helper()
+	block, _ := pem.Decode([]byte(keyPEM))
+	if block == nil || block.Type != "PUBLIC KEY" {
+		t.Fatalf("device signing key is not a PUBLIC KEY PEM")
+	}
+	return block.Bytes
 }
 
 func TestIntegrationDeviceEnrollmentAndRevocation(t *testing.T) {
@@ -350,11 +631,18 @@ func TestIntegrationDeviceEnrollmentAndRevocation(t *testing.T) {
 	if device.MTLSFingerprintSHA256 == "" || device.MTLSNotAfter == nil {
 		t.Fatalf("device mTLS binding missing: %+v", device)
 	}
+	if device.SigningPublicKeyPEM == "" {
+		t.Fatalf("device signing key missing: %+v", device)
+	}
+	if _, err := x509.ParsePKIXPublicKey(deviceSigningDER(t, device.SigningPublicKeyPEM)); err != nil {
+		t.Fatalf("device signing key is not PKIX: %v", err)
+	}
 
 	// Create and issue a certificate for this device so revocation has a serial
 	// to queue.
 	req := integrationRequest()
 	req.RequiredApprovals = 0
+	req.AutoSignAuthorized = true // fixture: issue without a human approval row
 	req.Audit.InitiatorUUID = deviceUUID
 	created, _, err := svc.CreateRequest(ctx, req, "integration-cert-0001", "integration-cert-hash-0001")
 	if err != nil {
@@ -399,6 +687,37 @@ func TestIntegrationDeviceEnrollmentAndRevocation(t *testing.T) {
 		t.Fatalf("unexpected revoke result: %+v", result)
 	}
 
+	// Same-key retry replays the first response and writes nothing new.
+	replay, replayed, err := deviceSvc.Revoke(ctx, deviceUUID, domain.RevokeInput{
+		Reason: "integration revocation",
+		Actor:  "admin@corp.example.com",
+	}, "integration-revoke-0001", "integration-revoke-hash-0001")
+	if err != nil || !replayed {
+		t.Fatalf("same-key revoke retry: replayed=%v err=%v", replayed, err)
+	}
+	if !replay.RevokedAt.Equal(result.RevokedAt) || replay.CertificatesRevoked != result.CertificatesRevoked {
+		t.Fatalf("replayed revoke result = %+v, want %+v", replay, result)
+	}
+
+	// A new key for an already revoked device is a no-op for the KRL queue and
+	// the audit trail.
+	repeated, replayed, err := deviceSvc.Revoke(ctx, deviceUUID, domain.RevokeInput{
+		Reason: "integration revocation",
+		Actor:  "admin@corp.example.com",
+	}, "integration-revoke-0002", "integration-revoke-hash-0002")
+	if err != nil {
+		t.Fatalf("repeat revoke: %v", err)
+	}
+	if replayed {
+		t.Fatal("new Idempotency-Key must not be treated as a replay")
+	}
+	if repeated.CertificatesRevoked != 0 || repeated.KRLVersionPending {
+		t.Fatalf("repeat revocation reported new work: %+v", repeated)
+	}
+	if !repeated.RevokedAt.Truncate(time.Microsecond).Equal(result.RevokedAt.Truncate(time.Microsecond)) {
+		t.Fatalf("repeat revocation changed revoked_at: %s -> %s", result.RevokedAt, repeated.RevokedAt)
+	}
+
 	var pending int
 	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM pending_revocations WHERE device_uuid = $1`, deviceUUID).Scan(&pending); err != nil {
 		t.Fatal(err)
@@ -415,12 +734,35 @@ func TestIntegrationDeviceEnrollmentAndRevocation(t *testing.T) {
 		t.Fatalf("cleared break-glass entries = %d, want 1", cleared)
 	}
 
-	var deviceEvents int
-	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM device_events WHERE device_uuid = $1`, deviceUUID).Scan(&deviceEvents); err != nil {
+	var certificateAudits int
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE event_type = 'CERTIFICATE_REVOKED'`).Scan(&certificateAudits); err != nil {
 		t.Fatal(err)
 	}
-	if deviceEvents < 2 { // enrolled + revoked
-		t.Fatalf("device_events = %d, want >= 2", deviceEvents)
+	if certificateAudits != 2 {
+		t.Fatalf("CERTIFICATE_REVOKED audit events = %d, want 2", certificateAudits)
+	}
+	var auditedSerials string
+	if err := store.Pool().QueryRow(ctx, `SELECT string_agg(payload->>'Certificate_Serial', ',' ORDER BY payload->>'Certificate_Serial') FROM audit_events WHERE event_type = 'CERTIFICATE_REVOKED'`).Scan(&auditedSerials); err != nil {
+		t.Fatal(err)
+	}
+	if auditedSerials != "12345,12346" {
+		t.Fatalf("audited certificate serials = %q, want 12345,12346", auditedSerials)
+	}
+
+	var revokedEvents int
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM device_events WHERE device_uuid = $1 AND event_type = 'DEVICE_REVOKED'`, deviceUUID).Scan(&revokedEvents); err != nil {
+		t.Fatal(err)
+	}
+	if revokedEvents != 1 {
+		t.Fatalf("DEVICE_REVOKED events = %d, want 1", revokedEvents)
+	}
+	var auditSubject, auditAccount string
+	if err := store.Pool().QueryRow(ctx, `SELECT details->>'subject_uuid', details->>'subject_account'
+		FROM device_events WHERE device_uuid = $1 AND event_type = 'DEVICE_REVOKED'`, deviceUUID).Scan(&auditSubject, &auditAccount); err != nil {
+		t.Fatal(err)
+	}
+	if auditSubject != subjectUUID || auditAccount != "alice@corp.example.com" {
+		t.Fatalf("revocation audit subject = %s/%s, want %s/alice@corp.example.com", auditSubject, auditAccount, subjectUUID)
 	}
 }
 
@@ -473,5 +815,46 @@ func TestIntegrationStaleApprovalCapabilitySweep(t *testing.T) {
 	}
 	if device.ApprovalCapable || device.ApprovalRevokedAt == nil {
 		t.Fatalf("device should have lost approval capability: %+v", device)
+	}
+}
+
+// TestIntegrationAutoSignAuditRecordsGrant verifies the T11 audit evidence is
+// durable: a zero-approval request authorized by a verified LocalGrant records
+// the grant id, grant type and auto-sign flag in the same outbox transaction.
+func TestIntegrationAutoSignAuditRecordsGrant(t *testing.T) {
+	store, svc := integrationStore(t)
+	ctx := context.Background()
+
+	req := integrationRequest()
+	req.RequiredApprovals = 0
+	req.AutoSignAuthorized = true
+	req.LocalGrantID = "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b"
+	req.LocalGrantVerified = true
+	created, _, err := svc.CreateRequest(ctx, req, "integration-auto-sign-0001", "integration-auto-sign-hash-0001")
+	if err != nil {
+		t.Fatalf("create auto-sign request: %v", err)
+	}
+	if created.Status != domain.StatusApproved {
+		t.Fatalf("status = %s, want APPROVED", created.Status)
+	}
+
+	var payload []byte
+	if err := store.Pool().QueryRow(ctx,
+		`SELECT payload FROM audit_events WHERE request_id = $1 AND event_type = 'APPROVAL_GRANTED'`,
+		created.ID).Scan(&payload); err != nil {
+		t.Fatalf("load approval audit: %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(payload, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["Grant_ID"] != req.LocalGrantID {
+		t.Fatalf("Grant_ID = %v, want %s", body["Grant_ID"], req.LocalGrantID)
+	}
+	if body["Grant_Type"] != "LOCAL_GRANT" || body["Auto_Sign"] != true {
+		t.Fatalf("grant audit fields = %#v", body)
+	}
+	if body["Local_Grant_Status"] != "VERIFIED" {
+		t.Fatalf("Local_Grant_Status = %v, want VERIFIED", body["Local_Grant_Status"])
 	}
 }

@@ -41,6 +41,16 @@ const (
 	PurposeBreakGlassCache CertificatePurpose = "BREAK_GLASS_CACHE"
 )
 
+// Valid reports whether the purpose is one of the frozen contract values.
+func (p CertificatePurpose) Valid() bool {
+	switch p {
+	case PurposeStandard, PurposeBreakGlassCache:
+		return true
+	default:
+		return false
+	}
+}
+
 // ConnectionMode mirrors the contract enum.
 type ConnectionMode string
 
@@ -66,6 +76,16 @@ const (
 	SubjectTypeService SubjectType = "SERVICE"
 )
 
+// Valid reports whether the value is one of the contract subject types.
+func (t SubjectType) Valid() bool {
+	switch t {
+	case SubjectTypeHuman, SubjectTypeService:
+		return true
+	default:
+		return false
+	}
+}
+
 // Platform mirrors the contract enum.
 type Platform string
 
@@ -74,6 +94,43 @@ const (
 	PlatformWindows Platform = "WINDOWS"
 	PlatformMacOS   Platform = "MACOS"
 	PlatformOther   Platform = "OTHER"
+)
+
+// Valid reports whether p is a platform value defined by the contract enum.
+func (p Platform) Valid() bool {
+	switch p {
+	case PlatformLinux, PlatformWindows, PlatformMacOS, PlatformOther:
+		return true
+	default:
+		return false
+	}
+}
+
+// PolicyReasonSingleDeviceException is appended to Policy_Reasons for every
+// request and audit event produced in single-device mode, so the exception is
+// searchable in WORM/SIEM storage without a new contract field.
+const PolicyReasonSingleDeviceException = "SINGLE_DEVICE_EXCEPTION"
+
+// IPResolution mirrors the contract enum for §3.5 reconciliation.
+type IPResolution string
+
+const (
+	IPResolutionMatch                             IPResolution = "MATCH"
+	IPResolutionObservedPublicOverPrivate         IPResolution = "OBSERVED_PUBLIC_OVER_PRIVATE"
+	IPResolutionDeclaredPublicOverObservedPrivate IPResolution = "DECLARED_PUBLIC_OVER_OBSERVED_PRIVATE"
+	IPResolutionVPNegressResolved                 IPResolution = "VPN_EGRESS_RESOLVED"
+	IPResolutionAmbiguous                         IPResolution = "AMBIGUOUS"
+	IPResolutionDeclaredOnly                      IPResolution = "DECLARED_ONLY"
+)
+
+// IPClass mirrors the contract private/public/VPN classification.
+type IPClass string
+
+const (
+	IPClassPrivate IPClass = "PRIVATE"
+	IPClassPublic  IPClass = "PUBLIC"
+	IPClassVPN     IPClass = "VPN"
+	IPClassUnknown IPClass = "UNKNOWN"
 )
 
 // AuditContext is the internal representation of the contract audit object.
@@ -104,6 +161,14 @@ type AuditContext struct {
 	TransportHopHostname  string
 	TransportHopIP        string
 	TransportHopSessionID string
+
+	// IP reconciliation values are server observations/derivations, never
+	// caller input. InitiatorIP and TransportHopIP keep the declared values.
+	ObservedSourceIP  string
+	EffectivePublicIP string
+	IPResolution      IPResolution
+	DeclaredIPClass   IPClass
+	ObservedIPClass   IPClass
 }
 
 // DecisionSummary records the human decision surfaced in status responses.
@@ -164,6 +229,17 @@ type Request struct {
 
 	RequiredApprovals int
 	SingleDeviceMode  bool
+	// AutoSignAuthorized may only be set after policy allowed auto-sign AND S5
+	// verified a LocalGrant assertion. It is the sole gate that lets a
+	// RequiredApprovals==0 request move to APPROVED without human approval.
+	AutoSignAuthorized bool
+	// LocalGrantID is the verified (or rejected) grant identifier. It is audit
+	// metadata, never an authorization input on its own. LocalGrantVerified and
+	// LocalGrantFailure record the verifier outcome so the audit outbox can
+	// distinguish AUTO_SIGN from a rejected LOCAL_GRANT.
+	LocalGrantID       string
+	LocalGrantVerified bool
+	LocalGrantFailure  string
 	// PolicyTTLCapSeconds is the TTL cap returned by the policy provider. S5
 	// sets it before CreateRequest so prepareNewRequest can clamp the effective
 	// TTL to the policy cap in addition to the process-level maximum.
@@ -171,6 +247,20 @@ type Request struct {
 	// ApproverFallbackSeconds is the policy-controlled fallback window for the
 	// routed GUI. Zero means "use the process default".
 	ApproverFallbackSeconds int
+	// ApproverFallbackEnabled is the policy kill switch for the fallback
+	// window. When false, a routed approver that misses the window blocks
+	// instead of opening the request to another GUI device.
+	ApproverFallbackEnabled bool
+	// ApproverDeviceUUIDs is the ordered set of devices the policy considers
+	// routed approvers for this request, primary first. Two-person approval
+	// uses it to reject an arbitrary GUI as the second approver.
+	ApproverDeviceUUIDs []string
+	// PrimaryApproverRoute packs the create-time approver routing snapshot:
+	// how policy resolved the primary device plus the allow_cross_subject
+	// switch. It only governs the primary routing target; the second approver
+	// remains gated by route eligibility (rule 20 / T12). Persisted as the
+	// reason/switch column pair.
+	PrimaryApproverRoute ApproverRoute
 
 	CertificateOptions *CertificateOptions
 
@@ -190,6 +280,10 @@ type Request struct {
 	// Certificate is the JSON form of the issued certificate (S4/S5). S1 never
 	// populates it.
 	Certificate []byte
+	// PurgedAt marks an EXPIRED request whose retention window elapsed. The
+	// tombstone stays in place so status polling returns 410 REQUEST_EXPIRED
+	// instead of 404 REQUEST_NOT_FOUND.
+	PurgedAt *time.Time
 }
 
 // Approval is one immutable human decision record. A two-person approval is
@@ -209,12 +303,19 @@ type Approval struct {
 	RequestRevision int64
 }
 
-// Actor identifies the subject/device performing a state change.
+// Actor identifies the subject/device performing a state change. Every field
+// except AssertionVerified/AuthenticatedAt comes from authenticated inputs
+// (device token, device record, approver token), never from a request body.
 type Actor struct {
 	SubjectUUID string
 	Account     string
 	DeviceUUID  string
 	AuthMethod  string
+	// AssertionVerified records that the approval assertion was verified
+	// before the decision was applied. AuthenticatedAt is the device-reported
+	// authentication time that was checked for freshness.
+	AssertionVerified bool
+	AuthenticatedAt   time.Time
 }
 
 // RequestCursor is the stable ordering key for the approval inbox. It mirrors

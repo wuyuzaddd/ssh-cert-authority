@@ -69,7 +69,13 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	tokenManager, err := devicetoken.NewManager(tokenSecret, cfg.DeviceTokenTTL, 15*time.Minute)
+	tokenManager, err := devicetoken.NewManager(tokenSecret, devicetoken.TTLs{
+		Device: cfg.DeviceTokenTTL,
+		// Admin tokens keep their existing fixed lifetime; approval tokens get
+		// their own configurable, shorter lifetime.
+		Admin:    15 * time.Minute,
+		Approver: cfg.ApproverTokenTTL,
+	})
 	if err != nil {
 		return err
 	}
@@ -77,6 +83,7 @@ func run(logger *slog.Logger) error {
 		DeviceTokenTTL:      cfg.DeviceTokenTTL,
 		DeviceCertTTL:       cfg.DeviceCertTTL,
 		EnrollmentTokenTTL:  cfg.EnrollmentTokenTTL,
+		ApproverTokenTTL:    tokenManager.TTLs().Approver,
 		ApprovalIdleRevoke:  cfg.ApprovalIdleRevoke,
 		HeartbeatIdleRevoke: cfg.HeartbeatIdleRevoke,
 		IdempotencyTTL:      cfg.IdempotencyTTL,
@@ -104,6 +111,29 @@ func run(logger *slog.Logger) error {
 		}
 	}()
 
+	// Retention worker: EXPIRED requests stay readable for the configured
+	// retention window, then receive a 410 tombstone. The row itself is kept so
+	// polling clients can distinguish purge from an unknown request id.
+	go func() {
+		ticker := time.NewTicker(cfg.CleanupInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				count, err := svc.PurgeExpired(ctx, cfg.RequestRetention, 100)
+				if err != nil {
+					logger.Error("purge expired requests", "error", err)
+					continue
+				}
+				if count > 0 {
+					logger.Info("purged expired certificate requests", "count", count)
+				}
+			}
+		}
+	}()
+
 	// Device lifecycle worker: drops approval capability after 60 days without
 	// an approval or 30 days without a heartbeat.
 	go func() {
@@ -126,49 +156,9 @@ func run(logger *slog.Logger) error {
 		}
 	}()
 
-	if cfg.PolicyFile == "" {
-		return errors.New("SSHCA_POLICY_FILE is required")
-	}
-	attrs := policy.AttributeProvider(policy.StaticAttributeProvider{})
-	if cfg.PolicyAttributeURL != "" {
-		headers := map[string]string{}
-		if cfg.PolicyAttributeToken != "" {
-			headers["Authorization"] = "Bearer " + cfg.PolicyAttributeToken
-		}
-		httpAttrs, err := policy.NewHTTPAttributeProvider(policy.HTTPAttributeConfig{
-			URL:     cfg.PolicyAttributeURL,
-			Timeout: cfg.PolicyAttributeTimeout,
-			Headers: headers,
-		})
-		if err != nil {
-			return fmt.Errorf("configure IdP/CMDB attribute provider: %w", err)
-		}
-		attrs = httpAttrs
-	} else {
-		logger.Warn("no IdP/CMDB attribute provider configured; cmdb_groups/idp_groups rules will not match")
-	}
-	yamlProvider, err := policy.LoadYAMLFile(cfg.PolicyFile, attrs)
+	policyProvider, _, err := buildPolicyProvider(cfg, logger)
 	if err != nil {
 		return err
-	}
-	var policyProvider policy.Provider = yamlProvider
-	if cfg.PolicyOPAURL != "" {
-		headers := map[string]string{}
-		if cfg.PolicyOPAToken != "" {
-			headers["Authorization"] = "Bearer " + cfg.PolicyOPAToken
-		}
-		opaProvider, err := policy.NewOPAProvider(policy.OPAConfig{
-			URL:        cfg.PolicyOPAURL,
-			Timeout:    cfg.PolicyOPATimeout,
-			Headers:    headers,
-			Attributes: attrs,
-			PolicyID:   "opa",
-		})
-		if err != nil {
-			return fmt.Errorf("configure OPA provider: %w", err)
-		}
-		policyProvider = policy.NewGuardedProvider(yamlProvider, opaProvider)
-		logger.Info("OPA policy guard enabled", "url", cfg.PolicyOPAURL)
 	}
 	if capabilityPolicy, ok := policyProvider.(domain.ApprovalCapabilityPolicy); ok {
 		deviceSvc = deviceSvc.WithApprovalPolicy(capabilityPolicy)
@@ -201,6 +191,19 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
+	sourceIPResolver, err := api.NewSourceIPResolver(cfg.TrustedProxyCIDRs, cfg.VPNCIDRs)
+	if err != nil {
+		return fmt.Errorf("configure source IP resolver: %w", err)
+	}
+
+	// The approval assertion is contract-optional but policy-gated. The YAML
+	// policy (directly or behind the OPA guard) owns the switch; a provider
+	// that does not expose it keeps the secure default of requiring it.
+	requireApprovalAssertion := true
+	if assertionPolicy, ok := policyProvider.(interface{ RequireApprovalAssertion() bool }); ok {
+		requireApprovalAssertion = assertionPolicy.RequireApprovalAssertion()
+	}
+
 	handler := api.NewHandlerWithServices(store.Ping, logger, api.DeviceOptions{
 		Service: deviceSvc,
 		Admin: func(token string) (string, error) {
@@ -227,10 +230,12 @@ func run(logger *slog.Logger) error {
 				AuthMethod: claims.AMR,
 			}, nil
 		},
-		RequirePeerCert:  cfg.TLSCertFile != "",
-		PollAfterSeconds: cfg.PollAfterSeconds,
-		ApproverFallback: cfg.ApproverFallback,
-		Logger:           logger,
+		RequirePeerCert:          cfg.TLSCertFile != "",
+		PollAfterSeconds:         cfg.PollAfterSeconds,
+		ApproverFallback:         cfg.ApproverFallback,
+		SourceIP:                 sourceIPResolver,
+		Logger:                   logger,
+		RequireApprovalAssertion: &requireApprovalAssertion,
 	})
 	srv := api.NewServerWithHandler(cfg.ListenAddr, handler)
 	if cfg.TLSCertFile != "" {
@@ -265,6 +270,60 @@ func run(logger *slog.Logger) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)
+}
+
+// buildPolicyProvider wires the YAML policy, the optional IdP/CMDB attribute
+// adapter and the optional OPA guard. The attribute provider is always
+// non-nil so target rules can never fail open or panic on a nil adapter; with
+// no endpoint configured it is an empty static provider and cmdb/idp rules
+// simply cannot match. OPA is installed only through configuration and is
+// evaluated as a guard, never as the primary provider.
+func buildPolicyProvider(cfg config.Config, logger *slog.Logger) (policy.Provider, policy.AttributeProvider, error) {
+	if cfg.PolicyFile == "" {
+		return nil, nil, errors.New("SSHCA_POLICY_FILE is required")
+	}
+	var attrs policy.AttributeProvider = policy.StaticAttributeProvider{}
+	if cfg.PolicyAttributeURL != "" {
+		headers := map[string]string{}
+		if cfg.PolicyAttributeToken != "" {
+			headers["Authorization"] = "Bearer " + cfg.PolicyAttributeToken
+		}
+		httpAttrs, err := policy.NewHTTPAttributeProvider(policy.HTTPAttributeConfig{
+			URL:     cfg.PolicyAttributeURL,
+			Timeout: cfg.PolicyAttributeTimeout,
+			Headers: headers,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure IdP/CMDB attribute provider: %w", err)
+		}
+		attrs = httpAttrs
+	} else {
+		logger.Warn("no IdP/CMDB attribute provider configured; cmdb_groups/idp_groups rules will not match")
+	}
+	yamlProvider, err := policy.LoadYAMLFile(cfg.PolicyFile, attrs)
+	if err != nil {
+		return nil, nil, err
+	}
+	var provider policy.Provider = yamlProvider
+	if cfg.PolicyOPAURL != "" {
+		headers := map[string]string{}
+		if cfg.PolicyOPAToken != "" {
+			headers["Authorization"] = "Bearer " + cfg.PolicyOPAToken
+		}
+		opaProvider, err := policy.NewOPAProvider(policy.OPAConfig{
+			URL:        cfg.PolicyOPAURL,
+			Timeout:    cfg.PolicyOPATimeout,
+			Headers:    headers,
+			Attributes: attrs,
+			PolicyID:   "opa",
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure OPA provider: %w", err)
+		}
+		provider = policy.NewGuardedProvider(yamlProvider, opaProvider)
+		logger.Info("OPA policy guard enabled", "url", cfg.PolicyOPAURL)
+	}
+	return provider, attrs, nil
 }
 
 func loadDeviceCA(cfg config.Config, logger *slog.Logger) (*deviceca.Authority, error) {
@@ -317,7 +376,7 @@ func buildTLSConfig(cfg config.Config, deviceCA *deviceca.Authority, store *post
 			if err != nil {
 				return fmt.Errorf("unknown device certificate: %w", err)
 			}
-			if device.RevokedAt != nil {
+			if device.Revoked() {
 				return errors.New("device is revoked")
 			}
 			return nil

@@ -23,7 +23,7 @@ type Config struct {
 }
 
 // DefaultConfig returns the v1 defaults from the architecture contract:
-// standard TTL 5 minutes (policy cap 15 minutes), approval window 2 minutes,
+// standard TTL 5 minutes (policy cap up to 60 minutes), approval window 2 minutes,
 // 30 second clock skew, BreakGlass cap 7 days.
 func DefaultConfig() Config {
 	return Config{
@@ -82,23 +82,65 @@ func (s *Service) WithIDGenerator(fn func() (string, error)) *Service {
 // Config returns the normalized service configuration.
 func (s *Service) Config() Config { return s.cfg }
 
-// GetRequest loads one request aggregate.
+// GetRequest loads one request aggregate. A purged EXPIRED request is gone for
+// polling purposes: callers receive ErrRequestExpired (410), not ErrNotFound.
 func (s *Service) GetRequest(ctx context.Context, requestID string) (*Request, error) {
-	return s.repo.GetRequest(ctx, requestID)
+	req, err := s.repo.GetRequest(ctx, requestID)
+	if err != nil {
+		return nil, err
+	}
+	if req.PurgedAt != nil {
+		return nil, ErrRequestExpired
+	}
+	return req, nil
 }
 
-// ListPendingRequests returns PENDING requests for one Subject. The HTTP layer
-// applies approver routing and readiness filters on top.
+// ListPendingRequests returns PENDING requests for one Subject. It is kept for
+// callers that only know the Subject; the approval inbox uses
+// ListPendingRequestsForApprover so routed secondary approvers are included.
 func (s *Service) ListPendingRequests(ctx context.Context, subjectUUID string, after *RequestCursor, limit int) ([]*Request, error) {
+	return s.ListPendingRequestsForApprover(ctx, subjectUUID, "", after, limit)
+}
+
+// ListPendingRequestsForApprover returns PENDING requests visible to one
+// approver device: requests for its Subject, requests it is the primary route
+// for, and two-person requests where it is a routed secondary approver. The
+// HTTP layer applies readiness and eligibility filters on top.
+func (s *Service) ListPendingRequestsForApprover(ctx context.Context, subjectUUID, deviceUUID string, after *RequestCursor, limit int) ([]*Request, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	return s.repo.ListPendingRequests(ctx, subjectUUID, after, limit)
+	return s.repo.ListPendingRequests(ctx, subjectUUID, deviceUUID, after, limit)
 }
 
 // ListApprovals loads the immutable decision rows for one request.
 func (s *Service) ListApprovals(ctx context.Context, requestID string) ([]Approval, error) {
 	return s.repo.ListApprovals(ctx, requestID)
+}
+
+// approvalBatchRepository is an optional repository capability used by the
+// pending inbox. Keeping it out of Repository means stores and test doubles
+// that only implement ListApprovals still satisfy the interface.
+type approvalBatchRepository interface {
+	ListApprovalsForRequests(ctx context.Context, requestIDs []string) (map[string][]Approval, error)
+}
+
+// ListApprovalsForRequests loads decision rows for a whole candidate page in
+// one call when the repository supports batching, so the inbox does not issue
+// one query per candidate. Other repositories keep the per-request path.
+func (s *Service) ListApprovalsForRequests(ctx context.Context, requestIDs []string) (map[string][]Approval, error) {
+	if batch, ok := s.repo.(approvalBatchRepository); ok {
+		return batch.ListApprovalsForRequests(ctx, requestIDs)
+	}
+	out := make(map[string][]Approval, len(requestIDs))
+	for _, requestID := range requestIDs {
+		approvals, err := s.repo.ListApprovals(ctx, requestID)
+		if err != nil {
+			return nil, err
+		}
+		out[requestID] = approvals
+	}
+	return out, nil
 }
 
 // CreateRequest validates and persists a new request. The caller supplies a
@@ -128,7 +170,7 @@ func (s *Service) CreateRequest(ctx context.Context, req *Request, idempotencyKe
 			}
 			if req.Status == StatusApproved {
 				if err := s.emit(ctx, repo, req, audit.EventTypeApprovalGranted, now, Actor{Account: "system"}, map[string]any{
-					"reason":         "required_approvals=0",
+					"reason":         "AUTO_SIGN_AUTHORIZED",
 					"Request_Origin": "SYSTEM",
 				}); err != nil {
 					return 0, nil, err
@@ -341,6 +383,37 @@ func (s *Service) ExpireDue(ctx context.Context, limit int) (int, error) {
 	return expired, nil
 }
 
+// PurgeExpired installs 410 tombstones for EXPIRED requests whose retention
+// window elapsed. Rows are not deleted: a client that polls after cleanup must
+// be able to distinguish "expired and purged" (410 REQUEST_EXPIRED) from an
+// unknown request (404). A non-positive retention purges as soon as a request
+// is EXPIRED.
+func (s *Service) PurgeExpired(ctx context.Context, retention time.Duration, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	if retention < 0 {
+		retention = 0
+	}
+	now := s.clock().UTC()
+	cutoff := now.Add(-retention)
+	candidates, err := s.repo.ListExpiredRequestsForPurge(ctx, cutoff, limit)
+	if err != nil {
+		return 0, err
+	}
+	purged := 0
+	for _, candidate := range candidates {
+		ok, err := s.repo.MarkRequestPurged(ctx, candidate.ID, now)
+		if err != nil {
+			return purged, err
+		}
+		if ok {
+			purged++
+		}
+	}
+	return purged, nil
+}
+
 // prepareNewRequest applies server-side defaults, policy clamping and domain
 // invariants. It mutates req and must only be called once per new request.
 func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
@@ -360,7 +433,9 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 	if req.RequiredApprovals < 0 || req.RequiredApprovals > 2 {
 		return ErrInvalidApprovalCount
 	}
-	if req.SingleDeviceMode && req.RequiredApprovals > 1 {
+	// A policy denial is persisted for audit even when the counts that caused
+	// the denial would otherwise be invalid for an issuable request.
+	if !req.PolicyDenied && req.SingleDeviceMode && req.RequiredApprovals != 1 {
 		return ErrSingleDeviceMode
 	}
 	if err := ValidatePrincipals(req.Principals); err != nil {
@@ -370,7 +445,7 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 		return err
 	}
 
-	req.CertificatePurpose = normalizePurpose(req.CertificatePurpose)
+	req.CertificatePurpose = NormalizePurpose(req.CertificatePurpose)
 	effective := req.RequestedTTLSeconds
 	if effective == 0 && req.CertificatePurpose == PurposeStandard {
 		effective = int(s.cfg.DefaultTTL / time.Second)
@@ -423,10 +498,19 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 		req.Status = StatusDenied
 		req.Revision = 1
 	} else if req.RequiredApprovals == 0 {
-		// No human approval is required: the request moves directly to
-		// APPROVED, but signing still happens later through MarkIssued.
+		// Zero approvals are an auto-sign candidate only. Until S5 verifies a
+		// LocalGrant assertion and sets AutoSignAuthorized, fail closed instead
+		// of issuing without any human approval.
+		if !req.AutoSignAuthorized {
+			return ErrAutoSignNotAuthorized
+		}
+		// Authorized auto-sign: the request moves directly to APPROVED, but
+		// signing still happens later through MarkIssued.
 		req.Status = StatusApproved
 		req.Revision = 1
+	}
+	if !req.PolicyDenied && req.SingleDeviceMode {
+		req.PolicyReasons = AppendUnique(req.PolicyReasons, PolicyReasonSingleDeviceException)
 	}
 	return nil
 }
@@ -437,19 +521,63 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 		return err
 	}
 	payload := map[string]any{
-		"RequestID":       req.ID,
-		"EventType":       eventType,
-		"Status":          req.Status,
-		"Revision":        req.Revision,
-		"Subject_UUID":    req.Audit.SubjectUUID,
-		"Initiator_UUID":  req.Audit.InitiatorUUID,
-		"Target_UUID":     req.Audit.TargetUUID,
-		"ConnectionMode":  req.Audit.ConnectionMode,
-		"Principals":      req.Principals,
-		"TTL_Seconds":     req.EffectiveTTLSeconds,
-		"Request_Origin":  originFor(eventType),
-		"EventTime":       at,
-		"Observed_Source": req.Audit.InitiatorIP,
+		"RequestID":           req.ID,
+		"EventType":           eventType,
+		"Status":              req.Status,
+		"Revision":            req.Revision,
+		"Subject_UUID":        req.Audit.SubjectUUID,
+		"Subject_Account":     req.Audit.SubjectAccount,
+		"Subject_Type":        req.Audit.SubjectType,
+		"Initiator_UUID":      req.Audit.InitiatorUUID,
+		"Initiator_Hostname":  req.Audit.InitiatorHostname,
+		"Initiator_IP":        req.Audit.InitiatorIP,
+		"Initiator_Platform":  req.Audit.InitiatorPlatform,
+		"Initiator_Account":   req.Audit.InitiatorAccount,
+		"Target_UUID":         req.Audit.TargetUUID,
+		"Target_Hostname":     req.Audit.TargetHostname,
+		"Target_IP":           req.Audit.TargetIP,
+		"ConnectionMode":      req.Audit.ConnectionMode,
+		"App_Context":         req.Audit.AppContext,
+		"App_Context_Source":  req.Audit.AppContextSource,
+		"Principals":          req.Principals,
+		"TTL_Seconds":         req.EffectiveTTLSeconds,
+		"Certificate_Purpose": req.CertificatePurpose,
+		"Request_Origin":      originFor(eventType),
+		"EventTime":           at,
+		// Declared values are preserved verbatim; observed/effective values are
+		// server facts produced by the API IP resolver.
+		"Declared_Initiator_IP": req.Audit.InitiatorIP,
+	}
+	if req.Audit.SubjectOwnerUUID != "" {
+		payload["Subject_Owner_UUID"] = req.Audit.SubjectOwnerUUID
+	}
+	if req.Audit.TransportHopUUID != "" {
+		payload["TransportHop_UUID"] = req.Audit.TransportHopUUID
+	}
+	if req.Audit.TransportHopHostname != "" {
+		payload["TransportHop_Hostname"] = req.Audit.TransportHopHostname
+	}
+	if req.Audit.TransportHopIP != "" {
+		payload["TransportHop_IP"] = req.Audit.TransportHopIP
+		payload["Declared_TransportHop_IP"] = req.Audit.TransportHopIP
+	}
+	if req.Audit.TransportHopSessionID != "" {
+		payload["TransportHop_Session_ID"] = req.Audit.TransportHopSessionID
+	}
+	if req.Audit.ObservedSourceIP != "" {
+		payload["Observed_Source_IP"] = req.Audit.ObservedSourceIP
+	}
+	if req.Audit.EffectivePublicIP != "" {
+		payload["Effective_Public_IP"] = req.Audit.EffectivePublicIP
+	}
+	if req.Audit.IPResolution != "" {
+		payload["IP_Resolution"] = req.Audit.IPResolution
+	}
+	if req.Audit.DeclaredIPClass != "" {
+		payload["Declared_IP_Class"] = req.Audit.DeclaredIPClass
+	}
+	if req.Audit.ObservedIPClass != "" {
+		payload["Observed_IP_Class"] = req.Audit.ObservedIPClass
 	}
 	if actor.SubjectUUID != "" {
 		payload["Approver_UUID"] = actor.SubjectUUID
@@ -463,6 +591,18 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 	if actor.AuthMethod != "" {
 		payload["Approval_Method"] = actor.AuthMethod
 	}
+	if _, ok := payload["Approver_Device_UUID"]; !ok && req.Audit.ApproverDeviceUUID != "" {
+		payload["Approver_Device_UUID"] = req.Audit.ApproverDeviceUUID
+	}
+	// Record the boolean for every approval actor, including the policy-gated
+	// path where no assertion was presented: omitting it would look the same
+	// as a verified assertion to an audit consumer.
+	if actor.SubjectUUID != "" {
+		payload["Approval_Assertion_Verified"] = actor.AssertionVerified
+	}
+	if !actor.AuthenticatedAt.IsZero() {
+		payload["Approval_Authenticated_At"] = actor.AuthenticatedAt.UTC()
+	}
 	if req.PolicyID != "" {
 		payload["Policy_ID"] = req.PolicyID
 	}
@@ -471,6 +611,23 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 	}
 	if len(req.PolicyReasons) > 0 {
 		payload["Policy_Reasons"] = req.PolicyReasons
+	}
+	// LocalGrant audit evidence: grant id is recorded even when the grant was
+	// rejected, so a denial can be correlated with the client's remembered
+	// authorization. Auto_Sign is only true after policy + verifier both pass.
+	if req.LocalGrantID != "" {
+		payload["Grant_ID"] = req.LocalGrantID
+		payload["Grant_Type"] = "LOCAL_GRANT"
+	}
+	switch {
+	case req.LocalGrantVerified:
+		payload["Local_Grant_Status"] = "VERIFIED"
+	case req.LocalGrantFailure != "":
+		payload["Local_Grant_Status"] = "REJECTED:" + req.LocalGrantFailure
+	}
+	if req.AutoSignAuthorized {
+		payload["Auto_Sign"] = true
+		payload["Remembered_Authorization"] = true
 	}
 	for k, v := range extra {
 		payload[k] = v

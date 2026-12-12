@@ -117,41 +117,42 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
 
 ## S5 follow-ups
 
-- [ ] **LocalGrant / auto-sign contract gap** — the frozen contract has no
-      request field carrying a LocalGrant assertion, so S5 does **not** silently
-      bypass human approval when `AutoSignAllowed=true`; only
-      `required_approvals=0` auto-approves. Extend the contract (and C#/Kotlin
-      types, samples, docs) before implementing the LocalGrant fast path.
+- [x] **LocalGrant / auto-sign verification** — T11 verifies the signed
+      `local_grant` scope (device, process identity, target, principal, public
+      key fingerprint), lifetime and device signature before allowing a
+      `required_approvals=0` request to auto-sign. A policy `auto_sign_allowed`
+      alone is not sufficient; invalid/missing grants fail closed and are
+      audited with `Grant_ID`/`Local_Grant_Status`. Certificate TTL is still
+      clamped by policy.
 - [ ] **Attestation persistence and verification** — S5 validates public keys
       and records the response, but does not persist the optional
       `attestation` payload or its verification result. Pending approvals
       currently always surface `ATTESTATION_MISSING`. S7 should persist it and
       verify the signer/nonce/payload hash before clearing the risk flag.
-- [ ] **Approver assertion verification** — the decision endpoint checks the
-      device UUID and AMR match the approver token, but does not verify the
-      optional Windows Hello/WebAuthn `assertion` cryptographically. Add a
-      device-signing public key registry and bind the assertion to
-      `request_id` + `expected_revision`.
+- [x] **Approver assertion verification** — T10 registers the enrolment
+      CSR's PKIX public key with the device and requires a device signature
+      over `request_id + expected_revision + decision` on every approval
+      decision. The approver account, Subject, device and auth method come from
+      the authenticated token/device record; `authenticated_at` is checked for
+      freshness. See `internal/approvalassert`.
 - [ ] **Approver token federation** — `cmd/ca-service` verifies the internal
       HMAC approver token as a local/dev implementation. Production must
       federate the `approverToken` from the IdP/Windows Hello flow and validate
       `amr`/`auth_time` there.
-- [ ] **Approval fallback policy** — S5 opens the routed request to same-Subject
-      GUI devices after a fixed `SSHCA_APPROVER_FALLBACK_SECONDS` (default 15s).
-      The S3 policy document has no explicit fallback flag; add one instead of
-      treating the timeout as an unconditional policy.
+- [x] **Approval fallback policy** — policy `approver_routing.fallback_after_seconds`
+      and `fallback_enabled` drive the fallback window; T12/T20 wire the kill
+      switch, owner fallback and pending visibility.
 - [ ] **Second-approver routing** — for `required_approvals=2`, S5 allows a
       different-Subject GUI to decide so the two-person rule can be met. The
       approval inbox still lists by the request Subject, and the contract has no
       explicit second-approver routing field. Define policy/CMDB routing before
       production.
-- [ ] **Filtered-inbox pagination** — the pending list fetches one raw page and
-      filters by routing/risk/approval state. If many filtered items are
-      skipped, the page can be short before the next cursor. Add a loop or a
-      store-level approver query for large deployments.
-- [ ] **410 Gone retention** — S5 returns 404 for unknown requests and terminal
-      status for expired requests; there is no cleanup job that deletes records
-      and returns `410 REQUEST_EXPIRED`. Add retention/cleanup semantics.
+- [x] **Filtered-inbox pagination** — the pending list scans raw candidates in
+      pages, advances the cursor by raw candidate position, and probes the batch
+      boundary so heavily filtered inboxes do not skip eligible items (T31).
+- [x] **410 Gone retention** — S5 keeps `EXPIRED` requests queryable through
+      a configurable retention window, then the cleanup worker sets a purge
+      tombstone so polling returns `410 REQUEST_EXPIRED`; unknown ids stay 404.
 - [ ] **BreakGlass entitlement enforcement** — S4 enforces TTL/single
       principal/no forwarding for `BREAK_GLASS_CACHE`, but S5 does not validate
       `break_glass_entitlement_id` against the entitlements table. S12 owns
@@ -160,6 +161,18 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       `APPROVED` before signing; a crash between the two leaves a request stuck
       in `APPROVED`. Add a reconciliation worker that retries or fails stale
       approved requests with the same stable failure codes.
+- [ ] **T20 AC8 routing-denial audit event** — create-time routing denials are
+      persisted as `DENIED`. Single-request detail and decide routing denials
+      are only structured service logs (`request_id`, authenticated
+      `approver_subject_uuid` / `approver_device_uuid`, stable
+      `reason_code=APPROVER_ROUTING_DENIED`, plus the prose `reason`); the bulk
+      pending endpoint silently filters and logs nothing. The
+      frozen `AuditEvent` enum has no routing-denial event, so T20 AC8 remains
+      unclosed. Contract work is
+      https://github.com/wuyuzaddd/ssh-ca-center/issues/33 (T28); CA
+      implementation is
+      https://github.com/wuyuzaddd/ssh-ca-center/issues/34 (T29). T25 does not
+      close AC8.
 
 ## Test-only compatibility note
 

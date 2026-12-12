@@ -3,6 +3,8 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -33,7 +35,9 @@ const (
 )
 
 type fakeDevices struct {
-	byUUID map[string]*domain.Device
+	byUUID       map[string]*domain.Device
+	subjects     map[string]*domain.Subject
+	getDeviceErr error
 }
 
 func (f *fakeDevices) Enroll(context.Context, domain.EnrollInput, string, string, string) (*domain.EnrollResult, bool, error) {
@@ -48,6 +52,27 @@ func (f *fakeDevices) AuthenticateDevice(_ context.Context, token, _ string) (*d
 	deviceUUID, ok := tokenSubject(token, "dev:")
 	if !ok {
 		return nil, domain.ErrDeviceTokenInvalid
+	}
+	device, ok := f.byUUID[deviceUUID]
+	if !ok {
+		return nil, domain.ErrDeviceNotFound
+	}
+	return device, nil
+}
+
+func (f *fakeDevices) GetSubject(_ context.Context, subjectUUID string) (*domain.Subject, error) {
+	subject, ok := f.subjects[subjectUUID]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	return subject, nil
+}
+
+// GetDevice mirrors the domain boundary used by TransportHop binding: it reads
+// any enrolled device, not only approval-capable GUI devices.
+func (f *fakeDevices) GetDevice(_ context.Context, deviceUUID string) (*domain.Device, error) {
+	if f.getDeviceErr != nil {
+		return nil, f.getDeviceErr
 	}
 	device, ok := f.byUUID[deviceUUID]
 	if !ok {
@@ -79,28 +104,42 @@ func tokenSubject(token, prefix string) (string, bool) {
 type fakePolicy struct {
 	decision policy.Decision
 	err      error
+
+	mu    sync.Mutex
+	input policy.Input
 }
 
-func (f fakePolicy) Evaluate(context.Context, policy.Input) (policy.Decision, error) {
+func (f *fakePolicy) Evaluate(_ context.Context, in policy.Input) (policy.Decision, error) {
+	f.mu.Lock()
+	f.input = in
+	f.mu.Unlock()
 	return f.decision, f.err
 }
 
+func (f *fakePolicy) lastInput() policy.Input {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.input
+}
+
 type fakeIssuer struct {
-	mu    sync.Mutex
-	calls int
-	err   error
+	mu      sync.Mutex
+	calls   int
+	err     error
+	lastTTL int
 }
 
 func (f *fakeIssuer) Issue(_ context.Context, req signer.IssueRequest) (*signer.IssuedCertificate, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
+	f.lastTTL = req.TTLSeconds
 	if f.err != nil {
 		return nil, f.err
 	}
 	now := time.Date(2026, 12, 9, 8, 0, 14, 0, time.UTC)
 	return &signer.IssuedCertificate{
-		Certificate:        "ssh-ed25519-cert-v01@openssh.com AAAAIExampleCertificateBody",
+		Certificate:        "ssh-ed25519-cert-v01@openssh.com AAAAIExampleCertificateBodyAAAA",
 		CAKeyID:            "ca-2026-01",
 		Serial:             "1844674407370955161",
 		KeyID:              "sshca:" + req.RequestID,
@@ -109,13 +148,30 @@ func (f *fakeIssuer) Issue(_ context.Context, req signer.IssueRequest) (*signer.
 		ValidBefore:        now.Add(time.Duration(req.TTLSeconds) * time.Second),
 		FingerprintSHA256:  "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
 		CertificateType:    "user",
-		CertificatePurpose: signer.CertificatePurpose(req.Purpose),
+		CertificatePurpose: req.Purpose,
 		IssuedAt:           now,
 		TTLSeconds:         req.TTLSeconds,
 		Extensions: signer.EffectiveExtensions{
 			PermitPTY: true,
 		},
 	}, nil
+}
+
+// testClock adapts test time functions to CertificateOptions.Clock. An absent
+// after function keeps the real timer, so a test that only freezes Now still
+// gets a usable wait clock.
+type testClock struct {
+	now   func() time.Time
+	after func(time.Duration) <-chan time.Time
+}
+
+func (c testClock) Now() time.Time { return c.now() }
+
+func (c testClock) After(d time.Duration) <-chan time.Time {
+	if c.after != nil {
+		return c.after(d)
+	}
+	return time.After(d)
 }
 
 type s5Harness struct {
@@ -126,29 +182,56 @@ type s5Harness struct {
 	issuer *fakeIssuer
 	policy *fakePolicy
 	auth   ApproverAuthenticator
+	keys   map[string]ed25519.PrivateKey
 	server *httptest.Server
+	now    time.Time
 }
 
 func newS5Harness(t *testing.T, requiredApprovals int) *s5Harness {
 	t.Helper()
+	return newS5HarnessWithOptions(t, requiredApprovals, nil)
+}
+
+// newS5HarnessWithOptions allows a test to add transport-facing options (IP
+// resolver, cleanup hooks) without duplicating the S5 fixture.
+func newS5HarnessWithOptions(t *testing.T, requiredApprovals int, mutate func(*CertificateOptions)) *s5Harness {
+	t.Helper()
 	store := memory.New()
 	now := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
-	svc := domain.NewService(store, domain.DefaultConfig()).WithClock(func() time.Time { return now })
+	h := &s5Harness{t: t, store: store, now: now}
+	svc := domain.NewService(store, domain.DefaultConfig()).WithClock(func() time.Time { return h.now })
 
-	devs := &fakeDevices{byUUID: map[string]*domain.Device{
-		s5Initiator: {UUID: s5Initiator, Hostname: "win-alice-01", Platform: domain.PlatformWindows, ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: s5Subject1},
-		s5Approver1: {UUID: s5Approver1, Hostname: "win-alice-02", Platform: domain.PlatformWindows, ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: s5Subject1},
-		s5Approver2: {UUID: s5Approver2, Hostname: "win-bob-01", Platform: domain.PlatformWindows, ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: s5Subject2},
-		s5Headless:  {UUID: s5Headless, Hostname: "linux-01", Platform: domain.PlatformLinux, ClientType: domain.ClientTypeLinuxHeadless, ApprovalCapable: false, SubjectUUID: s5Subject1},
-	}}
+	devs := &fakeDevices{
+		byUUID: map[string]*domain.Device{
+			s5Initiator: {UUID: s5Initiator, Hostname: "win-alice-01", Platform: domain.PlatformWindows, ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: s5Subject1},
+			s5Approver1: {UUID: s5Approver1, Hostname: "win-alice-02", Platform: domain.PlatformWindows, ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: s5Subject1},
+			s5Approver2: {UUID: s5Approver2, Hostname: "win-bob-01", Platform: domain.PlatformWindows, ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: s5Subject2},
+			s5Headless:  {UUID: s5Headless, Hostname: "linux-01", Platform: domain.PlatformLinux, ClientType: domain.ClientTypeLinuxHeadless, ApprovalCapable: false, SubjectUUID: s5Subject1},
+		},
+		subjects: map[string]*domain.Subject{
+			s5Subject1: {UUID: s5Subject1, Account: s5Subject1Account, Type: domain.SubjectTypeHuman},
+			s5Subject2: {UUID: s5Subject2, Account: s5Subject2Account, Type: domain.SubjectTypeHuman},
+		},
+	}
+	keys := make(map[string]ed25519.PrivateKey, len(devs.byUUID))
+	for uuid, device := range devs.byUUID {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		device.SigningPublicKeyPEM = publicKeyPEM(t, pub)
+		keys[uuid] = priv
+	}
 	issuer := &fakeIssuer{}
 	pol := &fakePolicy{decision: policy.Decision{
-		Effect:             policy.EffectAllow,
-		PolicyID:           "test-policy",
-		Reasons:            []string{"TARGET_GROUP_MATCHED:test"},
-		TTLCap:             5 * time.Minute,
-		RequiredApprovals:  requiredApprovals,
-		ApproverDeviceUUID: s5Approver1,
+		Effect:                  policy.EffectAllow,
+		PolicyID:                "test-policy",
+		Reasons:                 []string{"TARGET_GROUP_MATCHED:test"},
+		TTLCap:                  5 * time.Minute,
+		RequiredApprovals:       requiredApprovals,
+		ApproverDeviceUUID:      s5Approver1,
+		ApproverFallback:        15 * time.Second,
+		ApproverFallbackEnabled: true,
 	}}
 	auth := func(token, _ string) (ApproverPrincipal, error) {
 		deviceUUID, ok := tokenSubject(token, "appr:")
@@ -158,8 +241,13 @@ func newS5Harness(t *testing.T, requiredApprovals int) *s5Harness {
 		return ApproverPrincipal{Account: "CORP\\" + deviceUUID[len(deviceUUID)-4:], DeviceUUID: deviceUUID, AuthMethod: "WINDOWS_HELLO"}, nil
 	}
 
-	h := &s5Harness{t: t, store: store, svc: svc, devs: devs, issuer: issuer, policy: pol, auth: auth}
-	handler := NewHandlerWithServices(nil, slog.New(slog.NewTextHandler(io.Discard, nil)), DeviceOptions{}, CertificateOptions{
+	h.svc = svc
+	h.devs = devs
+	h.issuer = issuer
+	h.policy = pol
+	h.auth = auth
+	h.keys = keys
+	opts := CertificateOptions{
 		Requests:         svc,
 		Devices:          devs,
 		Policy:           pol,
@@ -168,12 +256,18 @@ func newS5Harness(t *testing.T, requiredApprovals int) *s5Harness {
 		RequirePeerCert:  false,
 		PollAfterSeconds: 1,
 		ApproverFallback: 15 * time.Second,
-		Now:              func() time.Time { return now },
-	})
+		Clock:            testClock{now: func() time.Time { return h.now }},
+	}
+	if mutate != nil {
+		mutate(&opts)
+	}
+	handler := NewHandlerWithServices(nil, slog.New(slog.NewTextHandler(io.Discard, nil)), DeviceOptions{}, opts)
 	h.server = httptest.NewServer(handler)
 	t.Cleanup(h.server.Close)
 	return h
 }
+
+func (h *s5Harness) advance(d time.Duration) { h.now = h.now.Add(d) }
 
 func (h *s5Harness) request(method, path, token string, body any, headers map[string]string) (*http.Response, []byte) {
 	h.t.Helper()
@@ -285,8 +379,8 @@ func TestCreatePollApproveIssues(t *testing.T) {
 		t.Fatalf("unexpected pending status: %+v", status)
 	}
 
-	resp, payload = h.request(http.MethodPost, "/v1/approvals/"+string(receipt.RequestID)+"/decision", "appr:"+s5Approver1,
-		decisionBody(s5Approver1, "APPROVE", status.Revision), map[string]string{"Idempotency-Key": "decision-key-0001"})
+	resp, payload = h.postDecision(string(receipt.RequestID), "appr:"+s5Approver1,
+		h.signedDecision(s5Approver1, string(receipt.RequestID), "APPROVE", status.Revision), "decision-key-0001")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("decision status=%d body=%s", resp.StatusCode, payload)
 	}
@@ -342,8 +436,8 @@ func TestConcurrentDecisionOnlyOneWins(t *testing.T) {
 		wg.Add(1)
 		go func(i int, device string) {
 			defer wg.Done()
-			resp, _ := h.request(http.MethodPost, "/v1/approvals/"+string(receipt.RequestID)+"/decision", "appr:"+device,
-				decisionBody(device, "APPROVE", 0), map[string]string{"Idempotency-Key": "race-decision-000" + string(rune('a'+i))})
+			resp, _ := h.postDecision(string(receipt.RequestID), "appr:"+device,
+				h.signedDecision(device, string(receipt.RequestID), "APPROVE", 0), "race-decision-000"+string(rune('a'+i)))
 			codes <- resp.StatusCode
 		}(i, device)
 	}
@@ -383,8 +477,8 @@ func TestHeadlessApproverForbidden(t *testing.T) {
 func TestRevisionConflictReturns409(t *testing.T) {
 	h := newS5Harness(t, 1)
 	receipt := h.create(s5Approver1)
-	resp, payload := h.request(http.MethodPost, "/v1/approvals/"+string(receipt.RequestID)+"/decision", "appr:"+s5Approver1,
-		decisionBody(s5Approver1, "APPROVE", 7), map[string]string{"Idempotency-Key": "stale-revision-0001"})
+	resp, payload := h.postDecision(string(receipt.RequestID), "appr:"+s5Approver1,
+		h.signedDecision(s5Approver1, string(receipt.RequestID), "APPROVE", 7), "stale-revision-0001")
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("status=%d body=%s", resp.StatusCode, payload)
 	}
@@ -414,8 +508,8 @@ func TestLongPollSeesApproval(t *testing.T) {
 	}()
 
 	time.Sleep(150 * time.Millisecond)
-	resp, payload := h.request(http.MethodPost, "/v1/approvals/"+string(receipt.RequestID)+"/decision", "appr:"+s5Approver1,
-		decisionBody(s5Approver1, "APPROVE", 0), map[string]string{"Idempotency-Key": "long-poll-key-0001"})
+	resp, payload := h.postDecision(string(receipt.RequestID), "appr:"+s5Approver1,
+		h.signedDecision(s5Approver1, string(receipt.RequestID), "APPROVE", 0), "long-poll-key-0001")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("decision status=%d body=%s", resp.StatusCode, payload)
 	}
@@ -431,9 +525,10 @@ func TestLongPollSeesApproval(t *testing.T) {
 
 func TestTwoPersonApprovalRequiresDistinctSubjects(t *testing.T) {
 	h := newS5Harness(t, 2)
+	h.policy.decision.ApproverDeviceUUIDs = []string{s5Approver1, s5Approver2}
 	receipt := h.create(s5Approver1)
-	resp, payload := h.request(http.MethodPost, "/v1/approvals/"+string(receipt.RequestID)+"/decision", "appr:"+s5Approver1,
-		decisionBody(s5Approver1, "APPROVE", 0), map[string]string{"Idempotency-Key": "first-approval-0001"})
+	resp, payload := h.postDecision(string(receipt.RequestID), "appr:"+s5Approver1,
+		h.signedDecision(s5Approver1, string(receipt.RequestID), "APPROVE", 0), "first-approval-0001")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("first status=%d body=%s", resp.StatusCode, payload)
 	}
@@ -445,8 +540,8 @@ func TestTwoPersonApprovalRequiresDistinctSubjects(t *testing.T) {
 		t.Fatalf("unexpected first decision: %+v", first)
 	}
 
-	resp, payload = h.request(http.MethodPost, "/v1/approvals/"+string(receipt.RequestID)+"/decision", "appr:"+s5Approver2,
-		decisionBody(s5Approver2, "APPROVE", first.Revision), map[string]string{"Idempotency-Key": "second-approval-01"})
+	resp, payload = h.postDecision(string(receipt.RequestID), "appr:"+s5Approver2,
+		h.signedDecision(s5Approver2, string(receipt.RequestID), "APPROVE", first.Revision), "second-approval-01")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("second status=%d body=%s", resp.StatusCode, payload)
 	}

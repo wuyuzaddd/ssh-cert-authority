@@ -74,6 +74,38 @@ func TestIssueClientCertificateBindsDeviceUUID(t *testing.T) {
 	}
 }
 
+func TestSigningPublicKeyPEMDerivesCSRKey(t *testing.T) {
+	ca, err := NewEphemeral()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keyPEM, err := ca.SigningPublicKeyPEM(makeCSR(t, priv, "device"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode([]byte(keyPEM))
+	if block == nil || block.Type != "PUBLIC KEY" {
+		t.Fatalf("signing key is not a PUBLIC KEY PEM: %q", keyPEM)
+	}
+	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := parsed.(ed25519.PublicKey)
+	if !ok || !got.Equal(pub) {
+		t.Fatalf("signing key does not match the CSR key")
+	}
+
+	if _, err := ca.SigningPublicKeyPEM([]byte("not a csr")); err == nil {
+		t.Fatal("expected invalid CSR error")
+	}
+}
+
 func TestIssueClientCertificateRejectsBadCSR(t *testing.T) {
 	ca, err := NewEphemeral()
 	if err != nil {

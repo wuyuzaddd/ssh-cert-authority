@@ -21,6 +21,9 @@ import (
 // internal/deviceca in production and by a fake in tests.
 type DeviceCertificateIssuer interface {
 	IssueClientCertificate(csrPEM []byte, deviceUUID, hostname string, ttl time.Duration) (certPEM string, chainPEM []string, fingerprint string, notAfter time.Time, err error)
+	// SigningPublicKeyPEM returns the PKIX PEM public key carried by a valid
+	// CSR. It is registered as the device signing key for approval assertions.
+	SigningPublicKeyPEM(csrPEM []byte) (string, error)
 }
 
 // DeviceTokenIssuer issues and verifies short-lived bearer tokens bound to a
@@ -35,6 +38,11 @@ type DeviceConfig struct {
 	DeviceTokenTTL     time.Duration
 	DeviceCertTTL      time.Duration
 	EnrollmentTokenTTL time.Duration
+	// ApproverTokenTTL mirrors the token manager's effective approver lifetime
+	// so device lifecycle audit can record it alongside approval-capability
+	// changes. The manager remains the authority; derive this value from
+	// Manager.TTLs() rather than duplicating the configuration.
+	ApproverTokenTTL time.Duration
 	// ApprovalIdleRevoke is the maximum time a GUI device may go without an
 	// approval action before losing approval capability (contract: 60 days).
 	ApprovalIdleRevoke time.Duration
@@ -51,6 +59,7 @@ func DefaultDeviceConfig() DeviceConfig {
 		DeviceTokenTTL:      15 * time.Minute,
 		DeviceCertTTL:       90 * 24 * time.Hour,
 		EnrollmentTokenTTL:  24 * time.Hour,
+		ApproverTokenTTL:    5 * time.Minute,
 		ApprovalIdleRevoke:  60 * 24 * time.Hour,
 		HeartbeatIdleRevoke: 30 * 24 * time.Hour,
 		ClockSkew:           30 * time.Second,
@@ -63,6 +72,7 @@ func (c DeviceConfig) normalize() DeviceConfig {
 	c.DeviceTokenTTL = positiveDuration(c.DeviceTokenTTL, d.DeviceTokenTTL)
 	c.DeviceCertTTL = positiveDuration(c.DeviceCertTTL, d.DeviceCertTTL)
 	c.EnrollmentTokenTTL = positiveDuration(c.EnrollmentTokenTTL, d.EnrollmentTokenTTL)
+	c.ApproverTokenTTL = positiveDuration(c.ApproverTokenTTL, d.ApproverTokenTTL)
 	c.ApprovalIdleRevoke = positiveDuration(c.ApprovalIdleRevoke, d.ApprovalIdleRevoke)
 	c.HeartbeatIdleRevoke = positiveDuration(c.HeartbeatIdleRevoke, d.HeartbeatIdleRevoke)
 	c.ClockSkew = nonNegativeDuration(c.ClockSkew, d.ClockSkew)
@@ -274,6 +284,10 @@ func (s *DeviceService) Enroll(ctx context.Context, in EnrollInput, enrollmentTo
 			if err != nil {
 				return 0, nil, err
 			}
+			signingKeyPEM, err := s.certs.SigningPublicKeyPEM(in.CSRPEM)
+			if err != nil {
+				return 0, nil, err
+			}
 			approvalCapable, approvalPolicyID, approvalReasons := s.evaluateApprovalCapability(ctx, token)
 			device := &Device{
 				UUID:                  in.DeviceUUID,
@@ -284,6 +298,7 @@ func (s *DeviceService) Enroll(ctx context.Context, in EnrollInput, enrollmentTo
 				SubjectUUID:           token.SubjectUUID,
 				MTLSFingerprintSHA256: fingerprint,
 				MTLSNotAfter:          &notAfter,
+				SigningPublicKeyPEM:   signingKeyPEM,
 				Revision:              0,
 				CreatedAt:             now,
 				UpdatedAt:             now,
@@ -317,6 +332,7 @@ func (s *DeviceService) Enroll(ctx context.Context, in EnrollInput, enrollmentTo
 					"platform":                      device.Platform,
 					"hostname":                      device.Hostname,
 					"approval_capable":              device.ApprovalCapable,
+					"approver_token_ttl_seconds":    int(s.cfg.ApproverTokenTTL / time.Second),
 					"approval_capability_policy_id": approvalPolicyID,
 					"approval_capability_reasons":   approvalReasons,
 				},
@@ -374,21 +390,31 @@ func (s *DeviceService) Revoke(ctx context.Context, deviceUUID string, in Revoke
 				return 0, nil, err
 			}
 
-			if device.RevokedAt == nil {
+			wasRevoked := device.Revoked()
+			deviceChanged := false
+			if !wasRevoked {
 				device.RevokedAt = &now
 				device.RevocationReason = in.Reason
 				device.RevokedBy = in.Actor
+				deviceChanged = true
 			}
 			// A revoked device must never remain approval-capable, regardless of
 			// the optional flag.
-			device.ApprovalCapable = false
+			if device.ApprovalCapable {
+				device.ApprovalCapable = false
+				deviceChanged = true
+			}
 			if device.ApprovalRevokedAt == nil {
 				device.ApprovalRevokedAt = &now
+				deviceChanged = true
 			}
 
 			// Count each distinct certificate once even if it appears in both the
-			// issued-certificate query and the BreakGlass cache.
+			// issued-certificate query and the BreakGlass cache. Only newly queued
+			// serials count: retries must not report the same revocation as new
+			// work.
 			seen := make(map[string]struct{})
+			affectedSerials := make([]string, 0, 2)
 			certificatesRevoked := 0
 			krlPending := false
 			enqueue := func(ref IssuedCertificateRef) error {
@@ -400,12 +426,13 @@ func (s *DeviceService) Revoke(ctx context.Context, deviceUUID string, in Revoke
 					return nil
 				}
 				seen[key] = struct{}{}
-				certificatesRevoked++
+				affectedSerials = append(affectedSerials, ref.Serial)
 				inserted, err := s.enqueueRevocation(ctx, repo, ref, deviceUUID, in.Reason, now)
 				if err != nil {
 					return err
 				}
 				if inserted {
+					certificatesRevoked++
 					krlPending = true
 				}
 				return nil
@@ -444,41 +471,53 @@ func (s *DeviceService) Revoke(ctx context.Context, deviceUUID string, in Revoke
 				}
 			}
 
-			device.UpdatedAt = now
-			expected := device.Revision
-			if err := repo.UpdateDevice(ctx, device, expected); err != nil {
-				return 0, nil, err
-			}
-			eventID, err := s.newID()
-			if err != nil {
-				return 0, nil, err
-			}
-			details := map[string]any{
-				"subject_uuid":         device.SubjectUUID,
-				"certificates_revoked": certificatesRevoked,
-				"krl_version_pending":  krlPending,
-			}
-			if subject, subjErr := repo.GetSubject(ctx, device.SubjectUUID); subjErr == nil {
-				details["subject_account"] = subject.Account
-				details["subject_type"] = subject.Type
-				details["owner_subject_uuid"] = subject.OwnerSubjectUUID
-			}
-			if err := repo.CreateDeviceEvent(ctx, &DeviceEvent{
-				ID:         eventID,
-				DeviceUUID: device.UUID,
-				EventType:  DeviceEventRevoked,
-				Actor:      in.Actor,
-				Reason:     in.Reason,
-				Details:    details,
-				CreatedAt:  now,
-			}); err != nil {
-				return 0, nil, err
+			if deviceChanged {
+				device.UpdatedAt = now
+				expected := device.Revision
+				if err := repo.UpdateDevice(ctx, device, expected); err != nil {
+					return 0, nil, err
+				}
 			}
 
 			revokedAt := now
-			if device.RevokedAt != nil {
+			if device.Revoked() {
 				revokedAt = *device.RevokedAt
 			}
+
+			// Only the first revocation emits DEVICE_REVOKED. Retries with a new
+			// Idempotency-Key may queue previously-missed serials, but they must
+			// not duplicate the device-management audit event.
+			if !wasRevoked {
+				eventID, err := s.newID()
+				if err != nil {
+					return 0, nil, err
+				}
+				details := map[string]any{
+					"subject_uuid":               device.SubjectUUID,
+					"approval_capable":           false,
+					"approver_token_ttl_seconds": int(s.cfg.ApproverTokenTTL / time.Second),
+					"certificates_revoked":       certificatesRevoked,
+					"certificate_serials":        affectedSerials,
+					"krl_version_pending":        krlPending,
+				}
+				if subject, subjErr := repo.GetSubject(ctx, device.SubjectUUID); subjErr == nil {
+					details["subject_account"] = subject.Account
+					details["subject_type"] = subject.Type
+					details["owner_subject_uuid"] = subject.OwnerSubjectUUID
+				}
+				if err := repo.CreateDeviceEvent(ctx, &DeviceEvent{
+					ID:         eventID,
+					DeviceUUID: device.UUID,
+					EventType:  DeviceEventRevoked,
+					Actor:      in.Actor,
+					Reason:     in.Reason,
+					Details:    details,
+					CreatedAt:  now,
+				}); err != nil {
+					return 0, nil, err
+				}
+			}
+
 			result := &RevokeResult{
 				DeviceUUID:          device.UUID,
 				RevokedAt:           revokedAt,
@@ -505,6 +544,30 @@ func (s *DeviceService) Revoke(ctx context.Context, deviceUUID string, in Revoke
 	return &result, replayed, nil
 }
 
+// GetSubject loads the stored Subject bound to a device. Certificate creation
+// uses it to compare the caller's Subject_UUID/Subject_Account against the
+// authoritative identity established at enrolment instead of trusting the
+// request body.
+func (s *DeviceService) GetSubject(ctx context.Context, subjectUUID string) (*Subject, error) {
+	if !IsUUID(subjectUUID) {
+		return nil, ErrSubjectInvalid
+	}
+	return s.repo.GetSubject(ctx, subjectUUID)
+}
+
+// GetDevice loads an enrolled device by UUID. This is the plain identity
+// boundary used for declared peers such as a TransportHop: unlike
+// AuthorizeApprover it does not require GUI or approval_capable, because a hop
+// is a forwarding device, not an approver. A malformed or unknown UUID is
+// reported as ErrDeviceNotFound so callers can map it to a single mismatch
+// response.
+func (s *DeviceService) GetDevice(ctx context.Context, deviceUUID string) (*Device, error) {
+	if !IsUUID(deviceUUID) {
+		return nil, ErrDeviceNotFound
+	}
+	return s.repo.GetDevice(ctx, deviceUUID)
+}
+
 // AuthenticateDevice verifies a device token and its mTLS fingerprint, then
 // checks that the device is not revoked. It also records a best-effort
 // heartbeat. S5/S8 use this for every authenticated request.
@@ -517,7 +580,7 @@ func (s *DeviceService) AuthenticateDevice(ctx context.Context, token, mtlsFinge
 	if err != nil {
 		return nil, err
 	}
-	if device.RevokedAt != nil {
+	if device.Revoked() {
 		return nil, ErrDeviceRevoked
 	}
 	if device.MTLSFingerprintSHA256 != "" && !securecompare.FingerprintEqual(device.MTLSFingerprintSHA256, mtlsFingerprint) {
@@ -534,7 +597,7 @@ func (s *DeviceService) AuthorizeApprover(ctx context.Context, deviceUUID string
 	if err != nil {
 		return nil, err
 	}
-	if device.RevokedAt != nil {
+	if device.Revoked() {
 		return nil, ErrDeviceRevoked
 	}
 	if !device.ClientType.IsGUI() || !device.ApprovalCapable {
@@ -572,7 +635,7 @@ func (s *DeviceService) RevokeStaleApprovalCapability(ctx context.Context, limit
 			if err != nil {
 				return err
 			}
-			if !device.ApprovalCapable || device.RevokedAt != nil {
+			if !device.ApprovalCapable || device.Revoked() {
 				return nil
 			}
 			device.ApprovalCapable = false
@@ -596,8 +659,11 @@ func (s *DeviceService) RevokeStaleApprovalCapability(ctx context.Context, limit
 				Actor:      "SYSTEM",
 				Reason:     "60d without approval or 30d without heartbeat",
 				Details: map[string]any{
-					"last_approval_at": device.LastApprovalAt,
-					"last_seen_at":     device.LastSeenAt,
+					"subject_uuid":               device.SubjectUUID,
+					"approval_capable":           false,
+					"approver_token_ttl_seconds": int(s.cfg.ApproverTokenTTL / time.Second),
+					"last_approval_at":           device.LastApprovalAt,
+					"last_seen_at":               device.LastSeenAt,
 				},
 				CreatedAt: now,
 			}); err != nil {

@@ -5,12 +5,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 )
 
 func TestWriteDomainProblemMappings(t *testing.T) {
+	docs := loadContractDocs(t)
 	tests := []struct {
 		name       string
 		err        error
@@ -55,6 +57,14 @@ func TestWriteDomainProblemMappings(t *testing.T) {
 			}
 			if problem.Code != tc.wantCode {
 				t.Fatalf("code = %s, want %s", problem.Code, tc.wantCode)
+			}
+			if !contractProblemCodes[problem.Code] {
+				t.Fatalf("code %s is not in problem.schema.json enum", problem.Code)
+			}
+			failures := docs.validateRef(t, docs.openAPIPath, "../schemas/problem.schema.json",
+				decodeJSONValue(t, rec.Body.Bytes()))
+			if len(failures) > 0 {
+				t.Fatalf("problem is not contract-valid:\n%s", strings.Join(failures, "\n"))
 			}
 		})
 	}

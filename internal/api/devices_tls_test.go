@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -23,6 +24,8 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/deviceca"
 	"github.com/cloudtools/ssh-cert-authority/internal/devicetoken"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+	"github.com/cloudtools/ssh-cert-authority/internal/policy"
+	"github.com/cloudtools/ssh-cert-authority/internal/signer"
 	"github.com/cloudtools/ssh-cert-authority/internal/store/memory"
 )
 
@@ -43,17 +46,27 @@ type tlsHarness struct {
 
 func newTLSHarness(t *testing.T) *tlsHarness {
 	t.Helper()
+	return newTLSHarnessWithOptions(t, true)
+}
+
+// newTLSHarnessWithOptions builds the real S2+S5 handler stack over TLS.
+// rejectRevokedAtHandshake mirrors cmd/ca-service's TLS-level revocation; tests
+// that exercise the API-level defense-in-depth guards disable it so a revoked
+// client certificate can still reach the handler.
+func newTLSHarnessWithOptions(t *testing.T, rejectRevokedAtHandshake bool) *tlsHarness {
+	t.Helper()
 	ca, err := deviceca.NewEphemeral()
 	if err != nil {
 		t.Fatal(err)
 	}
 	store := memory.New()
-	tokens, err := devicetoken.NewManager([]byte("0123456789abcdef0123456789abcdef"), time.Minute, time.Minute)
+	tokens, err := devicetoken.NewManager([]byte("0123456789abcdef0123456789abcdef"), devicetoken.TTLs{Device: time.Minute, Admin: time.Minute, Approver: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
 	service := domain.NewDeviceService(store, domain.DefaultDeviceConfig(), ca, tokens)
-	handler := api.NewHandlerWithDevices(nil, slog.New(slog.NewTextHandler(io.Discard, nil)), api.DeviceOptions{
+	requests := domain.NewService(store, domain.DefaultConfig())
+	handler := api.NewHandlerWithServices(nil, slog.New(slog.NewTextHandler(io.Discard, nil)), api.DeviceOptions{
 		Service: service,
 		Admin: func(token string) (string, error) {
 			claims, err := tokens.VerifyAdminToken(token)
@@ -61,6 +74,23 @@ func newTLSHarness(t *testing.T) *tlsHarness {
 				return "", err
 			}
 			return claims.Subject, nil
+		},
+		RequirePeerCert: true,
+	}, api.CertificateOptions{
+		Requests: requests,
+		Devices:  service,
+		Policy:   tlsAllowPolicy{},
+		Issuer:   tlsUnusedIssuer{},
+		ApproverAuth: func(token, fingerprint string) (api.ApproverPrincipal, error) {
+			claims, err := tokens.VerifyApproverToken(token, fingerprint)
+			if err != nil {
+				return api.ApproverPrincipal{}, err
+			}
+			return api.ApproverPrincipal{
+				Account:    claims.Subject,
+				DeviceUUID: claims.DeviceUUID,
+				AuthMethod: claims.AMR,
+			}, nil
 		},
 		RequirePeerCert: true,
 	})
@@ -71,6 +101,9 @@ func newTLSHarness(t *testing.T) *tlsHarness {
 		ClientCAs:  ca.ClientCAPool(),
 		ClientAuth: tls.VerifyClientCertIfGiven,
 		VerifyConnection: func(state tls.ConnectionState) error {
+			if !rejectRevokedAtHandshake {
+				return nil
+			}
 			if len(state.PeerCertificates) == 0 {
 				return nil
 			}
@@ -215,6 +248,109 @@ func (h *tlsHarness) revoke(client *http.Client, deviceUUID string) int {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode
+}
+
+type tlsAllowPolicy struct{}
+
+func (tlsAllowPolicy) Evaluate(context.Context, policy.Input) (policy.Decision, error) {
+	return policy.Decision{
+		Effect:            policy.EffectAllow,
+		PolicyID:          "tls-test-policy",
+		TTLCap:            5 * time.Minute,
+		RequiredApprovals: 1,
+	}, nil
+}
+
+type tlsUnusedIssuer struct{}
+
+func (tlsUnusedIssuer) Issue(context.Context, signer.IssueRequest) (*signer.IssuedCertificate, error) {
+	return nil, errors.New("issuer is not used by the revocation cascade test")
+}
+
+func (h *tlsHarness) do(client *http.Client, method, path, token string, body []byte, idempotencyKey string) (int, []byte) {
+	h.t.Helper()
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, h.server.URL+path, reader)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		h.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, raw
+}
+
+func requireProblemCode(t *testing.T, raw []byte, want string) {
+	t.Helper()
+	var problem api.Problem
+	if err := json.Unmarshal(raw, &problem); err != nil {
+		t.Fatalf("decode problem response: %v (%s)", err, raw)
+	}
+	if problem.Code != want {
+		t.Fatalf("problem code = %q, want %q (%s)", problem.Code, want, raw)
+	}
+}
+
+// TestRevocationBlocksApprovalAndDeviceAPIs proves the API-level guards that
+// complement the TLS handshake rejection: a revoked GUI device can no longer
+// list approvals, even if its certificate still completes a handshake, and its
+// device token no longer authenticates certificate requests.
+func TestRevocationBlocksApprovalAndDeviceAPIs(t *testing.T) {
+	h := newTLSHarnessWithOptions(t, false)
+	csr, key := makeCSR(t)
+
+	enrolled, status := h.enroll(tlsDevice, string(domain.ClientTypeWindowsGUI), h.enrollmentToken(tlsDevice, string(domain.ClientTypeWindowsGUI)), csr, "idem-enroll-0000000012")
+	if status != http.StatusCreated {
+		t.Fatalf("enrol status = %d", status)
+	}
+	device, err := h.store.GetDevice(context.Background(), tlsDevice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !device.ApprovalCapable || device.MTLSFingerprintSHA256 == "" {
+		t.Fatalf("unexpected enrolled device: %+v", device)
+	}
+	approverToken, _, err := h.tokens.IssueApproverToken("CORP\\alice", tlsDevice, "WINDOWS_HELLO", device.MTLSFingerprintSHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := h.clientWithCert(enrolled.MTLSCertificatePEM, key)
+	statusCode, raw := h.do(client, http.MethodGet, "/v1/approvals/pending", approverToken, nil, "")
+	if statusCode != http.StatusOK {
+		t.Fatalf("approval inbox before revocation = %d (%s)", statusCode, raw)
+	}
+
+	if code := h.revoke(client, tlsDevice); code != http.StatusAccepted {
+		t.Fatalf("revoke status = %d", code)
+	}
+
+	// Fresh handshake: the API guard, not the TLS verifier, must reject it.
+	afterClient := h.clientWithCert(enrolled.MTLSCertificatePEM, key)
+	statusCode, raw = h.do(afterClient, http.MethodGet, "/v1/approvals/pending", approverToken, nil, "")
+	if statusCode != http.StatusForbidden {
+		t.Fatalf("approval inbox after revocation = %d, want 403 (%s)", statusCode, raw)
+	}
+	requireProblemCode(t, raw, "FORBIDDEN")
+
+	statusCode, raw = h.do(afterClient, http.MethodPost, "/v1/certificates", enrolled.DeviceToken, []byte("{}"), "idem-after-revoke-0001")
+	if statusCode != http.StatusForbidden {
+		t.Fatalf("device token after revocation = %d, want 403 (%s)", statusCode, raw)
+	}
+	requireProblemCode(t, raw, "FORBIDDEN")
 }
 
 func TestEnrollmentAndRevocationOverRealTLS(t *testing.T) {

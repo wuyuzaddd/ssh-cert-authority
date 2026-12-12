@@ -36,7 +36,7 @@ func TestStaleApprovalCapabilityReturns403(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tokens, err := devicetoken.NewManager([]byte("0123456789abcdef0123456789abcdef"), time.Minute, time.Minute)
+	tokens, err := devicetoken.NewManager([]byte("0123456789abcdef0123456789abcdef"), devicetoken.TTLs{Device: time.Minute, Admin: time.Minute, Approver: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestStaleApprovalCapabilityReturns403(t *testing.T) {
 		ApproverAuth: func(string, string) (ApproverPrincipal, error) {
 			return ApproverPrincipal{Account: "alice", DeviceUUID: deviceUUID, AuthMethod: "WINDOWS_HELLO"}, nil
 		},
-		Now: func() time.Time { return now },
+		Clock: testClock{now: func() time.Time { return now }},
 	})
 	server := httptest.NewServer(handler)
 	defer server.Close()

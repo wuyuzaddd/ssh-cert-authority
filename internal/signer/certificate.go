@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,12 +17,13 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/boolutil"
+	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 	"github.com/cloudtools/ssh-cert-authority/internal/ttl"
 )
 
 const (
 	// HardMaxStandardTTL is the absolute contract limit for standard SSH
-	// certificates (15 minutes).
+	// certificates (60 minutes).
 	HardMaxStandardTTL = ttl.StandardMax
 	// HardMaxBreakGlassTTL is the absolute contract limit for pre-issued
 	// BreakGlass cache certificates (7 days).
@@ -35,36 +35,18 @@ const (
 	minBreakGlassTTL = ttl.BreakGlassMin
 )
 
-// CertificatePurpose mirrors the contract enum.
-type CertificatePurpose string
-
-const (
-	PurposeStandard        CertificatePurpose = "STANDARD"
-	PurposeBreakGlassCache CertificatePurpose = "BREAK_GLASS_CACHE"
-)
-
-// CertificateOptions are the requested OpenSSH extensions and critical options.
-// Nil booleans mean "use the contract default": permit_pty=true, all other
-// forwarding flags=false.
-type CertificateOptions struct {
-	ForceCommand          string
-	SourceAddress         []string
-	PermitPTY             *bool
-	PermitPortForwarding  *bool
-	PermitAgentForwarding *bool
-	PermitX11Forwarding   *bool
-}
-
 // IssueRequest is the internal input to certificate assembly. It is not an HTTP
-// DTO; S5 maps the frozen contract request to this struct.
+// DTO; S5 maps the frozen contract request to this struct. Purpose and Options
+// are domain types on purpose: the signer must not re-declare the certificate
+// vocabulary or the option shape.
 type IssueRequest struct {
 	RequestID  string
 	Serial     uint64
 	PublicKey  string
 	TTLSeconds int
 	Principals []string
-	Purpose    CertificatePurpose
-	Options    CertificateOptions
+	Purpose    domain.CertificatePurpose
+	Options    domain.CertificateOptions
 }
 
 // EffectiveExtensions is the extension set actually placed in the certificate
@@ -91,7 +73,7 @@ type IssuedCertificate struct {
 	ValidBefore                time.Time
 	FingerprintSHA256          string
 	CertificateType            string
-	CertificatePurpose         CertificatePurpose
+	CertificatePurpose         domain.CertificatePurpose
 	IssuedAt                   time.Time
 	TTLSeconds                 int
 	PublicKeyFingerprintSHA256 string
@@ -169,7 +151,7 @@ func (i *Issuer) Issue(ctx context.Context, req IssueRequest) (*IssuedCertificat
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
-	if !uuidPattern.MatchString(req.RequestID) {
+	if !domain.IsUUID(req.RequestID) {
 		return nil, &Error{Code: CodeValidationFailed, Err: fmt.Errorf("request_id must be a canonical UUID")}
 	}
 	userKey, err := ValidatePublicKey(req.PublicKey, "")
@@ -249,7 +231,7 @@ func (i *Issuer) Issue(ctx context.Context, req IssueRequest) (*IssuedCertificat
 		ValidBefore:                validBefore,
 		FingerprintSHA256:          ssh.FingerprintSHA256(cert),
 		CertificateType:            "user",
-		CertificatePurpose:         normalizePurpose(req.Purpose),
+		CertificatePurpose:         domain.NormalizePurpose(req.Purpose),
 		IssuedAt:                   now,
 		TTLSeconds:                 ttlSeconds,
 		PublicKeyFingerprintSHA256: ssh.FingerprintSHA256(userKey),
@@ -257,9 +239,9 @@ func (i *Issuer) Issue(ctx context.Context, req IssueRequest) (*IssuedCertificat
 	}, nil
 }
 
-func (i *Issuer) effectiveTTL(purpose CertificatePurpose, requested int) (int, error) {
-	switch normalizePurpose(purpose) {
-	case PurposeStandard:
+func (i *Issuer) effectiveTTL(purpose domain.CertificatePurpose, requested int) (int, error) {
+	switch domain.NormalizePurpose(purpose) {
+	case domain.PurposeStandard:
 		if requested < int(minStandardTTL/time.Second) {
 			return 0, &Error{Code: CodeTTLOutOfPolicy, Err: fmt.Errorf("standard ttl must be at least %d seconds", int(minStandardTTL/time.Second))}
 		}
@@ -268,7 +250,7 @@ func (i *Issuer) effectiveTTL(purpose CertificatePurpose, requested int) (int, e
 			requested = max
 		}
 		return requested, nil
-	case PurposeBreakGlassCache:
+	case domain.PurposeBreakGlassCache:
 		if requested < int(minBreakGlassTTL/time.Second) {
 			return 0, &Error{Code: CodeTTLOutOfPolicy, Err: fmt.Errorf("break-glass ttl must be at least %d seconds", int(minBreakGlassTTL/time.Second))}
 		}
@@ -282,21 +264,14 @@ func (i *Issuer) effectiveTTL(purpose CertificatePurpose, requested int) (int, e
 	}
 }
 
-func normalizePurpose(purpose CertificatePurpose) CertificatePurpose {
-	if purpose == "" {
-		return PurposeStandard
-	}
-	return purpose
-}
-
 // ValidateCertificateOptions is the single source of truth for requested
 // OpenSSH option rules. S5 calls it during HTTP pre-validation and Issue calls
 // it again as defense in depth, so force-command, CIDR and BreakGlass rules can
 // never drift between the API and the signer.
-func ValidateCertificateOptions(purpose CertificatePurpose, principals []string, in CertificateOptions) error {
-	purpose = normalizePurpose(purpose)
+func ValidateCertificateOptions(purpose domain.CertificatePurpose, principals []string, in domain.CertificateOptions) error {
+	purpose = domain.NormalizePurpose(purpose)
 	switch purpose {
-	case PurposeStandard, PurposeBreakGlassCache:
+	case domain.PurposeStandard, domain.PurposeBreakGlassCache:
 	default:
 		return &Error{Code: CodeValidationFailed, Err: fmt.Errorf("unknown certificate purpose %q", purpose)}
 	}
@@ -318,7 +293,7 @@ func ValidateCertificateOptions(purpose CertificatePurpose, principals []string,
 		}
 		seen[cidr] = struct{}{}
 	}
-	if purpose == PurposeBreakGlassCache {
+	if purpose == domain.PurposeBreakGlassCache {
 		if len(principals) > 1 {
 			return &Error{Code: CodePrincipalInvalid, Err: fmt.Errorf("break-glass certificates allow exactly one principal")}
 		}
@@ -331,7 +306,7 @@ func ValidateCertificateOptions(purpose CertificatePurpose, principals []string,
 	return nil
 }
 
-func effectiveOptions(purpose CertificatePurpose, principals []string, in CertificateOptions) (EffectiveExtensions, error) {
+func effectiveOptions(purpose domain.CertificatePurpose, principals []string, in domain.CertificateOptions) (EffectiveExtensions, error) {
 	if err := ValidateCertificateOptions(purpose, principals, in); err != nil {
 		return EffectiveExtensions{}, err
 	}
@@ -405,24 +380,12 @@ func ValidatePublicKey(raw, fingerprint string) (ssh.PublicKey, error) {
 	return key, nil
 }
 
-var (
-	uuidPattern      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`)
-	principalPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9._-]{0,63}$`)
-)
-
+// validatePrincipals delegates to the domain rule so the signer and the policy
+// layer cannot disagree about what a principal is. The domain error is mapped to
+// the signer's stable failure code; the cause is preserved for logging.
 func validatePrincipals(principals []string) error {
-	if len(principals) == 0 || len(principals) > 16 {
-		return &Error{Code: CodePrincipalInvalid, Err: fmt.Errorf("principals must contain 1-16 entries")}
-	}
-	seen := make(map[string]struct{}, len(principals))
-	for _, principal := range principals {
-		if !principalPattern.MatchString(principal) || uuidPattern.MatchString(principal) {
-			return &Error{Code: CodePrincipalInvalid, Err: fmt.Errorf("invalid principal %q", principal)}
-		}
-		if _, ok := seen[principal]; ok {
-			return &Error{Code: CodePrincipalInvalid, Err: fmt.Errorf("duplicate principal %q", principal)}
-		}
-		seen[principal] = struct{}{}
+	if err := domain.ValidatePrincipals(principals); err != nil {
+		return &Error{Code: CodePrincipalInvalid, Err: err}
 	}
 	return nil
 }

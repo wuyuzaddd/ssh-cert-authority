@@ -1,6 +1,7 @@
 package config
 
 import (
+	"reflect"
 	"testing"
 	"time"
 )
@@ -13,7 +14,7 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.ListenAddr != "127.0.0.1:8443" {
 		t.Fatalf("listen addr = %q", cfg.ListenAddr)
 	}
-	if cfg.DefaultTTL != 5*time.Minute || cfg.MaxTTL != 15*time.Minute {
+	if cfg.DefaultTTL != 5*time.Minute || cfg.MaxTTL != 60*time.Minute {
 		t.Fatalf("ttl defaults = %s/%s", cfg.DefaultTTL, cfg.MaxTTL)
 	}
 	if cfg.ApprovalWindow != 2*time.Minute {
@@ -22,8 +23,17 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.ClockSkew != 30*time.Second {
 		t.Fatalf("clock skew = %s", cfg.ClockSkew)
 	}
+	if cfg.ApproverTokenTTL != 5*time.Minute {
+		t.Fatalf("approver token ttl = %s, want 5m", cfg.ApproverTokenTTL)
+	}
 	if cfg.PolicyAttributeTimeout != 2*time.Second || cfg.PolicyOPATimeout != 2*time.Second {
 		t.Fatalf("policy endpoint timeouts = %s/%s", cfg.PolicyAttributeTimeout, cfg.PolicyOPATimeout)
+	}
+	if cfg.RequestRetention != 24*time.Hour || cfg.CleanupInterval != time.Hour {
+		t.Fatalf("retention/cleanup defaults = %s/%s, want 24h/1h", cfg.RequestRetention, cfg.CleanupInterval)
+	}
+	if len(cfg.TrustedProxyCIDRs) != 0 || len(cfg.VPNCIDRs) != 0 {
+		t.Fatalf("proxy/VPN CIDR defaults = %v/%v, want empty", cfg.TrustedProxyCIDRs, cfg.VPNCIDRs)
 	}
 }
 
@@ -42,6 +52,10 @@ func TestLoadOverrides(t *testing.T) {
 		"SSHCA_POLICY_ATTRIBUTE_TIMEOUT_SECONDS": "3",
 		"SSHCA_POLICY_OPA_URL":                   "https://opa.example/v1/data/sshca",
 		"SSHCA_POLICY_OPA_TIMEOUT_SECONDS":       "4",
+		"SSHCA_REQUEST_RETENTION_SECONDS":        "7200",
+		"SSHCA_CLEANUP_INTERVAL_SECONDS":         "120",
+		"SSHCA_TRUSTED_PROXY_CIDRS":              "10.0.0.0/8, 192.168.1.0/24",
+		"SSHCA_VPN_EGRESS_CIDRS":                 "198.51.100.0/24",
 	}
 	cfg, err := LoadFromEnv(func(k string) string { return values[k] })
 	if err != nil {
@@ -55,6 +69,15 @@ func TestLoadOverrides(t *testing.T) {
 	}
 	if cfg.PolicyOPAURL != "https://opa.example/v1/data/sshca" || cfg.PolicyOPATimeout != 4*time.Second {
 		t.Fatalf("opa config: %+v", cfg)
+	}
+	if cfg.RequestRetention != 2*time.Hour || cfg.CleanupInterval != 2*time.Minute {
+		t.Fatalf("retention config: %s/%s", cfg.RequestRetention, cfg.CleanupInterval)
+	}
+	if len(cfg.TrustedProxyCIDRs) != 2 || cfg.TrustedProxyCIDRs[0] != "10.0.0.0/8" || cfg.TrustedProxyCIDRs[1] != "192.168.1.0/24" {
+		t.Fatalf("trusted proxies: %v", cfg.TrustedProxyCIDRs)
+	}
+	if len(cfg.VPNCIDRs) != 1 || cfg.VPNCIDRs[0] != "198.51.100.0/24" {
+		t.Fatalf("VPN egress CIDRs: %v", cfg.VPNCIDRs)
 	}
 }
 
@@ -99,9 +122,12 @@ func TestIntegerKeyApplyTargets(t *testing.T) {
 		"SSHCA_CLOCK_SKEW_SECONDS":          {ClockSkew: probe * time.Second},
 		"SSHCA_EXPIRY_INTERVAL_SECONDS":     {ExpiryInterval: probe * time.Second},
 		"SSHCA_IDEMPOTENCY_TTL_SECONDS":     {IdempotencyTTL: probe * time.Second},
+		"SSHCA_REQUEST_RETENTION_SECONDS":   {RequestRetention: probe * time.Second},
+		"SSHCA_CLEANUP_INTERVAL_SECONDS":    {CleanupInterval: probe * time.Second},
 
 		"SSHCA_DEVICE_CERT_TTL_SECONDS":       {DeviceCertTTL: probe * time.Second},
 		"SSHCA_DEVICE_TOKEN_TTL_SECONDS":      {DeviceTokenTTL: probe * time.Second},
+		"SSHCA_APPROVER_TOKEN_TTL_SECONDS":    {ApproverTokenTTL: probe * time.Second},
 		"SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS":  {EnrollmentTokenTTL: probe * time.Second},
 		"SSHCA_APPROVAL_IDLE_REVOKE_SECONDS":  {ApprovalIdleRevoke: probe * time.Second},
 		"SSHCA_HEARTBEAT_IDLE_REVOKE_SECONDS": {HeartbeatIdleRevoke: probe * time.Second},
@@ -122,7 +148,7 @@ func TestIntegerKeyApplyTargets(t *testing.T) {
 		}
 		var got Config
 		spec.apply(&got, probe)
-		if got != want {
+		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s applied to wrong field: got %+v want %+v", spec.name, got, want)
 		}
 	}
@@ -130,13 +156,13 @@ func TestIntegerKeyApplyTargets(t *testing.T) {
 
 func TestLoadRejectsTTLAboveHardMax(t *testing.T) {
 	cases := map[string]string{
-		"default TTL above 15m": "SSHCA_DEFAULT_TTL_SECONDS",
-		"max TTL above 15m":     "SSHCA_MAX_TTL_SECONDS",
+		"default TTL above 60m": "SSHCA_DEFAULT_TTL_SECONDS",
+		"max TTL above 60m":     "SSHCA_MAX_TTL_SECONDS",
 		"break-glass above 7d":  "SSHCA_BREAK_GLASS_MAX_TTL_SECONDS",
 	}
 	values := map[string]string{
-		"SSHCA_DEFAULT_TTL_SECONDS":         "901",
-		"SSHCA_MAX_TTL_SECONDS":             "901",
+		"SSHCA_DEFAULT_TTL_SECONDS":         "3601",
+		"SSHCA_MAX_TTL_SECONDS":             "3601",
 		"SSHCA_BREAK_GLASS_MAX_TTL_SECONDS": "604801",
 	}
 	for name, key := range cases {
@@ -160,7 +186,7 @@ func TestLoadAcceptsTTLHardMax(t *testing.T) {
 		case "SSHCA_DEFAULT_TTL_SECONDS":
 			return "300"
 		case "SSHCA_MAX_TTL_SECONDS":
-			return "900"
+			return "3600"
 		case "SSHCA_BREAK_GLASS_MAX_TTL_SECONDS":
 			return "604800"
 		default:
@@ -170,8 +196,8 @@ func TestLoadAcceptsTTLHardMax(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.MaxTTL != 15*time.Minute || cfg.DefaultTTL != 5*time.Minute {
-		t.Fatalf("ttl = %s/%s, want 5m/15m", cfg.DefaultTTL, cfg.MaxTTL)
+	if cfg.MaxTTL != 60*time.Minute || cfg.DefaultTTL != 5*time.Minute {
+		t.Fatalf("ttl = %s/%s, want 5m/60m", cfg.DefaultTTL, cfg.MaxTTL)
 	}
 	if cfg.BreakGlassMaxTTL != 7*24*time.Hour {
 		t.Fatalf("break-glass ttl = %s, want 7d", cfg.BreakGlassMaxTTL)
@@ -190,6 +216,18 @@ func TestLoadPreservesPollAfterAbove300(t *testing.T) {
 	}
 	if cfg.PollAfterSeconds != 301 {
 		t.Fatalf("poll after = %d, want 301", cfg.PollAfterSeconds)
+	}
+}
+
+func TestLoadRejectsInvalidTrustedProxyCIDR(t *testing.T) {
+	_, err := LoadFromEnv(func(k string) string {
+		if k == "SSHCA_TRUSTED_PROXY_CIDRS" {
+			return "10.0.0.0/8,not-a-cidr"
+		}
+		return ""
+	})
+	if err == nil {
+		t.Fatal("expected invalid trusted proxy CIDR to be rejected")
 	}
 }
 

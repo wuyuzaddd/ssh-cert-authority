@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
@@ -44,14 +43,32 @@ const (
 	ReasonTTLCapped             = "TTL_CAPPED"
 	ReasonBreakGlassNotAllowed  = "BREAK_GLASS_NOT_ALLOWED"
 	ReasonApproverNotResolved   = "APPROVER_NOT_RESOLVED"
-	ReasonSingleDeviceCapped    = "SINGLE_DEVICE_APPROVALS_CAPPED"
 	ReasonTwoPersonAutoSignDeny = "AUTO_SIGN_DISABLED_FOR_TWO_PERSON"
+	// ReasonAutoSignAllowed records that policy allows the LocalGrant
+	// auto-sign path for this request.
+	ReasonAutoSignAllowed       = "AUTO_SIGN_ALLOWED"
 	ReasonProviderUnavailable   = "POLICY_PROVIDER_UNAVAILABLE"
 	ReasonAttributesUnavailable = "POLICY_ATTRIBUTES_UNAVAILABLE"
 	ReasonLocalGrantRequired    = "AUTO_SIGN_REQUIRES_LOCAL_GRANT"
 	ReasonLocalGrantInvalid     = "LOCAL_GRANT_INVALID"
 
+	// ReasonSingleDeviceRequiresOne means the policy decision contradicts
+	// single-device mode. The request must be rejected, never issued.
+	ReasonSingleDeviceRequiresOne = "SINGLE_DEVICE_REQUIRES_EXACTLY_ONE_APPROVAL"
+	// ReasonZeroApprovalsRequiresAutoSign means zero approvals were configured
+	// without an explicit auto-sign allowance, which is a policy contradiction.
+	ReasonZeroApprovalsRequiresAutoSign = "ZERO_APPROVALS_REQUIRES_AUTO_SIGN"
+
 	ReasonApprovalCapabilityDenied = "APPROVAL_CAPABILITY_DENIED_BY_POLICY"
+
+	// ReasonApproverRoutingDenied is recorded when the resolved primary
+	// approver device violates data-dictionary rule 18b.
+	ReasonApproverRoutingDenied = "APPROVER_ROUTING_DENIED"
+	// ReasonApproverOwnerRoute records the default SERVICE owner route.
+	ReasonApproverOwnerRoute = "APPROVER_OWNER_ROUTE"
+	// ReasonApproverCrossSubject records a policy-authorized cross-Subject
+	// primary route.
+	ReasonApproverCrossSubject = "APPROVER_CROSS_SUBJECT_ALLOWED"
 )
 
 // Input is the complete decision input. Devices/Subjects are opaque IDs from
@@ -99,8 +116,21 @@ type Decision struct {
 	RequiredApprovals  int
 	AutoSignAllowed    bool
 	ApproverDeviceUUID string
-	ApproverFallback   time.Duration
-	SingleDeviceMode   bool
+	// PrimaryApproverRoute is the typed primary approver resolution. It
+	// replaces parallel reason/switch fields so a cross-Subject decision and
+	// its audit reason cannot drift. Only rule/designated kinds authorize a
+	// cross-Subject primary route.
+	PrimaryApproverRoute domain.ApproverRoute
+	// ApproverDeviceUUIDs lists every device the routing rules consider a
+	// valid approver for this request, primary first. Two-person approval uses
+	// it to reject an arbitrary GUI device as the second approver.
+	ApproverDeviceUUIDs []string
+	ApproverFallback    time.Duration
+	// ApproverFallbackEnabled is the policy kill switch for the fallback
+	// window. S5 only opens a request to another GUI device of the same Subject
+	// when this is true and the window has elapsed.
+	ApproverFallbackEnabled bool
+	SingleDeviceMode        bool
 }
 
 // Provider evaluates a request. Implementations MUST fail closed: any error,
@@ -142,11 +172,6 @@ func Denied(policyID string, reasons ...string) Decision {
 	}
 }
 
-var (
-	principalPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9._-]{0,63}$`)
-	appCtxRE         = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-)
-
 // validateInput rejects ambiguous or contract-invalid input before any policy
 // rule runs. UUID, Principal and GUI-capability checks are delegated to the
 // domain package so there is exactly one implementation of each contract rule.
@@ -166,15 +191,11 @@ func validateInput(in Input) error {
 	if in.ConnectionMode != string(domain.ConnectionModeDirect) && in.ConnectionMode != string(domain.ConnectionModeViaTransportHop) {
 		return fmt.Errorf("ConnectionMode must be DIRECT or VIA_TRANSPORT_HOP")
 	}
-	if !appCtxRE.MatchString(in.AppContext) {
+	if !domain.ValidAppContext(in.AppContext) {
 		return fmt.Errorf("AppContext is invalid")
 	}
-	if in.InitiatorPlatform != "" {
-		switch in.InitiatorPlatform {
-		case "LINUX", "WINDOWS", "MACOS", "OTHER":
-		default:
-			return fmt.Errorf("InitiatorPlatform is invalid")
-		}
+	if in.InitiatorPlatform != "" && !domain.Platform(in.InitiatorPlatform).Valid() {
+		return fmt.Errorf("InitiatorPlatform is invalid")
 	}
 	clientType := domain.ClientType(in.InitiatorClientType)
 	if clientType != "" && !clientType.Valid() {
@@ -186,7 +207,7 @@ func validateInput(in Input) error {
 	if err := domain.ValidatePrincipals(in.Principals); err != nil {
 		return fmt.Errorf("principals: %w", err)
 	}
-	if in.CertificatePurpose != string(domain.PurposeStandard) && in.CertificatePurpose != string(domain.PurposeBreakGlassCache) {
+	if !domain.CertificatePurpose(in.CertificatePurpose).Valid() {
 		return fmt.Errorf("CertificatePurpose must be STANDARD or BREAK_GLASS_CACHE")
 	}
 	if in.RequestedTTL <= 0 {
@@ -201,9 +222,10 @@ func validateInput(in Input) error {
 	return nil
 }
 
-func validUUID(v string) bool { return domain.IsUUID(v) }
-
-func uniqueSorted(values []string) []string {
+// dedupePreserveOrder trims blank entries and removes duplicates while keeping
+// the first-seen order. It deliberately does not sort: attribute group order is
+// stable so policy reasons and diagnostics stay reproducible.
+func dedupePreserveOrder(values []string) []string {
 	seen := make(map[string]struct{}, len(values))
 	out := make([]string, 0, len(values))
 	for _, v := range values {

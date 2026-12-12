@@ -168,11 +168,42 @@ func (s *Store) ListExpiredRequests(_ context.Context, now time.Time, limit int)
 	return out, nil
 }
 
-func (s *Store) ListPendingRequests(_ context.Context, subjectUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
+func (s *Store) ListExpiredRequestsForPurge(_ context.Context, expiredBefore time.Time, limit int) ([]*domain.Request, error) {
 	defer s.lock()()
 	var out []*domain.Request
 	for _, r := range s.state.requests {
-		if r.Status != domain.StatusPending || r.Audit.SubjectUUID != subjectUUID {
+		if len(out) >= limit {
+			break
+		}
+		if r.Status == domain.StatusExpired && r.PurgedAt == nil && !r.UpdatedAt.After(expiredBefore) {
+			out = append(out, cloneRequest(r))
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) MarkRequestPurged(_ context.Context, id string, at time.Time) (bool, error) {
+	defer s.lock()()
+	r, ok := s.state.requests[id]
+	if !ok {
+		return false, domain.ErrNotFound
+	}
+	if r.Status != domain.StatusExpired || r.PurgedAt != nil {
+		return false, nil
+	}
+	purgedAt := at
+	r.PurgedAt = &purgedAt
+	return true, nil
+}
+
+func (s *Store) ListPendingRequests(_ context.Context, subjectUUID, deviceUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
+	if deviceUUID != "" && !domain.IsUUID(deviceUUID) {
+		return nil, domain.ErrInvalidRequest
+	}
+	defer s.lock()()
+	var out []*domain.Request
+	for _, r := range s.state.requests {
+		if r.Status != domain.StatusPending || !requestVisibleToApprover(r, subjectUUID, deviceUUID) {
 			continue
 		}
 		if after != nil {
@@ -195,11 +226,49 @@ func (s *Store) ListPendingRequests(_ context.Context, subjectUUID string, after
 	return out, nil
 }
 
+// requestVisibleToApprover mirrors the Postgres inbox predicate: the approver
+// sees requests for its Subject, requests it is explicitly routed for (which is
+// what lets a second Subject participate in two-person approval), and SERVICE
+// requests it owns through Subject_Owner_UUID. The Subject/owner arm is the
+// shared domain.AuditContext.SubjectIsRequesterOrOwner predicate so create-time
+// routing, fallback and both inbox implementations cannot drift.
+func requestVisibleToApprover(r *domain.Request, subjectUUID, deviceUUID string) bool {
+	if r.Audit.SubjectIsRequesterOrOwner(subjectUUID) {
+		return true
+	}
+	if deviceUUID == "" {
+		return false
+	}
+	if r.Audit.ApproverDeviceUUID == deviceUUID {
+		return true
+	}
+	for _, uuid := range r.ApproverDeviceUUIDs {
+		if uuid == deviceUUID {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) ListApprovals(_ context.Context, requestID string) ([]domain.Approval, error) {
 	defer s.lock()()
 	stored := s.state.approvals[requestID]
 	out := make([]domain.Approval, len(stored))
 	copy(out, stored)
+	return out, nil
+}
+
+// ListApprovalsForRequests is the batched form used by the pending inbox. It
+// returns one entry per requested ID, including empty slices.
+func (s *Store) ListApprovalsForRequests(_ context.Context, requestIDs []string) (map[string][]domain.Approval, error) {
+	defer s.lock()()
+	out := make(map[string][]domain.Approval, len(requestIDs))
+	for _, requestID := range requestIDs {
+		stored := s.state.approvals[requestID]
+		approvals := make([]domain.Approval, len(stored))
+		copy(approvals, stored)
+		out[requestID] = approvals
+	}
 	return out, nil
 }
 
@@ -249,6 +318,19 @@ func (s *Store) Events() []audit.Event {
 	defer s.lock()()
 	out := make([]audit.Event, len(s.state.events))
 	copy(out, s.state.events)
+	return out
+}
+
+// Requests returns a copy of the stored requests for assertions. It is the
+// read-side proof that a rejected call did not write a request row, mirroring
+// Events for the audit outbox.
+func (s *Store) Requests() []*domain.Request {
+	defer s.lock()()
+	out := make([]*domain.Request, 0, len(s.state.requests))
+	for _, r := range s.state.requests {
+		out = append(out, cloneRequest(r))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
