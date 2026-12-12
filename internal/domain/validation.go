@@ -9,7 +9,16 @@ var (
 	appContextPattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 	sessionIDPattern   = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,128}$`)
 	entitlementPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
+	// machineCodePattern is the contract pattern for stable audit reason codes
+	// such as Routing_Denial_Reason. Prose belongs in the service log.
+	machineCodePattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,63}$`)
 )
+
+// ValidMachineCode reports whether value is a stable upper-snake machine code
+// accepted by the contract's Routing_Denial_Reason field.
+func ValidMachineCode(value string) bool {
+	return machineCodePattern.MatchString(value)
+}
 
 // ValidPrincipalAccount reports whether name is a syntactically valid SSH
 // account principal. It checks the field regex only; list-level rules such as

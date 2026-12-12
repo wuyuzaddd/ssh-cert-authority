@@ -286,23 +286,31 @@ longer matches a previously signed grant.
   plus the resolution reason for audit. Allowed owner/cross-Subject routes add
   `APPROVER_OWNER_ROUTE` / `APPROVER_CROSS_SUBJECT_ALLOWED` to
   `Policy_Reasons`.
-- Single-request approval detail (`GET /v1/approvals/{id}`) and decision
-  routing rejections do not create or mutate a request. They return
-  `403 FORBIDDEN` and emit one structured `Warn` log record with `request_id`,
-  the authenticated `approver_subject_uuid` / `approver_device_uuid`, a stable
-  `reason_code` (`APPROVER_ROUTING_DENIED`) and the human-readable `reason`.
-  The bulk pending endpoint (`GET /v1/approvals/pending`) does not reject and
-  does not log: it silently filters out requests the caller cannot approve.
-  These log records are the only denial record for the single-request paths
-  today.
-- **T20 AC8 remains open.** The frozen `AuditEvent` enum has no routing-denial
-  event, so single-request detail/decide rejections are not written to the audit outbox. The
-  contract follow-up is
-  https://github.com/wuyuzaddd/ssh-ca-center/issues/33 (T28) and the CA
-  implementation is
-  https://github.com/wuyuzaddd/ssh-ca-center/issues/34 (T29). T25 adds the
-  structured log and tests above; it does not close AC8 and does not add a
-  contract event type.
+- Decision routing/eligibility rejections (`POST /v1/approvals/{id}/decision`)
+  do not create or mutate a request. They return `403 FORBIDDEN`, keep the
+  request `PENDING`, write no `APPROVAL_DENIED` event and create no approval
+  row. Each decide-time attempt writes exactly one `APPROVAL_ROUTING_DENIED`
+  audit event carrying the authenticated `Approver_UUID`,
+  `Approver_Account`, `Approver_Device_UUID`, `Approval_Method`, the server
+  `AttemptedAt` and the stable machine code
+  `Routing_Denial_Reason=APPROVER_ROUTING_DENIED`. The human-readable detail
+  stays in the structured `Warn` log. If the outbox write fails, the endpoint
+  still returns `403` and logs the recorder error; the request is unchanged.
+- Single-request approval detail (`GET /v1/approvals/{id}`) keeps the
+  log-only denial: it returns `403 FORBIDDEN` and emits one structured `Warn`
+  record with `request_id`, the authenticated `approver_subject_uuid` /
+  `approver_device_uuid`, the stable `reason_code`
+  (`APPROVER_ROUTING_DENIED`) and the human-readable `reason`, without writing
+  an audit event.
+- The bulk pending endpoint (`GET /v1/approvals/pending`) does not reject, log
+  or emit events: it silently filters out requests the caller cannot approve,
+  so listing cannot grow the audit hash chain row by row or become a request
+  enumeration oracle.
+- **T20 AC8 is closed by T29.** Decide-time routing/eligibility denials now
+  reach the audit outbox as `APPROVAL_ROUTING_DENIED` (contract v1.2.0), while
+  listing stays silent and single detail stays log-only. Contract work:
+  https://github.com/wuyuzaddd/ssh-ca-center/issues/33 (T28); CA implementation:
+  https://github.com/wuyuzaddd/ssh-ca-center/issues/34 (T29).
 
 ## Run
 

@@ -16,6 +16,7 @@ var contractExampleCases = []struct {
 	{"certificate-request.schema.json", "certificate-request.transport-hop.json"},
 	{"certificate-request.schema.json", "certificate-request.direct.json"},
 	{"audit-event.schema.json", "audit-event.issued.json"},
+	{"audit-event.schema.json", "audit-event.routing-denied.json"},
 	{"ca-public-key.schema.json", "ca-public-key-bundle.json"},
 	{"approval-decision.schema.json", "approval-decision.json"},
 	{"certificate-status.schema.json", "certificate-status.issued.json"},
@@ -37,6 +38,8 @@ var contractInvalidExampleCases = []struct {
 }{
 	{"certificate-request.schema.json", "invalid/certificate-request.uuid-principal.json"},
 	{"local-grant.schema.json", "invalid/local-grant.missing-target.json"},
+	{"audit-event.schema.json", "invalid/audit-event.routing-denied-approved-at.json"},
+	{"audit-event.schema.json", "invalid/audit-event.routing-denied-missing-attempt.json"},
 }
 
 // TestContractSchemasLoadAndValidateExamples proves the contract test can load

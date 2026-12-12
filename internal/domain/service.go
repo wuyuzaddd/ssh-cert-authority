@@ -284,6 +284,29 @@ func (s *Service) Decide(ctx context.Context, requestID string, expectedRevision
 	return &stored, replayed, nil
 }
 
+// RecordRoutingDenial writes one APPROVAL_ROUTING_DENIED audit outbox event for
+// an authenticated approver whose device/Subject failed routing or eligibility
+// at decide time. It only reads the request to project its audit context: the
+// request status/revision are unchanged and no approval row is written. reason
+// is the stable contract machine code (never prose); the human-readable detail
+// stays in the HTTP service log.
+func (s *Service) RecordRoutingDenial(ctx context.Context, requestID string, actor Actor, reason string) error {
+	if !ValidMachineCode(reason) {
+		return ErrInvalidRequest
+	}
+	now := s.clock().UTC()
+	return s.repo.WithTx(ctx, func(repo Repository) error {
+		req, err := repo.GetRequest(ctx, requestID)
+		if err != nil {
+			return err
+		}
+		return s.emit(ctx, repo, req, audit.EventTypeApprovalRoutingDenied, now, actor, map[string]any{
+			"AttemptedAt":           now,
+			"Routing_Denial_Reason": reason,
+		})
+	})
+}
+
 // Cancel moves a PENDING request to CANCELLED.
 func (s *Service) Cancel(ctx context.Context, requestID string, expectedRevision int64) error {
 	now := s.clock().UTC()
@@ -649,7 +672,7 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 
 func originFor(eventType audit.EventType) string {
 	switch eventType {
-	case audit.EventTypeApprovalGranted, audit.EventTypeApprovalDenied:
+	case audit.EventTypeApprovalGranted, audit.EventTypeApprovalDenied, audit.EventTypeApprovalRoutingDenied:
 		return "WINDOWS_APPROVAL"
 	case audit.EventTypeRequestReceived:
 		return "CLI"
