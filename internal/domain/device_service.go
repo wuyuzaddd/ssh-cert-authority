@@ -708,22 +708,86 @@ func (s *DeviceService) enqueueRevocation(ctx context.Context, repo Repository, 
 }
 
 func (s *DeviceService) emitCertificateRevoked(ctx context.Context, repo Repository, ref IssuedCertificateRef, deviceUUID, reason string, now time.Time) error {
+	// The contract AuditEvent requires the request's subject, initiator, target
+	// and connection context for every event type. Load the aggregate so the
+	// revoked event is forwardable by S7 without inventing fields.
+	req, err := repo.GetRequest(ctx, ref.RequestID)
+	if err != nil {
+		return fmt.Errorf("load request %s for certificate revocation audit: %w", ref.RequestID, err)
+	}
 	eventID, err := s.newID()
 	if err != nil {
 		return err
 	}
-	payload, err := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"RequestID":           ref.RequestID,
 		"EventType":           audit.EventTypeCertificateRevoked,
+		"Subject_UUID":        req.Audit.SubjectUUID,
+		"Subject_Account":     req.Audit.SubjectAccount,
+		"Subject_Type":        req.Audit.SubjectType,
+		"Initiator_UUID":      req.Audit.InitiatorUUID,
+		"Initiator_Hostname":  req.Audit.InitiatorHostname,
+		"Initiator_IP":        req.Audit.InitiatorIP,
+		"Target_UUID":         req.Audit.TargetUUID,
+		"Target_Hostname":     req.Audit.TargetHostname,
+		"Target_IP":           req.Audit.TargetIP,
+		"ConnectionMode":      req.Audit.ConnectionMode,
+		"App_Context":         req.Audit.AppContext,
+		"App_Context_Source":  req.Audit.AppContextSource,
+		"Principals":          req.Principals,
+		"TTL_Seconds":         req.EffectiveTTLSeconds,
+		"Certificate_Purpose": ref.Purpose,
 		"Certificate_Serial":  ref.Serial,
 		"Certificate_Key_ID":  "sshca:" + ref.RequestID,
 		"CA_Key_ID":           ref.CAKeyID,
-		"Certificate_Purpose": ref.Purpose,
-		"Device_UUID":         deviceUUID,
-		"Reason":              reason,
 		"Request_Origin":      "SYSTEM",
 		"EventTime":           now,
-	})
+		// Internal outbox fields. audit.ProjectEvent drops them at the S7
+		// boundary; they remain useful for local diagnosis.
+		"Device_UUID": deviceUUID,
+		"Reason":      reason,
+	}
+	if req.Audit.SubjectOwnerUUID != "" {
+		payload["Subject_Owner_UUID"] = req.Audit.SubjectOwnerUUID
+	}
+	if req.Audit.InitiatorPlatform != "" {
+		payload["Initiator_Platform"] = req.Audit.InitiatorPlatform
+	}
+	if req.Audit.InitiatorAccount != "" {
+		payload["Initiator_Account"] = req.Audit.InitiatorAccount
+	}
+	if req.Audit.InitiatorIP != "" {
+		payload["Declared_Initiator_IP"] = req.Audit.InitiatorIP
+	}
+	if req.Audit.TransportHopUUID != "" {
+		payload["TransportHop_UUID"] = req.Audit.TransportHopUUID
+	}
+	if req.Audit.TransportHopHostname != "" {
+		payload["TransportHop_Hostname"] = req.Audit.TransportHopHostname
+	}
+	if req.Audit.TransportHopIP != "" {
+		payload["TransportHop_IP"] = req.Audit.TransportHopIP
+		payload["Declared_TransportHop_IP"] = req.Audit.TransportHopIP
+	}
+	if req.Audit.TransportHopSessionID != "" {
+		payload["TransportHop_Session_ID"] = req.Audit.TransportHopSessionID
+	}
+	if req.Audit.ObservedSourceIP != "" {
+		payload["Observed_Source_IP"] = req.Audit.ObservedSourceIP
+	}
+	if req.Audit.EffectivePublicIP != "" {
+		payload["Effective_Public_IP"] = req.Audit.EffectivePublicIP
+	}
+	if req.Audit.IPResolution != "" {
+		payload["IP_Resolution"] = req.Audit.IPResolution
+	}
+	if req.Audit.DeclaredIPClass != "" {
+		payload["Declared_IP_Class"] = req.Audit.DeclaredIPClass
+	}
+	if req.Audit.ObservedIPClass != "" {
+		payload["Observed_IP_Class"] = req.Audit.ObservedIPClass
+	}
+	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
@@ -734,7 +798,7 @@ func (s *DeviceService) emitCertificateRevoked(ctx context.Context, repo Reposit
 		EventType:     audit.EventTypeCertificateRevoked,
 		EventTime:     now,
 		RecordedAt:    s.clock().UTC(),
-		Payload:       payload,
+		Payload:       encoded,
 	})
 }
 

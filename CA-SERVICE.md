@@ -312,6 +312,19 @@ longer matches a previously signed grant.
   https://github.com/wuyuzaddd/ssh-ca-center/issues/33 (T28); CA implementation:
   https://github.com/wuyuzaddd/ssh-ca-center/issues/34 (T29).
 
+### Audit outbox projection (S7 boundary)
+
+`audit_events.payload` is the internal outbox shape: it keeps operational
+fields such as `Status`, `Revision`, approval-trust evidence and grant metadata
+that the frozen `audit-event.schema.json` does not allow. The S7
+WORM/SIEM forwarder must call `audit.ProjectEvent(event)` for every row instead
+of exporting `payload` verbatim. The projection merges the envelope
+(`SchemaVersion`, `EventID`, `RequestID`, `EventType`, `EventTime`,
+`RecordedAt`) from the outbox row and keeps only the schema's property
+allowlist (`audit.ContractPayloadKeys()`); a drift test pins that list to the
+contract. The stored outbox format, state machine and emission timing are
+unchanged.
+
 ## Run
 
 ```bash
