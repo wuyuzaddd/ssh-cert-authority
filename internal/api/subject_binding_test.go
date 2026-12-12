@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -10,6 +12,7 @@ import (
 	contract "sshca.local/contract"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
+	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 )
 
 const (
@@ -264,6 +267,109 @@ func TestCreateMapsTransportHopRepositoryFailureToInternalError(t *testing.T) {
 		if event.EventType == audit.EventTypeRequestReceived {
 			t.Fatalf("failed hop lookup produced a request audit event: %s", event.Payload)
 		}
+	}
+}
+
+// hopErrorDevices is an alternate DeviceService that keeps the harness's
+// authentication and subject behaviour but makes the TransportHop lookup fail
+// with a chosen error. GetDevice is the only hop-facing method, so this isolates
+// the repository boundary the mapper has to classify.
+type hopErrorDevices struct {
+	DeviceService
+	err error
+}
+
+func (f *hopErrorDevices) GetDevice(context.Context, string) (*domain.Device, error) {
+	return nil, f.err
+}
+
+func (h *s5Harness) postTransportHop(key string) (*http.Response, []byte) {
+	h.t.Helper()
+	body := createBodyForDevice(s5Initiator, s5Subject1, s5Subject1Account)
+	body.Audit.ConnectionMode = "VIA_TRANSPORT_HOP"
+	hop := contract.UUID(s5Headless)
+	body.Audit.TransportHopUUID = &hop
+	body.Audit.TransportHopHostname = "linux-01"
+	body.Audit.TransportHopIP = "10.10.20.99"
+	return h.postCertificate(key, body, "dev:"+s5Initiator)
+}
+
+// TestCreateMapsTransportHopLookupErrors locks the alternate-DeviceService
+// contract: not-found and revoked hops are declaration mismatches (403
+// DEVICE_MISMATCH), while an unclassified repository failure stays a 500
+// INTERNAL_ERROR and never leaks into 401/403/404.
+func TestCreateMapsTransportHopLookupErrors(t *testing.T) {
+	cases := []struct {
+		name   string
+		err    error
+		status int
+		code   string
+	}{
+		{name: "domain not found", err: domain.ErrNotFound, status: http.StatusForbidden, code: "DEVICE_MISMATCH"},
+		{name: "device not found", err: domain.ErrDeviceNotFound, status: http.StatusForbidden, code: "DEVICE_MISMATCH"},
+		{name: "device revoked", err: domain.ErrDeviceRevoked, status: http.StatusForbidden, code: "DEVICE_MISMATCH"},
+		{name: "repository failure", err: errors.New("database unavailable"), status: http.StatusInternalServerError, code: "INTERNAL_ERROR"},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newS5HarnessWithOptions(t, 1, func(opts *CertificateOptions) {
+				opts.Devices = &hopErrorDevices{DeviceService: opts.Devices, err: tc.err}
+			})
+
+			resp, payload := h.postTransportHop(fmt.Sprintf("hop-lookup-error-%02d", i))
+			if resp.StatusCode != tc.status {
+				t.Fatalf("status=%d body=%s, want %d", resp.StatusCode, payload, tc.status)
+			}
+			var problem Problem
+			if err := json.Unmarshal(payload, &problem); err != nil {
+				t.Fatalf("decode problem: %v (%s)", err, payload)
+			}
+			if problem.Code != tc.code {
+				t.Fatalf("problem code = %s, want %s (%s)", problem.Code, tc.code, payload)
+			}
+			// A hop rejected during binding must never be persisted as a
+			// request or audit event.
+			for _, event := range h.store.Events() {
+				if event.EventType == audit.EventTypeRequestReceived {
+					t.Fatalf("%s produced a request audit event: %s", tc.name, event.Payload)
+				}
+			}
+		})
+	}
+}
+
+// TestCreatePreservesTransportHopSentinelMapping proves the hop mapper only
+// classifies lookup failures and leaves already-classified domain sentinels on
+// their existing status codes.
+func TestCreatePreservesTransportHopSentinelMapping(t *testing.T) {
+	cases := []struct {
+		name   string
+		err    error
+		status int
+		code   string
+	}{
+		{name: "idempotency conflict", err: domain.ErrIdempotencyConflict, status: http.StatusConflict, code: "IDEMPOTENCY_CONFLICT"},
+		{name: "revision conflict", err: domain.ErrRevisionConflict, status: http.StatusConflict, code: "REVISION_CONFLICT"},
+		{name: "device token invalid", err: domain.ErrDeviceTokenInvalid, status: http.StatusUnauthorized, code: "UNAUTHENTICATED"},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newS5HarnessWithOptions(t, 1, func(opts *CertificateOptions) {
+				opts.Devices = &hopErrorDevices{DeviceService: opts.Devices, err: tc.err}
+			})
+
+			resp, payload := h.postTransportHop(fmt.Sprintf("hop-sentinel-map-%02d", i))
+			if resp.StatusCode != tc.status {
+				t.Fatalf("status=%d body=%s, want %d", resp.StatusCode, payload, tc.status)
+			}
+			var problem Problem
+			if err := json.Unmarshal(payload, &problem); err != nil {
+				t.Fatalf("decode problem: %v (%s)", err, payload)
+			}
+			if problem.Code != tc.code {
+				t.Fatalf("problem code = %s, want %s (%s)", problem.Code, tc.code, payload)
+			}
+		})
 	}
 }
 
