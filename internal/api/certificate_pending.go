@@ -126,6 +126,17 @@ func loadApprovableRequest(w http.ResponseWriter, r *http.Request, opts Certific
 		return nil, false
 	}
 	if reason, ok := approvalRoutingDenial(req, device, approvals, opts.now(), opts.fallback(), req.ApproverFallbackEnabled); !ok {
+		// There is no contract audit event for a routing rejection (the frozen
+		// enum only carries decisions). Record the authenticated approver
+		// Subject/device and the reason in the service log so the denial is
+		// reconstructable without inventing a non-contract event type.
+		if opts.Logger != nil {
+			opts.Logger.Warn("approval routing denied",
+				"request_id", requestID,
+				"approver_subject_uuid", device.SubjectUUID,
+				"approver_device_uuid", device.UUID,
+				"reason", reason)
+		}
 		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", reason)
 		return nil, false
 	}
