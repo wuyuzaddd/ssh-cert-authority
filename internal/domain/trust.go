@@ -179,6 +179,11 @@ func (s *TrustService) WithIDGenerator(fn func() (string, error)) *TrustService 
 	return s
 }
 
+// Now returns the trust service clock in UTC. Management dry-run planning uses
+// it so predicted lifecycle timestamps match the write path as closely as
+// possible.
+func (s *TrustService) Now() time.Time { return s.clock().UTC() }
+
 // Config returns the normalized trust configuration.
 func (s *TrustService) Config() TrustConfig { return s.cfg }
 
@@ -222,23 +227,51 @@ var (
 	}
 )
 
+// ValidateCAKeyID reports whether keyID is a legal CA key identifier. It is
+// exported so the management CLI can run the same check in dry-run mode without
+// writing to the repository.
+func ValidateCAKeyID(keyID string) error {
+	if !trustKeyIDPattern.MatchString(keyID) {
+		return fmt.Errorf("%w: key_id must be 1-128 characters of [A-Za-z0-9._:-]", ErrCAKeyInvalid)
+	}
+	return nil
+}
+
+// NormalizeCAPublicKey validates the public half of a CA key and returns the
+// inferred OpenSSH algorithm, the canonical authorized-key line and its SHA256
+// fingerprint. It rejects private key material: callers pass an OpenSSH public
+// key line, never a private key file. Exported for the management CLI's
+// dry-run planner.
+func NormalizeCAPublicKey(line string) (algorithm, canonical, fingerprint string, err error) {
+	line = strings.TrimSpace(line)
+	if line == "" || len(line) > 4096 || strings.ContainsAny(line, "\r\n") {
+		return "", "", "", fmt.Errorf("%w: public_key must be a single-line OpenSSH public key of at most 4096 bytes", ErrCAKeyInvalid)
+	}
+	pub, _, _, rest, err := ssh.ParseAuthorizedKey([]byte(line))
+	if err != nil {
+		return "", "", "", fmt.Errorf("%w: %v", ErrCAKeyInvalid, err)
+	}
+	if len(strings.TrimSpace(string(rest))) != 0 {
+		return "", "", "", fmt.Errorf("%w: public_key must contain exactly one OpenSSH public key", ErrCAKeyInvalid)
+	}
+	algorithm = pub.Type()
+	if !trustAlgorithms[algorithm] {
+		return "", "", "", fmt.Errorf("%w: unsupported CA algorithm %q", ErrCAKeyInvalid, algorithm)
+	}
+	canonical = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
+	fingerprint = ssh.FingerprintSHA256(pub)
+	return algorithm, canonical, fingerprint, nil
+}
+
 // AddCAKey validates and stores a public CA key, then regenerates the bundle so
 // clients can discover it. The key and bundle/trust audit commit atomically.
 func (s *TrustService) AddCAKey(ctx context.Context, in AddCAKeyInput) (*CAKey, error) {
-	if !trustKeyIDPattern.MatchString(in.KeyID) {
-		return nil, fmt.Errorf("%w: key_id must be 1-128 characters of [A-Za-z0-9._:-]", ErrCAKeyInvalid)
+	if err := ValidateCAKeyID(in.KeyID); err != nil {
+		return nil, err
 	}
-	line := strings.TrimSpace(in.PublicKey)
-	if line == "" || len(line) > 4096 || strings.ContainsAny(line, "\r\n") {
-		return nil, fmt.Errorf("%w: public_key must be a single-line OpenSSH public key of at most 4096 bytes", ErrCAKeyInvalid)
-	}
-	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+	algorithm, canonical, fingerprint, err := NormalizeCAPublicKey(in.PublicKey)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrCAKeyInvalid, err)
-	}
-	algorithm := pub.Type()
-	if !trustAlgorithms[algorithm] {
-		return nil, fmt.Errorf("%w: unsupported CA algorithm %q", ErrCAKeyInvalid, algorithm)
+		return nil, err
 	}
 	if in.Algorithm != "" && in.Algorithm != algorithm {
 		return nil, fmt.Errorf("%w: algorithm %q does not match public key type %q", ErrCAKeyInvalid, in.Algorithm, algorithm)
@@ -248,8 +281,6 @@ func (s *TrustService) AddCAKey(ctx context.Context, in AddCAKeyInput) (*CAKey, 
 	if in.NotBefore.IsZero() {
 		notBefore = now
 	}
-	fingerprint := ssh.FingerprintSHA256(pub)
-	canonical := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
 	key := &CAKey{
 		KeyID:             in.KeyID,
 		Algorithm:         algorithm,
@@ -431,6 +462,35 @@ func (s *TrustService) ListTrustEvents(ctx context.Context, limit int) ([]TrustE
 	return s.repo.ListTrustEvents(ctx, limit)
 }
 
+// GenerateBundle forces a new immutable bundle version. GET never regenerates
+// an existing bundle, so the management CLI uses this explicit mutation when an
+// operator asks for a fresh bundle. CA key and bundle/trust audit rows commit
+// atomically under the trust advisory lock.
+func (s *TrustService) GenerateBundle(ctx context.Context, actor, reason string) (*Bundle, error) {
+	if strings.TrimSpace(actor) == "" {
+		actor = "system"
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "bundle generated"
+	}
+	var out *Bundle
+	err := s.repo.WithTx(ctx, func(repo Repository) error {
+		if err := repo.LockTrust(ctx); err != nil {
+			return err
+		}
+		bundle, err := s.generateBundle(ctx, repo, s.clock().UTC(), actor, reason)
+		if err != nil {
+			return err
+		}
+		out = bundle
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // GetBundle returns the current bundle. If no bundle exists yet it is created
 // lazily; an already-current bundle is never regenerated by a GET.
 func (s *TrustService) GetBundle(ctx context.Context) (*Bundle, error) {
@@ -501,11 +561,28 @@ func (s *TrustService) generateBundle(ctx context.Context, repo Repository, now 
 	return bundle, nil
 }
 
+// GenerateKRL materializes a cumulative OpenSSH KRL with the CLI's actor and
+// reason recorded in the internal trust audit. It behaves like GetKRL: a new
+// version is allocated only when unassigned pending revocations exist.
+func (s *TrustService) GenerateKRL(ctx context.Context, actor, reason string) (*KRLVersion, error) {
+	if strings.TrimSpace(actor) == "" {
+		actor = "system"
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "KRL generated"
+	}
+	return s.getKRL(ctx, actor, reason)
+}
+
 // GetKRL returns the current OpenSSH KRL. If unassigned revocations exist it
 // allocates the next KRL version, stamps every pending row in the same
 // transaction, and rebuilds the cumulative KRL. With no pending rows it returns
 // the latest persisted KRL without bumping the version.
 func (s *TrustService) GetKRL(ctx context.Context) (*KRLVersion, error) {
+	return s.getKRL(ctx, "system", "pending revocations assigned")
+}
+
+func (s *TrustService) getKRL(ctx context.Context, actor, reason string) (*KRLVersion, error) {
 	now := s.clock().UTC()
 	var out *KRLVersion
 	err := s.repo.WithTx(ctx, func(repo Repository) error {
@@ -525,13 +602,13 @@ func (s *TrustService) GetKRL(ctx context.Context) (*KRLVersion, error) {
 				out = latest
 				return nil
 			}
-			empty, err := s.ensureKRL(ctx, repo, now, "system", "initial KRL")
+			empty, err := s.ensureKRL(ctx, repo, now, actor, "initial KRL")
 			if err != nil {
 				return err
 			}
 			// If a bundle already exists it must pick up the newly created KRL.
 			if _, err := repo.GetLatestBundle(ctx); err == nil {
-				if _, err := s.generateBundle(ctx, repo, now, "system", "initial KRL"); err != nil {
+				if _, err := s.generateBundle(ctx, repo, now, actor, "initial KRL"); err != nil {
 					return err
 				}
 			} else if !errors.Is(err, ErrNotFound) {
@@ -569,13 +646,13 @@ func (s *TrustService) GetKRL(ctx context.Context) (*KRLVersion, error) {
 		if err := repo.CreateKRLVersion(ctx, out); err != nil {
 			return err
 		}
-		if err := s.appendTrustEvent(ctx, repo, TrustEventKRLGenerated, version, "", "system", "pending revocations assigned", map[string]any{
+		if err := s.appendTrustEvent(ctx, repo, TrustEventKRLGenerated, version, "", actor, reason, map[string]any{
 			"revocations": len(revocations),
 		}); err != nil {
 			return err
 		}
 		// The bundle carries the current KRL version, so a new KRL bumps it.
-		_, err = s.generateBundle(ctx, repo, now, "system", "KRL generated")
+		_, err = s.generateBundle(ctx, repo, now, actor, "KRL generated")
 		return err
 	})
 	if err != nil {
