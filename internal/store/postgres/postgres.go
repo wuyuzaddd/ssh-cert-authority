@@ -275,19 +275,27 @@ func (b *baseRepo) MarkRequestPurged(ctx context.Context, id string, at time.Tim
 }
 
 func (b *baseRepo) ListPendingRequests(ctx context.Context, subjectUUID, deviceUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error) {
+	// The Subject/owner arm mirrors domain.AuditContext.SubjectIsRequesterOrOwner:
+	// a NULL subject or owner never matches, the owner fallback applies only to
+	// SERVICE requests, and an empty device UUID leaves only the Subject/owner
+	// arms. SQL cannot call the Go helper, so the null/empty guards are explicit
+	// here and covered by a memory/Postgres parity test.
 	rows, err := b.q.Query(ctx, `
 		SELECT `+requestColumns+`
 		FROM certificate_requests
 		WHERE status = 'PENDING'
-		  AND (subject_uuid = $1
-		       OR (subject_type = 'SERVICE' AND subject_owner_uuid = $1::uuid)
-		       OR approver_device_uuid = $2::uuid
-		       OR approver_device_uuids ? $2::text)
+		  AND (subject_uuid = $1::uuid
+		       OR (subject_type = 'SERVICE'
+		           AND subject_owner_uuid IS NOT NULL
+		           AND subject_owner_uuid = $1::uuid)
+		       OR ($2::uuid IS NOT NULL
+		           AND (approver_device_uuid = $2::uuid
+		                OR approver_device_uuids ? $2::text)))
 		  AND ($3::timestamptz IS NULL
 		       OR (created_at, request_id) > ($3::timestamptz, $4::uuid))
 		ORDER BY created_at, request_id
 		LIMIT $5`,
-		subjectUUID, nullableText(deviceUUID), cursorCreatedAt(after), cursorRequestID(after), limit)
+		nullableText(subjectUUID), nullableText(deviceUUID), cursorCreatedAt(after), cursorRequestID(after), limit)
 	if err != nil {
 		return nil, err
 	}
