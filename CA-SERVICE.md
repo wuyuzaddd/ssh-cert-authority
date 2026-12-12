@@ -454,7 +454,7 @@ Evaluation never signs a certificate. The S5 API layer applies the returned
 `ApproverDeviceUUIDs`, `ApproverFallback`, `ApproverFallbackEnabled` and
 `SingleDeviceMode`. `BreakGlassAllowed` is returned as a policy-output field;
 break-glass eligibility itself is enforced by policy TTL/deny rules and S1
-entitlement/TTL checks, not by a second S5 gate., then stores `PolicyID` / `PolicyReasons` on the request.
+entitlement/TTL checks, not by a second S5 gate. S5 then stores `PolicyID` / `PolicyReasons` on the request.
 The audit outbox writes `Policy_ID`, `Policy_Decision` and `Policy_Reasons`
 with `REQUEST_RECEIVED`.
 
@@ -568,8 +568,9 @@ by being too permissive.
   request is rejected with `FORBIDDEN`. S5 then applies
   `Decision.EffectiveTTL`, `RequiredApprovals`, `SingleDeviceMode`,
   `ApproverFallback`, `ApproverFallbackEnabled`, `ApproverDeviceUUID` and
-  `ApproverDeviceUUIDs`. `Decision.BreakGlassAllowed` is recorded as a policy
-  output; break-glass refusal remains policy/TTL-driven, not an S5 gate.; the routed approver is re-checked against the S2 device
+  `ApproverDeviceUUIDs`. `Decision.BreakGlassAllowed` is exposed as a policy-output
+  field and is not persisted separately; break-glass refusal remains
+  policy/TTL-driven, not an S5 gate. The routed approver is re-checked against the S2 device
   table for GUI + `approval_capable` + Subject ownership.
   The CA never signs offline and never issues a zero-approval request without
   verified auto-sign authorization.
