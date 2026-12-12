@@ -131,6 +131,10 @@ type Decision struct {
 	// when this is true and the window has elapsed.
 	ApproverFallbackEnabled bool
 	SingleDeviceMode        bool
+	// BreakGlassAllowed reports whether the matched target groups permit
+	// BREAK_GLASS_CACHE issuance. It is output only: the TTL caps and denial
+	// rules in Evaluate remain authoritative.
+	BreakGlassAllowed bool
 }
 
 // Provider evaluates a request. Implementations MUST fail closed: any error,

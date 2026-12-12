@@ -137,20 +137,20 @@ func (a *Authority) ClientCAPool() *x509.CertPool {
 // IssueClientCertificate validates a PKCS#10 CSR and signs a client-auth
 // certificate. The CSR's requested subject is ignored: the Common Name is fixed
 // to the device UUID so the identity cannot be self-asserted.
-func (a *Authority) IssueClientCertificate(csrPEM []byte, deviceUUID, hostname string, ttl time.Duration) (certPEM string, chainPEM []string, fingerprint string, notAfter time.Time, err error) {
+func (a *Authority) IssueClientCertificate(csrPEM []byte, deviceUUID, hostname string, ttl time.Duration) (domain.IssuedDeviceCertificate, error) {
 	csr, err := parseCSR(csrPEM)
 	if err != nil {
-		return "", nil, "", time.Time{}, err
+		return domain.IssuedDeviceCertificate{}, err
 	}
 	if ttl <= 0 {
-		return "", nil, "", time.Time{}, errors.New("device certificate ttl must be positive")
+		return domain.IssuedDeviceCertificate{}, errors.New("device certificate ttl must be positive")
 	}
 	serial, err := randomSerial()
 	if err != nil {
-		return "", nil, "", time.Time{}, err
+		return domain.IssuedDeviceCertificate{}, err
 	}
 	now := a.now().UTC()
-	notAfter = now.Add(ttl)
+	notAfter := now.Add(ttl)
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: deviceUUID, Organization: []string{"SSH CA Device"}},
@@ -168,11 +168,15 @@ func (a *Authority) IssueClientCertificate(csrPEM []byte, deviceUUID, hostname s
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, a.cert, csr.PublicKey, a.key)
 	if err != nil {
-		return "", nil, "", time.Time{}, fmt.Errorf("sign device certificate: %w", err)
+		return domain.IssuedDeviceCertificate{}, fmt.Errorf("sign device certificate: %w", err)
 	}
 	digest := sha256.Sum256(der)
-	certPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
-	return certPEM, a.ChainPEM(), hex.EncodeToString(digest[:]), notAfter, nil
+	return domain.IssuedDeviceCertificate{
+		CertPEM:     string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+		ChainPEM:    a.ChainPEM(),
+		Fingerprint: hex.EncodeToString(digest[:]),
+		NotAfter:    notAfter,
+	}, nil
 }
 
 // SigningPublicKeyPEM returns the PKIX PEM public key carried by a valid CSR.
