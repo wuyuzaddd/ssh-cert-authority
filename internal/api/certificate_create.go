@@ -180,25 +180,25 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		// Rule 18b: the primary route must belong to the request Subject, the
 		// SERVICE owner, or (with the policy switch on) a policy-resolved
 		// device. A body-supplied Approver_Device_UUID is not authorization.
-		// The routing function returns the route kind and its audit reason, so
-		// create never re-derives eligibility.
-		route, reason, ok := approverSubjectRoutingDenial(req, approver.SubjectUUID)
-		if !ok {
+		// The routing function returns the audit reason to persist, or a
+		// non-empty denial detail; create never re-derives eligibility.
+		routeAudit := approverSubjectRoutingDenial(req, approver.SubjectUUID)
+		if !routeAudit.Allowed() {
 			// Persist the denial so the authenticated Subject, resolved
 			// Approver_Device_UUID and reason reach the audit outbox.
 			denied := policy.Denied(decision.PolicyID,
-				append(append([]string(nil), req.PolicyReasons...), policy.ReasonApproverRoutingDenied, reason)...)
+				append(append([]string(nil), req.PolicyReasons...), policy.ReasonApproverRoutingDenied, routeAudit.DenialReason)...)
 			req.PolicyReasons = denied.Reasons
 			req.PolicyDecision = string(policy.EffectDeny)
 			req.PolicyDenied = true
 			if !persistDenied(w, r, opts, req, idempotencyKey, hashRequest(raw, []byte(device.UUID))) {
 				return
 			}
-			writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", reason)
+			writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", routeAudit.DenialReason)
 			return
 		}
-		if route.AuditReason != "" {
-			req.PolicyReasons = domain.AppendUnique(req.PolicyReasons, route.AuditReason)
+		if routeAudit.AuditReason != "" {
+			req.PolicyReasons = domain.AppendUnique(req.PolicyReasons, routeAudit.AuditReason)
 		}
 	}
 

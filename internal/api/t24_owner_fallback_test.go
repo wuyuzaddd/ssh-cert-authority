@@ -171,9 +171,9 @@ func TestServiceOwnerFallbackNotAppliedToSecondApprover(t *testing.T) {
 	requireProblemCode(t, resp, payload, http.StatusForbidden, "FORBIDDEN")
 }
 
-// T24: the primary route kind and its audit reason come from one decision
-// function, so create persists the same reason the eligibility check used.
-func TestPrimaryRouteKindSelectsAuditReason(t *testing.T) {
+// T24: the primary route and its audit reason come from one decision function,
+// so create persists the same reason the eligibility check used.
+func TestPrimaryRouteSelectsAuditReason(t *testing.T) {
 	service := &domain.Request{
 		Status: domain.StatusPending,
 		Audit: domain.AuditContext{
@@ -182,12 +182,12 @@ func TestPrimaryRouteKindSelectsAuditReason(t *testing.T) {
 			SubjectOwnerUUID: s5Subject1,
 		},
 	}
-	route, reason, ok := approverSubjectRoutingDenial(service, s5Subject1)
-	if !ok {
-		t.Fatalf("owner route denied: %s", reason)
+	route := approverSubjectRoutingDenial(service, s5Subject1)
+	if !route.Allowed() {
+		t.Fatalf("owner route denied: %s", route.DenialReason)
 	}
-	if route.Kind != approverRouteOwner || route.AuditReason != policy.ReasonApproverOwnerRoute {
-		t.Fatalf("owner route = %+v, want kind owner with %s", route, policy.ReasonApproverOwnerRoute)
+	if route.AuditReason != policy.ReasonApproverOwnerRoute {
+		t.Fatalf("owner audit reason = %q, want %s", route.AuditReason, policy.ReasonApproverOwnerRoute)
 	}
 
 	cross := &domain.Request{
@@ -201,20 +201,20 @@ func TestPrimaryRouteKindSelectsAuditReason(t *testing.T) {
 			AllowCrossSubject: true,
 		},
 	}
-	route, reason, ok = approverSubjectRoutingDenial(cross, s5Subject2)
-	if !ok {
-		t.Fatalf("policy-resolved cross-Subject route denied: %s", reason)
+	route = approverSubjectRoutingDenial(cross, s5Subject2)
+	if !route.Allowed() {
+		t.Fatalf("policy-resolved cross-Subject route denied: %s", route.DenialReason)
 	}
-	if route.Kind != approverRouteCrossSubject || route.AuditReason != policy.ReasonApproverCrossSubject {
-		t.Fatalf("cross route = %+v, want kind cross with %s", route, policy.ReasonApproverCrossSubject)
+	if route.AuditReason != policy.ReasonApproverCrossSubject {
+		t.Fatalf("cross audit reason = %q, want %s", route.AuditReason, policy.ReasonApproverCrossSubject)
 	}
 
-	same, _, ok := approverSubjectRoutingDenial(&domain.Request{
+	same := approverSubjectRoutingDenial(&domain.Request{
 		Status: domain.StatusPending,
 		Audit:  domain.AuditContext{SubjectUUID: s5Subject1, SubjectType: domain.SubjectTypeHuman},
 	}, s5Subject1)
-	if !ok || same.Kind != approverRouteSubject || same.AuditReason != "" {
-		t.Fatalf("same-Subject route = %+v/%t, want kind subject with no audit reason", same, ok)
+	if !same.Allowed() || same.AuditReason != "" {
+		t.Fatalf("same-Subject route = %+v, want no audit reason and no denial", same)
 	}
 }
 
@@ -236,7 +236,7 @@ func TestPrimaryRoutePolicyReasonsStayCompatible(t *testing.T) {
 	if !slices.Contains(stored.PolicyReasons, policy.ReasonApproverOwnerRoute) {
 		t.Fatalf("policy reasons = %v, want %s", stored.PolicyReasons, policy.ReasonApproverOwnerRoute)
 	}
-	if stored.PrimaryApproverRoute.Reason() != policy.ApproverRoutingRule {
-		t.Fatalf("persisted route reason = %q, want %q", stored.PrimaryApproverRoute.Reason(), policy.ApproverRoutingRule)
+	if stored.PrimaryApproverRoute.Reason() != "APPROVER_RULE" {
+		t.Fatalf("persisted route reason = %q, want %q", stored.PrimaryApproverRoute.Reason(), "APPROVER_RULE")
 	}
 }

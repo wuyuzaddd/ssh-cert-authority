@@ -71,29 +71,6 @@ const (
 	ReasonApproverCrossSubject = "APPROVER_CROSS_SUBJECT_ALLOWED"
 )
 
-// Primary approver routing reasons. Decision carries these as a typed
-// domain.ApproverRoute; the constants remain for the persisted string
-// vocabulary and compatibility with policy configuration/tests.
-const (
-	ApproverRoutingExplicit   = string(domain.ApproverRouteExplicit)
-	ApproverRoutingSelf       = string(domain.ApproverRouteSelf)
-	ApproverRoutingRule       = string(domain.ApproverRouteRule)
-	ApproverRoutingDesignated = string(domain.ApproverRouteDesignated)
-	// ApproverRoutingGuard marks an approver supplied by an OPA/guard layer.
-	// Guards may tighten policy but never authorize a cross-Subject route.
-	ApproverRoutingGuard = string(domain.ApproverRouteGuard)
-)
-
-// PolicyResolvedApprover reports whether a persisted reason names a device that
-// policy resolved independently of the request body. Only these reasons can
-// authorize a cross-Subject primary route when allow_cross_subject is enabled.
-// Callers that already hold a typed domain.ApproverRoute should use
-// ApproverRoute.PolicyAuthorized instead; this helper only exists for persisted
-// strings and compatibility.
-func PolicyResolvedApprover(reason string) bool {
-	return domain.ParseApproverRoute(reason, false).PolicyAuthorized()
-}
-
 // Input is the complete decision input. Devices/Subjects are opaque IDs from
 // the CA registry; no device UUID is ever a certificate principal.
 //

@@ -19,11 +19,11 @@ func TestApproverRouteParsesPersistedReason(t *testing.T) {
 		authorized bool
 	}{
 		{raw: "APPROVER_RULE:prod-windows", kind: domain.ApproverRouteRule, ruleName: "prod-windows", authorized: true},
-		{raw: ApproverRoutingRule, kind: domain.ApproverRouteRule, authorized: true},
-		{raw: ApproverRoutingDesignated, kind: domain.ApproverRouteDesignated, authorized: true},
-		{raw: ApproverRoutingExplicit, kind: domain.ApproverRouteExplicit},
-		{raw: ApproverRoutingSelf, kind: domain.ApproverRouteSelf},
-		{raw: ApproverRoutingGuard, kind: domain.ApproverRouteGuard},
+		{raw: "APPROVER_RULE", kind: domain.ApproverRouteRule, authorized: true},
+		{raw: "APPROVER_DESIGNATED", kind: domain.ApproverRouteDesignated, authorized: true},
+		{raw: "APPROVER_EXPLICIT", kind: domain.ApproverRouteExplicit},
+		{raw: "SELF_APPROVAL", kind: domain.ApproverRouteSelf},
+		{raw: "APPROVER_GUARD", kind: domain.ApproverRouteGuard},
 		{raw: "", kind: domain.ApproverRouteUnspecified},
 	}
 	for _, tc := range tests {

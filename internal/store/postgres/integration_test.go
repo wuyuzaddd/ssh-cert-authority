@@ -471,6 +471,37 @@ func TestIntegrationServiceOwnerFallbackPendingVisibility(t *testing.T) {
 	if len(other) != 0 {
 		t.Fatalf("unrelated Subject inbox = %+v, want empty", other)
 	}
+
+	// The owner must be able to decide the request it can see, and the decision
+	// must persist the owner's authenticated Subject/device. This exercises the
+	// Postgres create/list/decide path, not only the inbox predicate.
+	decided, _, err := svc.Decide(ctx, created.ID, created.Revision, domain.Actor{
+		SubjectUUID:       owner,
+		Account:           "owner@corp.example.com",
+		DeviceUUID:        ownerDevice,
+		AuthMethod:        "DEVICE_ASSERTION",
+		AssertionVerified: true,
+	}, domain.DecisionApprove, "", "decide-t24-owner-inbox", "hash-decide-t24-owner-inbox")
+	if err != nil {
+		t.Fatalf("owner decide: %v", err)
+	}
+	if decided.Status != domain.StatusApproved {
+		t.Fatalf("decided status = %s, want APPROVED", decided.Status)
+	}
+	approvals, err := svc.ListApprovals(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(approvals) != 1 || approvals[0].ApproverSubjectUUID != owner || approvals[0].ApproverDeviceUUID != ownerDevice {
+		t.Fatalf("owner approval = %+v, want subject %s device %s", approvals, owner, ownerDevice)
+	}
+	after, err := svc.ListPendingRequestsForApprover(ctx, owner, ownerDevice, nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != 0 {
+		t.Fatalf("owner inbox after decision = %+v, want empty", after)
+	}
 }
 
 func TestIntegrationAuditPersistsObservedIP(t *testing.T) {

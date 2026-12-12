@@ -11,7 +11,6 @@ import (
 	contract "sshca.local/contract"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
-	"github.com/cloudtools/ssh-cert-authority/internal/policy"
 )
 
 const (
@@ -163,10 +162,10 @@ func TestHumanCrossSubjectPrimaryRouteMatrix(t *testing.T) {
 		wantStatus  int
 		wantProblem bool
 	}{
-		{name: "switch off, policy rule", allowCross: false, reason: policy.ApproverRoutingRule + ":cross-team", wantStatus: http.StatusForbidden, wantProblem: true},
-		{name: "switch on, explicit body device", allowCross: true, reason: policy.ApproverRoutingExplicit, wantStatus: http.StatusForbidden, wantProblem: true},
-		{name: "switch on, policy rule", allowCross: true, reason: policy.ApproverRoutingRule + ":cross-team", wantStatus: http.StatusAccepted},
-		{name: "switch on, designated device", allowCross: true, reason: policy.ApproverRoutingDesignated, wantStatus: http.StatusAccepted},
+		{name: "switch off, policy rule", allowCross: false, reason: "APPROVER_RULE:cross-team", wantStatus: http.StatusForbidden, wantProblem: true},
+		{name: "switch on, explicit body device", allowCross: true, reason: "APPROVER_EXPLICIT", wantStatus: http.StatusForbidden, wantProblem: true},
+		{name: "switch on, policy rule", allowCross: true, reason: "APPROVER_RULE:cross-team", wantStatus: http.StatusAccepted},
+		{name: "switch on, designated device", allowCross: true, reason: "APPROVER_DESIGNATED", wantStatus: http.StatusAccepted},
 	}
 	for i, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

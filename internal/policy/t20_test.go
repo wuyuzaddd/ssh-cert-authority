@@ -2,7 +2,6 @@ package policy
 
 import (
 	"context"
-	"strings"
 	"testing"
 )
 
@@ -89,23 +88,5 @@ func TestApproverRoutingReasonClassifiesPrimaryRoute(t *testing.T) {
 				t.Fatalf("route %+v policy-authorized=%t, want %t", decision.PrimaryApproverRoute, got, tc.wantClass)
 			}
 		})
-	}
-}
-
-// T20: the reason taxonomy must not treat an explicit body device or self
-// approval as policy authorization even when the policy enables the switch.
-func TestPolicyResolvedApproverTaxonomy(t *testing.T) {
-	for _, reason := range []string{ApproverRoutingExplicit, ApproverRoutingSelf, ApproverRoutingGuard, ""} {
-		if PolicyResolvedApprover(reason) {
-			t.Fatalf("reason %q was treated as policy-resolved", reason)
-		}
-	}
-	for _, reason := range []string{ApproverRoutingRule, ApproverRoutingRule + ":prod-windows", ApproverRoutingDesignated} {
-		if !PolicyResolvedApprover(reason) {
-			t.Fatalf("reason %q was not treated as policy-resolved", reason)
-		}
-	}
-	if !strings.HasPrefix(ApproverRoutingRule+":prod-windows", ApproverRoutingRule) {
-		t.Fatal("rule reason prefix drifted")
 	}
 }

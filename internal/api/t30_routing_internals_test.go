@@ -1,0 +1,143 @@
+package api
+
+import (
+	"testing"
+	"time"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+	"github.com/cloudtools/ssh-cert-authority/internal/policy"
+)
+
+// T30: primary-route eligibility, fallback eligibility and the memory inbox
+// share one owner/Subject predicate. The audit reason is the only routing
+// outcome create persists; there is no second Kind/semantic to drift.
+func TestPrimaryRouteAuditAndFallbackShareOwnerPredicate(t *testing.T) {
+	const (
+		requester = "11111111-1111-4111-8111-111111111111"
+		owner     = "22222222-2222-4222-8222-222222222222"
+		other     = "33333333-3333-4333-8333-333333333333"
+		service   = "99999999-9999-4999-8999-999999999999"
+	)
+
+	tests := []struct {
+		name             string
+		req              *domain.Request
+		approverSubject  string
+		wantAllowed      bool
+		wantAuditReason  string
+		wantDenialDetail string
+		wantFallback     bool
+	}{
+		{
+			name:            "same human subject",
+			req:             &domain.Request{Audit: domain.AuditContext{SubjectUUID: requester, SubjectType: domain.SubjectTypeHuman}},
+			approverSubject: requester,
+			wantAllowed:     true,
+			wantFallback:    true,
+		},
+		{
+			name:            "same service subject",
+			req:             &domain.Request{Audit: domain.AuditContext{SubjectUUID: service, SubjectType: domain.SubjectTypeService, SubjectOwnerUUID: owner}},
+			approverSubject: service,
+			wantAllowed:     true,
+			wantFallback:    true,
+		},
+		{
+			name:            "service owner is the default owner route",
+			req:             &domain.Request{Audit: domain.AuditContext{SubjectUUID: service, SubjectType: domain.SubjectTypeService, SubjectOwnerUUID: owner}},
+			approverSubject: owner,
+			wantAllowed:     true,
+			wantAuditReason: policy.ReasonApproverOwnerRoute,
+			wantFallback:    true,
+		},
+		{
+			name:             "service without owner denies the owner arm",
+			req:              &domain.Request{Audit: domain.AuditContext{SubjectUUID: service, SubjectType: domain.SubjectTypeService}},
+			approverSubject:  owner,
+			wantDenialDetail: "cross-Subject approval routing is disabled by policy",
+		},
+		{
+			name:             "human owner field is not a route",
+			req:              &domain.Request{Audit: domain.AuditContext{SubjectUUID: requester, SubjectType: domain.SubjectTypeHuman, SubjectOwnerUUID: owner}},
+			approverSubject:  owner,
+			wantDenialDetail: "cross-Subject approval routing is disabled by policy",
+		},
+		{
+			name:            "policy-authorized cross-Subject route",
+			req:             &domain.Request{Audit: domain.AuditContext{SubjectUUID: requester, SubjectType: domain.SubjectTypeHuman}, PrimaryApproverRoute: domain.ApproverRoute{Kind: domain.ApproverRouteRule, RuleName: "cross-team", AllowCrossSubject: true}},
+			approverSubject: other,
+			wantAllowed:     true,
+			wantAuditReason: policy.ReasonApproverCrossSubject,
+		},
+		{
+			name:             "body-explicit cross-Subject device is not authorization",
+			req:              &domain.Request{Audit: domain.AuditContext{SubjectUUID: requester, SubjectType: domain.SubjectTypeHuman}, PrimaryApproverRoute: domain.ApproverRoute{Kind: domain.ApproverRouteExplicit, AllowCrossSubject: true}},
+			approverSubject:  other,
+			wantDenialDetail: "cross-Subject approval routing requires a policy rule or designated approver device",
+		},
+		{
+			name:             "nil request",
+			req:              nil,
+			approverSubject:  requester,
+			wantDenialDetail: "request is missing",
+		},
+		{
+			name:             "approver device without a stored subject",
+			req:              &domain.Request{Audit: domain.AuditContext{SubjectUUID: requester, SubjectType: domain.SubjectTypeHuman}},
+			approverSubject:  "",
+			wantDenialDetail: "approver device has no stored Subject",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			route := approverSubjectRoutingDenial(tc.req, tc.approverSubject)
+			if tc.wantAllowed {
+				if !route.Allowed() {
+					t.Fatalf("allowed route denied with %q", route.DenialReason)
+				}
+			} else {
+				if route.Allowed() {
+					t.Fatal("denied route returned an empty denial detail")
+				}
+				if route.DenialReason != tc.wantDenialDetail {
+					t.Fatalf("denial = %q, want %q", route.DenialReason, tc.wantDenialDetail)
+				}
+			}
+			if route.AuditReason != tc.wantAuditReason {
+				t.Fatalf("audit reason = %q, want %q", route.AuditReason, tc.wantAuditReason)
+			}
+			if got := fallbackSubjectAllowed(tc.req, tc.approverSubject); got != tc.wantFallback {
+				t.Fatalf("fallback allowed = %t, want %t", got, tc.wantFallback)
+			}
+		})
+	}
+}
+
+// T30: approvalRoutingDenial must preserve its reason/ok contract so callers
+// cannot observe an empty denial as a failure or a non-empty denial as success.
+func TestApprovalRoutingDenialReasonMatchesOk(t *testing.T) {
+	now := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
+	req := &domain.Request{
+		Status:    domain.StatusPending,
+		CreatedAt: now,
+		Audit: domain.AuditContext{
+			SubjectUUID:        "11111111-1111-4111-8111-111111111111",
+			SubjectType:        domain.SubjectTypeHuman,
+			ApproverDeviceUUID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+		RequiredApprovals: 1,
+	}
+	device := &domain.Device{UUID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", SubjectUUID: req.Audit.SubjectUUID, ApprovalCapable: true, ClientType: domain.ClientTypeWindowsGUI}
+
+	reason, ok := approvalRoutingDenial(req, device, nil, now, 15*time.Second, true)
+	if !ok || reason != "" {
+		t.Fatalf("routed device = (%q, %t), want (\"\", true)", reason, ok)
+	}
+
+	other := &domain.Device{UUID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", SubjectUUID: "22222222-2222-4222-8222-222222222222", ApprovalCapable: true, ClientType: domain.ClientTypeWindowsGUI}
+	reason, ok = approvalRoutingDenial(req, other, nil, now, 15*time.Second, true)
+	if ok || reason == "" {
+		t.Fatalf("unrouted device = (%q, %t), want (non-empty, false)", reason, ok)
+	}
+}
