@@ -20,7 +20,9 @@ status, and online signing through the S4 issuer.
 ```text
 cmd/ca-service        process entrypoint: migrate, HTTP/TLS server, expiry/device workers
 cmd/ca-migrate        apply embedded migrations and exit
+cmd/ca-admin          S6 management CLI: CA keys, bundles and KRL export
 cmd/ca-audit-verify   offline verifier for the S7 audit hash chain JSONL export
+internal/admin        S6 management planner and dry-run checks
 internal/api          contract-shaped HTTP routing; S2 device + S5 certificate/approval handlers
 internal/audit        audit event model + WORM/SIEM hook boundary
 internal/config       environment configuration
@@ -456,6 +458,10 @@ go test ./internal/api -run 'TestCreate|TestStatus|TestConcurrent|TestHeadless|T
 go test ./internal/domain -run Trust -v
 go test ./internal/api -run 'Trust|CAPublicKeys|RevocationsKRL|KRLUpdate' -v
 
+# S6 management CLI: dry-run no writes, private key rejection, last-ACTIVE
+# rotation rejection, atomic bundle/KRL export and ssh-keygen -Q parsing.
+go test ./internal/admin ./cmd/ca-admin -v
+
 # Postgres integration tests (migrations, concurrent revision, duplicate
 # approval, idempotency conflict, expiry outbox, request options, pending
 # inbox, device enrolment/revocation, stale-approval sweep, trust bundle/KRL)
@@ -696,6 +702,43 @@ check and version allocation cannot race.
   **Accepted risk:** `trust_events` is not forwarded to S7 WORM and is not part
   of the hash-chained audit stream; it is protected by Postgres permissions and
   backup/retention controls only.
+
+### Management CLI (`cmd/ca-admin`)
+
+`ca-admin` is the only supported write path for CA trust state outside the
+service. It never creates or stores a private key: `key add` imports one
+OpenSSH **public** key line (from `--public-key-file`, `--public-key`, or a
+single positional file) plus `--key-id`, optional `--algorithm` and
+`--not-before`. PEM/OpenSSH private key input is rejected before any repository
+write.
+
+```bash
+export SSHCA_DATABASE_URL='postgres://...'
+ca-admin --dry-run key add --key-id ca-2027-01 --public-key-file ca-2027-01.pub \
+  --algorithm ssh-ed25519 --not-before 2027-01-01T00:00:00Z --actor ca-operator
+ca-admin key add --key-id ca-2027-01 --public-key-file ca-2027-01.pub --actor ca-operator
+ca-admin --dry-run key deprecate --key-id ca-2026-01 \
+  --replaced-by-key-id ca-2027-01 --grace-period-ends-at 2027-01-02T00:00:00Z
+ca-admin key deprecate --key-id ca-2026-01 --replaced-by-key-id ca-2027-01 \
+  --grace-period-ends-at 2027-01-02T00:00:00Z --reason rotation --actor ca-operator
+ca-admin key revoke --key-id ca-2026-02 --reason compromise --actor ca-operator
+ca-admin bundle generate --output ca-bundle.json --actor ca-operator
+ca-admin krl generate --output revoked_keys --actor ca-operator
+ca-admin krl export --output revoked_keys
+```
+
+- Every command delegates validation and writes to `domain.TrustService`, so
+  the last-ACTIVE guard, DEPRECATED replacement/grace floor, REVOKED reason and
+  `trust_events` writes are identical to the HTTP/KRL path.
+- `--dry-run` is read-only. It prints the key transition, planned bundle/KRL
+  versions and each invariant check, and writes no key, bundle, KRL, trust event
+  or output file. `bundle generate` forces a new immutable bundle version;
+  `krl generate` assigns pending revocations in one transaction and
+  `krl export` writes the current KRL.
+- Exports use a temporary file plus rename, so a failed write never leaves a
+  truncated bundle or KRL. The KRL binary is the same unsigned cumulative file
+  served by `GET /v1/revocations/krl` and is parseable with
+  `ssh-keygen -Q -l -f revoked_keys`.
 
 ## Security invariants
 

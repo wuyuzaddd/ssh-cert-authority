@@ -45,6 +45,11 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       **Accepted risk:** `trust_events` is protected only by Postgres
       permissions and backups; it is not part of the S7 WORM/hash-chain audit
       path. See `CA-SERVICE.md`.
+- [x] **S6 management CLI** — `cmd/ca-admin` imports CA public keys (never
+      private keys), deprecates/revokes keys through `domain.TrustService`,
+      forces bundle versions and exports/parses cumulative KRLs.
+      `--dry-run` prints planned versions and invariant checks without writing
+      keys, bundles, KRLs, trust events or export files. (2026-12-12 T56)
 - [ ] **S7 audit forwarder** — `audit_events.outbox_state=PENDING` rows are not
       forwarded to WORM/SIEM yet. Add the forwarder and hash-chain verification.
       The forwarder **must** call `audit.ProjectEvent` for every row: the stored
