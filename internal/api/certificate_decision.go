@@ -24,6 +24,10 @@ func handleDecideApproval(w http.ResponseWriter, r *http.Request, opts Certifica
 	if !ok {
 		return
 	}
+	if !domain.ValidDecisionReason(body.Reason) {
+		writeProblem(w, r, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "reason must be at most 1024 characters")
+		return
+	}
 	if string(body.Approver.DeviceUUID) != device.UUID {
 		writeProblem(w, r, http.StatusForbidden, "DEVICE_MISMATCH", "approver.device_uuid must match the authenticated device")
 		return

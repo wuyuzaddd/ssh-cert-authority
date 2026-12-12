@@ -214,6 +214,9 @@ func (s *Service) Decide(ctx context.Context, requestID string, expectedRevision
 	if decision != DecisionApprove && decision != DecisionDeny {
 		return nil, false, ErrInvalidRequest
 	}
+	if !ValidDecisionReason(reason) {
+		return nil, false, ErrInvalidRequest
+	}
 	now := s.clock().UTC()
 	scope := "decideApproval:" + requestID
 
