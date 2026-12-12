@@ -38,6 +38,15 @@ type PendingApprovalBatchLoader interface {
 	ListApprovalsForRequests(ctx context.Context, requestIDs []string) (map[string][]domain.Approval, error)
 }
 
+// RoutingDenialRecorder is implemented by the domain service to persist the
+// decide-time APPROVAL_ROUTING_DENIED audit event. It is optional so existing
+// RequestService test doubles keep compiling; without it the denial stays
+// log-only. Recording is best-effort: the caller still returns 403 when the
+// outbox write fails.
+type RoutingDenialRecorder interface {
+	RecordRoutingDenial(ctx context.Context, requestID string, actor domain.Actor, reason string) error
+}
+
 // CertificateIssuer is the S4 signing boundary. It is an interface so S5 tests
 // can use a fake signer without a KMS.
 type CertificateIssuer interface {

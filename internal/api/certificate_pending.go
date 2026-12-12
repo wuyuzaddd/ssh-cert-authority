@@ -258,7 +258,18 @@ func loadRequestFromPath(w http.ResponseWriter, r *http.Request, opts Certificat
 	return loadRequest(w, r, opts, requestID)
 }
 
+// loadApprovableRequest loads a pending request for a log-only routing check.
+// GET single-request detail uses this path: it explains the denial in the
+// service log but does not write an audit event.
 func loadApprovableRequest(w http.ResponseWriter, r *http.Request, opts CertificateOptions, device *domain.Device) (*domain.Request, bool) {
+	return loadApprovableRequestWithDenial(w, r, opts, device, nil)
+}
+
+// loadApprovableRequestWithDenial applies the shared routing check. A non-nil
+// denialActor marks a decide-time attempt: the rejection also writes one
+// APPROVAL_ROUTING_DENIED audit event through the optional recorder. A nil
+// actor keeps the single-detail/list behavior (log-only or silent).
+func loadApprovableRequestWithDenial(w http.ResponseWriter, r *http.Request, opts CertificateOptions, device *domain.Device, denialActor *domain.Actor) (*domain.Request, bool) {
 	req, ok := loadRequestFromPath(w, r, opts)
 	if !ok {
 		return nil, false
@@ -273,11 +284,9 @@ func loadApprovableRequest(w http.ResponseWriter, r *http.Request, opts Certific
 		return nil, false
 	}
 	if denial := approvalRoutingDenial(req, device, approvals, opts.now(), opts.fallback(), req.ApproverFallbackEnabled); !denial.Allowed() {
-		// There is no contract audit event for a routing rejection (the frozen
-		// enum only carries decisions). Record the authenticated approver
-		// Subject/device, a stable reason code and the human-readable detail in
-		// the service log so the denial is reconstructable without inventing a
-		// non-contract event type. The code matches the reason create persists.
+		// The structured log keeps the human-readable detail for every
+		// single-request path. The stable code matches the reason create
+		// persists and never carries prose.
 		if opts.Logger != nil {
 			opts.Logger.Warn("approval routing denied",
 				"request_id", req.ID,
@@ -286,10 +295,31 @@ func loadApprovableRequest(w http.ResponseWriter, r *http.Request, opts Certific
 				"reason_code", policy.ReasonApproverRoutingDenied,
 				"reason", denial.DenialReason)
 		}
+		if denialActor != nil {
+			recordRoutingDenial(r.Context(), opts, req.ID, *denialActor)
+		}
 		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", denial.DenialReason)
 		return nil, false
 	}
 	return req, true
+}
+
+// recordRoutingDenial writes the decide-time audit event through the optional
+// recorder. Failure is explicit: the 403 still stands and the request stays
+// PENDING, while the logger records the outbox error so the gap is observable.
+func recordRoutingDenial(ctx context.Context, opts CertificateOptions, requestID string, actor domain.Actor) {
+	recorder, ok := opts.Requests.(RoutingDenialRecorder)
+	if !ok {
+		return
+	}
+	if err := recorder.RecordRoutingDenial(ctx, requestID, actor, policy.ReasonApproverRoutingDenied); err != nil && opts.Logger != nil {
+		opts.Logger.Error("record routing denial audit event",
+			"request_id", requestID,
+			"approver_subject_uuid", actor.SubjectUUID,
+			"approver_device_uuid", actor.DeviceUUID,
+			"reason_code", policy.ReasonApproverRoutingDenied,
+			"error", err)
+	}
 }
 
 func parseLimit(w http.ResponseWriter, r *http.Request) (int, bool) {

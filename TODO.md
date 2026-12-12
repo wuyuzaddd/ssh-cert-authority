@@ -161,18 +161,19 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       `APPROVED` before signing; a crash between the two leaves a request stuck
       in `APPROVED`. Add a reconciliation worker that retries or fails stale
       approved requests with the same stable failure codes.
-- [ ] **T20 AC8 routing-denial audit event** — create-time routing denials are
-      persisted as `DENIED`. Single-request detail and decide routing denials
-      are only structured service logs (`request_id`, authenticated
-      `approver_subject_uuid` / `approver_device_uuid`, stable
-      `reason_code=APPROVER_ROUTING_DENIED`, plus the prose `reason`); the bulk
-      pending endpoint silently filters and logs nothing. The
-      frozen `AuditEvent` enum has no routing-denial event, so T20 AC8 remains
-      unclosed. Contract work is
+- [x] **T20 AC8 routing-denial audit event** — create-time routing denials are
+      persisted as `DENIED`. Decide-time routing/eligibility rejections emit
+      exactly one `APPROVAL_ROUTING_DENIED` audit event (contract v1.2.0) with
+      the authenticated `Approver_UUID`/`Approver_Account`/
+      `Approver_Device_UUID`/`Approval_Method`, server `AttemptedAt` and stable
+      `Routing_Denial_Reason=APPROVER_ROUTING_DENIED`; the request stays
+      `PENDING` and no approval row/`APPROVAL_DENIED` is written. Single-request
+      detail keeps the structured log (prose `reason`) without an event, and
+      the bulk pending endpoint stays silent so listing cannot grow the hash
+      chain per row or enumerate requests. Contract work:
       https://github.com/wuyuzaddd/ssh-ca-center/issues/33 (T28); CA
-      implementation is
-      https://github.com/wuyuzaddd/ssh-ca-center/issues/34 (T29). T25 does not
-      close AC8.
+      implementation:
+      https://github.com/wuyuzaddd/ssh-ca-center/issues/34 (T29).
 
 ## Test-only compatibility note
 

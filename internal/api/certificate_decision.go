@@ -28,7 +28,17 @@ func handleDecideApproval(w http.ResponseWriter, r *http.Request, opts Certifica
 		writeProblem(w, r, http.StatusForbidden, "DEVICE_MISMATCH", "approver.device_uuid must match the authenticated device")
 		return
 	}
-	req, ok := loadApprovableRequest(w, r, opts, device)
+	// The authenticated identity is known before the routing check, so a
+	// decide-time routing rejection can be audited with the same actor the
+	// decision would have used. Assertion fields are filled in only after the
+	// trust chain verifies.
+	actor := domain.Actor{
+		SubjectUUID: device.SubjectUUID,
+		Account:     principal.Account,
+		DeviceUUID:  device.UUID,
+		AuthMethod:  principal.AuthMethod,
+	}
+	req, ok := loadApprovableRequestWithDenial(w, r, opts, device, &actor)
 	if !ok {
 		return
 	}
@@ -37,15 +47,8 @@ func handleDecideApproval(w http.ResponseWriter, r *http.Request, opts Certifica
 	if assertion.Stop {
 		return
 	}
-
-	actor := domain.Actor{
-		SubjectUUID:       device.SubjectUUID,
-		Account:           principal.Account,
-		DeviceUUID:        device.UUID,
-		AuthMethod:        principal.AuthMethod,
-		AssertionVerified: assertion.Verified,
-		AuthenticatedAt:   body.Approver.AuthenticatedAt,
-	}
+	actor.AssertionVerified = assertion.Verified
+	actor.AuthenticatedAt = body.Approver.AuthenticatedAt
 	decision := domain.Decision(body.Decision)
 	result, _, err := opts.Requests.Decide(r.Context(), requestID, int64(body.ExpectedRevision), actor, decision,
 		body.Reason, idempotencyKey, hashRequest(raw, []byte(requestID), []byte(device.UUID)))
