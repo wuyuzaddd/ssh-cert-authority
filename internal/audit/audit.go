@@ -19,14 +19,18 @@ const SchemaVersion = "1.0"
 type EventType string
 
 const (
-	EventTypeRequestReceived    EventType = "REQUEST_RECEIVED"
-	EventTypeApprovalGranted    EventType = "APPROVAL_GRANTED"
-	EventTypeApprovalDenied     EventType = "APPROVAL_DENIED"
-	EventTypeCertificateIssued  EventType = "CERTIFICATE_ISSUED"
-	EventTypeIssuanceFailed     EventType = "ISSUANCE_FAILED"
-	EventTypeRequestExpired     EventType = "REQUEST_EXPIRED"
-	EventTypeRequestCancelled   EventType = "REQUEST_CANCELLED"
-	EventTypeCertificateRevoked EventType = "CERTIFICATE_REVOKED"
+	EventTypeRequestReceived EventType = "REQUEST_RECEIVED"
+	EventTypeApprovalGranted EventType = "APPROVAL_GRANTED"
+	EventTypeApprovalDenied  EventType = "APPROVAL_DENIED"
+	// EventTypeApprovalRoutingDenied records a decide-time routing/eligibility
+	// rejection of an authenticated approver. It is not an approval decision:
+	// the request stays PENDING and no approval row is written.
+	EventTypeApprovalRoutingDenied EventType = "APPROVAL_ROUTING_DENIED"
+	EventTypeCertificateIssued     EventType = "CERTIFICATE_ISSUED"
+	EventTypeIssuanceFailed        EventType = "ISSUANCE_FAILED"
+	EventTypeRequestExpired        EventType = "REQUEST_EXPIRED"
+	EventTypeRequestCancelled      EventType = "REQUEST_CANCELLED"
+	EventTypeCertificateRevoked    EventType = "CERTIFICATE_REVOKED"
 )
 
 // Event is one immutable outbox record. Payload is the canonical JSON object
