@@ -68,5 +68,11 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 			return fmt.Errorf("commit migration %s: %w", name, err)
 		}
 	}
+	// Migration 0011 assigns chain_seq but cannot calculate RFC 8785/SHA-256
+	// hashes in portable SQL. Backfill legacy rows now, in final chain_seq order,
+	// and treat an unreproducible chain as a startup failure.
+	if err := BackfillAuditChain(ctx, pool); err != nil {
+		return fmt.Errorf("backfill audit chain: %w", err)
+	}
 	return nil
 }

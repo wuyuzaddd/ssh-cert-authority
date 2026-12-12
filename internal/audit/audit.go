@@ -44,6 +44,13 @@ type Event struct {
 	EventTime     time.Time
 	RecordedAt    time.Time
 	Payload       []byte
+
+	// ChainSeq, PrevRecordHash and RecordHash are persisted audit_events
+	// columns written by AppendAudit. They are chain metadata, not payload: the
+	// payload is never rewritten when a record is hashed.
+	ChainSeq       int64
+	PrevRecordHash string
+	RecordHash     string
 }
 
 // Hook is the forwarder boundary. S1 only persists the outbox row through the
