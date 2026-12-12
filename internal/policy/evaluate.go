@@ -124,17 +124,18 @@ func (p *YAMLProvider) Evaluate(ctx context.Context, in Input) (Decision, error)
 	}
 
 	approver := ""
-	approverReason := ""
+	route := domain.ApproverRoute{}
 	if requiredApprovals > 0 {
 		approver = in.ApproverDeviceUUID
-		approverReason = ApproverRoutingExplicit
+		route = domain.ApproverRoute{Kind: domain.ApproverRouteExplicit}
 		if approver == "" {
-			approver, approverReason = p.resolveApprover(in, groupNames)
+			approver, route = p.resolveApprover(in, groupNames)
 		}
 		if approver == "" {
 			return Denied(p.doc.PolicyID, ReasonApproverNotResolved), nil
 		}
-		reasons = appendReason(reasons, approverReason)
+		route.AllowCrossSubject = p.allowCrossSubject()
+		reasons = appendReason(reasons, route.Reason())
 	}
 
 	return Decision{
@@ -145,8 +146,7 @@ func (p *YAMLProvider) Evaluate(ctx context.Context, in Input) (Decision, error)
 		RequiredApprovals:       requiredApprovals,
 		AutoSignAllowed:         autoSign,
 		ApproverDeviceUUID:      approver,
-		ApproverRoutingReason:   approverReason,
-		AllowCrossSubject:       p.allowCrossSubject(),
+		PrimaryApproverRoute:    route,
 		ApproverDeviceUUIDs:     p.approverDeviceUUIDs(in, approver, groupNames),
 		ApproverFallback:        p.approverFallback(),
 		ApproverFallbackEnabled: p.fallbackEnabled(),
@@ -163,11 +163,14 @@ func (p *YAMLProvider) allowCrossSubject() bool {
 	return *p.doc.ApproverRouting.AllowCrossSubject
 }
 
+// fallbackEnabled returns the fallback kill switch. Like allowCrossSubject, a
+// nil provider or empty document keeps the default (enabled) rather than
+// panicking.
 func (p *YAMLProvider) fallbackEnabled() bool {
-	if p.doc.ApproverRouting.FallbackEnabled != nil {
-		return *p.doc.ApproverRouting.FallbackEnabled
+	if p == nil || p.doc == nil || p.doc.ApproverRouting.FallbackEnabled == nil {
+		return true
 	}
-	return true
+	return *p.doc.ApproverRouting.FallbackEnabled
 }
 
 // approverDeviceUUIDs returns the routed approver set, primary first. Rules are
@@ -193,11 +196,13 @@ func (p *YAMLProvider) approverDeviceUUIDs(in Input, primary string, matchedGrou
 	return dedupePreserveOrder(uuids)
 }
 
+// approverFallback returns the exclusive-window duration. A nil provider or
+// empty document falls back to the process default of 15 seconds.
 func (p *YAMLProvider) approverFallback() time.Duration {
-	if p.doc.ApproverRouting.FallbackAfterSeconds != nil {
-		return time.Duration(*p.doc.ApproverRouting.FallbackAfterSeconds) * time.Second
+	if p == nil || p.doc == nil || p.doc.ApproverRouting.FallbackAfterSeconds == nil {
+		return 15 * time.Second
 	}
-	return 15 * time.Second
+	return time.Duration(*p.doc.ApproverRouting.FallbackAfterSeconds) * time.Second
 }
 
 func (p *YAMLProvider) matchingGroups(in Input) []TargetGroup {
@@ -362,27 +367,24 @@ func (p *YAMLProvider) breakGlassAllowed(groups []TargetGroup) bool {
 	})
 }
 
-func (p *YAMLProvider) resolveApprover(in Input, matchedGroups []string) (string, string) {
+func (p *YAMLProvider) resolveApprover(in Input, matchedGroups []string) (string, domain.ApproverRoute) {
 	groupSet := make(map[string]struct{}, len(matchedGroups))
 	for _, name := range matchedGroups {
 		groupSet[name] = struct{}{}
 	}
 	for _, rule := range p.doc.ApproverRouting.Rules {
 		if rule.matches(in, groupSet) {
-			if rule.Name != "" {
-				return rule.DeviceUUID, ApproverRoutingRule + ":" + rule.Name
-			}
-			return rule.DeviceUUID, ApproverRoutingRule
+			return rule.DeviceUUID, domain.ApproverRoute{Kind: domain.ApproverRouteRule, RuleName: rule.Name}
 		}
 	}
 	defaultSelf := p.doc.ApproverRouting.DefaultSelf == nil || *p.doc.ApproverRouting.DefaultSelf
 	if defaultSelf && in.InitiatorApprovalCapable && domain.ClientType(in.InitiatorClientType).IsGUI() {
-		return in.InitiatorUUID, ApproverRoutingSelf
+		return in.InitiatorUUID, domain.ApproverRoute{Kind: domain.ApproverRouteSelf}
 	}
 	if designated := p.designatedApprover(); designated != "" {
-		return designated, ApproverRoutingDesignated
+		return designated, domain.ApproverRoute{Kind: domain.ApproverRouteDesignated}
 	}
-	return "", ""
+	return "", domain.ApproverRoute{}
 }
 
 func (p *YAMLProvider) designatedApprover() string {

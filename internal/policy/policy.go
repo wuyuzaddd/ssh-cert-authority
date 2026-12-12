@@ -68,33 +68,27 @@ const (
 	ReasonApproverCrossSubject = "APPROVER_CROSS_SUBJECT_ALLOWED"
 )
 
-// Primary approver routing reasons. ApproverRoutingReason on Decision records
-// how policy resolved the primary device so the API can distinguish a
-// policy-authorized route from a caller-supplied one.
+// Primary approver routing reasons. Decision carries these as a typed
+// domain.ApproverRoute; the constants remain for the persisted string
+// vocabulary and compatibility with policy configuration/tests.
 const (
-	ApproverRoutingExplicit   = "APPROVER_EXPLICIT"
-	ApproverRoutingSelf       = "SELF_APPROVAL"
-	ApproverRoutingRule       = "APPROVER_RULE"
-	ApproverRoutingDesignated = "APPROVER_DESIGNATED"
+	ApproverRoutingExplicit   = string(domain.ApproverRouteExplicit)
+	ApproverRoutingSelf       = string(domain.ApproverRouteSelf)
+	ApproverRoutingRule       = string(domain.ApproverRouteRule)
+	ApproverRoutingDesignated = string(domain.ApproverRouteDesignated)
 	// ApproverRoutingGuard marks an approver supplied by an OPA/guard layer.
 	// Guards may tighten policy but never authorize a cross-Subject route.
-	ApproverRoutingGuard = "APPROVER_GUARD"
+	ApproverRoutingGuard = string(domain.ApproverRouteGuard)
 )
 
-// PolicyResolvedApprover reports whether reason names a device that policy
-// resolved independently of the request body. Only these reasons can authorize
-// a cross-Subject primary route when allow_cross_subject is enabled.
+// PolicyResolvedApprover reports whether a persisted reason names a device that
+// policy resolved independently of the request body. Only these reasons can
+// authorize a cross-Subject primary route when allow_cross_subject is enabled.
+// Callers that already hold a typed domain.ApproverRoute should use
+// ApproverRoute.PolicyAuthorized instead; this helper only exists for persisted
+// strings and compatibility.
 func PolicyResolvedApprover(reason string) bool {
-	switch {
-	case reason == ApproverRoutingRule:
-		return true
-	case strings.HasPrefix(reason, ApproverRoutingRule+":"):
-		return true
-	case reason == ApproverRoutingDesignated:
-		return true
-	default:
-		return false
-	}
+	return domain.ParseApproverRoute(reason, false).PolicyAuthorized()
 }
 
 // Input is the complete decision input. Devices/Subjects are opaque IDs from
@@ -142,15 +136,11 @@ type Decision struct {
 	RequiredApprovals  int
 	AutoSignAllowed    bool
 	ApproverDeviceUUID string
-	// ApproverRoutingReason records how the primary approver was resolved:
-	// APPROVER_RULE[:name], APPROVER_DESIGNATED, APPROVER_EXPLICIT or
-	// SELF_APPROVAL. The API only treats rule/designated as policy
-	// authorization for a cross-Subject primary route.
-	ApproverRoutingReason string
-	// AllowCrossSubject is the create-time snapshot of
-	// approver_routing.allow_cross_subject. It only affects the primary
-	// routing target; the second approver remains gated by route eligibility.
-	AllowCrossSubject bool
+	// PrimaryApproverRoute is the typed primary approver resolution. It
+	// replaces parallel reason/switch fields so a cross-Subject decision and
+	// its audit reason cannot drift. Only rule/designated kinds authorize a
+	// cross-Subject primary route.
+	PrimaryApproverRoute domain.ApproverRoute
 	// ApproverDeviceUUIDs lists every device the routing rules consider a
 	// valid approver for this request, primary first. Two-person approval uses
 	// it to reject an arbitrary GUI device as the second approver.

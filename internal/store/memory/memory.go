@@ -224,10 +224,16 @@ func (s *Store) ListPendingRequests(_ context.Context, subjectUUID, deviceUUID s
 }
 
 // requestVisibleToApprover mirrors the Postgres inbox predicate: the approver
-// sees requests for its Subject plus explicitly routed approver devices, which
-// is what lets a second Subject participate in two-person approval.
+// sees requests for its Subject, requests it is explicitly routed for (which is
+// what lets a second Subject participate in two-person approval), and SERVICE
+// requests it owns through Subject_Owner_UUID.
 func requestVisibleToApprover(r *domain.Request, subjectUUID, deviceUUID string) bool {
 	if r.Audit.SubjectUUID == subjectUUID {
+		return true
+	}
+	if r.Audit.SubjectType == domain.SubjectTypeService &&
+		r.Audit.SubjectOwnerUUID != "" &&
+		r.Audit.SubjectOwnerUUID == subjectUUID {
 		return true
 	}
 	if deviceUUID == "" {

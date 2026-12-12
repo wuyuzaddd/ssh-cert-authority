@@ -46,6 +46,24 @@ func canApproveRequest(req *domain.Request, device *domain.Device, approvals []d
 	return ok
 }
 
+// approverRouteKind is the eligibility branch that admitted the primary
+// approver. Pairing it with the audit reason lets create persist the outcome
+// directly instead of re-deriving the three routing conditions.
+type approverRouteKind string
+
+const (
+	approverRouteSubject      approverRouteKind = "SUBJECT"
+	approverRouteOwner        approverRouteKind = "OWNER"
+	approverRouteCrossSubject approverRouteKind = "CROSS_SUBJECT"
+)
+
+// approverRoute is the single source of truth for the primary route decision:
+// the branch that matched and the reason to persist for it.
+type approverRoute struct {
+	Kind        approverRouteKind
+	AuditReason string
+}
+
 // approverSubjectRoutingDenial enforces data-dictionary §10 rule 18b for the
 // primary routing target. An approver device is eligible when:
 //
@@ -57,31 +75,49 @@ func canApproveRequest(req *domain.Request, device *domain.Device, approvals []d
 //     a policy rule or designated_device_uuid. A body-supplied
 //     Approver_Device_UUID (APPROVER_EXPLICIT) never qualifies.
 //
-// This is the primary route only. Rule 18a (each approval's authenticated
-// Subject owns its device) and the second-approver routing rules remain
-// unchanged.
-func approverSubjectRoutingDenial(req *domain.Request, approverSubjectUUID string) (string, bool) {
+// The returned route is authoritative for both eligibility and the persisted
+// audit reason; callers must not re-check the conditions. This is the primary
+// route only: rule 18a (each approval's authenticated Subject owns its device)
+// and the second-approver routing rules remain unchanged.
+func approverSubjectRoutingDenial(req *domain.Request, approverSubjectUUID string) (approverRoute, string, bool) {
 	if req == nil {
-		return "request is missing", false
+		return approverRoute{}, "request is missing", false
 	}
 	if approverSubjectUUID == "" {
-		return "approver device has no stored Subject", false
+		return approverRoute{}, "approver device has no stored Subject", false
 	}
 	if approverSubjectUUID == req.Audit.SubjectUUID {
-		return "", true
+		return approverRoute{Kind: approverRouteSubject}, "", true
 	}
 	if req.Audit.SubjectType == domain.SubjectTypeService &&
 		req.Audit.SubjectOwnerUUID != "" &&
 		approverSubjectUUID == req.Audit.SubjectOwnerUUID {
-		return "", true
+		return approverRoute{Kind: approverRouteOwner, AuditReason: policy.ReasonApproverOwnerRoute}, "", true
 	}
-	if !req.AllowCrossSubjectApprover {
-		return "cross-Subject approval routing is disabled by policy", false
+	if !req.PrimaryApproverRoute.AllowCrossSubject {
+		return approverRoute{}, "cross-Subject approval routing is disabled by policy", false
 	}
-	if !policy.PolicyResolvedApprover(req.ApproverRoutingReason) {
-		return "cross-Subject approval routing requires a policy rule or designated approver device", false
+	if !req.PrimaryApproverRoute.PolicyAuthorized() {
+		return approverRoute{}, "cross-Subject approval routing requires a policy rule or designated approver device", false
 	}
-	return "", true
+	return approverRoute{Kind: approverRouteCrossSubject, AuditReason: policy.ReasonApproverCrossSubject}, "", true
+}
+
+// fallbackSubjectAllowed reports whether subjectUUID may use the post-window
+// fallback for req. The default is the request Subject; for a SERVICE request
+// the service owner's devices are also eligible. This only feeds the
+// first/primary decision: the second-approver route set (rule 20 / T12) is
+// never widened by the fallback.
+func fallbackSubjectAllowed(req *domain.Request, subjectUUID string) bool {
+	if req == nil || subjectUUID == "" {
+		return false
+	}
+	if subjectUUID == req.Audit.SubjectUUID {
+		return true
+	}
+	return req.Audit.SubjectType == domain.SubjectTypeService &&
+		req.Audit.SubjectOwnerUUID != "" &&
+		subjectUUID == req.Audit.SubjectOwnerUUID
 }
 
 // approvalFallbackDenial applies the shared kill-switch and window checks for a
@@ -100,10 +136,12 @@ func approvalFallbackDenial(fallbackEnabled, fallbackOpen bool) (string, bool) {
 // deciding approvals. It enforces:
 //
 //   - ONE approval: only the routed GUI device, or another GUI of the same
-//     Subject after the policy-enabled fallback window.
+//     Subject after the policy-enabled fallback window. A SERVICE request also
+//     opens the window to devices of Subject_Owner_UUID.
 //   - TWO approvals: the first decision must come from the routed device (or a
-//     same-Subject fallback). The second must be an explicitly routed approver
-//     device from the policy's approver set; an arbitrary GUI is not enough.
+//     same-Subject/SERVICE-owner fallback). The second must be an explicitly
+//     routed approver device from the policy's approver set; an arbitrary GUI
+//     is not enough and the owner fallback never applies.
 //
 // Subject distinctness and the non-initiator rule remain domain invariants so
 // they cannot drift between the HTTP and state-machine layers.
@@ -128,9 +166,10 @@ func approvalRoutingDenial(req *domain.Request, device *domain.Device, approvals
 
 	if req.RequiredApprovals < 2 {
 		if routed != "" && routed == device.UUID {
-			return approverSubjectRoutingDenial(req, device.SubjectUUID)
+			_, reason, ok := approverSubjectRoutingDenial(req, device.SubjectUUID)
+			return reason, ok
 		}
-		if device.SubjectUUID != req.Audit.SubjectUUID {
+		if !fallbackSubjectAllowed(req, device.SubjectUUID) {
 			return "approval is routed to another device", false
 		}
 		return approvalFallbackDenial(fallbackEnabled, fallbackOpen)
@@ -141,9 +180,10 @@ func approvalRoutingDenial(req *domain.Request, device *domain.Device, approvals
 	// approval-capable.
 	if len(approverSubjects) == 0 {
 		if routed != "" && routed == device.UUID {
-			return approverSubjectRoutingDenial(req, device.SubjectUUID)
+			_, reason, ok := approverSubjectRoutingDenial(req, device.SubjectUUID)
+			return reason, ok
 		}
-		if device.SubjectUUID == req.Audit.SubjectUUID {
+		if fallbackSubjectAllowed(req, device.SubjectUUID) {
 			return approvalFallbackDenial(fallbackEnabled, fallbackOpen)
 		}
 		return "the first approval must come from the routed approver", false

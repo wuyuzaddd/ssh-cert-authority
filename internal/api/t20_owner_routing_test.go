@@ -95,8 +95,7 @@ func TestServiceOwnerPrimaryRouteAllowed(t *testing.T) {
 	h := newS5Harness(t, 1)
 	h.addServiceSubject(t, s5Subject1)
 	h.policy.decision.ApproverDeviceUUID = s5Approver1
-	h.policy.decision.ApproverRoutingReason = policy.ApproverRoutingRule
-	h.policy.decision.AllowCrossSubject = false
+	h.policy.decision.PrimaryApproverRoute = domain.ApproverRoute{Kind: domain.ApproverRouteRule}
 
 	body := serviceCreateBody(s5Approver1, s5Subject1)
 	resp, payload := h.postCertificate("t20-service-owner-create", body, "dev:"+t20ServiceDevice)
@@ -113,7 +112,7 @@ func TestServiceOwnerPrimaryRouteAllowed(t *testing.T) {
 	if stored.Audit.ApproverDeviceUUID != s5Approver1 {
 		t.Fatalf("primary approver = %q, want %q", stored.Audit.ApproverDeviceUUID, s5Approver1)
 	}
-	if stored.AllowCrossSubjectApprover {
+	if stored.PrimaryApproverRoute.AllowCrossSubject {
 		t.Fatal("owner route must not depend on allow_cross_subject")
 	}
 
@@ -140,8 +139,7 @@ func TestServiceNonOwnerRejected(t *testing.T) {
 	h := newS5Harness(t, 1)
 	h.addServiceSubject(t, s5Subject1)
 	h.policy.decision.ApproverDeviceUUID = s5Approver2
-	h.policy.decision.ApproverRoutingReason = policy.ApproverRoutingRule
-	h.policy.decision.AllowCrossSubject = false
+	h.policy.decision.PrimaryApproverRoute = domain.ApproverRoute{Kind: domain.ApproverRouteRule}
 
 	resp, payload := h.postCertificate("t20-service-nonowner-create",
 		serviceCreateBody(s5Approver2, s5Subject1), "dev:"+t20ServiceDevice)
@@ -174,8 +172,7 @@ func TestHumanCrossSubjectPrimaryRouteMatrix(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newS5Harness(t, 1)
 			h.policy.decision.ApproverDeviceUUID = s5Approver2
-			h.policy.decision.ApproverRoutingReason = tc.reason
-			h.policy.decision.AllowCrossSubject = tc.allowCross
+			h.policy.decision.PrimaryApproverRoute = domain.ParseApproverRoute(tc.reason, tc.allowCross)
 
 			resp, payload := h.postCertificate("t20-human-matrix-"+string(rune('a'+i)), createBody(s5Approver2), "dev:"+s5Initiator)
 			if tc.wantProblem {
@@ -191,11 +188,11 @@ func TestHumanCrossSubjectPrimaryRouteMatrix(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !stored.AllowCrossSubjectApprover {
+				if !stored.PrimaryApproverRoute.AllowCrossSubject {
 					t.Fatal("create-time allow_cross_subject snapshot was not persisted")
 				}
-				if !policy.PolicyResolvedApprover(stored.ApproverRoutingReason) {
-					t.Fatalf("routing reason = %q, want policy-resolved", stored.ApproverRoutingReason)
+				if !stored.PrimaryApproverRoute.PolicyAuthorized() {
+					t.Fatalf("route = %+v, want policy-authorized", stored.PrimaryApproverRoute)
 				}
 			}
 		})
@@ -224,13 +221,12 @@ func TestApprovalRoutingDenialAppliesPrimarySubjectRule(t *testing.T) {
 		t.Fatal("cross-Subject primary route was eligible with the policy switch off")
 	}
 
-	req.AllowCrossSubjectApprover = true
-	req.ApproverRoutingReason = policy.ApproverRoutingExplicit
+	req.PrimaryApproverRoute = domain.ApproverRoute{Kind: domain.ApproverRouteExplicit, AllowCrossSubject: true}
 	if canApproveRequest(req, device, nil, now, 15*time.Second, true) {
 		t.Fatal("body-explicit cross-Subject device was treated as policy authorization")
 	}
 
-	req.ApproverRoutingReason = policy.ApproverRoutingRule + ":cross-team"
+	req.PrimaryApproverRoute = domain.ApproverRoute{Kind: domain.ApproverRouteRule, RuleName: "cross-team", AllowCrossSubject: true}
 	if !canApproveRequest(req, device, nil, now, 15*time.Second, true) {
 		t.Fatal("policy-resolved cross-Subject route was not eligible")
 	}
@@ -241,9 +237,8 @@ func TestApprovalRoutingDenialAppliesPrimarySubjectRule(t *testing.T) {
 func TestSecondApproverNotGatedByCrossSubjectSwitch(t *testing.T) {
 	h := newS5Harness(t, 2)
 	h.policy.decision.ApproverDeviceUUID = s5Approver1
-	h.policy.decision.ApproverRoutingReason = policy.ApproverRoutingRule
+	h.policy.decision.PrimaryApproverRoute = domain.ApproverRoute{Kind: domain.ApproverRouteRule}
 	h.policy.decision.ApproverDeviceUUIDs = []string{s5Approver1, s5Approver2}
-	h.policy.decision.AllowCrossSubject = false
 
 	receipt := h.create(s5Approver1)
 	requestID := string(receipt.RequestID)
