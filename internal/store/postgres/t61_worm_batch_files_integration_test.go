@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -341,13 +342,8 @@ func TestIntegrationWORMPurgeTombstonesKeepDedup(t *testing.T) {
 	conflicting := t58ParseBatch(t, private, "b0000000-0000-4000-8000-0000000000c2", []map[string]any{
 		t58Event(0, 400),
 	})
-	conflict, err := svc.IngestBatch(ctx, device, conflicting)
-	if err != nil {
-		t.Fatalf("conflicting replay: %v", err)
-	}
-	if conflict.Receipt.Accepted != 0 || len(conflict.Receipt.Rejected) != 1 ||
-		conflict.Receipt.Rejected[0].Code != "DUPLICATE" {
-		t.Fatalf("conflicting replay receipt = %+v", conflict.Receipt)
+	if _, err := svc.IngestBatch(ctx, device, conflicting); !errors.Is(err, domain.ErrAuditEventConflict) {
+		t.Fatalf("conflicting replay error = %v, want ErrAuditEventConflict", err)
 	}
 
 	// The chain still verifies from its purge anchor and the WORM directory from
