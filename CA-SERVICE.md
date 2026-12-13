@@ -382,7 +382,7 @@ supply the persisted purge anchor when the stream does not begin at sequence 1.
 independently stored `audit_chain` head, which is what detects deletion of the
 last record. The first break is reported and the process exits non-zero.
 
-### Audit batch ingestion and WORM export (S7/T58)
+### Audit batch ingestion and WORM export (S7/T58/T63)
 
 `POST /v1/audit/events` requires a device token plus mTLS, an
 `Idempotency-Key`, and a batch of 1-500 contract `AuditEvent` objects. The
@@ -392,16 +392,32 @@ normalized to UTC `RFC3339Nano`) and verifies `signature.batch_hash` and the
 detached signature with the authenticated device's
 `devices.signing_public_key_pem`. `signature.key_id` must equal that device
 UUID and `batch.device_uuid` must match the authenticated token/mTLS identity.
-Schema/parse failures are `400`; an over-500 batch or oversized body is `413`;
-signature and identity/semantic failures are `422`. Reusing a `batch_id` with
-different canonical bytes is `409 IDEMPOTENCY_CONFLICT`.
+
+Every event is validated against the full frozen `audit-event.schema.json`
+before anything is written: unknown properties, missing required fields,
+wrong types, enum/const violations, UUID version/variant, hostname and IP
+formats, pattern fields (`Routing_Denial_Reason`, `Certificate_Serial`,
+`PublicKey_Fingerprint_SHA256`, `TransportHop_Session_ID`, chain hashes),
+booleans, `Attestation`, `Principals` (1-16 unique SSH accounts, never a
+device UUID), `Policy_Reasons` and TTL bounds, timestamp formats and the
+conditional `allOf`/`not` clauses (SERVICE owner, transport hop fields,
+`UNAVAILABLE` app context, per-event-type required fields). The rules mirror
+the frozen schema; `TestAuditEventSchemaMirrorMatchesContract` in
+`internal/api` fails when the mirror drifts. Schema/parse failures are `400`
+and write neither events nor an `audit_batches` row; an over-500 batch or
+oversized body is `413`; signature, identity and semantic failures are `422`.
+Reusing a `batch_id` with different canonical bytes is `422
+IDEMPOTENCY_CONFLICT` (the endpoint documents no `409`).
 
 Migration `0012_s7_audit_ingest.sql` adds `audit_batches` (canonical bytes,
 signature and stored receipt) plus `audit_events.batch_id/source/worm_attempts/
 next_attempt_at/last_error`. Accepted events are appended through the existing
-`AppendAudit` hash-chain path; exact event replays increment `duplicates`,
-while the same `event_id` with a different payload or device is rejected per
-event and never written. A replayed batch returns its stored receipt.
+`AppendAudit` hash-chain path; exact event replays (same `event_id`, same
+normalized payload, same device) increment `duplicates`. The same `event_id`
+with a different payload or from a different device — including a second
+occurrence inside one batch — is an overall `422` conflict: the service
+classifies every event before inserting the batch receipt, so such a batch
+aborts with no partial writes. A replayed batch returns its stored receipt.
 
 The worker (`cmd/ca-audit-export`, or ca-service when
 `SSHCA_AUDIT_EXPORT_DIR` is set) claims PENDING/retryable FAILED rows with

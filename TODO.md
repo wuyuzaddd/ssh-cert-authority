@@ -50,11 +50,17 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       forces bundle versions and exports/parses cumulative KRLs.
       `--dry-run` prints planned versions and invariant checks without writing
       keys, bundles, KRLs, trust events or export files. (2026-12-12 T56)
-- [ ] **S7 audit forwarder** — `audit_events.outbox_state=PENDING` rows are not
-      forwarded to WORM/SIEM yet. Add the forwarder and hash-chain verification.
-      The forwarder **must** call `audit.ProjectEvent` for every row: the stored
-      `payload` is an internal shape and the contract schema rejects it until the
-      envelope is merged and non-contract keys are dropped.
+- [x] **S7 audit forwarder** — `audit_events.outbox_state=PENDING` rows are
+      forwarded to WORM/SIEM with hash-chain verification. `cmd/ca-audit-export`
+      (or ca-service when `SSHCA_AUDIT_EXPORT_DIR` is set) projects each row
+      through `audit.ProjectEvent` — the stored `payload` is an internal shape,
+      so contract keys are allowlisted and chain metadata comes from the
+      columns — then writes the T57 JSONL envelope, fsyncs, renames and stores a
+      detached SHA-256 sidecar; `cmd/ca-audit-verify` rechecks checksums, the
+      chain and batch signatures offline. `POST /v1/audit/events` additionally
+      validates every uploaded event against the full frozen
+      `audit-event.schema.json`, keeps exact event replays idempotent and
+      rejects event_id reuse with a `422` whole-batch conflict. (T58, T63)
 - [ ] **S12 BreakGlass** — `break_glass_entitlements` and the
       `BREAK_GLASS_CACHE` domain validation exist; offline activation and
       entitlement issuance are S12.

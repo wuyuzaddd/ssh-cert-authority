@@ -302,8 +302,9 @@ func TestAuditEventsSameBatchDifferentHashConflicts(t *testing.T) {
 	}
 	second := signer.batch(t, t58Batch1, []map[string]any{t58Event(0, 301)})
 	rec := h.post(t, signer, second, "audit-batch-0001")
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("different-hash status = %d, want 409: %s", rec.Code, rec.Body.String())
+	// T63: the audit endpoint documents 422 (never 409) for semantic conflicts.
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("different-hash status = %d, want 422: %s", rec.Code, rec.Body.String())
 	}
 	if len(h.store.Events()) != 1 {
 		t.Fatalf("conflicting batch changed event count = %d", len(h.store.Events()))
@@ -334,7 +335,7 @@ func TestAuditEventsDuplicateEventAcrossBatchesIsIdempotent(t *testing.T) {
 	}
 }
 
-func TestAuditEventsSameEventDifferentPayloadOrDeviceIsRejected(t *testing.T) {
+func TestAuditEventsSameEventDifferentPayloadOrDeviceConflicts(t *testing.T) {
 	first := newT58Signer(t, t58Device1)
 	second := newT58Signer(t, t58Device2)
 	h := newT58Harness(t, first, second)
@@ -343,33 +344,21 @@ func TestAuditEventsSameEventDifferentPayloadOrDeviceIsRejected(t *testing.T) {
 		t.Fatalf("seed status = %d: %s", rec.Code, rec.Body.String())
 	}
 
+	// T63: the same event_id with a different payload is a whole-batch 422, not
+	// a per-event receipt rejection.
 	differentPayload := h.post(t, first,
 		first.batch(t, t58Batch2, []map[string]any{t58Event(0, 301)}), "audit-batch-0002")
-	if differentPayload.Code != http.StatusAccepted {
-		t.Fatalf("different-payload status = %d: %s", differentPayload.Code, differentPayload.Body.String())
-	}
-	var receipt auditReceiptBody
-	if err := json.Unmarshal(differentPayload.Body.Bytes(), &receipt); err != nil {
-		t.Fatal(err)
-	}
-	if receipt.Accepted != 0 || receipt.Duplicates != 0 || len(receipt.Rejected) != 1 {
-		t.Fatalf("different-payload receipt = %+v, want one rejection", receipt)
-	}
-	if receipt.Rejected[0].Code != "DUPLICATE" {
-		t.Fatalf("rejection code = %q", receipt.Rejected[0].Code)
+	if differentPayload.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("different-payload status = %d, want 422: %s", differentPayload.Code, differentPayload.Body.String())
 	}
 
+	// T63: the same event_id uploaded by another device conflicts as well.
 	differentDevice := h.post(t, second,
 		second.batch(t, t58Batch3, []map[string]any{t58Event(0, 300)}), "audit-batch-0003")
-	if differentDevice.Code != http.StatusAccepted {
-		t.Fatalf("different-device status = %d: %s", differentDevice.Code, differentDevice.Body.String())
+	if differentDevice.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("different-device status = %d, want 422: %s", differentDevice.Code, differentDevice.Body.String())
 	}
-	if err := json.Unmarshal(differentDevice.Body.Bytes(), &receipt); err != nil {
-		t.Fatal(err)
-	}
-	if receipt.Accepted != 0 || len(receipt.Rejected) != 1 {
-		t.Fatalf("different-device receipt = %+v, want one rejection", receipt)
-	}
+
 	if len(h.store.Events()) != 1 {
 		t.Fatalf("conflicting events wrote rows: %d", len(h.store.Events()))
 	}
