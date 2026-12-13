@@ -70,6 +70,21 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       batch never becomes an immutable file. The exporter and `PurgeFiles` share
       a `.audit-export.lock` flock around manifest load-modify-save. (2026-12-13
       T65)
+- [x] **S7 UUID identity and retention hardening** — `ca-audit-export
+      -action purge -worm-retention 0` now treats zero as purge-disabled,
+      matching ca-service's `> 0` guard, and prints an explicit message. The
+      batch advisory lock uses `audit.UUIDValueKey`, and memory audit
+      event/tombstone/batch lookups plus in-batch dedup compare UUID values, so
+      uppercase/lowercase spellings are one identity; Postgres uuid semantics
+      are unchanged. (2026-12-13 T68)
+      **Release note:** audit data written before T66 with uppercase signed
+      UUIDs may have hashed the lowercase column spelling and needs a rebuild
+      from source or manual review; the integration branch has no production
+      legacy rows/files and gets no automatic migration.
+- [ ] **S7 production chain-head verification (S8)** — `audit.VerifyChainHead`
+      has no production caller today. Wiring it into startup, export or purge
+      needs an independently persisted expected head; defer the decision and
+      integration to S8 rather than adding a test-only helper call.
 - [ ] **S12 BreakGlass** — `break_glass_entitlements` and the
       `BREAK_GLASS_CACHE` domain validation exist; offline activation and
       entitlement issuance are S12.

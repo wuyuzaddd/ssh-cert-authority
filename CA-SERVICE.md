@@ -351,6 +351,19 @@ record_hash = lowercase_hex(SHA256(JCS(projected_event + {"Prev_Record_Hash": pr
 order, verifies already-hashed rows, and fails closed if the chain is not
 contiguous or the stored head shows a deleted tail.
 
+T66 makes the signed payload the authority for UUID envelope text. **T68 release
+note:** audit rows or WORM files written before T66 that carried uppercase
+signed UUIDs may have hashed the lowercase `uuid`-column spelling; their record
+hashes cannot be re-derived from the stored payload and do not verify under the
+current projection. Rebuild such data from the source system or review it
+manually before export; there is no automatic repair. The integration branch
+carries no production legacy data, so no in-place migration is provided.
+
+`audit.VerifyChainHead` currently has no production caller: the startup
+backfill verifies its own hashes and the offline verifier checks export files.
+Wiring a chain-head comparison into startup, export or purge needs an
+independently persisted expected head and is deferred to S8.
+
 Migration `0013_s7_audit_chain_anchor.sql` adds `audit_chain.start_seq` and
 `start_hash`: the earliest surviving `chain_seq` and the predecessor hash it
 links to. New databases default to `1` / 64 zeros; an existing database derives
@@ -420,7 +433,7 @@ legacy format `-start-seq`/`-start-hash` supply the persisted purge anchor.
 `audit_chain` head, which is what detects deletion of the last record. The first
 break is reported and the process exits non-zero.
 
-### Audit batch ingestion and WORM export (S7/T58/T61/T63/T64)
+### Audit batch ingestion and WORM export (S7/T58/T61/T63/T64/T68)
 
 `POST /v1/audit/events` requires a device token plus mTLS, an
 `Idempotency-Key`, and a batch of 1-500 contract `AuditEvent` objects. The
@@ -452,6 +465,13 @@ bytes, not the raw body, are compared, so a retry that only changes timestamp
 offsets (for example `+08:00` versus `Z`) or JSON property order is still a
 replay. Reusing a `batch_id` with different canonical bytes is `422
 IDEMPOTENCY_CONFLICT` (the endpoint documents no `409`).
+
+Audit identities are UUID values, not text. Postgres already compares the
+`uuid` columns by value; T68 makes the batch advisory lock, memory-store
+batch/event/tombstone lookups and in-batch event deduplication use
+`audit.UUIDValueKey`/`audit.SameUUIDValue` as well. An uppercase and a lowercase
+spelling of one `batch_id` or `event_id` therefore serialize on one lock and
+resolve to one stored record instead of racing to a database constraint error.
 
 Migration `0012_s7_audit_ingest.sql` adds `audit_batches` (canonical bytes,
 signature and stored receipt) plus `audit_events.batch_id/source/worm_attempts/
@@ -504,9 +524,12 @@ Success marks exactly that unit's
 rows `PUBLISHED`; a failed write marks them `FAILED` with an incremented attempt
 count, `last_error` and `next_attempt_at`, so a later run retries them without
 duplicating a chain sequence. `-action purge` removes published hot rows after
-the one-year hot window and JSONL files after the seven-year WORM window;
-`-action verify` rechecks sidecars, headers, the cross-file chain and batch
-signatures offline. The per-line scanner limit is above 4/3 of
+the one-year hot window and JSONL files after the seven-year WORM window.
+`-worm-retention 0` (or any non-positive value) disables WORM file purge,
+matching ca-service's `AuditWORMRetention > 0` guard: the command prints an
+explicit disabled message, still applies hot-row retention, and deletes no WORM
+files. `-action verify` rechecks sidecars, headers, the cross-file chain and
+batch signatures offline. The per-line scanner limit is above 4/3 of
 `MaxAuditBatchBytes`, so a maximum-size batch header reads back.
 
 ## Run
