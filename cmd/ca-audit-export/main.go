@@ -37,6 +37,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	wormRetention := flags.Duration("worm-retention", envDuration("SSHCA_AUDIT_WORM_RETENTION_SECONDS", 7*365*24*time.Hour), "immutable WORM file retention")
 	nowText := flags.String("now", "", "override now (RFC3339) for deterministic retry/purge tests")
 	publicKeyPath := flags.String("device-public-key", "", "PEM device key used to verify batch signatures")
+	keyDir := flags.String("device-key-dir", "", "directory of per-device PEM public keys (multiple keys per device support rotation)")
 	startSeq := flags.Int64("start-seq", 1, "first chain_seq present in the export (audit_chain.start_seq)")
 	startHash := flags.String("start-hash", audit.GenesisHash, "predecessor hash of -start-seq (audit_chain.start_hash)")
 	expectHeadSeq := flags.Int64("expect-head-seq", -1, "expected final chain_seq (verify)")
@@ -57,7 +58,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	switch *action {
 	case "verify":
-		return verify(*dir, *publicKeyPath, audit.ChainAnchor{StartSeq: *startSeq, StartHash: *startHash},
+		return verify(*dir, *publicKeyPath, *keyDir, audit.ChainAnchor{StartSeq: *startSeq, StartHash: *startHash},
 			*expectHeadSeq, *expectHeadHash, stdout, stderr)
 	case "export", "purge":
 	default:
@@ -112,7 +113,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func verify(dir, publicKeyPath string, anchor audit.ChainAnchor, expectSeq int64, expectHash string, stdout, stderr io.Writer) int {
+func verify(dir, publicKeyPath, keyDir string, anchor audit.ChainAnchor, expectSeq int64, expectHash string, stdout, stderr io.Writer) int {
 	var publicKeyPEM string
 	if strings.TrimSpace(publicKeyPath) != "" {
 		keyBytes, err := os.ReadFile(publicKeyPath)
@@ -122,7 +123,17 @@ func verify(dir, publicKeyPath string, anchor audit.ChainAnchor, expectSeq int64
 		}
 		publicKeyPEM = string(keyBytes)
 	}
-	files, err := worm.VerifyDirectoryFrom(dir, publicKeyPEM, anchor)
+	var keyring *worm.DeviceKeyring
+	if strings.TrimSpace(keyDir) != "" {
+		loaded, err := worm.LoadDeviceKeyDirectory(keyDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "ca-audit-export: load device key directory: %v\n", err)
+			return 2
+		}
+		keyring = loaded
+	}
+	lookup := keyLookup(keyring, publicKeyPEM)
+	files, err := worm.VerifyDirectoryFromWithKeys(dir, lookup, anchor)
 	if err != nil {
 		fmt.Fprintf(stderr, "ca-audit-export: %v\n", err)
 		return 1
@@ -150,6 +161,24 @@ func verify(dir, publicKeyPath string, anchor audit.ChainAnchor, expectSeq int64
 	fmt.Fprintf(stdout, "verified %d audit records in %d files; head_seq=%d head_hash=%s\n",
 		records, len(files), head.LastSeq, head.LastHash)
 	return 0
+}
+
+// keyLookup resolves a device UUID through the key directory, falling back to
+// the legacy single -device-public-key when it cannot find that device.
+func keyLookup(keyring *worm.DeviceKeyring, publicKeyPEM string) audit.DeviceKeyLookup {
+	if keyring == nil {
+		return audit.SingleDeviceKey(publicKeyPEM)
+	}
+	return func(deviceUUID string) ([]string, error) {
+		keys, err := keyring.Lookup(deviceUUID)
+		if err == nil {
+			return keys, nil
+		}
+		if strings.TrimSpace(publicKeyPEM) != "" {
+			return []string{publicKeyPEM}, nil
+		}
+		return nil, err
+	}
 }
 
 func envString(key, fallback string) string {

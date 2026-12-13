@@ -38,13 +38,25 @@ func t61BatchKey(t *testing.T) (ed25519.PrivateKey, string) {
 
 // t61BatchCanonical builds the RFC 8785 batch payload the device signs. padding
 // inflates it, which is what the 500-event size test needs.
-func t61BatchCanonical(t *testing.T, batchID string, padding int) []byte {
+func t61BatchCanonical(t *testing.T, batchID string, padding, eventCount int) []byte {
 	t.Helper()
+	events := make([]any, 0, eventCount)
+	for i := 0; i < eventCount; i++ {
+		projected, err := audit.ProjectEvent(t61Event(i, batchID, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var event map[string]any
+		if err := json.Unmarshal(projected, &event); err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, event)
+	}
 	payload := map[string]any{
 		"batch_id":    batchID,
 		"device_uuid": t61DeviceUUID,
 		"sent_at":     "2026-12-12T12:00:00Z",
-		"events":      []any{},
+		"events":      events,
 	}
 	if padding > 0 {
 		payload["padding"] = strings.Repeat("a", padding)
@@ -57,9 +69,9 @@ func t61BatchCanonical(t *testing.T, batchID string, padding int) []byte {
 }
 
 // t61Batch builds a stored audit_batches row signed by private.
-func t61Batch(t *testing.T, private ed25519.PrivateKey, batchID string, padding int) *domain.AuditBatch {
+func t61Batch(t *testing.T, private ed25519.PrivateKey, batchID string, padding, eventCount int) *domain.AuditBatch {
 	t.Helper()
-	canonical := t61BatchCanonical(t, batchID, padding)
+	canonical := t61BatchCanonical(t, batchID, padding, eventCount)
 	signature, err := json.Marshal(audit.BatchSignature{
 		Algorithm: "ED25519",
 		KeyID:     t61DeviceUUID,
@@ -147,7 +159,7 @@ func TestExportWritesOneFilePerBatchAndSeparateCAFile(t *testing.T) {
 	dir := t.TempDir()
 	private, publicPEM := t61BatchKey(t)
 
-	batch := t61Batch(t, private, "b0000000-0000-4000-8000-000000000001", 0)
+	batch := t61Batch(t, private, "b0000000-0000-4000-8000-000000000001", 0, 3)
 	t61SeedBatch(t, store, batch, 3)
 	store.AppendAudit(ctx, t61Event(3, "", 0)) // CA event after the batch
 
@@ -262,7 +274,7 @@ func TestExportNeverSplitsBatchByLimit(t *testing.T) {
 	dir := t.TempDir()
 	private, _ := t61BatchKey(t)
 
-	first := t61Batch(t, private, "b0000000-0000-4000-8000-000000000001", 0)
+	first := t61Batch(t, private, "b0000000-0000-4000-8000-000000000001", 0, 2)
 	if err := store.CreateAuditBatch(ctx, first); err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +283,7 @@ func TestExportNeverSplitsBatchByLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	second := t61Batch(t, private, "b0000000-0000-4000-8000-000000000002", 0)
+	second := t61Batch(t, private, "b0000000-0000-4000-8000-000000000002", 0, 2)
 	if err := store.CreateAuditBatch(ctx, second); err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +322,7 @@ func TestExportLargeBatchStaysProportionalToBatchSize(t *testing.T) {
 	private, publicPEM := t61BatchKey(t)
 
 	const padding = 4 << 20 // 4 MiB of canonical bytes
-	batch := t61Batch(t, private, "b0000000-0000-4000-8000-000000000009", padding)
+	batch := t61Batch(t, private, "b0000000-0000-4000-8000-000000000009", padding, audit.MaxAuditBatchEvents)
 	t61SeedBatch(t, store, batch, audit.MaxAuditBatchEvents)
 
 	exporter := NewExporter(store, Config{Directory: dir, Limit: 10}).

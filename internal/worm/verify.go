@@ -27,7 +27,13 @@ type VerifiedFile struct {
 // VerifyStream verifies one JSONL export stream (header first) from its own
 // header anchor. It is the stdin/one-file path.
 func VerifyStream(reader io.Reader, publicKeyPEM string) (*VerifiedFile, error) {
-	file, err := audit.ReadExportFile(reader, publicKeyPEM)
+	return VerifyStreamWithKeys(reader, audit.SingleDeviceKey(publicKeyPEM))
+}
+
+// VerifyStreamWithKeys verifies one JSONL export stream with per-device,
+// per-rotation public-key lookup.
+func VerifyStreamWithKeys(reader io.Reader, lookup audit.DeviceKeyLookup) (*VerifiedFile, error) {
+	file, err := audit.ReadExportFileWithKeys(reader, lookup)
 	if err != nil {
 		return nil, err
 	}
@@ -38,6 +44,11 @@ func VerifyStream(reader io.Reader, publicKeyPEM string) (*VerifiedFile, error) 
 // verifies every event from the anchor in its header (chain contiguity,
 // predecessor links, record hashes, batch_id membership, batch signature).
 func VerifyFile(path, publicKeyPEM string) (*VerifiedFile, error) {
+	return VerifyFileWithKeys(path, audit.SingleDeviceKey(publicKeyPEM))
+}
+
+// VerifyFileWithKeys is VerifyFile with per-device, per-rotation key lookup.
+func VerifyFileWithKeys(path string, lookup audit.DeviceKeyLookup) (*VerifiedFile, error) {
 	handle, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -45,7 +56,7 @@ func VerifyFile(path, publicKeyPEM string) (*VerifiedFile, error) {
 	defer handle.Close()
 
 	hasher := sha256.New()
-	file, err := audit.ReadExportFile(io.TeeReader(handle, hasher), publicKeyPEM)
+	file, err := audit.ReadExportFileWithKeys(io.TeeReader(handle, hasher), lookup)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -68,13 +79,24 @@ func VerifyFile(path, publicKeyPEM string) (*VerifiedFile, error) {
 // VerifyDirectory verifies every exported file of dir and the cross-file ordering
 // recorded in manifest.jsonl, starting from genesis.
 func VerifyDirectory(dir, publicKeyPEM string) ([]*VerifiedFile, error) {
-	return VerifyDirectoryFrom(dir, publicKeyPEM, audit.GenesisAnchor())
+	return VerifyDirectoryWithKeys(dir, audit.SingleDeviceKey(publicKeyPEM))
+}
+
+// VerifyDirectoryWithKeys verifies every exported file of dir with per-device
+// key lookup, so one directory can contain batches from several devices.
+func VerifyDirectoryWithKeys(dir string, lookup audit.DeviceKeyLookup) ([]*VerifiedFile, error) {
+	return VerifyDirectoryFromWithKeys(dir, lookup, audit.GenesisAnchor())
 }
 
 // VerifyDirectoryFrom is VerifyDirectory with an explicit purge anchor: the first
 // file must link to anchor.StartHash and start at anchor.StartSeq. Every later
 // file must continue exactly where its predecessor ended.
 func VerifyDirectoryFrom(dir, publicKeyPEM string, anchor audit.ChainAnchor) ([]*VerifiedFile, error) {
+	return VerifyDirectoryFromWithKeys(dir, audit.SingleDeviceKey(publicKeyPEM), anchor)
+}
+
+// VerifyDirectoryFromWithKeys is VerifyDirectoryFrom with per-device key lookup.
+func VerifyDirectoryFromWithKeys(dir string, lookup audit.DeviceKeyLookup, anchor audit.ChainAnchor) ([]*VerifiedFile, error) {
 	manifest, err := loadOrDeriveManifest(dir)
 	if err != nil {
 		return nil, err
@@ -86,7 +108,7 @@ func VerifyDirectoryFrom(dir, publicKeyPEM string, anchor audit.ChainAnchor) ([]
 	files := make([]*VerifiedFile, 0, len(manifest.Entries))
 	for _, entry := range manifest.Entries {
 		path := filepath.Join(dir, entry.FileName)
-		file, err := VerifyFile(path, publicKeyPEM)
+		file, err := VerifyFileWithKeys(path, lookup)
 		if err != nil {
 			return nil, err
 		}

@@ -47,7 +47,7 @@ func TestExportRetryAdoptsIdenticalFileAndDoesNotDuplicateChainSequence(t *testi
 	dir := t.TempDir()
 	private, publicPEM := t61BatchKey(t)
 
-	batch := t61Batch(t, private, "b0000000-0000-4000-8000-000000000001", 0)
+	batch := t61Batch(t, private, "b0000000-0000-4000-8000-000000000001", 0, 3)
 	t61SeedBatch(t, store, batch, 3)
 	if err := store.AppendAudit(ctx, t61Event(3, "", 0)); err != nil {
 		t.Fatal(err)
@@ -191,7 +191,7 @@ func TestExportRefusesToSplitABatchWithAHole(t *testing.T) {
 	dir := t.TempDir()
 	private, _ := t61BatchKey(t)
 
-	batch := t61Batch(t, private, "b0000000-0000-4000-8000-000000000001", 0)
+	batch := t61Batch(t, private, "b0000000-0000-4000-8000-000000000001", 0, 3)
 	t61SeedBatch(t, store, batch, 3)
 	events := store.Events()
 	// Publishing the middle row leaves a hole: 1 and 3 are due, 2 is not.
@@ -223,7 +223,7 @@ func TestExportRefusesToOverwriteImmutableFile(t *testing.T) {
 	dir := t.TempDir()
 	private, _ := t61BatchKey(t)
 
-	batch := t61Batch(t, private, "b0000000-0000-4000-8000-000000000001", 0)
+	batch := t61Batch(t, private, "b0000000-0000-4000-8000-000000000001", 0, 2)
 	t61SeedBatch(t, store, batch, 2)
 
 	path := filepath.Join(dir, "audit-v1-batch-"+batch.BatchID+".jsonl")

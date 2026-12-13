@@ -365,6 +365,15 @@ first survivor, and never resets `last_seq`/`last_hash`.
 `cmd/ca-audit-verify -input export.jsonl -device-public-key device.pub.pem`
 verifies the S7 JSONL export offline. Two formats are accepted.
 
+For an export containing batches from several devices, use
+`-device-key-dir` instead of a single key. The directory maps device UUIDs to
+one or more PEM public keys, so rotated keys can remain verifiable:
+`<device-uuid>.pem`, `<device-uuid>-<label>.pem`, or a `<device-uuid>/`
+subdirectory with one file per key. The verifier looks the key up by
+`signature.key_id` (the device UUID, never a fingerprint) and reports a missing
+or non-matching device key explicitly. `cmd/ca-audit-export -action verify`
+accepts the same flag for a whole WORM export directory.
+
 The T61 per-batch file (the format the exporter writes) starts with a header
 line that carries the batch metadata once and the file's chain anchor:
 
@@ -393,9 +402,14 @@ no signature. Verification starts from the header's `start_seq`/
 `prev_record_hash` anchor, checks sequence contiguity, every predecessor link and
 record hash, `event_count`, the header `head_hash`, each record's `batch_id`
 membership, and (with a device key) the canonical bytes, `batch_hash` and
-detached Ed25519/ECDSA-P256 batch signature. A legacy single-record T57/T58
-envelope stream is still accepted; `-start-seq`/`-start-hash` supply the
-persisted purge anchor for that format. `-expect-head-seq` and
+detached Ed25519/ECDSA-P256 batch signature. For a device batch it also parses
+the signed canonical events and proves each one appears exactly once in the file
+with the same normalized content (chain fields removed, database timestamps at
+microsecond precision); a valid signature attached to an unrelated event, a
+missing event, a duplicate or an extra event is rejected. A legacy
+single-record T57/T58 envelope stream is still accepted; `-start-seq`/
+`-start-hash` supply the persisted purge anchor for that format.
+`-expect-head-seq` and
 `-expect-head-hash` compare the export tail with an independently stored
 `audit_chain` head, which is what detects deletion of the last record. The first
 break is reported and the process exits non-zero.

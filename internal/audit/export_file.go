@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/approvalassert"
 )
@@ -129,11 +130,37 @@ func EncodeExportRecord(record ExportRecord) ([]byte, error) {
 	return append(raw, '\n'), nil
 }
 
+// DeviceKeyLookup resolves every public key that may have signed a batch for a
+// device. A device can rotate keys, so more than one candidate is returned and
+// the verifier accepts the batch when any candidate verifies it. The lookup is
+// keyed by the contract device UUID, which is what signature.key_id names, not
+// by a key fingerprint.
+type DeviceKeyLookup func(deviceUUID string) ([]string, error)
+
+// SingleDeviceKey returns a lookup that uses one PEM key for every device. It
+// preserves the legacy -device-public-key behaviour; an empty key means no
+// candidate is available and a signed batch is reported as missing its key.
+func SingleDeviceKey(publicKeyPEM string) DeviceKeyLookup {
+	return func(string) ([]string, error) {
+		if strings.TrimSpace(publicKeyPEM) == "" {
+			return nil, nil
+		}
+		return []string{publicKeyPEM}, nil
+	}
+}
+
 // VerifyExportHeader validates the header on its own: format version, record
 // type, chain range and, for a batch file, the canonical bytes, batch hash and
 // detached device signature. Cross-file anchoring is VerifyExportChain's job,
 // because a file may legitimately start at a purged prefix.
 func VerifyExportHeader(header ExportHeader, publicKeyPEM string) error {
+	return VerifyExportHeaderWithKeys(header, SingleDeviceKey(publicKeyPEM))
+}
+
+// VerifyExportHeaderWithKeys is VerifyExportHeader with multi-device and
+// multi-key lookup. The batch signature is checked against every candidate key
+// configured for header.DeviceUUID.
+func VerifyExportHeaderWithKeys(header ExportHeader, lookup DeviceKeyLookup) error {
 	if header.FormatVersion != ExportFormatVersion {
 		return fmt.Errorf("export format_version is %d, want %d",
 			header.FormatVersion, ExportFormatVersion)
@@ -149,7 +176,7 @@ func VerifyExportHeader(header ExportHeader, publicKeyPEM string) error {
 		if header.Signature == nil {
 			return fmt.Errorf("batch header is missing the batch signature")
 		}
-		if err := verifyHeaderBatchSignature(header, publicKeyPEM); err != nil {
+		if err := verifyHeaderBatchSignature(header, lookup); err != nil {
 			return err
 		}
 	case ExportRecordTypeAnchorHeader:
@@ -182,7 +209,7 @@ func VerifyExportHeader(header ExportHeader, publicKeyPEM string) error {
 	return nil
 }
 
-func verifyHeaderBatchSignature(header ExportHeader, publicKeyPEM string) error {
+func verifyHeaderBatchSignature(header ExportHeader, lookup DeviceKeyLookup) error {
 	if header.Signature.Algorithm != "ED25519" && header.Signature.Algorithm != "ECDSA_P256" {
 		return fmt.Errorf("export batch signature algorithm %q is not ED25519 or ECDSA_P256",
 			header.Signature.Algorithm)
@@ -207,13 +234,36 @@ func verifyHeaderBatchSignature(header ExportHeader, publicKeyPEM string) error 
 		return fmt.Errorf("export signature.batch_hash %q does not match batch_hash %q",
 			header.Signature.BatchHash, header.BatchHash)
 	}
-	if publicKeyPEM == "" {
-		return fmt.Errorf("export batch signature present but no device public key was supplied")
+
+	var candidates []string
+	if lookup != nil {
+		candidates, err = lookup(header.DeviceUUID)
+		if err != nil {
+			return fmt.Errorf("export batch signature verification failed: resolve public keys for device_uuid %q: %w",
+				header.DeviceUUID, err)
+		}
 	}
-	if err := approvalassert.Verify(publicKeyPEM, canonical, header.Signature.Signature); err != nil {
-		return fmt.Errorf("export batch signature verification failed: %w", err)
+	if len(candidates) == 0 {
+		return fmt.Errorf("export batch signature verification failed: no public key for device_uuid %q",
+			header.DeviceUUID)
 	}
-	return nil
+	var failures []string
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate) == "" {
+			continue
+		}
+		if err := approvalassert.Verify(candidate, canonical, header.Signature.Signature); err == nil {
+			return nil
+		} else {
+			failures = append(failures, err.Error())
+		}
+	}
+	if len(failures) == 0 {
+		return fmt.Errorf("export batch signature verification failed: no public key for device_uuid %q",
+			header.DeviceUUID)
+	}
+	return fmt.Errorf("export batch signature verification failed: none of %d public keys for device_uuid %q verifies the batch signature: %s",
+		len(failures), header.DeviceUUID, strings.Join(failures, "; "))
 }
 
 // ReadExportFile streams one export file: it verifies the header, then verifies
@@ -223,6 +273,14 @@ func verifyHeaderBatchSignature(header ExportHeader, publicKeyPEM string) error 
 // for a malformed file. Memory use is one line plus the records, never the whole
 // file reinterpreted as one string.
 func ReadExportFile(reader io.Reader, publicKeyPEM string) (*ExportFile, error) {
+	return ReadExportFileWithKeys(reader, SingleDeviceKey(publicKeyPEM))
+}
+
+// ReadExportFileWithKeys is ReadExportFile with multi-device, multi-key lookup.
+// After the chain and header are verified it also proves batch membership: every
+// event in the signed canonical batch must appear exactly once with identical
+// normalized content, and the file may not contain extra events.
+func ReadExportFileWithKeys(reader io.Reader, lookup DeviceKeyLookup) (*ExportFile, error) {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), MaxExportLineBytes)
 
@@ -247,7 +305,7 @@ func ReadExportFile(reader io.Reader, publicKeyPEM string) (*ExportFile, error) 
 			if header.RecordType == ExportRecordTypeEvent {
 				return nil, fmt.Errorf("export file line %d is an event, want a header first", line)
 			}
-			if err := VerifyExportHeader(header, publicKeyPEM); err != nil {
+			if err := VerifyExportHeaderWithKeys(header, lookup); err != nil {
 				return nil, err
 			}
 			// Preallocate for a normal file but never trust event_count for an
@@ -359,7 +417,112 @@ func ReadExportFile(reader io.Reader, publicKeyPEM string) (*ExportFile, error) 
 				prev, file.Header.HeadHash),
 		}
 	}
+	if file.Header.RecordType == ExportRecordTypeBatchHeader {
+		if err := verifyBatchMembership(file); err != nil {
+			return nil, err
+		}
+	}
 	return file, nil
+}
+
+// verifyBatchMembership proves the file contains exactly the events the device
+// signed. The chain alone only proves the file is internally consistent: an
+// attacker who can write a file could otherwise attach a valid batch signature
+// to an unrelated event and keep the chain valid. Matching only EventID is also
+// insufficient, so the whole normalized event object is compared.
+func verifyBatchMembership(file *ExportFile) error {
+	canonical, err := base64.StdEncoding.DecodeString(file.Header.CanonicalBytes)
+	if err != nil {
+		return &Issue{
+			Index:    0,
+			ChainSeq: file.Header.StartSeq,
+			EventID:  file.Header.BatchID,
+			Kind:     BreakBatchCanonical,
+			Reason:   fmt.Sprintf("canonical_bytes is not base64: %v", err),
+		}
+	}
+	membership, err := ParseBatchMembership(canonical)
+	if err != nil {
+		return &Issue{
+			Index:    0,
+			ChainSeq: file.Header.StartSeq,
+			EventID:  file.Header.BatchID,
+			Kind:     BreakBatchCanonical,
+			Reason:   err.Error(),
+		}
+	}
+	if membership.BatchID != file.Header.BatchID {
+		return &Issue{
+			Index:    0,
+			ChainSeq: file.Header.StartSeq,
+			EventID:  file.Header.BatchID,
+			Kind:     BreakBatchCanonical,
+			Reason: fmt.Sprintf("signed batch_id is %q, header says %q",
+				membership.BatchID, file.Header.BatchID),
+		}
+	}
+	if membership.DeviceUUID != file.Header.DeviceUUID {
+		return &Issue{
+			Index:    0,
+			ChainSeq: file.Header.StartSeq,
+			EventID:  file.Header.BatchID,
+			Kind:     BreakBatchKey,
+			Reason: fmt.Sprintf("signed device_uuid is %q, header says %q",
+				membership.DeviceUUID, file.Header.DeviceUUID),
+		}
+	}
+
+	signed := make(map[string]int, len(membership.Identities))
+	signedIDs := make(map[string]int, len(membership.EventIDs))
+	for index, identity := range membership.Identities {
+		signed[string(identity)]++
+		signedIDs[membership.EventIDs[index]]++
+	}
+	exported := make(map[string]int, len(file.Records))
+	for index, record := range file.Records {
+		identity, eventID, err := ExportEventIdentity(record.Event)
+		if err != nil {
+			return &Issue{
+				Index:    index,
+				ChainSeq: record.ChainSeq,
+				EventID:  eventID,
+				Kind:     BreakEnvelope,
+				Reason:   fmt.Sprintf("cannot normalize exported event: %v", err),
+			}
+		}
+		key := string(identity)
+		if signed[key] == 0 {
+			reason := fmt.Sprintf("event %s is not part of signed batch %s", eventID, membership.BatchID)
+			if exported[key] > 0 {
+				reason = fmt.Sprintf("event %s appears more than once but was signed fewer times", eventID)
+			} else if signedIDs[eventID] > 0 {
+				reason = fmt.Sprintf("event %s does not match the signed batch event with the same EventID", eventID)
+			}
+			return &Issue{
+				Index:    index,
+				ChainSeq: record.ChainSeq,
+				EventID:  eventID,
+				Kind:     BreakEnvelope,
+				Reason:   reason,
+			}
+		}
+		signed[key]--
+		exported[key]++
+	}
+	for index, identity := range membership.Identities {
+		if signed[string(identity)] == 0 {
+			continue
+		}
+		return &Issue{
+			Index:    len(file.Records),
+			ChainSeq: file.Header.EndSeq,
+			EventID:  membership.EventIDs[index],
+			Kind:     BreakEnvelope,
+			Reason: fmt.Sprintf("signed batch %s event %s is missing from the export file",
+				membership.BatchID, membership.EventIDs[index]),
+		}
+	}
+	return nil
 }
 
 // VerifyExportChain links an ordered set of verified files. The first file may
