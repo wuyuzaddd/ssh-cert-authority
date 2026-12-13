@@ -20,6 +20,10 @@ status, and online signing through the S4 issuer.
 ```text
 cmd/ca-service        process entrypoint: migrate, HTTP/TLS server, expiry/device workers
 cmd/ca-migrate        apply embedded migrations and exit
+cmd/ca-admin          S6 management CLI: CA keys, bundles and KRL export
+cmd/ca-audit-verify   offline verifier for the S7 audit hash chain JSONL export
+internal/admin        S6 management planner and dry-run checks
+cmd/ca-audit-export   S7 audit WORM export/retry, retention purge and verification worker
 internal/api          contract-shaped HTTP routing; S2 device + S5 certificate/approval handlers
 internal/audit        audit event model + WORM/SIEM hook boundary
 internal/config       environment configuration
@@ -328,6 +332,183 @@ allowlist (`audit.ContractPayloadKeys()`); a drift test pins that list to the
 contract. The stored outbox format, state machine and emission timing are
 unchanged.
 
+### Audit hash chain (S7)
+
+Migration `0011_s7_audit_chain.sql` gives every `audit_events` row a unique,
+NOT NULL `chain_seq` (legacy rows are numbered by `recorded_at,event_id`) and
+adds the single-row `audit_chain` head seeded with 64 zeros. `AppendAudit`
+locks that head row, so concurrent transactions in both Postgres and the
+in-memory store extend one chain instead of forking it. The stored record hash
+is:
+
+```text
+record_hash = lowercase_hex(SHA256(JCS(projected_event + {"Prev_Record_Hash": prev})))
+```
+
+`Record_Hash` is removed from its own preimage. `payload` is never rewritten;
+`chain_seq`, `prev_record_hash` and `record_hash` are columns. On startup
+`postgres.BackfillAuditChain` fills hashes for pre-S7 rows in final `chain_seq`
+order, verifies already-hashed rows, and fails closed if the chain is not
+contiguous or the stored head shows a deleted tail.
+
+Migration `0013_s7_audit_chain_anchor.sql` adds `audit_chain.start_seq` and
+`start_hash`: the earliest surviving `chain_seq` and the predecessor hash it
+links to. New databases default to `1` / 64 zeros; an existing database derives
+the anchor from `min(chain_seq)` and that row's `prev_record_hash`, or from
+`last_seq+1` / `last_hash` when the hot table is empty. Backfill verification
+and the verifiers start at this anchor, so a chain whose oldest rows were
+purged still verifies. `PurgePublishedAuditEvents` deletes only the contiguous
+`PUBLISHED` prefix (a `PENDING`/`FAILED` row or a `chain_seq` gap stops it),
+locks `audit_chain` so it cannot race an append, advances the anchor to the
+first survivor, and never resets `last_seq`/`last_hash`.
+
+`cmd/ca-audit-verify -input export.jsonl -device-public-key device.pub.pem`
+verifies the S7 JSONL export offline. Two formats are accepted.
+
+For an export containing batches from several devices, use
+`-device-key-dir` instead of a single key. The directory maps device UUIDs to
+one or more PEM public keys, so rotated keys can remain verifiable:
+`<device-uuid>.pem`, `<device-uuid>-<label>.pem`, or a `<device-uuid>/`
+subdirectory with one file per key. The verifier looks the key up by
+`signature.key_id` (the device UUID, never a fingerprint) and reports a missing
+or non-matching device key explicitly. `cmd/ca-audit-export -action verify`
+accepts the same flag for a whole WORM export directory.
+
+The T61 per-batch file (the format the exporter writes) starts with a header
+line that carries the batch metadata once and the file's chain anchor:
+
+```json
+{"format_version":1,"record_type":"batch_header","source":"DEVICE",
+ "batch_id":"...","device_uuid":"...","batch_hash":"ab12...",
+ "canonical_bytes":"<base64 RFC 8785 bytes>",
+ "signature":{"algorithm":"ED25519","key_id":"...",
+              "signature":"<base64>","batch_hash":"ab12..."},
+ "received_at":"2026-12-12T12:00:00Z",
+ "start_seq":1,"end_seq":500,"prev_record_hash":"0000...",
+ "head_hash":"cd34...","event_count":500}
+```
+
+Every following line is one event and never repeats the batch payload:
+
+```json
+{"record_type":"event","event":{...projected contract event...},
+ "chain_seq":1,"prev_record_hash":"0000...","record_hash":"ab12...",
+ "batch_id":"..."}
+```
+
+CA-originated events (`batch_id IS NULL`) have no batch provenance, so they are
+written to their own file with `"record_type":"anchor_header","source":"CA"` and
+no signature. Verification starts from the header's `start_seq`/
+`prev_record_hash` anchor, checks sequence contiguity, every predecessor link and
+record hash, `event_count`, the header `head_hash`, each record's `batch_id`
+membership, and (with a device key) the canonical bytes, `batch_hash` and
+detached Ed25519/ECDSA-P256 batch signature. For a device batch it also parses
+the signed canonical events and proves each one appears exactly once in the file
+with the same normalized content (chain fields removed, database timestamps at
+microsecond precision); a valid signature attached to an unrelated event, a
+missing event, a duplicate or an extra event is rejected. A legacy
+single-record T57/T58 envelope stream is still accepted only when it is
+chain-only. A legacy envelope that carries a `batch` object is rejected as
+unverifiable (`LEGACY_BATCH`) even with a valid detached signature and device
+key: the legacy format repeats the signed payload on every line and has no
+file-level anchor or event count, so it cannot prove that the stream contains
+exactly the signed events. Re-export such a batch in the T61
+`format_version=1` format, which verifies full membership. For the chain-only
+legacy format `-start-seq`/`-start-hash` supply the persisted purge anchor.
+`-expect-head-seq` and
+`-expect-head-hash` compare the export tail with an independently stored
+`audit_chain` head, which is what detects deletion of the last record. The first
+break is reported and the process exits non-zero.
+
+### Audit batch ingestion and WORM export (S7/T58/T61/T63/T64)
+
+`POST /v1/audit/events` requires a device token plus mTLS, an
+`Idempotency-Key`, and a batch of 1-500 contract `AuditEvent` objects. The
+server recomputes the RFC 8785 canonical payload
+`{batch_id,device_uuid,sent_at,events}` (events in wire order, every timestamp
+normalized to UTC `RFC3339Nano`, including the nested
+`events[].Attestation.signed_at`; `signature.signed_at` is outside the payload
+and does not affect `batch_hash`) and verifies `signature.batch_hash` and the
+detached signature with the authenticated device's
+`devices.signing_public_key_pem`. `signature.key_id` must equal that device
+UUID and `batch.device_uuid` must match the authenticated token/mTLS identity.
+
+Every event is validated against the full frozen `audit-event.schema.json`
+before anything is written: unknown properties, missing required fields,
+wrong types, enum/const violations, UUID version/variant, hostname and IP
+formats, pattern fields (`Routing_Denial_Reason`, `Certificate_Serial`,
+`PublicKey_Fingerprint_SHA256`, `TransportHop_Session_ID`, chain hashes),
+booleans, `Attestation`, `Principals` (1-16 unique SSH accounts, never a
+device UUID), `Policy_Reasons` and TTL bounds, timestamp formats and the
+conditional `allOf`/`not` clauses (SERVICE owner, transport hop fields,
+`UNAVAILABLE` app context, per-event-type required fields). The rules mirror
+the frozen schema; `TestAuditEventSchemaMirrorMatchesContract` in
+`internal/api` fails when the mirror drifts. Schema/parse failures are `400`
+and write neither events nor an `audit_batches` row; an over-500 batch or
+oversized body is `413`; signature, identity and semantic failures are `422`.
+A `batch_id` that is already stored with the same canonical bytes is a replay:
+the stored receipt is returned with `202` and nothing is written. Canonical
+bytes, not the raw body, are compared, so a retry that only changes timestamp
+offsets (for example `+08:00` versus `Z`) or JSON property order is still a
+replay. Reusing a `batch_id` with different canonical bytes is `422
+IDEMPOTENCY_CONFLICT` (the endpoint documents no `409`).
+
+Migration `0012_s7_audit_ingest.sql` adds `audit_batches` (canonical bytes,
+signature and stored receipt) plus `audit_events.batch_id/source/worm_attempts/
+next_attempt_at/last_error`. Accepted events are appended through the existing
+`AppendAudit` hash-chain path. Every `event_id` is unique across the audit
+stream: a repeated `event_id` inside one batch, or one already stored in a hot
+audit row or an `audit_event_tombstones` row under any batch, rejects the whole
+batch with `422 IDEMPOTENCY_CONFLICT`. The service classifies every event before
+inserting the batch receipt, and writes the receipt plus all events in one
+transaction, so a rejected batch leaves no `audit_batches` row and no event
+behind. The contract receipt keeps its `duplicates` and `rejected` fields, but
+T64 no longer accepts cross-batch event duplicates: a fresh receipt reports
+`duplicates: 0`, while a replayed batch returns its original stored receipt.
+A legacy accepted-only export file written before T64 does not satisfy batch
+membership and is reported as unverifiable (quarantined); it is not repaired.
+
+Migration `0014_s7_audit_tombstones.sql` adds `audit_event_tombstones`
+(`event_id`, `batch_id`, `content_hash`, `device_uuid`, `purged_at`). Purging a
+`PUBLISHED` hot row writes its tombstone in the same transaction, before the
+delete: `content_hash` is the SHA-256 of the canonical payload without the
+server-owned chain fields, which is the same identity ingest deduplication uses.
+A device that retries an upload after the hot window resolves to a conflict,
+never to a second chain record. Once the `audit_batches` row is deleted the
+canonical bytes are no longer available to compare, so even the original batch
+is a conflict rather than a replay after a purge. An `audit_batches` row is
+deleted only once no hot event references it and its tombstone is written; the
+immutable WORM file keeps the canonical bytes.
+
+The worker (`cmd/ca-audit-export`, or ca-service when
+`SSHCA_AUDIT_EXPORT_DIR` is set) claims **one export unit per transaction**: one
+complete device batch, or a contiguous run of CA-originated events bounded by
+`SSHCA_AUDIT_EXPORT_LIMIT`. A batch is never split by that limit. Claims are
+serialized with the `audit_export` advisory lock so two workers cannot interleave
+inside one chain range. A claim is all-or-nothing: when any stored row of the
+batch is already `PUBLISHED`, still waiting for a retry, or the batch is not
+contiguous in the chain (a gap, including at the first or last row), the claim
+carries a `Problem`, the due rows stay retryable and no file is written; the due
+tail of a batch is never exported alone. Before the header is written it is
+checked against the signed canonical payload: `event_count`, the claimed event
+count and the signed canonical event count must all be equal, otherwise the
+unit fails with no file. Each unit is streamed to a deterministic file name
+(`audit-v1-batch-<batch_id>.jsonl` or `audit-v1-ca-<start_seq>.jsonl`), fsynced,
+linked into place without overwriting (`O_EXCL`, or adopted when the retry
+produces byte-identical content), and given a detached SHA-256 sidecar.
+`manifest.jsonl` records the cross-file order. The exporter and file purge take
+the same `.audit-export.lock` `flock` around every manifest load-modify-save, so
+a concurrent purge or a second exporter can never drop an entry (a lost
+update); the Postgres advisory lock does not cover the pure filesystem helper.
+Success marks exactly that unit's
+rows `PUBLISHED`; a failed write marks them `FAILED` with an incremented attempt
+count, `last_error` and `next_attempt_at`, so a later run retries them without
+duplicating a chain sequence. `-action purge` removes published hot rows after
+the one-year hot window and JSONL files after the seven-year WORM window;
+`-action verify` rechecks sidecars, headers, the cross-file chain and batch
+signatures offline. The per-line scanner limit is above 4/3 of
+`MaxAuditBatchBytes`, so a maximum-size batch header reads back.
+
 ## Run
 
 ```bash
@@ -355,6 +536,12 @@ service refuses to start without them. Environment variables:
 | `SSHCA_IDEMPOTENCY_TTL_SECONDS` | `86400` |
 | `SSHCA_REQUEST_RETENTION_SECONDS` | `86400` (EXPIRED request stays queryable, then 410) |
 | `SSHCA_CLEANUP_INTERVAL_SECONDS` | `3600` (purge worker cadence) |
+| `SSHCA_AUDIT_EXPORT_DIR` | empty: WORM export worker disabled |
+| `SSHCA_AUDIT_HOT_RETENTION_SECONDS` | `31536000` (purged audit rows; one year) |
+| `SSHCA_AUDIT_WORM_RETENTION_SECONDS` | `220752000` (immutable JSONL retention; seven years) |
+| `SSHCA_AUDIT_EXPORT_INTERVAL_SECONDS` | `60` |
+| `SSHCA_AUDIT_EXPORT_BACKOFF_SECONDS` | `30` (failed export retry delay) |
+| `SSHCA_AUDIT_EXPORT_LIMIT` | `1000` (events per CA export file; a device batch is never split) |
 | `SSHCA_TRUSTED_PROXY_CIDRS` | empty: never trust `X-Forwarded-For` |
 | `SSHCA_VPN_EGRESS_CIDRS` | empty: no VPN egress classification |
 | `SSHCA_DEVICE_CA_CERT_FILE` / `SSHCA_DEVICE_CA_KEY_FILE` | empty: ephemeral dev CA |
@@ -384,9 +571,10 @@ service refuses to start without them. Environment variables:
 | `SSHCA_OPENBAO_ADDRESS` / `SSHCA_OPENBAO_TOKEN` / `SSHCA_OPENBAO_MOUNT` / `SSHCA_OPENBAO_KEY_NAME` / `SSHCA_OPENBAO_NAMESPACE` | OpenBao Transit inputs |
 | `SSHCA_GCP_KMS_KEY_NAME` | GCP KMS key resource |
 
-`/healthz` is liveness; `/readyz` checks Postgres. S2 device and S5
-certificate/approval routes are implemented; S6 trust/KRL and S7 audit upload
-remain contract-shaped `501` stubs until their owning sessions.
+`/healthz` is liveness; `/readyz` checks Postgres. S2 device, S5
+certificate/approval, S6 trust/KRL and S7 audit ingestion/WORM routes are
+implemented; the audit endpoint returns `501` only when no audit service is
+wired (as in the routing skeleton tests).
 
 An `EXPIRED` request remains readable through `SSHCA_REQUEST_RETENTION_SECONDS`;
 after the cleanup worker purges it, polling returns `410 REQUEST_EXPIRED`.
@@ -412,9 +600,18 @@ go vet ./...
 # headless 403, revision conflict 409, two-person approval, policy-deny audit.
 go test ./internal/api -run 'TestCreate|TestStatus|TestConcurrent|TestHeadless|TestRevision|TestLongPoll|TestTwoPerson|TestPolicyDeny' -v
 
+# S6 trust tests: CA key invariants, bundle ETag/304, cumulative KRL and
+# ssh-keygen parsing/revocation (skipped only when ssh-keygen is unavailable).
+go test ./internal/domain -run Trust -v
+go test ./internal/api -run 'Trust|CAPublicKeys|RevocationsKRL|KRLUpdate' -v
+
+# S6 management CLI: dry-run no writes, private key rejection, last-ACTIVE
+# rotation rejection, atomic bundle/KRL export and ssh-keygen -Q parsing.
+go test ./internal/admin ./cmd/ca-admin -v
+
 # Postgres integration tests (migrations, concurrent revision, duplicate
 # approval, idempotency conflict, expiry outbox, request options, pending
-# inbox, device enrolment/revocation, stale-approval sweep)
+# inbox, device enrolment/revocation, stale-approval sweep, trust bundle/KRL)
 SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
   go test ./internal/store/postgres -run Integration -v
 ```
@@ -615,6 +812,80 @@ The internal manager issues approver tokens with their own
 device UUID, AMR and mTLS fingerprint. S5 must keep calling
 `DeviceService.AuthorizeApprover` after token verification so a revoked or
 non-approval-capable device cannot use an otherwise valid token.
+
+## CA trust bundle and KRL (S6)
+
+Migration `0010_s6_trust.sql` adds the internal `trust_events` stream and the
+`bundle_version_seq`/`krl_version_seq` sequences. CA private keys never enter
+Postgres; `ca_keys` stores only the OpenSSH public key, algorithm, fingerprint
+and lifecycle metadata. Every CA key, bundle and KRL mutation runs in one
+transaction under a Postgres advisory lock, so the "at least one `ACTIVE` key"
+check and version allocation cannot race.
+
+- `POST`-equivalent provisioning is the domain `TrustService.AddCAKey`; the
+  management CLI lands in T56. Deprecation requires `deprecated_at`,
+  `grace_period_ends_at` and `replaced_by_key_id`, and the grace floor is
+  `deprecated_at + max TTL + clock skew`. Deprecating or revoking the last
+  `ACTIVE` key fails with a stable domain error.
+- `GET /v1/ca/public-keys` and `GET /v1/revocations/krl` require a device token
+  and, when TLS is configured, a verified mTLS peer certificate. Bundles are
+  persisted JSON with ETag `"bundle-<version>"`; KRLs are persisted binaries
+  with ETag `"krl-<version>"`. Both return `304` for a matching
+  `If-None-Match`. Once materialized, a GET never allocates a new version; the
+  first GET may lazily create the initial bundle/empty KRL.
+- A new KRL is allocated only when unassigned `pending_revocations` exist. All
+  unassigned rows are stamped with the new version in the same transaction, and
+  the KRL contains every revocation with `krl_version <= N` grouped by CA key,
+  sorted and deduplicated. The response carries `X-KRL-Version` and
+  `X-KRL-Generated-At`. A KRL bump also bumps the bundle because
+  `revocation.krl_version` changed.
+- The served KRL is **unsigned** (`KRL_SECTION_SIGNATURE` is never emitted).
+  OpenSSH >= 9.4 rejects KRLs containing that section, and the frozen contract
+  serves the binary over authenticated mTLS. Clients must install it through a
+  privileged helper; the CA relies on mTLS, not a detached signature.
+- `trust_events` records CA key/bundle/KRL changes with kind, version, key,
+  actor, reason and time. It deliberately does **not** reuse the contract
+  `AuditEvent`, which is bound to a `RequestID` and has no trust event types.
+  **Accepted risk:** `trust_events` is not forwarded to S7 WORM and is not part
+  of the hash-chained audit stream; it is protected by Postgres permissions and
+  backup/retention controls only.
+
+### Management CLI (`cmd/ca-admin`)
+
+`ca-admin` is the only supported write path for CA trust state outside the
+service. It never creates or stores a private key: `key add` imports one
+OpenSSH **public** key line (from `--public-key-file`, `--public-key`, or a
+single positional file) plus `--key-id`, optional `--algorithm` and
+`--not-before`. PEM/OpenSSH private key input is rejected before any repository
+write.
+
+```bash
+export SSHCA_DATABASE_URL='postgres://...'
+ca-admin --dry-run key add --key-id ca-2027-01 --public-key-file ca-2027-01.pub \
+  --algorithm ssh-ed25519 --not-before 2027-01-01T00:00:00Z --actor ca-operator
+ca-admin key add --key-id ca-2027-01 --public-key-file ca-2027-01.pub --actor ca-operator
+ca-admin --dry-run key deprecate --key-id ca-2026-01 \
+  --replaced-by-key-id ca-2027-01 --grace-period-ends-at 2027-01-02T00:00:00Z
+ca-admin key deprecate --key-id ca-2026-01 --replaced-by-key-id ca-2027-01 \
+  --grace-period-ends-at 2027-01-02T00:00:00Z --reason rotation --actor ca-operator
+ca-admin key revoke --key-id ca-2026-02 --reason compromise --actor ca-operator
+ca-admin bundle generate --output ca-bundle.json --actor ca-operator
+ca-admin krl generate --output revoked_keys --actor ca-operator
+ca-admin krl export --output revoked_keys
+```
+
+- Every command delegates validation and writes to `domain.TrustService`, so
+  the last-ACTIVE guard, DEPRECATED replacement/grace floor, REVOKED reason and
+  `trust_events` writes are identical to the HTTP/KRL path.
+- `--dry-run` is read-only. It prints the key transition, planned bundle/KRL
+  versions and each invariant check, and writes no key, bundle, KRL, trust event
+  or output file. `bundle generate` forces a new immutable bundle version;
+  `krl generate` assigns pending revocations in one transaction and
+  `krl export` writes the current KRL.
+- Exports use a temporary file plus rename, so a failed write never leaves a
+  truncated bundle or KRL. The KRL binary is the same unsigned cumulative file
+  served by `GET /v1/revocations/krl` and is parseable with
+  `ssh-keygen -Q -l -f revoked_keys`.
 
 ## Security invariants
 

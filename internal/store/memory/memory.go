@@ -22,12 +22,24 @@ type state struct {
 	idem      map[string]domain.IdempotencyRecord
 	events    []audit.Event
 
+	chainLastSeq  int64
+	chainLastHash string
+
 	subjects           map[string]*domain.Subject
 	devices            map[string]*domain.Device
 	enrollmentTokens   map[string]*domain.EnrollmentToken
 	deviceEvents       []domain.DeviceEvent
 	pendingRevocations map[string]*domain.PendingRevocation
 	breakGlassCache    map[string]*domain.BreakGlassCacheEntry
+
+	caKeys            map[string]*domain.CAKey
+	bundles           []*domain.Bundle
+	krlVersions       []*domain.KRLVersion
+	trustEvents       []domain.TrustEvent
+	auditBatches      map[string]*domain.AuditBatch
+	auditTombstones   map[string]*domain.AuditEventTombstone
+	nextBundleVersion int64
+	nextKRLVersion    int64
 }
 
 // Store is a concurrency-safe in-memory repository.
@@ -47,11 +59,15 @@ func New() *Store {
 			requests:           make(map[string]*domain.Request),
 			approvals:          make(map[string][]domain.Approval),
 			idem:               make(map[string]domain.IdempotencyRecord),
+			chainLastHash:      audit.GenesisHash,
 			subjects:           make(map[string]*domain.Subject),
 			devices:            make(map[string]*domain.Device),
 			enrollmentTokens:   make(map[string]*domain.EnrollmentToken),
 			pendingRevocations: make(map[string]*domain.PendingRevocation),
 			breakGlassCache:    make(map[string]*domain.BreakGlassCacheEntry),
+			caKeys:             make(map[string]*domain.CAKey),
+			auditBatches:       make(map[string]*domain.AuditBatch),
+			auditTombstones:    make(map[string]*domain.AuditEventTombstone),
 		},
 	}
 }
@@ -79,12 +95,29 @@ func cloneState(in *state) *state {
 		approvals:          make(map[string][]domain.Approval, len(in.approvals)),
 		idem:               make(map[string]domain.IdempotencyRecord, len(in.idem)),
 		events:             append([]audit.Event(nil), in.events...),
+		chainLastSeq:       in.chainLastSeq,
+		chainLastHash:      in.chainLastHash,
 		subjects:           make(map[string]*domain.Subject, len(in.subjects)),
 		devices:            make(map[string]*domain.Device, len(in.devices)),
 		enrollmentTokens:   make(map[string]*domain.EnrollmentToken, len(in.enrollmentTokens)),
 		deviceEvents:       append([]domain.DeviceEvent(nil), in.deviceEvents...),
 		pendingRevocations: make(map[string]*domain.PendingRevocation, len(in.pendingRevocations)),
 		breakGlassCache:    make(map[string]*domain.BreakGlassCacheEntry, len(in.breakGlassCache)),
+		caKeys:             make(map[string]*domain.CAKey, len(in.caKeys)),
+		bundles:            cloneBundles(in.bundles),
+		krlVersions:        cloneKRLVersions(in.krlVersions),
+		trustEvents:        cloneTrustEvents(in.trustEvents),
+		auditBatches:       make(map[string]*domain.AuditBatch, len(in.auditBatches)),
+		auditTombstones:    make(map[string]*domain.AuditEventTombstone, len(in.auditTombstones)),
+		nextBundleVersion:  in.nextBundleVersion,
+		nextKRLVersion:     in.nextKRLVersion,
+	}
+	for k, v := range in.auditBatches {
+		out.auditBatches[k] = cloneAuditBatch(v)
+	}
+	for k, v := range in.auditTombstones {
+		tombstone := *v
+		out.auditTombstones[k] = &tombstone
 	}
 	for k, v := range in.requests {
 		out.requests[k] = cloneRequest(v)
@@ -109,6 +142,33 @@ func cloneState(in *state) *state {
 	}
 	for k, v := range in.breakGlassCache {
 		out.breakGlassCache[k] = clone(v)
+	}
+	for k, v := range in.caKeys {
+		out.caKeys[k] = clone(v)
+	}
+	return out
+}
+
+func cloneBundles(in []*domain.Bundle) []*domain.Bundle {
+	out := make([]*domain.Bundle, 0, len(in))
+	for _, bundle := range in {
+		out = append(out, cloneBundle(bundle))
+	}
+	return out
+}
+
+func cloneKRLVersions(in []*domain.KRLVersion) []*domain.KRLVersion {
+	out := make([]*domain.KRLVersion, 0, len(in))
+	for _, krl := range in {
+		out = append(out, cloneKRL(krl))
+	}
+	return out
+}
+
+func cloneTrustEvents(in []domain.TrustEvent) []domain.TrustEvent {
+	out := make([]domain.TrustEvent, 0, len(in))
+	for i := range in {
+		out = append(out, *clone(&in[i]))
 	}
 	return out
 }
@@ -309,8 +369,41 @@ func (s *Store) PutIdempotency(_ context.Context, rec *domain.IdempotencyRecord)
 
 func (s *Store) AppendAudit(_ context.Context, e audit.Event) error {
 	defer s.lock()()
+	projected, err := audit.ProjectEvent(e)
+	if err != nil {
+		return err
+	}
+	prev := s.state.chainLastHash
+	if prev == "" {
+		prev = audit.GenesisHash
+	}
+	hash, err := audit.RecordHash(projected, prev)
+	if err != nil {
+		return err
+	}
+	e.ChainSeq = s.state.chainLastSeq + 1
+	e.PrevRecordHash = prev
+	e.RecordHash = hash
+	if e.Source == "" {
+		e.Source = "CA"
+	}
+	if e.OutboxState == "" {
+		e.OutboxState = "PENDING"
+	}
 	s.state.events = append(s.state.events, e)
+	s.state.chainLastSeq = e.ChainSeq
+	s.state.chainLastHash = hash
 	return nil
+}
+
+// ChainHead returns the current in-memory audit chain anchor.
+func (s *Store) ChainHead() audit.ChainHead {
+	defer s.lock()()
+	hash := s.state.chainLastHash
+	if hash == "" {
+		hash = audit.GenesisHash
+	}
+	return audit.ChainHead{LastSeq: s.state.chainLastSeq, LastHash: hash}
 }
 
 // Events returns a copy of the audit outbox for assertions.

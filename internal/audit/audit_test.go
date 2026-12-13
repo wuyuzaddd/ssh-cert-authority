@@ -12,7 +12,9 @@ import (
 // T42: ProjectEvent is the S7 forwarder boundary. It must stop leaking internal
 // outbox fields (Status, Revision, approval trust evidence, grant metadata) into
 // the contract audit record while adding the envelope columns that live only on
-// audit.Event.
+// audit.Event. T66 additionally treats the signed RequestID/EventID casing as
+// authoritative, so the fixture keeps the same UUID value as the event row;
+// stale non-ID fields still must not leak into the envelope.
 func TestProjectEventDropsInternalKeysAndAddsEnvelope(t *testing.T) {
 	eventTime := time.Date(2026, 12, 12, 9, 30, 0, 0, time.UTC)
 	recordedAt := eventTime.Add(time.Second)
@@ -28,7 +30,7 @@ func TestProjectEventDropsInternalKeysAndAddsEnvelope(t *testing.T) {
 			"Subject_Account": "alice@corp.example.com",
 			"Subject_Type": "HUMAN",
 			"EventType": "STALE_PAYLOAD_EVENT",
-			"RequestID": "99999999-9999-4999-8999-999999999999",
+			"RequestID": "11111111-1111-4111-8111-111111111111",
 			"EventTime": "2020-01-01T00:00:00Z",
 			"Status": "APPROVED",
 			"Revision": 1,

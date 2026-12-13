@@ -150,6 +150,9 @@ func (s *Store) ListPendingRevocations(_ context.Context, limit int) ([]domain.P
 	defer s.lock()()
 	var out []domain.PendingRevocation
 	for _, revocation := range s.state.pendingRevocations {
+		if revocation.KRLVersion != nil {
+			continue
+		}
 		if len(out) >= limit {
 			break
 		}

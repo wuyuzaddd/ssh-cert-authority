@@ -1,0 +1,616 @@
+package audit
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/approvalassert"
+)
+
+// T61 WORM export file format.
+//
+// A batch is exported as exactly one JSONL file whose first line is a header.
+// The header carries the batch metadata once (including the base64 RFC 8785
+// canonical bytes and the detached device signature), the chain anchor of the
+// file (start_seq/prev_record_hash) and the chain head it must end on
+// (end_seq/head_hash). Every following line is one projected audit event with
+// its chain columns and the batch_id it belongs to; it never repeats the
+// canonical bytes.
+//
+// That is a deliberate change from the T58 format, where every event line
+// embedded the whole batch payload. A legal 500-event batch of ~8 MiB grew to
+// hundreds of megabytes of repeated base64 and could exhaust the exporter.
+//
+// CA-originated events (batch_id IS NULL) have no batch provenance, so they are
+// written to a separate anchored file with an anchor_header and no signature.
+const (
+	// ExportFormatVersion is the on-disk format version of the per-batch JSONL
+	// file. VerifyExportHeader rejects any other value.
+	ExportFormatVersion = 1
+
+	// Record types used by the first (header) and following (event) lines.
+	ExportRecordTypeBatchHeader  = "batch_header"
+	ExportRecordTypeAnchorHeader = "anchor_header"
+	ExportRecordTypeEvent        = "event"
+
+	// ExportSourceDevice marks a file written for a device batch and
+	// ExportSourceCA marks an anchored file of CA-originated events.
+	ExportSourceDevice = "DEVICE"
+	ExportSourceCA     = "CA"
+)
+
+// MaxExportLineBytes bounds one export JSONL line. The header embeds the batch
+// canonical bytes as standard base64, which is 4/3 of MaxAuditBatchBytes, plus
+// the signature and chain fields; every event line is smaller than the batch it
+// came from. The limit therefore has to stay above 4/3 x MaxAuditBatchBytes or a
+// legal maximum-size batch would fail to read back.
+const MaxExportLineBytes = (MaxAuditBatchBytes*4)/3 + 256*1024
+
+// ExportHeader is the first line of one export file. For a batch file it is the
+// batch metadata; for a CA file it only anchors the events. ReceivedAt is the
+// stored audit_batches.received_at and never the export wall clock, so a retried
+// export of the same rows produces byte-identical content.
+type ExportHeader struct {
+	FormatVersion  int             `json:"format_version"`
+	RecordType     string          `json:"record_type"`
+	Source         string          `json:"source"`
+	BatchID        string          `json:"batch_id,omitempty"`
+	DeviceUUID     string          `json:"device_uuid,omitempty"`
+	BatchHash      string          `json:"batch_hash,omitempty"`
+	CanonicalBytes string          `json:"canonical_bytes,omitempty"` // standard base64 of RFC 8785 bytes
+	Signature      *BatchSignature `json:"signature,omitempty"`
+	ReceivedAt     string          `json:"received_at,omitempty"`
+	StartSeq       int64           `json:"start_seq"`
+	EndSeq         int64           `json:"end_seq"`
+	PrevRecordHash string          `json:"prev_record_hash"`
+	HeadHash       string          `json:"head_hash"`
+	EventCount     int             `json:"event_count"`
+}
+
+// ExportRecord is one event line of an export file. Event is the projected
+// contract event (including the stored Prev_Record_Hash/Record_Hash) and the
+// chain columns repeat the stored link so the verifier does not have to trust
+// the projection.
+type ExportRecord struct {
+	RecordType     string          `json:"record_type"`
+	Event          json.RawMessage `json:"event"`
+	ChainSeq       int64           `json:"chain_seq"`
+	PrevRecordHash string          `json:"prev_record_hash"`
+	RecordHash     string          `json:"record_hash"`
+	BatchID        string          `json:"batch_id,omitempty"`
+}
+
+// ExportFile is one verified export file: its header plus the event records in
+// file order.
+type ExportFile struct {
+	Header  ExportHeader
+	Records []ExportRecord
+}
+
+// Head returns the chain head the verified file ends on.
+func (f *ExportFile) Head() ChainHead {
+	return ChainHead{LastSeq: f.Header.EndSeq, LastHash: f.Header.HeadHash}
+}
+
+// EncodeExportHeader renders the header line (with its trailing newline). The
+// encoding is deterministic: struct field order, no wall clock, no map.
+func EncodeExportHeader(header ExportHeader) ([]byte, error) {
+	if header.FormatVersion == 0 {
+		header.FormatVersion = ExportFormatVersion
+	}
+	raw, err := json.Marshal(header)
+	if err != nil {
+		return nil, fmt.Errorf("encode audit export header: %w", err)
+	}
+	if len(raw)+1 > MaxExportLineBytes {
+		return nil, fmt.Errorf("audit export header is %d bytes, limit is %d",
+			len(raw)+1, MaxExportLineBytes)
+	}
+	return append(raw, '\n'), nil
+}
+
+// EncodeExportRecord renders one event line (with its trailing newline).
+func EncodeExportRecord(record ExportRecord) ([]byte, error) {
+	if record.RecordType == "" {
+		record.RecordType = ExportRecordTypeEvent
+	}
+	raw, err := json.Marshal(record)
+	if err != nil {
+		return nil, fmt.Errorf("encode audit export record: %w", err)
+	}
+	if len(raw)+1 > MaxExportLineBytes {
+		return nil, fmt.Errorf("audit export record is %d bytes, limit is %d",
+			len(raw)+1, MaxExportLineBytes)
+	}
+	return append(raw, '\n'), nil
+}
+
+// DeviceKeyLookup resolves every public key that may have signed a batch for a
+// device. A device can rotate keys, so more than one candidate is returned and
+// the verifier accepts the batch when any candidate verifies it. The lookup is
+// keyed by the contract device UUID, which is what signature.key_id names, not
+// by a key fingerprint.
+type DeviceKeyLookup func(deviceUUID string) ([]string, error)
+
+// SingleDeviceKey returns a lookup that uses one PEM key for every device. It
+// preserves the legacy -device-public-key behaviour; an empty key means no
+// candidate is available and a signed batch is reported as missing its key.
+func SingleDeviceKey(publicKeyPEM string) DeviceKeyLookup {
+	return func(string) ([]string, error) {
+		if strings.TrimSpace(publicKeyPEM) == "" {
+			return nil, nil
+		}
+		return []string{publicKeyPEM}, nil
+	}
+}
+
+// VerifyExportHeader validates the header on its own: format version, record
+// type, chain range and, for a batch file, the canonical bytes, batch hash and
+// detached device signature. Cross-file anchoring is VerifyExportChain's job,
+// because a file may legitimately start at a purged prefix.
+func VerifyExportHeader(header ExportHeader, publicKeyPEM string) error {
+	return VerifyExportHeaderWithKeys(header, SingleDeviceKey(publicKeyPEM))
+}
+
+// VerifyExportHeaderWithKeys is VerifyExportHeader with multi-device and
+// multi-key lookup. The batch signature is checked against every candidate key
+// configured for header.DeviceUUID.
+func VerifyExportHeaderWithKeys(header ExportHeader, lookup DeviceKeyLookup) error {
+	if header.FormatVersion != ExportFormatVersion {
+		return fmt.Errorf("export format_version is %d, want %d",
+			header.FormatVersion, ExportFormatVersion)
+	}
+	switch header.RecordType {
+	case ExportRecordTypeBatchHeader:
+		if header.Source != ExportSourceDevice {
+			return fmt.Errorf("batch header source is %q, want %q", header.Source, ExportSourceDevice)
+		}
+		if header.BatchID == "" || header.DeviceUUID == "" || header.BatchHash == "" {
+			return fmt.Errorf("batch header is missing batch_id/device_uuid/batch_hash")
+		}
+		if header.Signature == nil {
+			return fmt.Errorf("batch header is missing the batch signature")
+		}
+		if err := verifyHeaderBatchSignature(header, lookup); err != nil {
+			return err
+		}
+	case ExportRecordTypeAnchorHeader:
+		if header.Source != ExportSourceCA {
+			return fmt.Errorf("anchor header source is %q, want %q", header.Source, ExportSourceCA)
+		}
+		if header.BatchID != "" || header.CanonicalBytes != "" || header.Signature != nil {
+			return fmt.Errorf("anchor header must not carry batch provenance")
+		}
+	default:
+		return fmt.Errorf("export record_type is %q, want %q or %q",
+			header.RecordType, ExportRecordTypeBatchHeader, ExportRecordTypeAnchorHeader)
+	}
+	if header.StartSeq < 1 {
+		return fmt.Errorf("export start_seq is %d, want at least 1", header.StartSeq)
+	}
+	if header.EndSeq < header.StartSeq {
+		return fmt.Errorf("export end_seq %d is before start_seq %d", header.EndSeq, header.StartSeq)
+	}
+	if header.EventCount != int(header.EndSeq-header.StartSeq+1) {
+		return fmt.Errorf("export event_count is %d, want %d for chain_seq %d..%d",
+			header.EventCount, header.EndSeq-header.StartSeq+1, header.StartSeq, header.EndSeq)
+	}
+	if !validHash(header.PrevRecordHash) {
+		return fmt.Errorf("export prev_record_hash %q is not 64 lowercase hex characters", header.PrevRecordHash)
+	}
+	if !validHash(header.HeadHash) {
+		return fmt.Errorf("export head_hash %q is not 64 lowercase hex characters", header.HeadHash)
+	}
+	return nil
+}
+
+func verifyHeaderBatchSignature(header ExportHeader, lookup DeviceKeyLookup) error {
+	if header.Signature.Algorithm != "ED25519" && header.Signature.Algorithm != "ECDSA_P256" {
+		return fmt.Errorf("export batch signature algorithm %q is not ED25519 or ECDSA_P256",
+			header.Signature.Algorithm)
+	}
+	if !SameUUIDValue(header.Signature.KeyID, header.DeviceUUID) {
+		return fmt.Errorf("export batch signature key_id %q does not match device_uuid %q",
+			header.Signature.KeyID, header.DeviceUUID)
+	}
+	canonical, err := base64.StdEncoding.DecodeString(header.CanonicalBytes)
+	if err != nil {
+		return fmt.Errorf("export canonical_bytes is not base64: %w", err)
+	}
+	recanonical, err := CanonicalJSON(canonical)
+	if err != nil || !bytes.Equal(recanonical, canonical) {
+		return fmt.Errorf("export canonical_bytes is not RFC 8785 canonical JSON")
+	}
+	if want := SHA256Hex(canonical); header.Signature.BatchHash != want || header.BatchHash != want {
+		return fmt.Errorf("export batch_hash %q does not match the canonical bytes (want %s)",
+			header.Signature.BatchHash, want)
+	}
+	if header.Signature.BatchHash != header.BatchHash {
+		return fmt.Errorf("export signature.batch_hash %q does not match batch_hash %q",
+			header.Signature.BatchHash, header.BatchHash)
+	}
+
+	var candidates []string
+	if lookup != nil {
+		candidates, err = lookup(header.DeviceUUID)
+		if err != nil {
+			return fmt.Errorf("export batch signature verification failed: resolve public keys for device_uuid %q: %w",
+				header.DeviceUUID, err)
+		}
+	}
+	if len(candidates) == 0 {
+		return fmt.Errorf("export batch signature verification failed: no public key for device_uuid %q",
+			header.DeviceUUID)
+	}
+	var failures []string
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate) == "" {
+			continue
+		}
+		if err := approvalassert.Verify(candidate, canonical, header.Signature.Signature); err == nil {
+			return nil
+		} else {
+			failures = append(failures, err.Error())
+		}
+	}
+	if len(failures) == 0 {
+		return fmt.Errorf("export batch signature verification failed: no public key for device_uuid %q",
+			header.DeviceUUID)
+	}
+	return fmt.Errorf("export batch signature verification failed: none of %d public keys for device_uuid %q verifies the batch signature: %s",
+		len(failures), header.DeviceUUID, strings.Join(failures, "; "))
+}
+
+// ReadExportFile streams one export file: it verifies the header, then verifies
+// every event line from the header anchor (chain contiguity, predecessor link,
+// record hash, batch_id membership) and the header head. It returns the first
+// break as an *Issue so callers can report a chain position, and a plain error
+// for a malformed file. Memory use is one line plus the records, never the whole
+// file reinterpreted as one string.
+func ReadExportFile(reader io.Reader, publicKeyPEM string) (*ExportFile, error) {
+	return ReadExportFileWithKeys(reader, SingleDeviceKey(publicKeyPEM))
+}
+
+// ReadExportFileWithKeys is ReadExportFile with multi-device, multi-key lookup.
+// After the chain and header are verified it also proves batch membership: every
+// event in the signed canonical batch must appear exactly once with identical
+// normalized content, and the file may not contain extra events.
+func ReadExportFileWithKeys(reader io.Reader, lookup DeviceKeyLookup) (*ExportFile, error) {
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 64*1024), MaxExportLineBytes)
+
+	var (
+		file  *ExportFile
+		prev  string
+		seq   int64
+		count int
+		line  int
+	)
+	for scanner.Scan() {
+		line++
+		raw := bytes.TrimSpace(scanner.Bytes())
+		if len(raw) == 0 {
+			continue
+		}
+		if file == nil {
+			var header ExportHeader
+			if err := json.Unmarshal(raw, &header); err != nil {
+				return nil, fmt.Errorf("decode export header on line %d: %w", line, err)
+			}
+			if header.RecordType == ExportRecordTypeEvent {
+				return nil, fmt.Errorf("export file line %d is an event, want a header first", line)
+			}
+			if err := VerifyExportHeaderWithKeys(header, lookup); err != nil {
+				return nil, err
+			}
+			// Preallocate for a normal file but never trust event_count for an
+			// allocation: a crafted header must not reserve gigabytes.
+			capacity := header.EventCount
+			if capacity > 4096 {
+				capacity = 4096
+			}
+			file = &ExportFile{
+				Header:  header,
+				Records: make([]ExportRecord, 0, capacity),
+			}
+			prev = header.PrevRecordHash
+			seq = header.StartSeq
+			continue
+		}
+		var record ExportRecord
+		if err := json.Unmarshal(raw, &record); err != nil {
+			return nil, fmt.Errorf("decode export record on line %d: %w", line, err)
+		}
+		switch record.RecordType {
+		case ExportRecordTypeEvent:
+		case ExportRecordTypeBatchHeader, ExportRecordTypeAnchorHeader:
+			return nil, fmt.Errorf("export file line %d: a second header is not allowed", line)
+		default:
+			return nil, fmt.Errorf("export record_type on line %d is %q, want %q",
+				line, record.RecordType, ExportRecordTypeEvent)
+		}
+		if len(record.Event) == 0 {
+			return nil, fmt.Errorf("export record on line %d is missing the event", line)
+		}
+		eventID := exportRecordEventID(record.Event)
+		if record.ChainSeq != seq {
+			return nil, &Issue{
+				Index:    count,
+				ChainSeq: record.ChainSeq,
+				EventID:  eventID,
+				Kind:     BreakSequence,
+				Reason: fmt.Sprintf("chain_seq is %d, want %d (missing, reordered or purged record)",
+					record.ChainSeq, seq),
+			}
+		}
+		if record.PrevRecordHash != prev {
+			return nil, &Issue{
+				Index:    count,
+				ChainSeq: record.ChainSeq,
+				EventID:  eventID,
+				Kind:     BreakPrevHash,
+				Reason:   fmt.Sprintf("prev_record_hash is %s, want %s", record.PrevRecordHash, prev),
+			}
+		}
+		wantHash, err := RecordHash(record.Event, prev)
+		if err != nil {
+			return nil, &Issue{
+				Index:    count,
+				ChainSeq: record.ChainSeq,
+				EventID:  eventID,
+				Kind:     BreakRecordHash,
+				Reason:   fmt.Sprintf("cannot calculate record hash: %v", err),
+			}
+		}
+		if record.RecordHash != wantHash {
+			return nil, &Issue{
+				Index:    count,
+				ChainSeq: record.ChainSeq,
+				EventID:  eventID,
+				Kind:     BreakRecordHash,
+				Reason:   fmt.Sprintf("record_hash is %s, want %s", record.RecordHash, wantHash),
+			}
+		}
+		if !SameUUIDValue(record.BatchID, file.Header.BatchID) {
+			return nil, &Issue{
+				Index:    count,
+				ChainSeq: record.ChainSeq,
+				EventID:  eventID,
+				Kind:     BreakEnvelope,
+				Reason: fmt.Sprintf("record batch_id is %q, want the header batch_id %q",
+					record.BatchID, file.Header.BatchID),
+			}
+		}
+		file.Records = append(file.Records, record)
+		prev = record.RecordHash
+		seq++
+		count++
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read audit export file: %w", err)
+	}
+	if file == nil {
+		return nil, fmt.Errorf("export file is empty")
+	}
+	if count != file.Header.EventCount {
+		return nil, &Issue{
+			Index:    count,
+			ChainSeq: file.Header.EndSeq,
+			EventID:  "export-tail",
+			Kind:     BreakHead,
+			Reason: fmt.Sprintf("export file has %d event records, header says %d",
+				count, file.Header.EventCount),
+		}
+	}
+	if prev != file.Header.HeadHash {
+		return nil, &Issue{
+			Index:    count,
+			ChainSeq: file.Header.EndSeq,
+			EventID:  "export-tail",
+			Kind:     BreakHead,
+			Reason: fmt.Sprintf("last record hash is %s, header head_hash is %s",
+				prev, file.Header.HeadHash),
+		}
+	}
+	if file.Header.RecordType == ExportRecordTypeBatchHeader {
+		if err := verifyBatchMembership(file); err != nil {
+			return nil, err
+		}
+	}
+	return file, nil
+}
+
+// verifyBatchMembership proves the file contains exactly the events the device
+// signed. The chain alone only proves the file is internally consistent: an
+// attacker who can write a file could otherwise attach a valid batch signature
+// to an unrelated event and keep the chain valid. Matching only EventID is also
+// insufficient, so the whole normalized event object is compared.
+func verifyBatchMembership(file *ExportFile) error {
+	canonical, err := base64.StdEncoding.DecodeString(file.Header.CanonicalBytes)
+	if err != nil {
+		return &Issue{
+			Index:    0,
+			ChainSeq: file.Header.StartSeq,
+			EventID:  file.Header.BatchID,
+			Kind:     BreakBatchCanonical,
+			Reason:   fmt.Sprintf("canonical_bytes is not base64: %v", err),
+		}
+	}
+	membership, err := ParseBatchMembership(canonical)
+	if err != nil {
+		return &Issue{
+			Index:    0,
+			ChainSeq: file.Header.StartSeq,
+			EventID:  file.Header.BatchID,
+			Kind:     BreakBatchCanonical,
+			Reason:   err.Error(),
+		}
+	}
+	if !SameUUIDValue(membership.BatchID, file.Header.BatchID) {
+		return &Issue{
+			Index:    0,
+			ChainSeq: file.Header.StartSeq,
+			EventID:  file.Header.BatchID,
+			Kind:     BreakBatchCanonical,
+			Reason: fmt.Sprintf("signed batch_id is %q, header says %q",
+				membership.BatchID, file.Header.BatchID),
+		}
+	}
+	if !SameUUIDValue(membership.DeviceUUID, file.Header.DeviceUUID) {
+		return &Issue{
+			Index:    0,
+			ChainSeq: file.Header.StartSeq,
+			EventID:  file.Header.BatchID,
+			Kind:     BreakBatchKey,
+			Reason: fmt.Sprintf("signed device_uuid is %q, header says %q",
+				membership.DeviceUUID, file.Header.DeviceUUID),
+		}
+	}
+
+	signed := make(map[string]int, len(membership.Identities))
+	signedIDs := make(map[string]int, len(membership.EventIDs))
+	for index, identity := range membership.Identities {
+		signed[string(identity)]++
+		signedIDs[membership.EventIDs[index]]++
+	}
+	exported := make(map[string]int, len(file.Records))
+	for index, record := range file.Records {
+		identity, eventID, err := ExportEventIdentity(record.Event)
+		if err != nil {
+			return &Issue{
+				Index:    index,
+				ChainSeq: record.ChainSeq,
+				EventID:  eventID,
+				Kind:     BreakEnvelope,
+				Reason:   fmt.Sprintf("cannot normalize exported event: %v", err),
+			}
+		}
+		key := string(identity)
+		if signed[key] == 0 {
+			reason := fmt.Sprintf("event %s is not part of signed batch %s", eventID, membership.BatchID)
+			if exported[key] > 0 {
+				reason = fmt.Sprintf("event %s appears more than once but was signed fewer times", eventID)
+			} else if signedIDs[eventID] > 0 {
+				reason = fmt.Sprintf("event %s does not match the signed batch event with the same EventID", eventID)
+			}
+			return &Issue{
+				Index:    index,
+				ChainSeq: record.ChainSeq,
+				EventID:  eventID,
+				Kind:     BreakEnvelope,
+				Reason:   reason,
+			}
+		}
+		signed[key]--
+		exported[key]++
+	}
+	for index, identity := range membership.Identities {
+		if signed[string(identity)] == 0 {
+			continue
+		}
+		return &Issue{
+			Index:    len(file.Records),
+			ChainSeq: file.Header.EndSeq,
+			EventID:  membership.EventIDs[index],
+			Kind:     BreakEnvelope,
+			Reason: fmt.Sprintf("signed batch %s event %s is missing from the export file",
+				membership.BatchID, membership.EventIDs[index]),
+		}
+	}
+	return nil
+}
+
+// VerifyExportChain links an ordered set of verified files. The first file may
+// start at an arbitrary anchor (a purged prefix), but every following file must
+// continue exactly where its predecessor ended and no batch may appear twice.
+func VerifyExportChain(files []*ExportFile, anchor ChainAnchor) *Issue {
+	anchor = anchor.Normalize()
+	if len(files) == 0 {
+		return nil
+	}
+	if !validHash(files[0].Header.PrevRecordHash) {
+		return &Issue{
+			ChainSeq: files[0].Header.StartSeq,
+			EventID:  "export-anchor",
+			Kind:     BreakPrevHash,
+			Reason: fmt.Sprintf("prev_record_hash %q is not 64 lowercase hex characters",
+				files[0].Header.PrevRecordHash),
+		}
+	}
+	if files[0].Header.PrevRecordHash != anchor.StartHash {
+		return &Issue{
+			ChainSeq: files[0].Header.StartSeq,
+			EventID:  "export-anchor",
+			Kind:     BreakPrevHash,
+			Reason: fmt.Sprintf("first export file links to %s, want the purge anchor %s",
+				files[0].Header.PrevRecordHash, anchor.StartHash),
+		}
+	}
+	if files[0].Header.StartSeq != anchor.StartSeq {
+		return &Issue{
+			ChainSeq: files[0].Header.StartSeq,
+			EventID:  "export-anchor",
+			Kind:     BreakSequence,
+			Reason: fmt.Sprintf("first export file starts at chain_seq %d, want the purge anchor %d",
+				files[0].Header.StartSeq, anchor.StartSeq),
+		}
+	}
+
+	seenBatch := make(map[string]int64, len(files))
+	for index, file := range files {
+		if index > 0 {
+			previous := files[index-1]
+			if file.Header.StartSeq != previous.Header.EndSeq+1 {
+				return &Issue{
+					Index:    index,
+					ChainSeq: file.Header.StartSeq,
+					EventID:  "export-order",
+					Kind:     BreakSequence,
+					Reason: fmt.Sprintf("file starts at chain_seq %d, want %d after the previous file",
+						file.Header.StartSeq, previous.Header.EndSeq+1),
+				}
+			}
+			if file.Header.PrevRecordHash != previous.Header.HeadHash {
+				return &Issue{
+					Index:    index,
+					ChainSeq: file.Header.StartSeq,
+					EventID:  "export-order",
+					Kind:     BreakPrevHash,
+					Reason: fmt.Sprintf("file links to %s, want the previous head %s",
+						file.Header.PrevRecordHash, previous.Header.HeadHash),
+				}
+			}
+		}
+		if file.Header.BatchID == "" {
+			continue
+		}
+		batchKey := UUIDValueKey(file.Header.BatchID)
+		if first, ok := seenBatch[batchKey]; ok {
+			return &Issue{
+				Index:    index,
+				ChainSeq: file.Header.StartSeq,
+				EventID:  file.Header.BatchID,
+				Kind:     BreakBatchCanonical,
+				Reason: fmt.Sprintf("batch %s is exported twice (chain_seq %d and %d)",
+					file.Header.BatchID, first, file.Header.StartSeq),
+			}
+		}
+		seenBatch[batchKey] = file.Header.StartSeq
+	}
+	return nil
+}
+
+func exportRecordEventID(raw json.RawMessage) string {
+	var envelope struct {
+		EventID string `json:"EventID"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return ""
+	}
+	return envelope.EventID
+}

@@ -137,6 +137,12 @@ func TestIntegerKeyApplyTargets(t *testing.T) {
 		"SSHCA_POLL_AFTER_SECONDS":               {PollAfterSeconds: probe},
 		"SSHCA_POLICY_ATTRIBUTE_TIMEOUT_SECONDS": {PolicyAttributeTimeout: probe * time.Second},
 		"SSHCA_POLICY_OPA_TIMEOUT_SECONDS":       {PolicyOPATimeout: probe * time.Second},
+
+		"SSHCA_AUDIT_HOT_RETENTION_SECONDS":   {AuditHotRetention: probe * time.Second},
+		"SSHCA_AUDIT_WORM_RETENTION_SECONDS":  {AuditWORMRetention: probe * time.Second},
+		"SSHCA_AUDIT_EXPORT_INTERVAL_SECONDS": {AuditExportInterval: probe * time.Second},
+		"SSHCA_AUDIT_EXPORT_BACKOFF_SECONDS":  {AuditExportBackoff: probe * time.Second},
+		"SSHCA_AUDIT_EXPORT_LIMIT":            {AuditExportLimit: probe},
 	}
 	if len(expected) != len(intKeys) {
 		t.Fatalf("expectation count = %d, intKeys = %d", len(expected), len(intKeys))

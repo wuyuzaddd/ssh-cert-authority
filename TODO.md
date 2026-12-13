@@ -35,13 +35,41 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       error codes, TTL clamping and OpenSSH certificate assembly. Unit tests use
       a local fake/real key and `ssh-keygen -L`; no live KMS integration test was
       run. (2026-12-10 S4)
-- [ ] **S6 trust** — `ca_keys`, `bundles`, `krl_versions` tables exist but are not
-      read/written until S6.
-- [ ] **S7 audit forwarder** — `audit_events.outbox_state=PENDING` rows are not
-      forwarded to WORM/SIEM yet. Add the forwarder and hash-chain verification.
-      The forwarder **must** call `audit.ProjectEvent` for every row: the stored
-      `payload` is an internal shape and the contract schema rejects it until the
-      envelope is merged and non-contract keys are dropped.
+- [x] **S6 trust** — `internal/domain` now owns CA key lifecycle
+      (ACTIVE/DEPRECATED/REVOKED), monotonic bundle versions, cumulative
+      unsigned OpenSSH KRL generation and the internal `trust_events` stream.
+      `GET /v1/ca/public-keys` and `GET /v1/revocations/krl` require deviceToken
+      + mTLS and support ETag/304. Migration `0010_s6_trust.sql` adds
+      `trust_events` plus `bundle_version_seq`/`krl_version_seq`. (2026-12-12
+      T55)
+      **Accepted risk:** `trust_events` is protected only by Postgres
+      permissions and backups; it is not part of the S7 WORM/hash-chain audit
+      path. See `CA-SERVICE.md`.
+- [x] **S6 management CLI** — `cmd/ca-admin` imports CA public keys (never
+      private keys), deprecates/revokes keys through `domain.TrustService`,
+      forces bundle versions and exports/parses cumulative KRLs.
+      `--dry-run` prints planned versions and invariant checks without writing
+      keys, bundles, KRLs, trust events or export files. (2026-12-12 T56)
+- [x] **S7 audit forwarder** — `audit_events.outbox_state=PENDING` rows are
+      forwarded to WORM/SIEM with hash-chain verification. `cmd/ca-audit-export`
+      (or ca-service when `SSHCA_AUDIT_EXPORT_DIR` is set) projects each row
+      through `audit.ProjectEvent` — the stored `payload` is an internal shape,
+      so contract keys are allowlisted and chain metadata comes from the
+      columns — then writes the T57 JSONL envelope, fsyncs, renames and stores a
+      detached SHA-256 sidecar; `cmd/ca-audit-verify` rechecks checksums, the
+      chain and batch signatures offline. `POST /v1/audit/events` additionally
+      validates every uploaded event against the full frozen
+      `audit-event.schema.json`, keeps exact event replays idempotent and
+      rejects event_id reuse with a `422` whole-batch conflict. (T58, T63)
+- [x] **S7 legacy/partial export hardening** — a legacy T57/T58 envelope with
+      a `batch` object is now rejected as unverifiable (`LEGACY_BATCH`) instead
+      of passing on signature alone; only chain-only legacy streams still
+      verify. Batch claims are all-or-nothing: a published/waiting row (first or
+      tail) or a chain gap sets a `Problem`, and `exportHeader` checks
+      `event_count == len(events) == signed canonical event count`, so a partial
+      batch never becomes an immutable file. The exporter and `PurgeFiles` share
+      a `.audit-export.lock` flock around manifest load-modify-save. (2026-12-13
+      T65)
 - [ ] **S12 BreakGlass** — `break_glass_entitlements` and the
       `BREAK_GLASS_CACHE` domain validation exist; offline activation and
       entitlement issuance are S12.
@@ -90,8 +118,10 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       the revocation and the affected serials but does not push a message to the
       Subject's other GUI devices. S5 must surface revoked/pending state; later
       push (WebSocket/SSE) is already in the contract repository TODO.
-- [ ] **S6 consume `pending_revocations`** — S2 only records intent. S6 must
-      generate KRL binary, assign `krl_version`, and update `krl_versions`.
+- [x] **S6 consume `pending_revocations`** — S6 assigns every unassigned
+      revocation to the next `krl_version` in the KRL generation transaction and
+      emits a cumulative unsigned KRL containing all rows `krl_version <= N`.
+      Historical rows are never dropped from later KRLs. (T55)
 - [ ] **S12 populate `break_glass_cache`** — S2 clears entries and queues their
       serials. S12 owns pre-issuance, renewal and cache storage.
 - [ ] **Device CA key management** — `internal/deviceca.Load` reads a PEM key

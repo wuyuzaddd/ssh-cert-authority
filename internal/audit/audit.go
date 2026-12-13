@@ -44,6 +44,28 @@ type Event struct {
 	EventTime     time.Time
 	RecordedAt    time.Time
 	Payload       []byte
+
+	// ChainSeq, PrevRecordHash and RecordHash are persisted audit_events
+	// columns written by AppendAudit. They are chain metadata, not payload: the
+	// payload is never rewritten when a record is hashed.
+	ChainSeq       int64
+	PrevRecordHash string
+	RecordHash     string
+
+	// BatchID and Source are persisted audit_events columns. BatchID is empty
+	// for CA-originated events and names the audit_batches provenance row for
+	// events uploaded by a device through POST /v1/audit/events. Source is
+	// "CA" or "DEVICE". Neither field is part of the projected contract event.
+	BatchID string
+	Source  string
+
+	// WORM forwarder bookkeeping. These fields are only populated when an
+	// event is read back for export.
+	OutboxState   string
+	PublishedAt   *time.Time
+	WORMAttempts  int
+	NextAttemptAt *time.Time
+	LastError     string
 }
 
 // Hook is the forwarder boundary. S1 only persists the outbox row through the

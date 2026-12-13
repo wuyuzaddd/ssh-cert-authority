@@ -1,0 +1,590 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/audit"
+	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+)
+
+const auditBatchColumns = `
+	batch_id, device_uuid, batch_hash, canonical_bytes, signature, receipt, received_at`
+
+func auditSource(source string) string {
+	if source == "" {
+		return "CA"
+	}
+	return source
+}
+
+func (b *baseRepo) CreateAuditBatch(ctx context.Context, batch *domain.AuditBatch) error {
+	signature := batch.Signature
+	if len(signature) == 0 {
+		signature = []byte(`{}`)
+	}
+	receipt := batch.Receipt
+	if len(receipt) == 0 {
+		receipt = []byte(`{}`)
+	}
+	tag, err := b.q.Exec(ctx, `
+		INSERT INTO audit_batches (`+auditBatchColumns+`)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		ON CONFLICT (batch_id) DO NOTHING`,
+		batch.BatchID, batch.DeviceUUID, batch.BatchHash, batch.CanonicalBytes,
+		signature, receipt, batch.ReceivedAt)
+	if err != nil {
+		return fmt.Errorf("insert audit batch: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		existing, err := b.GetAuditBatch(ctx, batch.BatchID)
+		if err != nil {
+			return err
+		}
+		_ = existing
+		return domain.ErrAuditBatchConflict
+	}
+	return nil
+}
+
+func (b *baseRepo) GetAuditBatch(ctx context.Context, batchID string) (*domain.AuditBatch, error) {
+	var (
+		batch     domain.AuditBatch
+		signature []byte
+		receipt   []byte
+	)
+	err := b.q.QueryRow(ctx,
+		`SELECT `+auditBatchColumns+` FROM audit_batches WHERE batch_id = $1`, batchID).
+		Scan(&batch.BatchID, &batch.DeviceUUID, &batch.BatchHash, &batch.CanonicalBytes,
+			&signature, &receipt, &batch.ReceivedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrAuditBatchNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get audit batch: %w", err)
+	}
+	batch.Signature = signature
+	batch.Receipt = receipt
+	return &batch, nil
+}
+
+func (b *baseRepo) UpdateAuditBatchReceipt(ctx context.Context, batchID string, receipt []byte) error {
+	tag, err := b.q.Exec(ctx,
+		`UPDATE audit_batches SET receipt = $2 WHERE batch_id = $1`, batchID, receipt)
+	if err != nil {
+		return fmt.Errorf("update audit batch receipt: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrAuditBatchNotFound
+	}
+	return nil
+}
+
+func (b *baseRepo) GetAuditEvent(ctx context.Context, eventID string) (*audit.Event, *domain.AuditBatch, error) {
+	var (
+		event     audit.Event
+		batchID   *string
+		published *time.Time
+		batch     *domain.AuditBatch
+	)
+	err := b.q.QueryRow(ctx, `
+		SELECT event_id, schema_version, request_id, event_type, event_time, recorded_at,
+		       payload, chain_seq, prev_record_hash, record_hash, batch_id, source,
+		       outbox_state, published_at, worm_attempts, next_attempt_at, last_error
+		FROM audit_events WHERE event_id = $1`, eventID).
+		Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
+			&event.EventTime, &event.RecordedAt, &event.Payload, &event.ChainSeq,
+			&event.PrevRecordHash, &event.RecordHash, &batchID, &event.Source,
+			&event.OutboxState, &published, &event.WORMAttempts, &event.NextAttemptAt,
+			&event.LastError)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("get audit event: %w", err)
+	}
+	event.PublishedAt = published
+	if batchID != nil {
+		event.BatchID = *batchID
+		batch, err = b.GetAuditBatch(ctx, *batchID)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return &event, batch, nil
+}
+
+// auditEventColumns selects the persisted audit_events columns the exporter and
+// verifier need, qualified with the "e" alias.
+const auditEventColumns = `
+	e.event_id, e.schema_version, e.request_id, e.event_type, e.event_time,
+	e.recorded_at, e.payload, e.chain_seq, e.prev_record_hash, e.record_hash,
+	e.batch_id, e.source, e.outbox_state, e.published_at, e.worm_attempts,
+	e.next_attempt_at, e.last_error`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanAuditEvent(row rowScanner) (audit.Event, error) {
+	var (
+		event     audit.Event
+		batchID   *string
+		published *time.Time
+	)
+	if err := row.Scan(
+		&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
+		&event.EventTime, &event.RecordedAt, &event.Payload, &event.ChainSeq,
+		&event.PrevRecordHash, &event.RecordHash, &batchID, &event.Source,
+		&event.OutboxState, &published, &event.WORMAttempts, &event.NextAttemptAt,
+		&event.LastError,
+	); err != nil {
+		return audit.Event{}, err
+	}
+	event.PublishedAt = published
+	if batchID != nil {
+		event.BatchID = *batchID
+	}
+	return event, nil
+}
+
+// auditExportDue reports whether one claimed row may be exported right now.
+func auditExportDue(event audit.Event, now time.Time) bool {
+	switch event.OutboxState {
+	case "PENDING", "FAILED":
+	default:
+		return false
+	}
+	return event.NextAttemptAt == nil || !event.NextAttemptAt.After(now)
+}
+
+// ClaimPendingAuditExport claims exactly one export unit: one complete device
+// batch, or a contiguous run of CA-originated events. The unit is a contiguous
+// chain range, which is what makes the resulting file a self-contained,
+// verifiable chain segment; a batch is therefore never split by limit.
+//
+// Claims are serialized with the shared "audit_export" advisory lock so two
+// workers cannot interleave inside one chain range and split a batch between
+// them.
+func (b *baseRepo) ClaimPendingAuditExport(ctx context.Context, now time.Time, limit int) (*domain.AuditExportClaim, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
+	if err := b.LockIdempotency(ctx, "audit_export", "claim"); err != nil {
+		return nil, err
+	}
+
+	var (
+		headSeq     int64
+		headBatchID *string
+	)
+	err := b.q.QueryRow(ctx, `
+		SELECT chain_seq, batch_id
+		FROM audit_events
+		WHERE outbox_state IN ('PENDING', 'FAILED')
+		  AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
+		ORDER BY chain_seq
+		LIMIT 1
+		FOR UPDATE`, now).Scan(&headSeq, &headBatchID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("claim audit export head: %w", err)
+	}
+
+	if headBatchID != nil {
+		return b.claimAuditExportBatch(ctx, *headBatchID, now)
+	}
+	return b.claimAuditExportCA(ctx, headSeq, now, limit)
+}
+
+// claimAuditExportBatch claims the due rows of one batch. A batch is appended in
+// a single transaction, so its rows are contiguous in chain_seq. A batch is
+// exported as exactly one immutable file, so a claim is only usable when every
+// stored row of the batch is due and the whole batch is contiguous. Any
+// published/waiting row (including the first or the last) or a chain_seq gap
+// marks the claim with a Problem instead of exporting the remaining tail: a
+// partial file could never verify against the signed canonical event count.
+func (b *baseRepo) claimAuditExportBatch(ctx context.Context, batchID string, now time.Time) (*domain.AuditExportClaim, error) {
+	rows, err := b.q.Query(ctx, `
+		SELECT `+auditEventColumns+`
+		FROM audit_events e
+		WHERE e.batch_id = $1
+		ORDER BY e.chain_seq
+		FOR UPDATE OF e`, batchID)
+	if err != nil {
+		return nil, fmt.Errorf("claim audit batch %s: %w", batchID, err)
+	}
+	defer rows.Close()
+
+	var (
+		events      []audit.Event
+		notDue      bool
+		nonContig   bool
+		expectedSeq int64
+	)
+	for rows.Next() {
+		event, err := scanAuditEvent(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan audit batch %s: %w", batchID, err)
+		}
+		if expectedSeq != 0 && event.ChainSeq != expectedSeq+1 {
+			nonContig = true
+		}
+		expectedSeq = event.ChainSeq
+		if !auditExportDue(event, now) {
+			// The row is already PUBLISHED or still in backoff. Keep scanning:
+			// a due row after it must not be exported on its own.
+			notDue = true
+			continue
+		}
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("claim audit batch %s: %w", batchID, err)
+	}
+	if len(events) == 0 {
+		return nil, nil
+	}
+	batch, err := b.GetAuditBatch(ctx, batchID)
+	if err != nil {
+		return nil, fmt.Errorf("read audit batch %s provenance: %w", batchID, err)
+	}
+	claim := &domain.AuditExportClaim{Batch: batch, Events: events}
+	switch {
+	case nonContig:
+		claim.Problem = fmt.Sprintf(
+			"audit batch %s is not contiguous in the chain; refusing to export a partial batch",
+			batchID)
+	case notDue:
+		claim.Problem = fmt.Sprintf(
+			"audit batch %s cannot be exported as one file: a row is already published or waiting, "+
+				"so exporting the due rows would write a partial batch",
+			batchID)
+	}
+	return claim, nil
+}
+
+// claimAuditExportCA claims the contiguous run of due CA-originated events
+// starting at startSeq. A device batch in the middle ends the run: the batch is
+// exported to its own file, and the CA file stays a contiguous anchored segment.
+func (b *baseRepo) claimAuditExportCA(ctx context.Context, startSeq int64, now time.Time, limit int) (*domain.AuditExportClaim, error) {
+	rows, err := b.q.Query(ctx, `
+		SELECT `+auditEventColumns+`
+		FROM audit_events e
+		WHERE e.batch_id IS NULL
+		  AND e.chain_seq >= $1
+		  AND e.outbox_state IN ('PENDING', 'FAILED')
+		  AND (e.next_attempt_at IS NULL OR e.next_attempt_at <= $2)
+		ORDER BY e.chain_seq
+		LIMIT $3
+		FOR UPDATE`, startSeq, now, limit)
+	if err != nil {
+		return nil, fmt.Errorf("claim CA audit exports: %w", err)
+	}
+	defer rows.Close()
+
+	var events []audit.Event
+	for rows.Next() {
+		event, err := scanAuditEvent(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan CA audit export: %w", err)
+		}
+		if len(events) > 0 && event.ChainSeq != events[len(events)-1].ChainSeq+1 {
+			// A device batch or a row that is not due sits between the claimed
+			// CA rows; stop before the hole instead of exporting a gap.
+			break
+		}
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("claim CA audit exports: %w", err)
+	}
+	if len(events) == 0 {
+		return nil, nil
+	}
+	return &domain.AuditExportClaim{Events: events}, nil
+}
+
+func (b *baseRepo) GetAuditEventTombstone(ctx context.Context, eventID string) (*domain.AuditEventTombstone, error) {
+	var (
+		tombstone domain.AuditEventTombstone
+		batchID   *string
+		device    *string
+	)
+	err := b.q.QueryRow(ctx, `
+		SELECT event_id, batch_id, content_hash, device_uuid, purged_at
+		FROM audit_event_tombstones
+		WHERE event_id = $1`, eventID).
+		Scan(&tombstone.EventID, &batchID, &tombstone.ContentHash, &device, &tombstone.PurgedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get audit event tombstone: %w", err)
+	}
+	if batchID != nil {
+		tombstone.BatchID = *batchID
+	}
+	if device != nil {
+		tombstone.DeviceUUID = *device
+	}
+	return &tombstone, nil
+}
+
+func (b *baseRepo) MarkAuditExportPublished(ctx context.Context, eventIDs []string, at time.Time) error {
+	if len(eventIDs) == 0 {
+		return nil
+	}
+	_, err := b.q.Exec(ctx, `
+		UPDATE audit_events
+		SET outbox_state = 'PUBLISHED', published_at = $2,
+		    next_attempt_at = NULL, last_error = ''
+		WHERE event_id = ANY($1) AND outbox_state IN ('PENDING', 'FAILED')`, eventIDs, at)
+	if err != nil {
+		return fmt.Errorf("mark audit export published: %w", err)
+	}
+	return nil
+}
+
+func (b *baseRepo) MarkAuditExportFailed(ctx context.Context, eventIDs []string, at, nextAttempt time.Time, reason string) error {
+	if len(eventIDs) == 0 {
+		return nil
+	}
+	if len(reason) > 2000 {
+		reason = reason[:2000]
+	}
+	// at names the attempt boundary for callers and logs; the only durable
+	// bookkeeping is the attempt count and the next retry time.
+	_ = at
+	_, err := b.q.Exec(ctx, `
+		UPDATE audit_events
+		SET outbox_state = 'FAILED', worm_attempts = worm_attempts + 1,
+		    next_attempt_at = $2, last_error = $3, published_at = NULL
+		WHERE event_id = ANY($1) AND outbox_state IN ('PENDING', 'FAILED')`,
+		eventIDs, nextAttempt, reason)
+	if err != nil {
+		return fmt.Errorf("mark audit export failed: %w", err)
+	}
+	return nil
+}
+
+// PurgePublishedAuditEvents deletes the contiguous PUBLISHED prefix of the hot
+// audit table and advances audit_chain.start_seq/start_hash to the first
+// surviving record. It locks the single audit_chain row FOR UPDATE first, so
+// purging is serialized with AppendAudit and cannot race a concurrent append.
+//
+// Before a row is deleted, an audit_event_tombstones row records its dedup
+// identity (event_id, batch_id, content hash and uploading device). The tombstone
+// and the delete are in the same transaction: a retried device upload after the
+// hot window resolves to a conflict instead of creating a second chain record.
+// A batch row is removed only once no hot event references it and its
+// tombstone is written; the WORM file is the long-lived copy of its canonical
+// bytes.
+//
+// Only a contiguous prefix is removed. A PENDING/FAILED row, a row still inside
+// the retention window, or a gap in chain_seq stops the purge at that row; rows
+// after the hole are never deleted. That keeps the surviving chain contiguous
+// from its new anchor. The tail anchor (last_seq/last_hash) is never reset, so a
+// deleted tail remains detectable.
+func (b *baseRepo) PurgePublishedAuditEvents(ctx context.Context, publishedBefore time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
+	if b.inTx {
+		return b.purgeAuditPrefix(ctx, publishedBefore, limit)
+	}
+	pool, ok := b.q.(*pgxpool.Pool)
+	if !ok {
+		return 0, errors.New("purge published audit events requires a pool or transaction")
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin audit purge: %w", err)
+	}
+	removed, err := (&baseRepo{q: tx, inTx: true}).purgeAuditPrefix(ctx, publishedBefore, limit)
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit audit purge: %w", err)
+	}
+	return removed, nil
+}
+
+func (b *baseRepo) purgeAuditPrefix(ctx context.Context, publishedBefore time.Time, limit int) (int, error) {
+	var (
+		head   audit.ChainHead
+		anchor audit.ChainAnchor
+	)
+	if err := b.q.QueryRow(ctx, `
+		SELECT last_seq, last_hash, start_seq, start_hash
+		FROM audit_chain WHERE id = 1 FOR UPDATE`).
+		Scan(&head.LastSeq, &head.LastHash, &anchor.StartSeq, &anchor.StartHash); err != nil {
+		return 0, fmt.Errorf("lock audit chain anchor: %w", err)
+	}
+	anchor = anchor.Normalize()
+
+	// The boundary is the first row at or after the anchor that may not be
+	// deleted: a non-PUBLISHED row (PENDING/FAILED), a row inside retention, or
+	// a chain_seq gap. min(chain_seq) over those rows is the first hole. Only
+	// limit+1 rows are inspected because a purge never removes more than limit.
+	var boundary *int64
+	if err := b.q.QueryRow(ctx, `
+		WITH window_rows AS (
+			SELECT chain_seq, outbox_state, published_at
+			FROM audit_events
+			WHERE chain_seq >= $1
+			ORDER BY chain_seq
+			LIMIT $3
+		),
+		ordered AS (
+			SELECT chain_seq, outbox_state, published_at,
+			       lag(chain_seq) OVER (ORDER BY chain_seq) AS prev_seq,
+			       row_number() OVER (ORDER BY chain_seq) AS pos
+			FROM window_rows
+		)
+		SELECT min(chain_seq)
+		FROM ordered
+		WHERE (pos > 1 AND prev_seq <> chain_seq - 1)
+		   OR outbox_state <> 'PUBLISHED'
+		   OR published_at IS NULL
+		   OR published_at >= $2`,
+		anchor.StartSeq, publishedBefore, limit+1).Scan(&boundary); err != nil {
+		return 0, fmt.Errorf("find audit purge boundary: %w", err)
+	}
+
+	var upper int64
+	if boundary != nil {
+		upper = *boundary
+	} else {
+		upper = math.MaxInt64
+	}
+
+	// Read the rows that are about to disappear, in chain order, so their dedup
+	// identity can be written as a tombstone in the same transaction.
+	rows, err := b.q.Query(ctx, `
+		SELECT e.event_id, e.batch_id, e.payload, b.device_uuid
+		FROM audit_events e
+		LEFT JOIN audit_batches b ON b.batch_id = e.batch_id
+		WHERE e.chain_seq >= $1 AND e.chain_seq < $2
+		ORDER BY e.chain_seq
+		LIMIT $3`, anchor.StartSeq, upper, limit)
+	if err != nil {
+		return 0, fmt.Errorf("read audit events to purge: %w", err)
+	}
+	type purgeCandidate struct {
+		eventID    string
+		batchID    *string
+		deviceUUID *string
+		payload    []byte
+	}
+	candidates := make([]purgeCandidate, 0, limit)
+	for rows.Next() {
+		var candidate purgeCandidate
+		if err := rows.Scan(&candidate.eventID, &candidate.batchID, &candidate.payload,
+			&candidate.deviceUUID); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan audit event to purge: %w", err)
+		}
+		candidates = append(candidates, candidate)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("read audit events to purge: %w", err)
+	}
+	rows.Close()
+
+	if len(candidates) == 0 {
+		return 0, nil
+	}
+	ids := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		contentHash, err := audit.PayloadContentHash(candidate.payload)
+		if err != nil {
+			return 0, fmt.Errorf("hash purged audit event %s: %w", candidate.eventID, err)
+		}
+		if _, err := b.q.Exec(ctx, `
+			INSERT INTO audit_event_tombstones
+				(event_id, batch_id, content_hash, device_uuid, purged_at)
+			VALUES ($1, $2, $3, $4, now())
+			ON CONFLICT (event_id) DO NOTHING`,
+			candidate.eventID, candidate.batchID, contentHash, candidate.deviceUUID); err != nil {
+			return 0, fmt.Errorf("write audit event tombstone %s: %w", candidate.eventID, err)
+		}
+		ids = append(ids, candidate.eventID)
+	}
+
+	// Delete exactly the rows whose tombstones were written. Computing the hash
+	// in Go (rather than pgcrypto over jsonb) keeps the dedup identity equal to
+	// the one AppendAudit/EventPayloadEqual use.
+	tag, err := b.q.Exec(ctx, `
+		DELETE FROM audit_events
+		WHERE event_id = ANY($1)
+		  AND chain_seq >= $2 AND chain_seq < $3`,
+		ids, anchor.StartSeq, upper)
+	if err != nil {
+		return 0, fmt.Errorf("purge published audit events: %w", err)
+	}
+	removed := int(tag.RowsAffected())
+
+	// A batch provenance row is only dropped when nothing hot references it and
+	// its events' tombstones are written; otherwise a device retry could no
+	// longer be attributed and the canonical bytes would be lost from the hot
+	// path.
+	if _, err := b.q.Exec(ctx, `
+		DELETE FROM audit_batches b
+		WHERE NOT EXISTS (
+			SELECT 1 FROM audit_events e WHERE e.batch_id = b.batch_id
+		)
+		AND EXISTS (
+			SELECT 1 FROM audit_event_tombstones t WHERE t.batch_id = b.batch_id
+		)`); err != nil {
+		return 0, fmt.Errorf("delete purged audit batches: %w", err)
+	}
+	if removed == 0 {
+		return 0, nil
+	}
+
+	var minSeq *int64
+	if err := b.q.QueryRow(ctx, `SELECT min(chain_seq) FROM audit_events`).Scan(&minSeq); err != nil {
+		return 0, fmt.Errorf("read surviving audit chain anchor: %w", err)
+	}
+	if minSeq == nil {
+		// The whole hot table was purged. Keep the head exactly where it was so
+		// a deleted tail stays detectable; the anchor is the head plus one.
+		if _, err := b.q.Exec(ctx, `
+			UPDATE audit_chain SET start_seq = $1, start_hash = $2, updated_at = now() WHERE id = 1`,
+			head.LastSeq+1, head.LastHash); err != nil {
+			return 0, fmt.Errorf("advance audit chain anchor past empty chain: %w", err)
+		}
+		return removed, nil
+	}
+	wantSeq := anchor.StartSeq + int64(removed)
+	if *minSeq < wantSeq {
+		return 0, fmt.Errorf("audit chain is not contiguous after purge: min(chain_seq)=%d, want at least %d",
+			*minSeq, wantSeq)
+	}
+	var prev string
+	if err := b.q.QueryRow(ctx, `
+		SELECT prev_record_hash FROM audit_events WHERE chain_seq = $1`, *minSeq).Scan(&prev); err != nil {
+		return 0, fmt.Errorf("read audit chain anchor predecessor: %w", err)
+	}
+	if prev == "" {
+		return 0, fmt.Errorf("audit chain anchor at chain_seq %d has an empty prev_record_hash", *minSeq)
+	}
+	if _, err := b.q.Exec(ctx, `
+		UPDATE audit_chain SET start_seq = $1, start_hash = $2, updated_at = now() WHERE id = 1`,
+		*minSeq, prev); err != nil {
+		return 0, fmt.Errorf("advance audit chain anchor: %w", err)
+	}
+	return removed, nil
+}

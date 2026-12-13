@@ -14,6 +14,7 @@ import (
 
 	contract "sshca.local/contract"
 
+	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 	"github.com/cloudtools/ssh-cert-authority/internal/policy"
 )
@@ -343,8 +344,8 @@ func TestImplementedResponsesMatchContract(t *testing.T) {
 }
 
 // TestOpenAPIOperationsAreOwned covers every contract operation exactly once:
-// S2-S5 endpoints reach a real handler (never the 501 stub), while S6/S7
-// endpoints keep the contract stub.
+// S2-S6 endpoints reach a real handler (never the 501 stub), while the S7 audit
+// endpoint keeps the contract stub.
 func TestOpenAPIOperationsAreOwned(t *testing.T) {
 	docs := loadContractDocs(t)
 
@@ -356,17 +357,23 @@ func TestOpenAPIOperationsAreOwned(t *testing.T) {
 		"POST /v1/approvals/{request_id}/decision": true,
 		"POST /v1/devices/enroll":                  true,
 		"POST /v1/devices/{device_uuid}/revoke":    true,
+		"GET /v1/ca/public-keys":                   true,
+		"GET /v1/revocations/krl":                  true,
+		"POST /v1/audit/events":                    true,
 	}
-	unimplemented := map[string]bool{
-		"GET /v1/ca/public-keys":  true,
-		"GET /v1/revocations/krl": true,
-		"POST /v1/audit/events":   true,
-	}
+	unimplemented := map[string]bool{}
 
 	certHandler := newS5Harness(t, 1).server.Config.Handler
 	deviceHandler := NewHandlerWithDevices(nil, nil, DeviceOptions{
 		Service: contractDeviceService{},
 		Admin:   func(string) (string, error) { return "admin", nil },
+	})
+	trustHarness := newTrustAPIHarness(t, false)
+	trustHarness.addKey(t, "ca-2026-01")
+	trustHandler := trustHarness.handler
+	auditHandler := NewHandlerWithAll(nil, nil, DeviceOptions{}, CertificateOptions{}, TrustOptions{}, AuditOptions{
+		Service: contractAuditService{},
+		Devices: &fakeDevices{byUUID: map[string]*domain.Device{}},
 	})
 	stubHandler := NewHandler(nil, nil)
 
@@ -380,6 +387,10 @@ func TestOpenAPIOperationsAreOwned(t *testing.T) {
 			handler = stubHandler
 		case strings.Contains(key, "/devices/"):
 			handler = deviceHandler
+		case strings.HasPrefix(key, "GET /v1/ca/"), strings.HasPrefix(key, "GET /v1/revocations/"):
+			handler = trustHandler
+		case key == "POST /v1/audit/events":
+			handler = auditHandler
 		case implemented[key]:
 			handler = certHandler
 		default:
@@ -412,4 +423,10 @@ func TestOpenAPIOperationsAreOwned(t *testing.T) {
 	if len(seen) != len(implemented)+len(unimplemented) {
 		t.Fatalf("OpenAPI declares %d operations, classified %d", len(seen), len(implemented)+len(unimplemented))
 	}
+}
+
+type contractAuditService struct{}
+
+func (contractAuditService) IngestBatch(context.Context, *domain.Device, *audit.ParsedBatch) (*domain.AuditIngestResult, error) {
+	return &domain.AuditIngestResult{Receipt: domain.AuditBatchReceipt{Rejected: []domain.AuditRejection{}}}, nil
 }
