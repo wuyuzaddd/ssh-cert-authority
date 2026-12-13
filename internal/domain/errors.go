@@ -64,6 +64,6 @@ var (
 	ErrAuditBatchDeviceMismatch   = errors.New("audit batch device_uuid does not match the authenticated device")
 	ErrAuditBatchConflict         = errors.New("audit batch_id was reused with different canonical bytes")
 	ErrAuditBatchNotFound         = errors.New("audit batch not found")
-	ErrAuditEventConflict         = errors.New("audit event_id was reused with a different payload or device")
+	ErrAuditEventConflict         = errors.New("audit event_id was repeated in one batch or already stored")
 	ErrAuditExportFailed          = errors.New("audit WORM export failed")
 )

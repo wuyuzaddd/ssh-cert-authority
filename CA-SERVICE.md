@@ -414,13 +414,15 @@ single-record T57/T58 envelope stream is still accepted; `-start-seq`/
 `audit_chain` head, which is what detects deletion of the last record. The first
 break is reported and the process exits non-zero.
 
-### Audit batch ingestion and WORM export (S7/T58/T61/T63)
+### Audit batch ingestion and WORM export (S7/T58/T61/T63/T64)
 
 `POST /v1/audit/events` requires a device token plus mTLS, an
 `Idempotency-Key`, and a batch of 1-500 contract `AuditEvent` objects. The
 server recomputes the RFC 8785 canonical payload
-`{batch_id,device_uuid,sent_at,events}` (events in wire order, timestamps
-normalized to UTC `RFC3339Nano`) and verifies `signature.batch_hash` and the
+`{batch_id,device_uuid,sent_at,events}` (events in wire order, every timestamp
+normalized to UTC `RFC3339Nano`, including the nested
+`events[].Attestation.signed_at`; `signature.signed_at` is outside the payload
+and does not affect `batch_hash`) and verifies `signature.batch_hash` and the
 detached signature with the authenticated device's
 `devices.signing_public_key_pem`. `signature.key_id` must equal that device
 UUID and `batch.device_uuid` must match the authenticated token/mTLS identity.
@@ -438,28 +440,39 @@ the frozen schema; `TestAuditEventSchemaMirrorMatchesContract` in
 `internal/api` fails when the mirror drifts. Schema/parse failures are `400`
 and write neither events nor an `audit_batches` row; an over-500 batch or
 oversized body is `413`; signature, identity and semantic failures are `422`.
-Reusing a `batch_id` with different canonical bytes is `422
+A `batch_id` that is already stored with the same canonical bytes is a replay:
+the stored receipt is returned with `202` and nothing is written. Canonical
+bytes, not the raw body, are compared, so a retry that only changes timestamp
+offsets (for example `+08:00` versus `Z`) or JSON property order is still a
+replay. Reusing a `batch_id` with different canonical bytes is `422
 IDEMPOTENCY_CONFLICT` (the endpoint documents no `409`).
 
 Migration `0012_s7_audit_ingest.sql` adds `audit_batches` (canonical bytes,
 signature and stored receipt) plus `audit_events.batch_id/source/worm_attempts/
 next_attempt_at/last_error`. Accepted events are appended through the existing
-`AppendAudit` hash-chain path; exact event replays (same `event_id`, same
-normalized payload, same device) increment `duplicates`. The same `event_id`
-with a different payload or from a different device — including a second
-occurrence inside one batch — is an overall `422` conflict: the service
-classifies every event before inserting the batch receipt, so such a batch
-aborts with no partial writes. A replayed batch returns its stored receipt.
+`AppendAudit` hash-chain path. Every `event_id` is unique across the audit
+stream: a repeated `event_id` inside one batch, or one already stored in a hot
+audit row or an `audit_event_tombstones` row under any batch, rejects the whole
+batch with `422 IDEMPOTENCY_CONFLICT`. The service classifies every event before
+inserting the batch receipt, and writes the receipt plus all events in one
+transaction, so a rejected batch leaves no `audit_batches` row and no event
+behind. The contract receipt keeps its `duplicates` and `rejected` fields, but
+T64 no longer accepts cross-batch event duplicates: a fresh receipt reports
+`duplicates: 0`, while a replayed batch returns its original stored receipt.
+A legacy accepted-only export file written before T64 does not satisfy batch
+membership and is reported as unverifiable (quarantined); it is not repaired.
 
 Migration `0014_s7_audit_tombstones.sql` adds `audit_event_tombstones`
 (`event_id`, `batch_id`, `content_hash`, `device_uuid`, `purged_at`). Purging a
 `PUBLISHED` hot row writes its tombstone in the same transaction, before the
 delete: `content_hash` is the SHA-256 of the canonical payload without the
 server-owned chain fields, which is the same identity ingest deduplication uses.
-A device that retries an upload after the hot window still resolves to a
-duplicate (or a conflict), never to a second chain record. An `audit_batches`
-row is deleted only once no hot event references it and its tombstone is
-written; the immutable WORM file keeps the canonical bytes.
+A device that retries an upload after the hot window resolves to a conflict,
+never to a second chain record. Once the `audit_batches` row is deleted the
+canonical bytes are no longer available to compare, so even the original batch
+is a conflict rather than a replay after a purge. An `audit_batches` row is
+deleted only once no hot event references it and its tombstone is written; the
+immutable WORM file keeps the canonical bytes.
 
 The worker (`cmd/ca-audit-export`, or ca-service when
 `SSHCA_AUDIT_EXPORT_DIR` is set) claims **one export unit per transaction**: one

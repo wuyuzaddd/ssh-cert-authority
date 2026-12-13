@@ -1,12 +1,14 @@
 package api
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -311,7 +313,10 @@ func TestAuditEventsSameBatchDifferentHashConflicts(t *testing.T) {
 	}
 }
 
-func TestAuditEventsDuplicateEventAcrossBatchesIsIdempotent(t *testing.T) {
+// T64: only the exact same batch_id plus canonical bytes is a replay. A new
+// batch that reuses an already stored event_id is a whole-batch 422, even when
+// the event content is identical.
+func TestAuditEventsDuplicateEventAcrossBatchesConflicts(t *testing.T) {
 	signer := newT58Signer(t, t58Device1)
 	h := newT58Harness(t, signer)
 	event := t58Event(0, 300)
@@ -320,18 +325,15 @@ func TestAuditEventsDuplicateEventAcrossBatchesIsIdempotent(t *testing.T) {
 		t.Fatalf("first status = %d: %s", rec.Code, rec.Body.String())
 	}
 	rec := h.post(t, signer, signer.batch(t, t58Batch2, []map[string]any{event}), "audit-batch-0002")
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("second status = %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("second status = %d, want 422: %s", rec.Code, rec.Body.String())
 	}
-	var receipt auditReceiptBody
-	if err := json.Unmarshal(rec.Body.Bytes(), &receipt); err != nil {
-		t.Fatal(err)
-	}
-	if receipt.Accepted != 0 || receipt.Duplicates != 1 || len(receipt.Rejected) != 0 {
-		t.Fatalf("receipt = %+v, want duplicates=1", receipt)
-	}
+	requireProblemCode(t, rec.Result(), rec.Body.Bytes(), http.StatusUnprocessableEntity, "IDEMPOTENCY_CONFLICT")
 	if len(h.store.Events()) != 1 {
 		t.Fatalf("duplicate event wrote another row: %d", len(h.store.Events()))
+	}
+	if _, err := h.store.GetAuditBatch(context.Background(), t58Batch2); !errors.Is(err, domain.ErrAuditBatchNotFound) {
+		t.Fatalf("duplicate batch wrote an audit_batches row: %v", err)
 	}
 }
 

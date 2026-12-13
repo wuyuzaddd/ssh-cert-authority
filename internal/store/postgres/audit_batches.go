@@ -382,8 +382,8 @@ func (b *baseRepo) MarkAuditExportFailed(ctx context.Context, eventIDs []string,
 // Before a row is deleted, an audit_event_tombstones row records its dedup
 // identity (event_id, batch_id, content hash and uploading device). The tombstone
 // and the delete are in the same transaction: a retried device upload after the
-// hot window still resolves to a duplicate instead of creating a second chain
-// record. A batch row is removed only once no hot event references it and its
+// hot window resolves to a conflict instead of creating a second chain record.
+// A batch row is removed only once no hot event references it and its
 // tombstone is written; the WORM file is the long-lived copy of its canonical
 // bytes.
 //

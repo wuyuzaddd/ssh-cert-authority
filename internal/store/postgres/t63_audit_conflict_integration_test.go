@@ -15,9 +15,10 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/store/postgres"
 )
 
-// T63: an event_id reused with a different payload or by another device aborts
-// the whole batch before the audit_batches row or any event is written. Exact
-// duplicates stay idempotent and are counted, never appended twice.
+// T63/T64: an event_id that is already stored (same or different payload, same
+// or another device, hot row or tombstone) or repeated inside one batch aborts
+// the whole batch before the audit_batches row or any event is written. Only an
+// exact same-batch_id canonical replay is a 202.
 func TestIntegrationAuditEventConflictWritesNothing(t *testing.T) {
 	store, _ := integrationStore(t)
 	ctx := context.Background()
@@ -55,22 +56,29 @@ func TestIntegrationAuditEventConflictWritesNothing(t *testing.T) {
 	}
 	t63RequireNoAuditWrite(t, store, ctx, crossDevice.BatchID, 1, seedSeq, seedHash)
 
-	// An exact duplicate in a new batch remains idempotent.
+	// T64: an exact duplicate in a new batch is also a whole-batch conflict.
 	duplicate := t63ParseBatch(t, firstKey, t58DeviceUUID, "b1000000-0000-4000-8000-000000000004",
 		[]map[string]any{t58Event(0, 300)})
-	result, err := svc.IngestBatch(ctx, t63StoredDevice(t, store, ctx, t58DeviceUUID), duplicate)
-	if err != nil {
-		t.Fatalf("duplicate ingest: %v", err)
+	_, err = svc.IngestBatch(ctx, t63StoredDevice(t, store, ctx, t58DeviceUUID), duplicate)
+	if !errors.Is(err, domain.ErrAuditEventConflict) {
+		t.Fatalf("duplicate error = %v, want ErrAuditEventConflict", err)
 	}
-	if result.Receipt.Accepted != 0 || result.Receipt.Duplicates != 1 {
-		t.Fatalf("duplicate receipt = %+v, want accepted=0 duplicates=1", result.Receipt)
+	t63RequireNoAuditWrite(t, store, ctx, duplicate.BatchID, 1, seedSeq, seedHash)
+
+	// A repeated event_id inside one batch conflicts even when the repeated
+	// event is byte-identical, before the first occurrence is appended.
+	repeated := t63ParseBatch(t, firstKey, t58DeviceUUID, "b1000000-0000-4000-8000-000000000005",
+		[]map[string]any{t58Event(2, 300), t58Event(2, 300)})
+	_, err = svc.IngestBatch(ctx, t63StoredDevice(t, store, ctx, t58DeviceUUID), repeated)
+	if !errors.Is(err, domain.ErrAuditEventConflict) {
+		t.Fatalf("in-batch duplicate error = %v, want ErrAuditEventConflict", err)
 	}
-	t63RequireNoAuditWrite(t, store, ctx, "", 1, seedSeq, seedHash)
+	t63RequireNoAuditWrite(t, store, ctx, repeated.BatchID, 1, seedSeq, seedHash)
 
 	// Duplicate and conflicting event_ids inside one batch are classified
 	// before the insert as well.
-	mixed := t63ParseBatch(t, firstKey, t58DeviceUUID, "b1000000-0000-4000-8000-000000000005",
-		[]map[string]any{t58Event(2, 300), t58Event(2, 301)})
+	mixed := t63ParseBatch(t, firstKey, t58DeviceUUID, "b1000000-0000-4000-8000-000000000006",
+		[]map[string]any{t58Event(3, 300), t58Event(3, 301)})
 	_, err = svc.IngestBatch(ctx, t63StoredDevice(t, store, ctx, t58DeviceUUID), mixed)
 	if !errors.Is(err, domain.ErrAuditEventConflict) {
 		t.Fatalf("in-batch conflict error = %v, want ErrAuditEventConflict", err)

@@ -399,9 +399,9 @@ func DecodeBatchHash(value string) ([]byte, error) {
 }
 
 // EventPayloadEqual compares two stored payload documents after removing the
-// chain metadata that the server owns. It is used for event_id idempotency:
-// the same event content is a duplicate, while a different payload (or a
-// different uploading device, checked by the caller) is a conflict.
+// chain metadata that the server owns. T64 no longer accepts cross-batch event
+// duplicates; this remains the content-equality primitive used by tests and
+// diagnostics.
 func EventPayloadEqual(left, right []byte) bool {
 	a, err := payloadWithoutChain(left)
 	if err != nil {
@@ -416,10 +416,9 @@ func EventPayloadEqual(left, right []byte) bool {
 
 // PayloadContentHash returns the SHA-256 of the canonical event payload after
 // the server-owned chain fields are removed. It is the dedup identity of an
-// event: the same value is computed when the event is first stored, compared on
-// a duplicate upload, and written into the audit_event_tombstone when the hot
-// row is purged, so a retried upload is still recognised after the row (and its
-// batch) are gone from the hot tables.
+// event, written into the audit_event_tombstone when the hot row is purged so a
+// retried upload is still rejected after the row (and its batch) are gone from
+// the hot tables.
 func PayloadContentHash(payload []byte) (string, error) {
 	canonical, err := payloadWithoutChain(payload)
 	if err != nil {

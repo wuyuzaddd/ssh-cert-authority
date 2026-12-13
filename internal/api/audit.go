@@ -134,7 +134,7 @@ func writeAuditProblem(w http.ResponseWriter, r *http.Request, err error) {
 			"batch_id was already stored with different canonical bytes")
 	case errors.Is(err, domain.ErrAuditEventConflict):
 		writeProblem(w, r, http.StatusUnprocessableEntity, "IDEMPOTENCY_CONFLICT",
-			"an event_id in this batch was already stored with a different payload or device")
+			"an event_id in this batch was repeated or already stored")
 	case errors.Is(err, domain.ErrAuditBatchHashMismatch):
 		writeProblem(w, r, http.StatusUnprocessableEntity, "VALIDATION_FAILED",
 			"batch_hash does not match the canonical batch bytes")

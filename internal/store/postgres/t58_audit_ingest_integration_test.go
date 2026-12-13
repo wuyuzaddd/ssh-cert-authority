@@ -18,9 +18,10 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/worm"
 )
 
-// T58: a signed batch is verified, appended to the T57 chain, idempotent on
-// replay, conflicts when batch_id is reused with different bytes, deduplicates
-// individual events, and exports to an immutable WORM file.
+// T58/T64: a signed batch is verified, appended to the T57 chain, idempotent on
+// an exact canonical replay, conflicts when batch_id is reused with different
+// bytes or when any event_id is already stored, and exports to an immutable
+// WORM file.
 func TestIntegrationAuditBatchIngestIdempotencyAndExport(t *testing.T) {
 	store, _ := integrationStore(t)
 	ctx := context.Background()
@@ -116,14 +117,20 @@ func TestIntegrationAuditBatchIngestIdempotencyAndExport(t *testing.T) {
 		t.Fatalf("conflict error = %v, want ErrAuditBatchConflict", err)
 	}
 
-	// A different batch with the same event content counts as duplicate.
+	// T64: a different batch_id cannot replay an already stored event, even
+	// with the same content. The whole batch is a conflict and writes nothing.
 	duplicate := t58ParseBatch(t, private, "b0000000-0000-4000-8000-000000000002", []map[string]any{t58Event(0, 300)})
-	dupResult, err := svc.IngestBatch(ctx, device, duplicate)
-	if err != nil {
-		t.Fatalf("duplicate: %v", err)
+	if _, err := svc.IngestBatch(ctx, device, duplicate); !errors.Is(err, domain.ErrAuditEventConflict) {
+		t.Fatalf("duplicate error = %v, want ErrAuditEventConflict", err)
 	}
-	if dupResult.Receipt.Accepted != 0 || dupResult.Receipt.Duplicates != 1 {
-		t.Fatalf("duplicate receipt = %+v", dupResult.Receipt)
+	if _, err := store.GetAuditBatch(ctx, duplicate.BatchID); !errors.Is(err, domain.ErrAuditBatchNotFound) {
+		t.Fatalf("duplicate batch wrote an audit_batches row: %v", err)
+	}
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM audit_events`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("duplicate batch wrote events: %d", count)
 	}
 
 	// T63: a different payload for the same event_id aborts the whole batch
