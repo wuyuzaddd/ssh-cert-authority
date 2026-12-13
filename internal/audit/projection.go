@@ -1,8 +1,10 @@
 package audit
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -132,8 +134,16 @@ func ProjectEvent(event Event) ([]byte, error) {
 		schemaVersion = SchemaVersion
 	}
 	projected["SchemaVersion"] = schemaVersion
-	projected["EventID"] = event.EventID
-	projected["RequestID"] = event.RequestID
+	eventID, err := signedIdentifier("EventID", projected, event.EventID)
+	if err != nil {
+		return nil, fmt.Errorf("project audit event %s: %w", event.EventID, err)
+	}
+	requestID, err := signedIdentifier("RequestID", projected, event.RequestID)
+	if err != nil {
+		return nil, fmt.Errorf("project audit event %s: %w", event.EventID, err)
+	}
+	projected["EventID"] = eventID
+	projected["RequestID"] = requestID
 	projected["EventType"] = string(event.EventType)
 	// timestamptz stores microseconds. Hash and export the same precision the
 	// database can round-trip, otherwise a restart-time backfill would compute a
@@ -146,4 +156,61 @@ func ProjectEvent(event Event) ([]byte, error) {
 		return nil, fmt.Errorf("encode projected audit event %s: %w", event.EventID, err)
 	}
 	return encoded, nil
+}
+
+// signedIdentifier resolves one UUID envelope field. A device signs its payload
+// with the exact UUID text it chose, and the contract accepts uppercase UUIDs.
+// audit_events.event_id/request_id are uuid columns, so a Postgres read returns
+// the canonical lowercase text even when the signed payload (jsonb) keeps its
+// original case. The payload is therefore the authority for the projected text,
+// while the column is an independent check of the same UUID value. Using the
+// column text verbatim would make the append-time and backfill-time hashes
+// differ, breaking the chain. CA payloads that do not carry the field fall back
+// to the stored column.
+func signedIdentifier(field string, payload map[string]any, column string) (string, error) {
+	value, ok := payload[field]
+	if !ok {
+		return column, nil
+	}
+	text, ok := value.(string)
+	if !ok {
+		return "", fmt.Errorf("%s must be a string", field)
+	}
+	if text == "" {
+		return column, nil
+	}
+	if column == "" {
+		return text, nil
+	}
+	if !sameUUIDValue(text, column) {
+		return "", fmt.Errorf("%s %q is a different UUID than the stored value %q", field, text, column)
+	}
+	return text, nil
+}
+
+// sameUUIDValue compares two UUID strings by their 16-byte value, never by the
+// text's case. The contract only allows canonical hyphenated UUIDs, but
+// stripping hyphens and hex-decoding also keeps the comparison honest for the
+// internal payloads that are not schema-validated at the S7 boundary.
+func sameUUIDValue(left, right string) bool {
+	if left == right {
+		return true
+	}
+	l, lok := parseUUIDValue(left)
+	r, rok := parseUUIDValue(right)
+	return lok && rok && l == r
+}
+
+func parseUUIDValue(text string) ([16]byte, bool) {
+	var value [16]byte
+	compact := strings.ReplaceAll(text, "-", "")
+	if len(compact) != 32 {
+		return value, false
+	}
+	decoded, err := hex.DecodeString(compact)
+	if err != nil {
+		return value, false
+	}
+	copy(value[:], decoded)
+	return value, true
 }
