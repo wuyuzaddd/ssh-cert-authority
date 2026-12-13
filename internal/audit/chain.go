@@ -28,7 +28,46 @@ type ChainHead struct {
 	LastHash string
 }
 
-// ChainHeadOf returns the head implied by events in chain order.
+// ChainAnchor anchors the start of a chain that may have been purged. StartSeq
+// is the earliest chain_seq still present and StartHash is the predecessor hash
+// that record links to. Keeping the predecessor means a purged prefix can be
+// removed without breaking verification of the surviving suffix: the anchor
+// carries the hash of the last deleted record.
+//
+// The zero value normalizes to genesis (seq 1, 64 zeros), so callers that never
+// purge keep the original behaviour.
+type ChainAnchor struct {
+	StartSeq  int64
+	StartHash string
+}
+
+// GenesisAnchor is the anchor of a chain that has never been purged.
+func GenesisAnchor() ChainAnchor {
+	return ChainAnchor{StartSeq: 1, StartHash: GenesisHash}
+}
+
+// Normalize replaces an unset anchor with genesis.
+func (a ChainAnchor) Normalize() ChainAnchor {
+	if a.StartSeq <= 0 {
+		a.StartSeq = 1
+	}
+	if a.StartHash == "" {
+		a.StartHash = GenesisHash
+	}
+	return a
+}
+
+// Head returns the head implied by an empty chain that starts at the anchor.
+// After a full purge this is last_seq/last_hash, which lets `VerifyChainHead`
+// distinguish an intentionally empty chain from a deleted tail.
+func (a ChainAnchor) Head() ChainHead {
+	a = a.Normalize()
+	return ChainHead{LastSeq: a.StartSeq - 1, LastHash: a.StartHash}
+}
+
+// ChainHeadOf returns the head implied by events in chain order. An empty slice
+// cannot say where the chain starts, so it returns genesis; use
+// VerifyChainHead to compare a purged, empty chain with its anchor and head.
 func ChainHeadOf(events []Event) ChainHead {
 	if len(events) == 0 {
 		return ChainHead{LastSeq: 0, LastHash: GenesisHash}
@@ -112,10 +151,11 @@ func SHA256Hex(data []byte) string {
 	return hex.EncodeToString(digest[:])
 }
 
-// VerifyChain verifies records in chain_seq order against genesis. It returns
-// the first break or nil when the chain is internally contiguous and every hash
-// matches.
-func VerifyChain(events []Event) *Issue {
+// VerifyChain verifies records in chain_seq order starting at anchor. It
+// returns the first break or nil when the chain is internally contiguous and
+// every hash matches. Pass GenesisAnchor for a chain that has never been
+// purged.
+func VerifyChain(events []Event, anchor ChainAnchor) *Issue {
 	records := make([]ChainedRecord, 0, len(events))
 	for _, event := range events {
 		projected, err := ProjectEvent(event)
@@ -136,17 +176,23 @@ func VerifyChain(events []Event) *Issue {
 			ProjectedEvent: projected,
 		})
 	}
-	return VerifyRecords(records)
+	return VerifyRecords(records, anchor)
 }
 
-// VerifyChainHead verifies the chain and then compares its tail with head. Use
-// this whenever the caller has an independently stored anchor such as
-// audit_chain or an export manifest.
-func VerifyChainHead(events []Event, head ChainHead) *Issue {
-	if issue := VerifyChain(events); issue != nil {
+// VerifyChainHead verifies the chain from anchor and then compares its tail
+// with head. Use this whenever the caller has independently stored anchors such
+// as audit_chain.start_* and audit_chain.last_* or an export manifest. An empty
+// chain is compared using the head implied by anchor, so a fully purged chain
+// verifies without being mistaken for a deleted tail.
+func VerifyChainHead(events []Event, anchor ChainAnchor, head ChainHead) *Issue {
+	anchor = anchor.Normalize()
+	if issue := VerifyChain(events, anchor); issue != nil {
 		return issue
 	}
-	got := ChainHeadOf(events)
+	got := anchor.Head()
+	if len(events) > 0 {
+		got = ChainHeadOf(events)
+	}
 	if got.LastSeq != head.LastSeq || got.LastHash != head.LastHash {
 		return &Issue{
 			Index:    len(events),
@@ -161,18 +207,30 @@ func VerifyChainHead(events []Event, head ChainHead) *Issue {
 }
 
 // VerifyRecords is the record-level verifier used by both the persisted store
-// path and the JSONL envelope path.
-func VerifyRecords(records []ChainedRecord) *Issue {
-	prev := GenesisHash
+// path and the JSONL envelope path. The first record must be anchor.StartSeq
+// and link to anchor.StartHash; an empty record set always verifies, so a
+// fully purged chain is not a break.
+func VerifyRecords(records []ChainedRecord, anchor ChainAnchor) *Issue {
+	anchor = anchor.Normalize()
+	if !validHash(anchor.StartHash) {
+		return &Issue{
+			Index:    0,
+			ChainSeq: anchor.StartSeq,
+			EventID:  "chain-anchor",
+			Kind:     BreakPrevHash,
+			Reason:   fmt.Sprintf("anchor start_hash %q is not 64 lowercase hex characters", anchor.StartHash),
+		}
+	}
+	prev := anchor.StartHash
+	wantSeq := anchor.StartSeq
 	for index, record := range records {
-		wantSeq := int64(index + 1)
 		if record.ChainSeq != wantSeq {
 			return &Issue{
 				Index:    index,
 				ChainSeq: record.ChainSeq,
 				EventID:  record.EventID,
 				Kind:     BreakSequence,
-				Reason:   fmt.Sprintf("chain_seq is %d, want %d (missing or reordered record)", record.ChainSeq, wantSeq),
+				Reason:   fmt.Sprintf("chain_seq is %d, want %d (missing, reordered or purged record)", record.ChainSeq, wantSeq),
 			}
 		}
 		if record.PrevRecordHash != prev {
@@ -204,8 +262,21 @@ func VerifyRecords(records []ChainedRecord) *Issue {
 			}
 		}
 		prev = record.RecordHash
+		wantSeq++
 	}
 	return nil
+}
+
+// validHash reports whether value is a lowercase hex SHA-256 digest.
+func validHash(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	if strings.ToLower(value) != value {
+		return false
+	}
+	decoded, err := hex.DecodeString(value)
+	return err == nil && len(decoded) == 32
 }
 
 // Envelope is one JSONL line shared with the T58 WORM exporter. Event is the
@@ -267,23 +338,33 @@ func DecodeEnvelopeJSONL(reader io.Reader) ([]Envelope, error) {
 	return envelopes, nil
 }
 
-// VerifyEnvelopes verifies chain order/hashes and, when present, each batch's
-// canonical bytes, batch_hash and device signature. publicKeyPEM is the
-// enrolled device key used for the batch signature; without it a batch that
-// carries a signature is reported as a missing-key break rather than silently
-// accepted.
-func VerifyEnvelopes(envelopes []Envelope, publicKeyPEM string) *Issue {
-	prev := GenesisHash
+// VerifyEnvelopes verifies chain order/hashes starting at anchor and, when
+// present, each batch's canonical bytes, batch_hash and device signature.
+// publicKeyPEM is the enrolled device key used for the batch signature; without
+// it a batch that carries a signature is reported as a missing-key break rather
+// than silently accepted.
+func VerifyEnvelopes(envelopes []Envelope, anchor ChainAnchor, publicKeyPEM string) *Issue {
+	anchor = anchor.Normalize()
+	if !validHash(anchor.StartHash) {
+		return &Issue{
+			Index:    0,
+			ChainSeq: anchor.StartSeq,
+			EventID:  "chain-anchor",
+			Kind:     BreakPrevHash,
+			Reason:   fmt.Sprintf("anchor start_hash %q is not 64 lowercase hex characters", anchor.StartHash),
+		}
+	}
+	prev := anchor.StartHash
+	wantSeq := anchor.StartSeq
 	for index, envelope := range envelopes {
 		eventID := envelopeEventID(envelope.Event)
-		wantSeq := int64(index + 1)
 		if envelope.ChainSeq != wantSeq {
 			return &Issue{
 				Index:    index,
 				ChainSeq: envelope.ChainSeq,
 				EventID:  eventID,
 				Kind:     BreakSequence,
-				Reason:   fmt.Sprintf("chain_seq is %d, want %d (missing or reordered record)", envelope.ChainSeq, wantSeq),
+				Reason:   fmt.Sprintf("chain_seq is %d, want %d (missing, reordered or purged record)", envelope.ChainSeq, wantSeq),
 			}
 		}
 		if envelope.PrevRecordHash != prev {
@@ -320,6 +401,7 @@ func VerifyEnvelopes(envelopes []Envelope, publicKeyPEM string) *Issue {
 			}
 		}
 		prev = envelope.RecordHash
+		wantSeq++
 	}
 	return nil
 }

@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
@@ -226,21 +228,137 @@ func (b *baseRepo) MarkAuditExportFailed(ctx context.Context, eventIDs []string,
 	return nil
 }
 
+// PurgePublishedAuditEvents deletes the contiguous PUBLISHED prefix of the hot
+// audit table and advances audit_chain.start_seq/start_hash to the first
+// surviving record. It locks the single audit_chain row FOR UPDATE first, so
+// purging is serialized with AppendAudit and cannot race a concurrent append.
+//
+// Only a contiguous prefix is removed. A PENDING/FAILED row, a row still inside
+// the retention window, or a gap in chain_seq stops the purge at that row; rows
+// after the hole are never deleted. That keeps the surviving chain contiguous
+// from its new anchor. The tail anchor (last_seq/last_hash) is never reset, so a
+// deleted tail remains detectable.
 func (b *baseRepo) PurgePublishedAuditEvents(ctx context.Context, publishedBefore time.Time, limit int) (int, error) {
 	if limit <= 0 {
 		limit = 1000
+	}
+	if b.inTx {
+		return b.purgeAuditPrefix(ctx, publishedBefore, limit)
+	}
+	pool, ok := b.q.(*pgxpool.Pool)
+	if !ok {
+		return 0, errors.New("purge published audit events requires a pool or transaction")
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin audit purge: %w", err)
+	}
+	removed, err := (&baseRepo{q: tx, inTx: true}).purgeAuditPrefix(ctx, publishedBefore, limit)
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit audit purge: %w", err)
+	}
+	return removed, nil
+}
+
+func (b *baseRepo) purgeAuditPrefix(ctx context.Context, publishedBefore time.Time, limit int) (int, error) {
+	var (
+		head   audit.ChainHead
+		anchor audit.ChainAnchor
+	)
+	if err := b.q.QueryRow(ctx, `
+		SELECT last_seq, last_hash, start_seq, start_hash
+		FROM audit_chain WHERE id = 1 FOR UPDATE`).
+		Scan(&head.LastSeq, &head.LastHash, &anchor.StartSeq, &anchor.StartHash); err != nil {
+		return 0, fmt.Errorf("lock audit chain anchor: %w", err)
+	}
+	anchor = anchor.Normalize()
+
+	// The boundary is the first row at or after the anchor that may not be
+	// deleted: a non-PUBLISHED row (PENDING/FAILED), a row inside retention, or
+	// a chain_seq gap. min(chain_seq) over those rows is the first hole. Only
+	// limit+1 rows are inspected because a purge never removes more than limit.
+	var boundary *int64
+	if err := b.q.QueryRow(ctx, `
+		WITH window_rows AS (
+			SELECT chain_seq, outbox_state, published_at
+			FROM audit_events
+			WHERE chain_seq >= $1
+			ORDER BY chain_seq
+			LIMIT $3
+		),
+		ordered AS (
+			SELECT chain_seq, outbox_state, published_at,
+			       lag(chain_seq) OVER (ORDER BY chain_seq) AS prev_seq,
+			       row_number() OVER (ORDER BY chain_seq) AS pos
+			FROM window_rows
+		)
+		SELECT min(chain_seq)
+		FROM ordered
+		WHERE (pos > 1 AND prev_seq <> chain_seq - 1)
+		   OR outbox_state <> 'PUBLISHED'
+		   OR published_at IS NULL
+		   OR published_at >= $2`,
+		anchor.StartSeq, publishedBefore, limit+1).Scan(&boundary); err != nil {
+		return 0, fmt.Errorf("find audit purge boundary: %w", err)
+	}
+
+	var upper int64
+	if boundary != nil {
+		upper = *boundary
+	} else {
+		upper = math.MaxInt64
 	}
 	tag, err := b.q.Exec(ctx, `
 		DELETE FROM audit_events
 		WHERE event_id IN (
 			SELECT event_id FROM audit_events
-			WHERE outbox_state = 'PUBLISHED' AND published_at IS NOT NULL
-			  AND published_at < $1
+			WHERE chain_seq >= $1 AND chain_seq < $2
 			ORDER BY chain_seq
-			LIMIT $2
-		)`, publishedBefore, limit)
+			LIMIT $3
+		)`, anchor.StartSeq, upper, limit)
 	if err != nil {
 		return 0, fmt.Errorf("purge published audit events: %w", err)
 	}
-	return int(tag.RowsAffected()), nil
+	removed := int(tag.RowsAffected())
+	if removed == 0 {
+		return 0, nil
+	}
+
+	var minSeq *int64
+	if err := b.q.QueryRow(ctx, `SELECT min(chain_seq) FROM audit_events`).Scan(&minSeq); err != nil {
+		return 0, fmt.Errorf("read surviving audit chain anchor: %w", err)
+	}
+	if minSeq == nil {
+		// The whole hot table was purged. Keep the head exactly where it was so
+		// a deleted tail stays detectable; the anchor is the head plus one.
+		if _, err := b.q.Exec(ctx, `
+			UPDATE audit_chain SET start_seq = $1, start_hash = $2, updated_at = now() WHERE id = 1`,
+			head.LastSeq+1, head.LastHash); err != nil {
+			return 0, fmt.Errorf("advance audit chain anchor past empty chain: %w", err)
+		}
+		return removed, nil
+	}
+	wantSeq := anchor.StartSeq + int64(removed)
+	if *minSeq < wantSeq {
+		return 0, fmt.Errorf("audit chain is not contiguous after purge: min(chain_seq)=%d, want at least %d",
+			*minSeq, wantSeq)
+	}
+	var prev string
+	if err := b.q.QueryRow(ctx, `
+		SELECT prev_record_hash FROM audit_events WHERE chain_seq = $1`, *minSeq).Scan(&prev); err != nil {
+		return 0, fmt.Errorf("read audit chain anchor predecessor: %w", err)
+	}
+	if prev == "" {
+		return 0, fmt.Errorf("audit chain anchor at chain_seq %d has an empty prev_record_hash", *minSeq)
+	}
+	if _, err := b.q.Exec(ctx, `
+		UPDATE audit_chain SET start_seq = $1, start_hash = $2, updated_at = now() WHERE id = 1`,
+		*minSeq, prev); err != nil {
+		return 0, fmt.Errorf("advance audit chain anchor: %w", err)
+	}
+	return removed, nil
 }

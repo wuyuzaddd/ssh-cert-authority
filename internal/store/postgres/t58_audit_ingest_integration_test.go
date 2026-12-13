@@ -89,7 +89,7 @@ func TestIntegrationAuditBatchIngestIdempotencyAndExport(t *testing.T) {
 		t.Fatalf("events DEVICE=%d CA=%d, want 2/0", deviceEvents, caEvents)
 	}
 	events := t57ReadEvents(t, store.Pool())
-	if issue := audit.VerifyChain(events); issue != nil {
+	if issue := audit.VerifyChain(events, audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("chain after ingest: %v", issue)
 	}
 

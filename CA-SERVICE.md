@@ -351,6 +351,17 @@ record_hash = lowercase_hex(SHA256(JCS(projected_event + {"Prev_Record_Hash": pr
 order, verifies already-hashed rows, and fails closed if the chain is not
 contiguous or the stored head shows a deleted tail.
 
+Migration `0013_s7_audit_chain_anchor.sql` adds `audit_chain.start_seq` and
+`start_hash`: the earliest surviving `chain_seq` and the predecessor hash it
+links to. New databases default to `1` / 64 zeros; an existing database derives
+the anchor from `min(chain_seq)` and that row's `prev_record_hash`, or from
+`last_seq+1` / `last_hash` when the hot table is empty. Backfill verification
+and the verifiers start at this anchor, so a chain whose oldest rows were
+purged still verifies. `PurgePublishedAuditEvents` deletes only the contiguous
+`PUBLISHED` prefix (a `PENDING`/`FAILED` row or a `chain_seq` gap stops it),
+locks `audit_chain` so it cannot race an append, advances the anchor to the
+first survivor, and never resets `last_seq`/`last_hash`.
+
 `cmd/ca-audit-verify -input export.jsonl -device-public-key device.pub.pem`
 verifies the S7/T58 JSONL envelope offline. One line per record:
 
@@ -365,10 +376,11 @@ verifies the S7/T58 JSONL envelope offline. One line per record:
 
 The verifier checks sequence contiguity, every predecessor link and record
 hash, and (when a batch is present) canonical bytes, `batch_hash` and the
-detached Ed25519/ECDSA-P256 device signature. `-expect-head-seq` and
-`-expect-head-hash` compare the export tail with an independently stored
-`audit_chain` head, which is what detects deletion of the last record. The
-first break is reported and the process exits non-zero.
+detached Ed25519/ECDSA-P256 device signature. `-start-seq` and `-start-hash`
+supply the persisted purge anchor when the stream does not begin at sequence 1.
+`-expect-head-seq` and `-expect-head-hash` compare the export tail with an
+independently stored `audit_chain` head, which is what detects deletion of the
+last record. The first break is reported and the process exits non-zero.
 
 ### Audit batch ingestion and WORM export (S7/T58)
 

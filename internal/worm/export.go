@@ -270,10 +270,16 @@ func randomSuffix() string {
 }
 
 // VerifyFile checks one JSONL file against its .sha256 sidecar, then verifies
-// every envelope chain and (when publicKeyPEM is supplied) every batch
-// signature. It returns a parsed result for callers that verify a whole
+// every envelope chain from genesis and (when publicKeyPEM is supplied) every
+// batch signature. It returns a parsed result for callers that verify a whole
 // directory in order.
 func VerifyFile(path, publicKeyPEM string) ([]audit.Envelope, error) {
+	return VerifyFileFrom(path, publicKeyPEM, audit.GenesisAnchor())
+}
+
+// VerifyFileFrom is VerifyFile with an explicit purge anchor, for files whose
+// earlier records were removed by WORM retention.
+func VerifyFileFrom(path, publicKeyPEM string, anchor audit.ChainAnchor) ([]audit.Envelope, error) {
 	body, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -294,7 +300,7 @@ func VerifyFile(path, publicKeyPEM string) ([]audit.Envelope, error) {
 	if err != nil {
 		return nil, err
 	}
-	if issue := audit.VerifyEnvelopes(envelopes, publicKeyPEM); issue != nil {
+	if issue := audit.VerifyEnvelopes(envelopes, anchor, publicKeyPEM); issue != nil {
 		return nil, issue
 	}
 	return envelopes, nil
@@ -302,9 +308,14 @@ func VerifyFile(path, publicKeyPEM string) ([]audit.Envelope, error) {
 
 // VerifyDirectory checks every JSONL file and its sidecar, then verifies the
 // combined chain in chain_seq order. All files must be present from genesis;
-// callers that intentionally purged old WORM files should verify per file
-// instead.
+// callers that intentionally purged old WORM files should use
+// VerifyDirectoryFrom with the persisted purge anchor.
 func VerifyDirectory(dir, publicKeyPEM string) ([]audit.Envelope, error) {
+	return VerifyDirectoryFrom(dir, publicKeyPEM, audit.GenesisAnchor())
+}
+
+// VerifyDirectoryFrom is VerifyDirectory with an explicit purge anchor.
+func VerifyDirectoryFrom(dir, publicKeyPEM string, anchor audit.ChainAnchor) ([]audit.Envelope, error) {
 	paths, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))
 	if err != nil {
 		return nil, err
@@ -335,7 +346,7 @@ func VerifyDirectory(dir, publicKeyPEM string) ([]audit.Envelope, error) {
 		all = append(all, envelopes...)
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].ChainSeq < all[j].ChainSeq })
-	if issue := audit.VerifyEnvelopes(all, publicKeyPEM); issue != nil {
+	if issue := audit.VerifyEnvelopes(all, anchor, publicKeyPEM); issue != nil {
 		return nil, issue
 	}
 	return all, nil
