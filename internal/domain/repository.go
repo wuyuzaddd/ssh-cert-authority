@@ -62,18 +62,30 @@ type Repository interface {
 	// returns ErrNotFound when the event_id is new.
 	GetAuditEvent(ctx context.Context, eventID string) (*audit.Event, *AuditBatch, error)
 
-	// ListPendingAuditExports claims PENDING rows due for export, in chain
-	// order, with FOR UPDATE SKIP LOCKED. It must only be called inside a
-	// transaction that also marks the rows PUBLISHED or FAILED.
-	ListPendingAuditExports(ctx context.Context, now time.Time, limit int) ([]AuditExportRecord, error)
+	// ClaimPendingAuditExport claims exactly one export unit in chain order:
+	// one complete device batch, or a contiguous run of CA-originated events
+	// bounded by limit. The claim is a contiguous chain range so the file it
+	// becomes is a verifiable chain segment; it must only be called inside a
+	// transaction that also marks the claimed rows PUBLISHED or FAILED. Claims
+	// are serialized (LockIdempotency) so two workers never interleave inside
+	// one range.
+	ClaimPendingAuditExport(ctx context.Context, now time.Time, limit int) (*AuditExportClaim, error)
 	MarkAuditExportPublished(ctx context.Context, eventIDs []string, at time.Time) error
 	MarkAuditExportFailed(ctx context.Context, eventIDs []string, at, nextAttempt time.Time, reason string) error
 
+	// GetAuditEventTombstone returns the dedup record left behind when a hot
+	// audit row was purged. It returns ErrNotFound when the event was never
+	// purged (including events that are still in the hot table).
+	GetAuditEventTombstone(ctx context.Context, eventID string) (*AuditEventTombstone, error)
+
 	// PurgePublishedAuditEvents drops hot audit rows that were already exported
-	// to WORM and whose hot retention window ended. Only the contiguous
-	// PUBLISHED prefix is removed, so the surviving chain stays contiguous from
-	// the persisted purge anchor. WORM files are purged separately by the
-	// export worker.
+	// to WORM and whose hot retention window ended. It writes an
+	// audit_event_tombstones row for every deleted event in the same
+	// transaction, before the delete, and removes an audit_batches row only
+	// once no hot event references it and its tombstone is written. Only the
+	// contiguous PUBLISHED prefix is removed, so the surviving chain stays
+	// contiguous from the persisted purge anchor. WORM files are purged
+	// separately by the export worker.
 	PurgePublishedAuditEvents(ctx context.Context, publishedBefore time.Time, limit int) (int, error)
 
 	// ------------------------------------------------------------ devices ---

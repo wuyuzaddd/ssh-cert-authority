@@ -363,26 +363,44 @@ locks `audit_chain` so it cannot race an append, advances the anchor to the
 first survivor, and never resets `last_seq`/`last_hash`.
 
 `cmd/ca-audit-verify -input export.jsonl -device-public-key device.pub.pem`
-verifies the S7/T58 JSONL envelope offline. One line per record:
+verifies the S7 JSONL export offline. Two formats are accepted.
+
+The T61 per-batch file (the format the exporter writes) starts with a header
+line that carries the batch metadata once and the file's chain anchor:
 
 ```json
-{"event":{...projected contract event...},"chain_seq":1,
- "prev_record_hash":"0000...","record_hash":"ab12...",
- "batch":{"batch_id":"...","device_uuid":"...",
-          "canonical_bytes":"<base64 RFC 8785 bytes>",
-          "signature":{"algorithm":"ED25519","key_id":"...",
-                       "signature":"<base64>","batch_hash":"..."}}}
+{"format_version":1,"record_type":"batch_header","source":"DEVICE",
+ "batch_id":"...","device_uuid":"...","batch_hash":"ab12...",
+ "canonical_bytes":"<base64 RFC 8785 bytes>",
+ "signature":{"algorithm":"ED25519","key_id":"...",
+              "signature":"<base64>","batch_hash":"ab12..."},
+ "received_at":"2026-12-12T12:00:00Z",
+ "start_seq":1,"end_seq":500,"prev_record_hash":"0000...",
+ "head_hash":"cd34...","event_count":500}
 ```
 
-The verifier checks sequence contiguity, every predecessor link and record
-hash, and (when a batch is present) canonical bytes, `batch_hash` and the
-detached Ed25519/ECDSA-P256 device signature. `-start-seq` and `-start-hash`
-supply the persisted purge anchor when the stream does not begin at sequence 1.
-`-expect-head-seq` and `-expect-head-hash` compare the export tail with an
-independently stored `audit_chain` head, which is what detects deletion of the
-last record. The first break is reported and the process exits non-zero.
+Every following line is one event and never repeats the batch payload:
 
-### Audit batch ingestion and WORM export (S7/T58)
+```json
+{"record_type":"event","event":{...projected contract event...},
+ "chain_seq":1,"prev_record_hash":"0000...","record_hash":"ab12...",
+ "batch_id":"..."}
+```
+
+CA-originated events (`batch_id IS NULL`) have no batch provenance, so they are
+written to their own file with `"record_type":"anchor_header","source":"CA"` and
+no signature. Verification starts from the header's `start_seq`/
+`prev_record_hash` anchor, checks sequence contiguity, every predecessor link and
+record hash, `event_count`, the header `head_hash`, each record's `batch_id`
+membership, and (with a device key) the canonical bytes, `batch_hash` and
+detached Ed25519/ECDSA-P256 batch signature. A legacy single-record T57/T58
+envelope stream is still accepted; `-start-seq`/`-start-hash` supply the
+persisted purge anchor for that format. `-expect-head-seq` and
+`-expect-head-hash` compare the export tail with an independently stored
+`audit_chain` head, which is what detects deletion of the last record. The first
+break is reported and the process exits non-zero.
+
+### Audit batch ingestion and WORM export (S7/T58/T61)
 
 `POST /v1/audit/events` requires a device token plus mTLS, an
 `Idempotency-Key`, and a batch of 1-500 contract `AuditEvent` objects. The
@@ -403,16 +421,33 @@ next_attempt_at/last_error`. Accepted events are appended through the existing
 while the same `event_id` with a different payload or device is rejected per
 event and never written. A replayed batch returns its stored receipt.
 
+Migration `0014_s7_audit_tombstones.sql` adds `audit_event_tombstones`
+(`event_id`, `batch_id`, `content_hash`, `device_uuid`, `purged_at`). Purging a
+`PUBLISHED` hot row writes its tombstone in the same transaction, before the
+delete: `content_hash` is the SHA-256 of the canonical payload without the
+server-owned chain fields, which is the same identity ingest deduplication uses.
+A device that retries an upload after the hot window still resolves to a
+duplicate (or a conflict), never to a second chain record. An `audit_batches`
+row is deleted only once no hot event references it and its tombstone is
+written; the immutable WORM file keeps the canonical bytes.
+
 The worker (`cmd/ca-audit-export`, or ca-service when
-`SSHCA_AUDIT_EXPORT_DIR` is set) claims PENDING/retryable FAILED rows with
-`FOR UPDATE SKIP LOCKED`, joins `audit_batches`, writes the shared T57 JSONL
-envelope to a temp file, fsyncs it, atomically renames it, and writes a
-detached SHA-256 sidecar. Success marks rows `PUBLISHED`; a failed write marks
-them `FAILED` with an incremented attempt count, `last_error` and
-`next_attempt_at`, so a later run retries them. `-action purge` removes
-published hot rows after the one-year hot window and JSONL files after the
-seven-year WORM window; `-action verify` rechecks checksums, the chain and batch
-signatures offline.
+`SSHCA_AUDIT_EXPORT_DIR` is set) claims **one export unit per transaction**: one
+complete device batch, or a contiguous run of CA-originated events bounded by
+`SSHCA_AUDIT_EXPORT_LIMIT`. A batch is never split by that limit. Claims are
+serialized with the `audit_export` advisory lock so two workers cannot interleave
+inside one chain range. Each unit is streamed to a deterministic file name
+(`audit-v1-batch-<batch_id>.jsonl` or `audit-v1-ca-<start_seq>.jsonl`), fsynced,
+linked into place without overwriting (`O_EXCL`, or adopted when the retry
+produces byte-identical content), and given a detached SHA-256 sidecar.
+`manifest.jsonl` records the cross-file order. Success marks exactly that unit's
+rows `PUBLISHED`; a failed write marks them `FAILED` with an incremented attempt
+count, `last_error` and `next_attempt_at`, so a later run retries them without
+duplicating a chain sequence. `-action purge` removes published hot rows after
+the one-year hot window and JSONL files after the seven-year WORM window;
+`-action verify` rechecks sidecars, headers, the cross-file chain and batch
+signatures offline. The per-line scanner limit is above 4/3 of
+`MaxAuditBatchBytes`, so a maximum-size batch header reads back.
 
 ## Run
 
@@ -446,7 +481,7 @@ service refuses to start without them. Environment variables:
 | `SSHCA_AUDIT_WORM_RETENTION_SECONDS` | `220752000` (immutable JSONL retention; seven years) |
 | `SSHCA_AUDIT_EXPORT_INTERVAL_SECONDS` | `60` |
 | `SSHCA_AUDIT_EXPORT_BACKOFF_SECONDS` | `30` (failed export retry delay) |
-| `SSHCA_AUDIT_EXPORT_LIMIT` | `1000` (rows per claim) |
+| `SSHCA_AUDIT_EXPORT_LIMIT` | `1000` (events per CA export file; a device batch is never split) |
 | `SSHCA_TRUSTED_PROXY_CIDRS` | empty: never trust `X-Forwarded-For` |
 | `SSHCA_VPN_EGRESS_CIDRS` | empty: no VPN egress classification |
 | `SSHCA_DEVICE_CA_CERT_FILE` / `SSHCA_DEVICE_CA_KEY_FILE` | empty: ephemeral dev CA |

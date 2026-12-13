@@ -112,6 +112,28 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 				return err
 			}
 
+			// The hot row may already have been purged after its WORM export.
+			// The tombstone keeps the dedup identity, so a retry is still a
+			// duplicate (or a conflict) instead of a second chain record.
+			tombstone, err := repo.GetAuditEventTombstone(ctx, event.EventID)
+			switch {
+			case err == nil:
+				contentHash, hashErr := audit.PayloadContentHash(event.Payload)
+				sameDevice := tombstone.DeviceUUID != "" && tombstone.DeviceUUID == device.UUID
+				if hashErr == nil && sameDevice && tombstone.ContentHash == contentHash {
+					receipt.Duplicates++
+				} else {
+					receipt.Rejected = append(receipt.Rejected, AuditRejection{
+						EventID: event.EventID,
+						Code:    "DUPLICATE",
+						Message: "event_id was already purged to WORM with a different payload or device",
+					})
+				}
+				continue
+			case !errors.Is(err, ErrNotFound):
+				return err
+			}
+
 			if err := repo.AppendAudit(ctx, audit.Event{
 				EventID:       event.EventID,
 				SchemaVersion: audit.SchemaVersion,

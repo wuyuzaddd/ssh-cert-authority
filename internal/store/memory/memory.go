@@ -37,6 +37,7 @@ type state struct {
 	krlVersions       []*domain.KRLVersion
 	trustEvents       []domain.TrustEvent
 	auditBatches      map[string]*domain.AuditBatch
+	auditTombstones   map[string]*domain.AuditEventTombstone
 	nextBundleVersion int64
 	nextKRLVersion    int64
 }
@@ -66,6 +67,7 @@ func New() *Store {
 			breakGlassCache:    make(map[string]*domain.BreakGlassCacheEntry),
 			caKeys:             make(map[string]*domain.CAKey),
 			auditBatches:       make(map[string]*domain.AuditBatch),
+			auditTombstones:    make(map[string]*domain.AuditEventTombstone),
 		},
 	}
 }
@@ -106,11 +108,16 @@ func cloneState(in *state) *state {
 		krlVersions:        cloneKRLVersions(in.krlVersions),
 		trustEvents:        cloneTrustEvents(in.trustEvents),
 		auditBatches:       make(map[string]*domain.AuditBatch, len(in.auditBatches)),
+		auditTombstones:    make(map[string]*domain.AuditEventTombstone, len(in.auditTombstones)),
 		nextBundleVersion:  in.nextBundleVersion,
 		nextKRLVersion:     in.nextKRLVersion,
 	}
 	for k, v := range in.auditBatches {
 		out.auditBatches[k] = cloneAuditBatch(v)
+	}
+	for k, v := range in.auditTombstones {
+		tombstone := *v
+		out.auditTombstones[k] = &tombstone
 	}
 	for k, v := range in.requests {
 		out.requests[k] = cloneRequest(v)
