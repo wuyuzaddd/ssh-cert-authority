@@ -4,13 +4,15 @@
 // line (format_version=1) that carries the batch metadata once and the file's
 // chain anchor, followed by one projected event line per record; the header
 // anchor is what the verifier starts from. A legacy single-record T57/T58
-// envelope stream (one event per line, no header) is still accepted. In both
-// cases the command checks chain contiguity, predecessor links, every record
-// hash and (with -device-public-key or -device-key-dir) every batch hash and
-// detached signature. For a T61 batch file it also proves every signed event
-// appears exactly once with the same normalized content, so a valid signature
-// cannot be attached to an unrelated event. It prints the first break and exits
-// non-zero.
+// envelope stream (one event per line, no header) is still accepted when it is
+// chain-only; a legacy envelope that embeds a "batch" object is rejected as
+// unverifiable because that format cannot prove the stream contains exactly the
+// signed batch members. In both accepted cases the command checks chain
+// contiguity, predecessor links, every record hash and (with -device-public-key
+// or -device-key-dir) every batch hash and detached signature. For a T61 batch
+// file it also proves every signed event appears exactly once with the same
+// normalized content, so a valid signature cannot be attached to an unrelated
+// event. It prints the first break and exits non-zero.
 package main
 
 import (

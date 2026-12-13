@@ -167,47 +167,65 @@ func loadOrDeriveManifest(dir string) (*Manifest, error) {
 // allowed after the WORM retention window; the caller must pass the configured
 // seven-year cutoff. Removing a file also drops its manifest entry, so the
 // remaining index still verifies. Returns the number of files removed.
+//
+// The whole glob/delete/manifest-rewrite path holds the shared export directory
+// lock, the same flock the exporter uses. Without it a purge could load the
+// manifest, an exporter could add a new file entry, and the purge would save
+// its stale copy and drop that entry (a lost update). The Postgres advisory lock
+// does not cover this pure filesystem path.
 func PurgeFiles(dir string, before time.Time) (int, error) {
-	paths, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))
-	if err != nil {
-		return 0, err
-	}
-	manifest, err := LoadManifest(dir)
-	if err != nil {
+	if _, err := os.Stat(dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
 		return 0, err
 	}
 	removed := 0
-	manifestChanged := false
-	for _, path := range paths {
-		name := filepath.Base(path)
-		if name == ManifestFileName {
-			continue
-		}
-		info, err := os.Stat(path)
+	err := withExportDirLock(dir, func() error {
+		paths, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))
 		if err != nil {
-			return removed, err
+			return err
 		}
-		if !info.ModTime().Before(before) {
-			continue
+		manifest, err := LoadManifest(dir)
+		if err != nil {
+			return err
 		}
-		if err := os.Remove(path); err != nil {
-			return removed, err
+		manifestChanged := false
+		for _, path := range paths {
+			name := filepath.Base(path)
+			if name == ManifestFileName {
+				continue
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return err
+			}
+			if !info.ModTime().Before(before) {
+				continue
+			}
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+			_ = os.Remove(path + ".sha256")
+			manifestChanged = manifest.Remove(name) || manifestChanged
+			removed++
 		}
-		_ = os.Remove(path + ".sha256")
-		manifestChanged = manifest.Remove(name) || manifestChanged
-		removed++
-	}
-	if removed > 0 {
-		if err := syncDir(dir); err != nil {
-			return removed, err
+		if removed > 0 {
+			if err := syncDir(dir); err != nil {
+				return err
+			}
 		}
-	}
-	if manifestChanged {
-		if err := manifest.Save(dir); err != nil {
-			return removed, err
+		if manifestChanged {
+			if err := manifest.Save(dir); err != nil {
+				return err
+			}
 		}
-	}
-	return removed, nil
+		return nil
+	})
+	return removed, err
 }
 
 // FirstLine returns the first line of reader plus a reader that replays it

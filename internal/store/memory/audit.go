@@ -97,23 +97,28 @@ func (s *Store) ClaimPendingAuditExport(_ context.Context, now time.Time, limit 
 	}
 	headEvent := s.state.events[head]
 	if headEvent.BatchID != "" {
-		// One complete batch: every due hot row of that batch, in chain order.
-		var events []audit.Event
-		notDue := false
-		hole := false
+		// One complete batch: every stored hot row of that batch, in chain
+		// order. A batch is exported as one file, so any published/waiting row
+		// (including the first or last) or a chain gap makes the whole unit
+		// unexportable; the due tail is never written as a partial file.
+		var (
+			events      []audit.Event
+			notDue      bool
+			nonContig   bool
+			expectedSeq int64
+		)
 		for i := range s.state.events {
 			event := s.state.events[i]
 			if event.BatchID != headEvent.BatchID {
 				continue
 			}
-			if !memoryAuditExportDue(event, now) {
-				if len(events) > 0 {
-					notDue = true
-				}
-				continue
+			if expectedSeq != 0 && event.ChainSeq != expectedSeq+1 {
+				nonContig = true
 			}
-			if notDue {
-				hole = true
+			expectedSeq = event.ChainSeq
+			if !memoryAuditExportDue(event, now) {
+				notDue = true
+				continue
 			}
 			events = append(events, cloneAuditEvent(event))
 		}
@@ -124,19 +129,16 @@ func (s *Store) ClaimPendingAuditExport(_ context.Context, now time.Time, limit 
 			Batch:  cloneAuditBatch(s.state.auditBatches[headEvent.BatchID]),
 			Events: events,
 		}
-		if hole {
+		switch {
+		case nonContig:
 			claim.Problem = fmt.Sprintf(
-				"audit batch %s cannot be exported as one file: an already published or waiting row sits between due rows",
+				"audit batch %s is not contiguous in the chain; refusing to export a partial batch",
 				headEvent.BatchID)
-			return claim, nil
-		}
-		for i := 1; i < len(events); i++ {
-			if events[i].ChainSeq != events[i-1].ChainSeq+1 {
-				claim.Problem = fmt.Sprintf(
-					"audit batch %s is not contiguous in the chain: chain_seq %d follows %d",
-					headEvent.BatchID, events[i].ChainSeq, events[i-1].ChainSeq)
-				return claim, nil
-			}
+		case notDue:
+			claim.Problem = fmt.Sprintf(
+				"audit batch %s cannot be exported as one file: a row is already published or waiting, "+
+					"so exporting the due rows would write a partial batch",
+				headEvent.BatchID)
 		}
 		return claim, nil
 	}

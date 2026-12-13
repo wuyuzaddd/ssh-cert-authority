@@ -163,6 +163,22 @@ func (m *Manifest) Save(dir string) error {
 	return syncDir(dir)
 }
 
+// recordExportEntry adds or updates one manifest entry under the shared export
+// directory lock. It is the only write path used by the exporter, so a manifest
+// rewrite never loses an entry recorded by a concurrent exporter or purge.
+func recordExportEntry(dir string, entry ManifestEntry) error {
+	return withExportDirLock(dir, func() error {
+		manifest, err := LoadManifest(dir)
+		if err != nil {
+			return err
+		}
+		if !manifest.Upsert(entry) {
+			return nil
+		}
+		return manifest.Save(dir)
+	})
+}
+
 // EntryFromHeader projects a file header into its manifest entry.
 func EntryFromHeader(fileName, checksum string, header audit.ExportHeader) ManifestEntry {
 	return ManifestEntry{
