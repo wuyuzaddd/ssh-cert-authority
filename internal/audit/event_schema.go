@@ -279,6 +279,19 @@ var eventTimestampKeys = func() []string {
 	return keys
 }()
 
+// attestationTimestampKeys is the nested counterpart of eventTimestampKeys.
+// Attestation.signed_at is part of the event and therefore part of the batch
+// canonical payload (unlike signature.signed_at, which is outside it).
+var attestationTimestampKeys = func() []string {
+	keys := make([]string, 0, 1)
+	for key, rule := range attestationSchema {
+		if rule.kind == fieldTimestamp {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}()
+
 // validateEventSchema checks one event object against every property rule and
 // the conditional allOf/not clauses. It returns the first failure with the
 // offending field path (for example events[3].Target_IP).
@@ -482,8 +495,9 @@ func isBase64(text string) bool {
 }
 
 // normalizeEventTimestamps rewrites every timestamp property to UTC
-// RFC3339Nano in place. Wire offsets and precision variants become the same
-// canonical bytes, which is the T59 rule the batch signature covers.
+// RFC3339Nano in place, including the nested Attestation.signed_at. Wire offsets
+// and precision variants become the same canonical bytes, which is the T59/T64
+// rule the batch signature covers.
 func normalizeEventTimestamps(prefix string, raw map[string]any) (map[string]any, error) {
 	normalized := make(map[string]any, len(raw))
 	for key, value := range raw {
@@ -499,6 +513,24 @@ func normalizeEventTimestamps(prefix string, raw map[string]any) (map[string]any
 			return nil, err
 		}
 		normalized[key] = text
+	}
+	if attestation, ok := raw["Attestation"].(map[string]any); ok {
+		nested := make(map[string]any, len(attestation))
+		for key, value := range attestation {
+			nested[key] = value
+		}
+		for _, key := range attestationTimestampKeys {
+			value, ok := attestation[key]
+			if !ok {
+				continue
+			}
+			_, text, err := timestampValue(prefix+".Attestation."+key, value)
+			if err != nil {
+				return nil, err
+			}
+			nested[key] = text
+		}
+		normalized["Attestation"] = nested
 	}
 	return normalized, nil
 }

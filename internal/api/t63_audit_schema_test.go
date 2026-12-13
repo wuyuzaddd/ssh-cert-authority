@@ -63,9 +63,10 @@ func TestAuditEventsSchemaInvalidEventsReturn400(t *testing.T) {
 	}
 }
 
-// T63: an exact event duplicate (same event_id, same normalized payload, same
-// device) stays idempotent and returns 202 with duplicates counted.
-func TestAuditEventsExactDuplicateReturns202Duplicates(t *testing.T) {
+// T64: an already stored event_id in a different batch is a whole-batch 422,
+// even when the normalized event payload is identical. Only the same batch_id
+// with the same canonical bytes is a 202 replay.
+func TestAuditEventsExactDuplicateAcrossBatchesIs422(t *testing.T) {
 	signer := newT58Signer(t, t58Device1)
 	h := newT58Harness(t, signer)
 	event := t58Event(0, 300)
@@ -74,24 +75,21 @@ func TestAuditEventsExactDuplicateReturns202Duplicates(t *testing.T) {
 		t.Fatalf("first status = %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// Same event content plus different server-owned chain metadata: the
-	// normalized payload is equal, so this is a duplicate, not a conflict.
+	// Same event content plus different server-owned chain metadata in a new
+	// batch: the event_id is already stored, so the batch conflicts.
 	duplicate := t63CloneEvent(event)
 	duplicate["Record_Hash"] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	duplicate["Prev_Record_Hash"] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	rec := h.post(t, signer, signer.batch(t, t58Batch2, []map[string]any{duplicate}), "t63-audit-dup-0002")
 	assertContractResponse(t, loadContractDocs(t), http.MethodPost, "/v1/audit/events",
-		rec.Result(), rec.Body.Bytes(), http.StatusAccepted)
+		rec.Result(), rec.Body.Bytes(), http.StatusUnprocessableEntity)
+	requireProblemCode(t, rec.Result(), rec.Body.Bytes(), http.StatusUnprocessableEntity, "IDEMPOTENCY_CONFLICT")
 
-	var receipt auditReceiptBody
-	if err := json.Unmarshal(rec.Body.Bytes(), &receipt); err != nil {
-		t.Fatal(err)
-	}
-	if receipt.Accepted != 0 || receipt.Duplicates != 1 || len(receipt.Rejected) != 0 {
-		t.Fatalf("receipt = %+v, want accepted=0 duplicates=1", receipt)
-	}
 	if len(h.store.Events()) != 1 {
 		t.Fatalf("duplicate batch wrote %d events, want 1", len(h.store.Events()))
+	}
+	if _, err := h.store.GetAuditBatch(context.Background(), t58Batch2); !errors.Is(err, domain.ErrAuditBatchNotFound) {
+		t.Fatalf("duplicate batch wrote an audit_batches row: %v", err)
 	}
 }
 
@@ -144,36 +142,32 @@ func TestAuditEventsEventConflictAcrossDevicesIs422(t *testing.T) {
 	}
 }
 
-// T63: duplicate and conflicting event_ids inside one batch are classified
-// before any write.
-func TestAuditEventsInBatchEventIDsAreClassifiedBeforeWrite(t *testing.T) {
+// T64: a repeated event_id inside one batch is an overall conflict, whether the
+// second occurrence is identical or different. Every event is classified before
+// the first write.
+func TestAuditEventsInBatchDuplicateEventIDsAre422BeforeWrite(t *testing.T) {
 	signer := newT58Signer(t, t58Device1)
 	h := newT58Harness(t, signer)
 
 	exact := t58Event(0, 300)
 	rec := h.post(t, signer, signer.batch(t, t58Batch1, []map[string]any{exact, t63CloneEvent(exact)}), "t63-audit-inbatch-0001")
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("in-batch duplicate status = %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("in-batch duplicate status = %d, want 422: %s", rec.Code, rec.Body.String())
 	}
-	var receipt auditReceiptBody
-	if err := json.Unmarshal(rec.Body.Bytes(), &receipt); err != nil {
-		t.Fatal(err)
-	}
-	if receipt.Accepted != 1 || receipt.Duplicates != 1 {
-		t.Fatalf("in-batch duplicate receipt = %+v, want accepted=1 duplicates=1", receipt)
-	}
-	if len(h.store.Events()) != 1 {
+	if len(h.store.Events()) != 0 {
 		t.Fatalf("in-batch duplicate wrote %d events", len(h.store.Events()))
 	}
+	if _, err := h.store.GetAuditBatch(context.Background(), t58Batch1); !errors.Is(err, domain.ErrAuditBatchNotFound) {
+		t.Fatalf("in-batch duplicate wrote an audit_batches row: %v", err)
+	}
 
-	// Same event_id twice inside one batch with different payloads: the second
-	// occurrence conflicts before the first is appended.
-	conflicting := t58Event(5, 301)
-	rec = h.post(t, signer, signer.batch(t, t58Batch2, []map[string]any{t58Event(5, 300), conflicting}), "t63-audit-inbatch-0002")
+	// Same event_id twice inside one batch with different payloads: the batch is
+	// rejected before the first occurrence is appended.
+	rec = h.post(t, signer, signer.batch(t, t58Batch2, []map[string]any{t58Event(5, 300), t58Event(5, 301)}), "t63-audit-inbatch-0002")
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("in-batch conflict status = %d, want 422: %s", rec.Code, rec.Body.String())
 	}
-	if len(h.store.Events()) != 1 {
+	if len(h.store.Events()) != 0 {
 		t.Fatalf("in-batch conflict wrote events: %d", len(h.store.Events()))
 	}
 	if _, err := h.store.GetAuditBatch(context.Background(), t58Batch2); !errors.Is(err, domain.ErrAuditBatchNotFound) {

@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -61,7 +62,11 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 		}
 		existing, err := repo.GetAuditBatch(ctx, batch.BatchID)
 		if err == nil {
-			if existing.BatchHash != batch.BatchHash {
+			// Only an exact canonical replay of the stored batch is 202. The
+			// wire body may use a different timestamp offset or property order;
+			// the canonical bytes are what the device signed, so they are the
+			// replay identity.
+			if !bytes.Equal(existing.CanonicalBytes, batch.CanonicalBytes) {
 				return ErrAuditBatchConflict
 			}
 			receipt, err := decodeAuditReceipt(existing.Receipt)
@@ -75,13 +80,13 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 			return err
 		}
 
-		// Classify every event before writing anything. A batch that reuses an
-		// event_id with a different payload or device is rejected as a whole
-		// (ErrAuditEventConflict, HTTP 422): the device retried with a changed
-		// event, so the batch can never be accepted and must not leave a
-		// partially accepted event or an audit_batches row behind. Exact
-		// duplicates of an event stored by the same device stay idempotent.
-		plan, err := planBatchEvents(ctx, repo, device, batch)
+		// Classify every event before writing anything. Every event must appear
+		// exactly once across the whole audit stream: a repeated event_id inside
+		// this batch, or one already stored in a hot row or tombstone under any
+		// batch, rejects the batch as a whole (ErrAuditEventConflict, HTTP 422).
+		// The batch receipt and all events are written in this same transaction,
+		// so a rejected batch leaves no audit_batches row and no event behind.
+		plan, err := planBatchEvents(ctx, repo, batch)
 		if err != nil {
 			return err
 		}
@@ -105,7 +110,7 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 
 		receipt := AuditBatchReceipt{
 			BatchID:    batch.BatchID,
-			Duplicates: plan.duplicates,
+			Duplicates: 0,
 			Rejected:   []AuditRejection{},
 		}
 		for _, event := range plan.accepted {
@@ -142,55 +147,45 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 }
 
 // batchPlan is the classified form of a parsed batch: the events that still
-// need appending and the exact duplicates that are already stored. It is built
-// before the audit_batches row is inserted so a conflict aborts the whole batch.
+// need appending. It is built before the audit_batches row is inserted so a
+// conflict aborts the whole batch.
 type batchPlan struct {
-	accepted   []audit.ParsedEvent
-	duplicates int
+	accepted []audit.ParsedEvent
 }
 
-// planBatchEvents resolves every event_id before any write. When the same
-// event_id is already stored with a different payload or by a different device
-// the whole batch conflicts. Repeated event_ids inside one batch are compared
-// against the first occurrence instead of being written twice.
-func planBatchEvents(ctx context.Context, repo Repository, device *Device, batch *audit.ParsedBatch) (*batchPlan, error) {
+// planBatchEvents resolves every event_id before any write. Event IDs are
+// globally unique in the audit stream: a repeat inside this batch, or an
+// event_id already present in a hot audit row or a purge tombstone under any
+// batch, is a whole-batch conflict. Only an exact same batch_id canonical
+// replay is accepted before this point.
+func planBatchEvents(ctx context.Context, repo Repository, batch *audit.ParsedBatch) (*batchPlan, error) {
 	plan := &batchPlan{}
-	seen := make(map[string][]byte, len(batch.Events))
+	seen := make(map[string]struct{}, len(batch.Events))
 	for _, event := range batch.Events {
-		if previous, ok := seen[event.EventID]; ok {
-			if !audit.EventPayloadEqual(previous, event.Payload) {
-				return nil, fmt.Errorf("%w: event_id %s", ErrAuditEventConflict, event.EventID)
-			}
-			plan.duplicates++
-			continue
+		if _, duplicate := seen[event.EventID]; duplicate {
+			return nil, fmt.Errorf("%w: event_id %s appears more than once in the batch",
+				ErrAuditEventConflict, event.EventID)
 		}
-		seen[event.EventID] = event.Payload
+		seen[event.EventID] = struct{}{}
 
-		existingEvent, existingBatch, err := repo.GetAuditEvent(ctx, event.EventID)
+		_, _, err := repo.GetAuditEvent(ctx, event.EventID)
 		switch {
 		case err == nil:
-			sameDevice := existingBatch != nil && existingBatch.DeviceUUID == device.UUID
-			if !sameDevice || !audit.EventPayloadEqual(existingEvent.Payload, event.Payload) {
-				return nil, fmt.Errorf("%w: event_id %s", ErrAuditEventConflict, event.EventID)
-			}
-			plan.duplicates++
+			return nil, fmt.Errorf("%w: event_id %s is already stored",
+				ErrAuditEventConflict, event.EventID)
 		case errors.Is(err, ErrNotFound):
 			// The hot row may already have been purged after its WORM export.
-			// The tombstone keeps the dedup identity, so a retry is still a
-			// duplicate (or a conflict) instead of a second chain record.
-			tombstone, terr := repo.GetAuditEventTombstone(ctx, event.EventID)
+			// The tombstone keeps the dedup identity, but T64 no longer treats a
+			// cross-batch retry as idempotent: the batch conflicts.
+			_, tombstoneErr := repo.GetAuditEventTombstone(ctx, event.EventID)
 			switch {
-			case terr == nil:
-				contentHash, hashErr := audit.PayloadContentHash(event.Payload)
-				sameDevice := tombstone.DeviceUUID != "" && tombstone.DeviceUUID == device.UUID
-				if hashErr != nil || !sameDevice || tombstone.ContentHash != contentHash {
-					return nil, fmt.Errorf("%w: event_id %s", ErrAuditEventConflict, event.EventID)
-				}
-				plan.duplicates++
-			case errors.Is(terr, ErrNotFound):
+			case tombstoneErr == nil:
+				return nil, fmt.Errorf("%w: event_id %s is already stored as a tombstone",
+					ErrAuditEventConflict, event.EventID)
+			case errors.Is(tombstoneErr, ErrNotFound):
 				plan.accepted = append(plan.accepted, event)
 			default:
-				return nil, terr
+				return nil, tombstoneErr
 			}
 		default:
 			return nil, err

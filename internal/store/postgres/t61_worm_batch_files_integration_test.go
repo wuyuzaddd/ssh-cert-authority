@@ -198,9 +198,11 @@ func TestIntegrationWORMOneClaimOneBatch(t *testing.T) {
 }
 
 // TestIntegrationWORMPurgeTombstonesKeepDedup exports a batch, purges the hot
-// rows, and replays the same batch: the tombstones must make every event a
-// duplicate instead of writing a second chain record, and the batch provenance
-// row is deleted only after its tombstone exists.
+// rows, and replays the same batch: the tombstones must reject every event_id
+// instead of writing a second chain record, and the batch provenance row is
+// deleted only after its tombstone exists. With no hot audit_batches row the
+// canonical bytes cannot be compared, so T64 treats this as a conflict rather
+// than a replay.
 func TestIntegrationWORMPurgeTombstonesKeepDedup(t *testing.T) {
 	store, _ := integrationStore(t)
 	ctx := context.Background()
@@ -323,13 +325,11 @@ func TestIntegrationWORMPurgeTombstonesKeepDedup(t *testing.T) {
 		t.Fatalf("repository tombstone = %+v", tombstone)
 	}
 
-	// Replaying the purged batch must count duplicates, not append events.
-	replay, err := svc.IngestBatch(ctx, device, batch)
-	if err != nil {
-		t.Fatalf("replay after purge: %v", err)
-	}
-	if replay.Receipt.Accepted != 0 || replay.Receipt.Duplicates != 3 || len(replay.Receipt.Rejected) != 0 {
-		t.Fatalf("replay receipt = %+v, want 3 duplicates and 0 accepted", replay.Receipt)
+	// Replaying the purged batch is no longer a 202 replay: its audit_batches
+	// row is gone, so the event_id tombstones make it a whole-batch conflict
+	// and nothing is appended.
+	if _, err := svc.IngestBatch(ctx, device, batch); !errors.Is(err, domain.ErrAuditEventConflict) {
+		t.Fatalf("replay after purge error = %v, want ErrAuditEventConflict", err)
 	}
 	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM audit_events`).Scan(&events); err != nil {
 		t.Fatal(err)

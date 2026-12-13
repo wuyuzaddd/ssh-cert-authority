@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -9,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -49,6 +51,67 @@ func TestParseBatchTimestampOffsetsNormalizeIdentically(t *testing.T) {
 	}
 	if string(zulu.CanonicalBytes) != string(offset.CanonicalBytes) {
 		t.Fatalf("canonical bytes differ:\n%s\n%s", zulu.CanonicalBytes, offset.CanonicalBytes)
+	}
+}
+
+// T64: events[].Attestation.signed_at is inside the signed payload, so it must
+// be normalized to UTC RFC3339Nano like the top-level event timestamps. A
+// compliant device signing +08:00 must still verify after the server
+// canonicalizes the same instant to Z.
+func TestParseBatchNormalizesAttestationSignedAt(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := validEvent(0)
+	event["Attestation"] = map[string]any{
+		"signer":         "CLI",
+		"signature":      base64.StdEncoding.EncodeToString(make([]byte, 32)),
+		"signed_at":      "2026-12-12T20:00:00+08:00",
+		"nonce":          base64.StdEncoding.EncodeToString([]byte("nonce-1234")),
+		"payload_sha256": strings.Repeat("a", 64),
+	}
+	raw := signedBatchForEvents(t, private, testDeviceUUID, "2026-12-12T12:00:00Z",
+		[]map[string]any{event}, "2026-12-12T12:00:00Z")
+	batch, err := ParseBatch(raw)
+	if err != nil {
+		t.Fatalf("ParseBatch: %v", err)
+	}
+	if !bytes.Contains(batch.CanonicalBytes, []byte(`"signed_at":"2026-12-12T12:00:00Z"`)) {
+		t.Fatalf("canonical bytes do not contain the normalized signed_at: %s", batch.CanonicalBytes)
+	}
+	if bytes.Contains(batch.CanonicalBytes, []byte("+08:00")) {
+		t.Fatalf("canonical bytes leaked a non-UTC offset: %s", batch.CanonicalBytes)
+	}
+	if err := VerifyBatchSignature(publicKeyPEM(t, public), batch); err != nil {
+		t.Fatalf("VerifyBatchSignature: %v", err)
+	}
+}
+
+// T64: signature.signed_at is outside the canonical payload, so its wire offset
+// must not change batch_hash or the signed bytes.
+func TestParseBatchSignatureSignedAtIsOutsidePayload(t *testing.T) {
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := validEvent(0)
+	zulu, err := ParseBatch(signedBatchForEvents(t, private, testDeviceUUID, "2026-12-12T12:00:00Z",
+		[]map[string]any{event}, "2026-12-12T12:00:00Z"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	offset, err := ParseBatch(signedBatchForEvents(t, private, testDeviceUUID, "2026-12-12T12:00:00Z",
+		[]map[string]any{event}, "2026-12-12T20:00:00+08:00"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(zulu.CanonicalBytes) != string(offset.CanonicalBytes) {
+		t.Fatalf("signature.signed_at changed canonical bytes:\n%s\n%s",
+			zulu.CanonicalBytes, offset.CanonicalBytes)
+	}
+	if zulu.BatchHash != offset.BatchHash {
+		t.Fatalf("signature.signed_at changed batch_hash: %s != %s", zulu.BatchHash, offset.BatchHash)
 	}
 }
 
@@ -141,6 +204,69 @@ func signedBatch(t *testing.T, private ed25519.PrivateKey, keyID string, events 
 		t.Fatal(err)
 	}
 	return encoded
+}
+
+// signedBatchForEvents signs the payload with every timestamp normalized to
+// UTC, while the body keeps the raw wire offsets. It pins the T64 rule that
+// events[].Attestation.signed_at participates in canonicalization and that
+// signature.signed_at does not.
+func signedBatchForEvents(t *testing.T, private ed25519.PrivateKey, keyID, sentAt string,
+	events []map[string]any, signatureSignedAt string) []byte {
+	t.Helper()
+	payloadEvents := make([]any, 0, len(events))
+	for _, event := range events {
+		payloadEvents = append(payloadEvents, canonicalTestEvent(t, event))
+	}
+	canonical, err := CanonicalizeValue(map[string]any{
+		"batch_id":    "00000000-0000-4000-8000-000000000001",
+		"device_uuid": keyID,
+		"sent_at":     normalizeTestTimestamp(t, sentAt),
+		"events":      payloadEvents,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{
+		"batch_id":    "00000000-0000-4000-8000-000000000001",
+		"device_uuid": keyID,
+		"sent_at":     sentAt,
+		"events":      events,
+		"signature": map[string]any{
+			"algorithm":  "ED25519",
+			"key_id":     keyID,
+			"signature":  base64.StdEncoding.EncodeToString(ed25519.Sign(private, canonical)),
+			"signed_at":  signatureSignedAt,
+			"batch_hash": SHA256Hex(canonical),
+		},
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
+}
+
+func canonicalTestEvent(t *testing.T, event map[string]any) map[string]any {
+	t.Helper()
+	encoded, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cloned map[string]any
+	if err := json.Unmarshal(encoded, &cloned); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"EventTime", "RecordedAt"} {
+		if text, ok := cloned[key].(string); ok {
+			cloned[key] = normalizeTestTimestamp(t, text)
+		}
+	}
+	if attestation, ok := cloned["Attestation"].(map[string]any); ok {
+		if text, ok := attestation["signed_at"].(string); ok {
+			attestation["signed_at"] = normalizeTestTimestamp(t, text)
+		}
+	}
+	return cloned
 }
 
 func batchJSON(t *testing.T, events []map[string]any, deviceUUID, sentAt string, count int) []byte {
