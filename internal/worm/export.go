@@ -287,7 +287,7 @@ func exportHeader(claim *domain.AuditExportClaim) (audit.ExportHeader, error) {
 		return audit.ExportHeader{}, errors.New("audit export claim has a batch without a batch_id")
 	}
 	for _, event := range events {
-		if event.BatchID != claim.Batch.BatchID {
+		if !audit.SameUUIDValue(event.BatchID, claim.Batch.BatchID) {
 			return audit.ExportHeader{}, fmt.Errorf("audit batch %s contains event %s of batch %q",
 				claim.Batch.BatchID, event.EventID, event.BatchID)
 		}
@@ -313,7 +313,7 @@ func exportHeader(claim *domain.AuditExportClaim) (audit.ExportHeader, error) {
 			"audit batch %s signature.batch_hash %s does not match its canonical bytes (%s)",
 			claim.Batch.BatchID, signature.BatchHash, canonicalHash)
 	}
-	if signature.KeyID != claim.Batch.DeviceUUID {
+	if !audit.SameUUIDValue(signature.KeyID, claim.Batch.DeviceUUID) {
 		return audit.ExportHeader{}, fmt.Errorf(
 			"audit batch %s signature.key_id %s does not match device_uuid %s",
 			claim.Batch.BatchID, signature.KeyID, claim.Batch.DeviceUUID)
@@ -328,7 +328,8 @@ func exportHeader(claim *domain.AuditExportClaim) (audit.ExportHeader, error) {
 			"audit batch %s signed canonical payload is not a valid batch: %w",
 			claim.Batch.BatchID, err)
 	}
-	if membership.BatchID != claim.Batch.BatchID || membership.DeviceUUID != claim.Batch.DeviceUUID {
+	if !audit.SameUUIDValue(membership.BatchID, claim.Batch.BatchID) ||
+		!audit.SameUUIDValue(membership.DeviceUUID, claim.Batch.DeviceUUID) {
 		return audit.ExportHeader{}, fmt.Errorf(
 			"audit batch %s signed canonical payload names batch %q device %q",
 			claim.Batch.BatchID, membership.BatchID, membership.DeviceUUID)
@@ -340,8 +341,12 @@ func exportHeader(claim *domain.AuditExportClaim) (audit.ExportHeader, error) {
 	}
 	header.RecordType = audit.ExportRecordTypeBatchHeader
 	header.Source = audit.ExportSourceDevice
-	header.BatchID = claim.Batch.BatchID
-	header.DeviceUUID = claim.Batch.DeviceUUID
+	// The header names the batch identity exactly as the device signed it. The
+	// database reads uuid columns back lowercase, so taking the stored text here
+	// would make an uppercase signed batch look like a different UUID to a
+	// verifier that compares the header with the canonical payload.
+	header.BatchID = membership.BatchID
+	header.DeviceUUID = membership.DeviceUUID
 	header.BatchHash = claim.Batch.BatchHash
 	header.CanonicalBytes = base64.StdEncoding.EncodeToString(claim.Batch.CanonicalBytes)
 	header.Signature = &signature
@@ -357,7 +362,7 @@ func shrinkClaim(claim *domain.AuditExportClaim, existing audit.ExportHeader) (*
 	events := claim.Events
 	start := events[0].ChainSeq
 	end := events[len(events)-1].ChainSeq
-	if existing.BatchID != "" && (claim.Batch == nil || existing.BatchID != claim.Batch.BatchID) {
+	if existing.BatchID != "" && (claim.Batch == nil || !audit.SameUUIDValue(existing.BatchID, claim.Batch.BatchID)) {
 		return nil, fmt.Errorf("export file for batch %s collides with a different claim (batch %q)",
 			existing.BatchID, batchIDOf(claim))
 	}

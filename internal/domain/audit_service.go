@@ -42,10 +42,10 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 	if batch == nil {
 		return nil, ErrAuditBatchInvalid
 	}
-	if batch.DeviceUUID != device.UUID {
+	if !audit.SameUUIDValue(batch.DeviceUUID, device.UUID) {
 		return nil, ErrAuditBatchDeviceMismatch
 	}
-	if batch.Signature.KeyID != device.UUID {
+	if !audit.SameUUIDValue(batch.Signature.KeyID, device.UUID) {
 		return nil, ErrAuditBatchKeyMismatch
 	}
 	if err := audit.VerifyBatchSignature(device.SigningPublicKeyPEM, batch); err != nil {

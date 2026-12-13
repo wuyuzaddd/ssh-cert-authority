@@ -182,23 +182,35 @@ func signedIdentifier(field string, payload map[string]any, column string) (stri
 	if column == "" {
 		return text, nil
 	}
-	if !sameUUIDValue(text, column) {
+	if !SameUUIDValue(text, column) {
 		return "", fmt.Errorf("%s %q is a different UUID than the stored value %q", field, text, column)
 	}
 	return text, nil
 }
 
-// sameUUIDValue compares two UUID strings by their 16-byte value, never by the
+// SameUUIDValue compares two UUID strings by their 16-byte value, never by the
 // text's case. The contract only allows canonical hyphenated UUIDs, but
 // stripping hyphens and hex-decoding also keeps the comparison honest for the
 // internal payloads that are not schema-validated at the S7 boundary.
-func sameUUIDValue(left, right string) bool {
+func SameUUIDValue(left, right string) bool {
 	if left == right {
 		return true
 	}
 	l, lok := parseUUIDValue(left)
 	r, rok := parseUUIDValue(right)
 	return lok && rok && l == r
+}
+
+// UUIDValueKey returns a map key that is equal for every text spelling of the
+// same UUID value. It is used where records are grouped by a UUID, for example
+// duplicate batch detection across export files. A value that is not a UUID
+// falls back to its text, so callers never collapse unrelated strings.
+func UUIDValueKey(text string) string {
+	value, ok := parseUUIDValue(text)
+	if !ok {
+		return text
+	}
+	return string(value[:])
 }
 
 func parseUUIDValue(text string) ([16]byte, bool) {
