@@ -75,6 +75,17 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 			return err
 		}
 
+		// Classify every event before writing anything. A batch that reuses an
+		// event_id with a different payload or device is rejected as a whole
+		// (ErrAuditEventConflict, HTTP 422): the device retried with a changed
+		// event, so the batch can never be accepted and must not leave a
+		// partially accepted event or an audit_batches row behind. Exact
+		// duplicates of an event stored by the same device stay idempotent.
+		plan, err := planBatchEvents(ctx, repo, device, batch)
+		if err != nil {
+			return err
+		}
+
 		signature, err := json.Marshal(batch.Signature)
 		if err != nil {
 			return fmt.Errorf("encode audit batch signature: %w", err)
@@ -92,26 +103,12 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 			return err
 		}
 
-		receipt := AuditBatchReceipt{BatchID: batch.BatchID, Rejected: []AuditRejection{}}
-		for _, event := range batch.Events {
-			existingEvent, existingBatch, err := repo.GetAuditEvent(ctx, event.EventID)
-			switch {
-			case err == nil:
-				sameDevice := existingBatch != nil && existingBatch.DeviceUUID == device.UUID
-				if sameDevice && audit.EventPayloadEqual(existingEvent.Payload, event.Payload) {
-					receipt.Duplicates++
-				} else {
-					receipt.Rejected = append(receipt.Rejected, AuditRejection{
-						EventID: event.EventID,
-						Code:    "DUPLICATE",
-						Message: "event_id was already stored with a different payload or device",
-					})
-				}
-				continue
-			case !errors.Is(err, ErrNotFound):
-				return err
-			}
-
+		receipt := AuditBatchReceipt{
+			BatchID:    batch.BatchID,
+			Duplicates: plan.duplicates,
+			Rejected:   []AuditRejection{},
+		}
+		for _, event := range plan.accepted {
 			if err := repo.AppendAudit(ctx, audit.Event{
 				EventID:       event.EventID,
 				SchemaVersion: audit.SchemaVersion,
@@ -142,6 +139,48 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 		return nil, err
 	}
 	return &result, nil
+}
+
+// batchPlan is the classified form of a parsed batch: the events that still
+// need appending and the exact duplicates that are already stored. It is built
+// before the audit_batches row is inserted so a conflict aborts the whole batch.
+type batchPlan struct {
+	accepted   []audit.ParsedEvent
+	duplicates int
+}
+
+// planBatchEvents resolves every event_id before any write. When the same
+// event_id is already stored with a different payload or by a different device
+// the whole batch conflicts. Repeated event_ids inside one batch are compared
+// against the first occurrence instead of being written twice.
+func planBatchEvents(ctx context.Context, repo Repository, device *Device, batch *audit.ParsedBatch) (*batchPlan, error) {
+	plan := &batchPlan{}
+	seen := make(map[string][]byte, len(batch.Events))
+	for _, event := range batch.Events {
+		if previous, ok := seen[event.EventID]; ok {
+			if !audit.EventPayloadEqual(previous, event.Payload) {
+				return nil, fmt.Errorf("%w: event_id %s", ErrAuditEventConflict, event.EventID)
+			}
+			plan.duplicates++
+			continue
+		}
+		seen[event.EventID] = event.Payload
+
+		existingEvent, existingBatch, err := repo.GetAuditEvent(ctx, event.EventID)
+		switch {
+		case err == nil:
+			sameDevice := existingBatch != nil && existingBatch.DeviceUUID == device.UUID
+			if !sameDevice || !audit.EventPayloadEqual(existingEvent.Payload, event.Payload) {
+				return nil, fmt.Errorf("%w: event_id %s", ErrAuditEventConflict, event.EventID)
+			}
+			plan.duplicates++
+		case errors.Is(err, ErrNotFound):
+			plan.accepted = append(plan.accepted, event)
+		default:
+			return nil, err
+		}
+	}
+	return plan, nil
 }
 
 func decodeAuditReceipt(raw []byte) (AuditBatchReceipt, error) {

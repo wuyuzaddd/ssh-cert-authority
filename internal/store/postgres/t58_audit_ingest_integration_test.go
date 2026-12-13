@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -125,16 +126,15 @@ func TestIntegrationAuditBatchIngestIdempotencyAndExport(t *testing.T) {
 		t.Fatalf("duplicate receipt = %+v", dupResult.Receipt)
 	}
 
-	// A different payload for the same event_id is rejected, not written.
+	// T63: a different payload for the same event_id aborts the whole batch
+	// before the audit_batches row or any event is written.
 	conflictingEvent := t58Event(0, 302)
-	rejected := t58ParseBatch(t, private, "b0000000-0000-4000-8000-000000000003", []map[string]any{conflictingEvent})
-	rejectedResult, err := svc.IngestBatch(ctx, device, rejected)
-	if err != nil {
-		t.Fatalf("rejected event: %v", err)
+	conflictBatch := t58ParseBatch(t, private, "b0000000-0000-4000-8000-000000000003", []map[string]any{conflictingEvent})
+	if _, err := svc.IngestBatch(ctx, device, conflictBatch); !errors.Is(err, domain.ErrAuditEventConflict) {
+		t.Fatalf("conflicting event error = %v, want ErrAuditEventConflict", err)
 	}
-	if rejectedResult.Receipt.Accepted != 0 || len(rejectedResult.Receipt.Rejected) != 1 ||
-		rejectedResult.Receipt.Rejected[0].Code != "DUPLICATE" {
-		t.Fatalf("rejected receipt = %+v", rejectedResult.Receipt)
+	if _, err := store.GetAuditBatch(ctx, conflictBatch.BatchID); !errors.Is(err, domain.ErrAuditBatchNotFound) {
+		t.Fatalf("conflicting batch wrote an audit_batches row: %v", err)
 	}
 
 	// WORM export uses the shared T57 envelope and verifies offline with the

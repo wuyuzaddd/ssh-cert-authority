@@ -521,6 +521,14 @@ func (b *baseRepo) appendAudit(ctx context.Context, event audit.Event) error {
 		event.EventID, event.SchemaVersion, event.RequestID, string(event.EventType),
 		event.EventTime, event.RecordedAt, event.Payload, nextSeq, lastHash, recordHash,
 		nullableText(event.BatchID), auditSource(event.Source)); err != nil {
+		// Two devices can pass the S7 pre-flight event_id check concurrently.
+		// The loser hits the primary key, which is an event_id conflict (422),
+		// not an internal error. The caller's transaction rolls back, so no
+		// batch receipt or partial event survives.
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "audit_events_pkey" {
+			return domain.ErrAuditEventConflict
+		}
 		return fmt.Errorf("append audit outbox: %w", err)
 	}
 	if _, err := b.q.Exec(ctx, `

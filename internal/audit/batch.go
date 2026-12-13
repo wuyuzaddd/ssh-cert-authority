@@ -6,9 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net"
-	"regexp"
-	"strings"
 	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/approvalassert"
@@ -69,9 +66,6 @@ type ParsedBatch struct {
 	BatchHash      string
 }
 
-var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-var hex64Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
-
 var batchTopLevelKeys = map[string]struct{}{
 	"batch_id": {}, "device_uuid": {}, "sent_at": {}, "events": {}, "signature": {},
 }
@@ -81,8 +75,8 @@ var batchSignatureKeys = map[string]struct{}{
 }
 
 // auditEventRequired is the frozen schemas/audit-event.schema.json required
-// list. TestAuditContractPayloadKeysMatchSchema in internal/api keeps it in
-// sync with the contract.
+// list. TestAuditEventSchemaMirrorMatchesContract in internal/api fails when it
+// or any eventSchema rule drifts from the contract.
 var auditEventRequired = []string{
 	"SchemaVersion", "EventID", "RequestID", "EventType", "EventTime", "RecordedAt",
 	"ConnectionMode", "Subject_UUID", "Subject_Account", "Subject_Type",
@@ -91,70 +85,12 @@ var auditEventRequired = []string{
 	"App_Context", "App_Context_Source", "Principals", "TTL_Seconds", "Request_Origin",
 }
 
-var auditEventUUIDFields = map[string]struct{}{
-	"EventID": {}, "RequestID": {}, "Subject_UUID": {}, "Subject_Owner_UUID": {},
-	"Approver_Device_UUID": {}, "Initiator_UUID": {}, "Target_UUID": {},
-	"TransportHop_UUID": {}, "Approver_UUID": {},
-}
-
-var auditEventTimestampFields = map[string]struct{}{
-	"EventTime": {}, "RecordedAt": {}, "Certificate_Valid_After": {},
-	"Certificate_Valid_Before": {}, "ApprovedAt": {}, "AttemptedAt": {},
-}
-
-var auditEventEnums = map[string]map[string]struct{}{
-	"EventType": enumSet(
-		"REQUEST_RECEIVED", "APPROVAL_GRANTED", "APPROVAL_DENIED",
-		"APPROVAL_ROUTING_DENIED", "CERTIFICATE_ISSUED", "ISSUANCE_FAILED",
-		"REQUEST_EXPIRED", "REQUEST_CANCELLED", "CERTIFICATE_REVOKED",
-	),
-	"ConnectionMode":     enumSet("DIRECT", "VIA_TRANSPORT_HOP"),
-	"Subject_Type":       enumSet("HUMAN", "SERVICE"),
-	"App_Context_Source": enumSet("DECLARED", "PROCESS_TREE", "UNAVAILABLE"),
-	"Request_Origin":     enumSet("CLI", "WINDOWS_APPROVAL", "SYSTEM"),
-	"Certificate_Purpose": enumSet(
-		"STANDARD", "BREAK_GLASS_CACHE",
-	),
-	"PublicKey_Algorithm": enumSet(
-		"ssh-ed25519", "ecdsa-sha2-nistp256",
-		"sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
-	),
-	"Approval_Method":    enumSet("WINDOWS_HELLO", "FIDO2", "TPM", "PASSWORD", "SSO", "LOCAL_GRANT"),
-	"Policy_Decision":    enumSet("ALLOW", "DENY"),
-	"Initiator_Platform": enumSet("LINUX", "WINDOWS", "MACOS", "OTHER"),
-	"IP_Resolution": enumSet(
-		"MATCH", "OBSERVED_PUBLIC_OVER_PRIVATE", "DECLARED_PUBLIC_OVER_OBSERVED_PRIVATE",
-		"VPN_EGRESS_RESOLVED", "AMBIGUOUS", "DECLARED_ONLY",
-	),
-	"Declared_IP_Class": enumSet("PRIVATE", "PUBLIC", "VPN", "UNKNOWN"),
-	"Observed_IP_Class": enumSet("PRIVATE", "PUBLIC", "VPN", "UNKNOWN"),
-}
-
-var auditEventStringFields = map[string]struct{}{
-	"SchemaVersion": {}, "Subject_Account": {}, "Initiator_Hostname": {},
-	"Initiator_IP": {}, "Initiator_Account": {}, "Target_Hostname": {},
-	"Target_IP": {}, "App_Context": {}, "TransportHop_Hostname": {},
-	"TransportHop_IP": {}, "TransportHop_Session_ID": {}, "Observed_Source_IP": {},
-	"Declared_Initiator_IP": {}, "Declared_TransportHop_IP": {},
-	"Effective_Public_IP": {}, "IP_Resolution": {}, "Declared_IP_Class": {},
-	"Observed_IP_Class": {}, "PublicKey_Fingerprint_SHA256": {},
-	"Certificate_Serial": {}, "Certificate_Key_ID": {}, "CA_Key_ID": {},
-	"Approver_Account": {}, "Decision_Reason": {}, "Routing_Denial_Reason": {},
-	"Policy_ID": {}, "Prev_Record_Hash": {}, "Record_Hash": {},
-}
-
-func enumSet(values ...string) map[string]struct{} {
-	out := make(map[string]struct{}, len(values))
-	for _, value := range values {
-		out[value] = struct{}{}
-	}
-	return out
-}
-
 // ParseBatch validates an AuditEventBatch body and returns the canonical bytes
 // covered by batch_hash/signature. It is strict: unknown fields, duplicate JSON
-// keys and missing required fields are all schema errors, matching
-// additionalProperties:false in the frozen contract.
+// keys, missing required fields and any AuditEvent rule violation (types, enums,
+// patterns, formats, bounds, conditionals and the Attestation object) are schema
+// errors, matching the frozen contract's additionalProperties:false and
+// validateEventSchema.
 func ParseBatch(raw []byte) (*ParsedBatch, error) {
 	value, err := decodeCanonicalValue(raw)
 	if err != nil {
@@ -295,112 +231,19 @@ func parseBatchSignature(raw any) (BatchSignature, error) {
 	}, nil
 }
 
+// parseEvent validates one AuditEvent against the frozen schema, normalizes its
+// timestamps and returns both the canonical payload and the indexed columns.
 func parseEvent(index int, raw map[string]any) (map[string]any, ParsedEvent, error) {
 	prefix := fmt.Sprintf("events[%d]", index)
-	for key := range raw {
-		if _, ok := contractPayloadKeySet[key]; !ok {
-			return nil, ParsedEvent{}, invalid(prefix+"."+key, "additional property is not allowed")
-		}
-	}
-	for _, key := range auditEventRequired {
-		if _, ok := raw[key]; !ok {
-			return nil, ParsedEvent{}, invalid(prefix+"."+key, "is required")
-		}
-	}
-
-	normalized := make(map[string]any, len(raw))
-	for key, value := range raw {
-		normalized[key] = value
-	}
-
-	// Timestamps are normalized to UTC RFC3339Nano before hashing. This is the
-	// T59 canonicalization rule; wire offsets/format variants are equivalent.
-	for key := range auditEventTimestampFields {
-		if value, ok := raw[key]; ok {
-			_, text, err := timestampValue(prefix+"."+key, value)
-			if err != nil {
-				return nil, ParsedEvent{}, err
-			}
-			normalized[key] = text
-		}
-	}
-
-	for key := range auditEventUUIDFields {
-		if value, ok := raw[key]; ok {
-			text, ok := value.(string)
-			if !ok || !uuidPattern.MatchString(text) {
-				return nil, ParsedEvent{}, invalid(prefix+"."+key, "must be a UUID")
-			}
-		}
-	}
-	for key, allowed := range auditEventEnums {
-		if value, ok := raw[key]; ok {
-			text, ok := value.(string)
-			if !ok {
-				return nil, ParsedEvent{}, invalid(prefix+"."+key, "must be a string")
-			}
-			if _, ok := allowed[text]; !ok {
-				return nil, ParsedEvent{}, invalid(prefix+"."+key, "is not an allowed value")
-			}
-		}
-	}
-	for key := range auditEventStringFields {
-		if value, ok := raw[key]; ok {
-			if _, ok := value.(string); !ok {
-				return nil, ParsedEvent{}, invalid(prefix+"."+key, "must be a string")
-			}
-		}
-	}
-	if value, ok := raw["SchemaVersion"]; ok && value != SchemaVersion {
-		return nil, ParsedEvent{}, invalid(prefix+".SchemaVersion", "must be %q", SchemaVersion)
-	}
-	if value, ok := raw["TTL_Seconds"]; ok {
-		number, ok := value.(jsonNumber)
-		if !ok {
-			return nil, ParsedEvent{}, invalid(prefix+".TTL_Seconds", "must be an integer")
-		}
-		ttl, err := number.Int64()
-		if err != nil || ttl < 60 || ttl > 604800 {
-			return nil, ParsedEvent{}, invalid(prefix+".TTL_Seconds", "must be an integer between 60 and 604800")
-		}
-	}
-	if value, ok := raw["Principals"]; ok {
-		items, ok := value.([]any)
-		if !ok || len(items) < 1 || len(items) > 16 {
-			return nil, ParsedEvent{}, invalid(prefix+".Principals", "must contain between 1 and 16 principals")
-		}
-		for i, item := range items {
-			text, ok := item.(string)
-			if !ok || strings.TrimSpace(text) == "" {
-				return nil, ParsedEvent{}, invalid(fmt.Sprintf("%s.Principals[%d]", prefix, i), "must be a non-empty string")
-			}
-		}
-	}
-	if value, ok := raw["Initiator_IP"]; ok {
-		text, _ := value.(string)
-		if net.ParseIP(text) == nil && text != "" {
-			return nil, ParsedEvent{}, invalid(prefix+".Initiator_IP", "must be an IP address")
-		}
-	}
-	if value, ok := raw["Target_IP"]; ok {
-		text, _ := value.(string)
-		if net.ParseIP(text) == nil && text != "" {
-			return nil, ParsedEvent{}, invalid(prefix+".Target_IP", "must be an IP address")
-		}
-	}
-	if binding := raw["Subject_Type"]; binding == "SERVICE" {
-		if _, ok := raw["Subject_Owner_UUID"]; !ok {
-			return nil, ParsedEvent{}, invalid(prefix+".Subject_Owner_UUID", "is required for SERVICE subjects")
-		}
-	} else if binding == "HUMAN" {
-		if _, ok := raw["Subject_Owner_UUID"]; ok {
-			return nil, ParsedEvent{}, invalid(prefix+".Subject_Owner_UUID", "must be absent for HUMAN subjects")
-		}
-	}
-	if err := validateEventConditionals(prefix, raw); err != nil {
+	if err := validateEventSchema(prefix, raw); err != nil {
 		return nil, ParsedEvent{}, err
 	}
-
+	// Timestamps are normalized to UTC RFC3339Nano before hashing. This is the
+	// T59 canonicalization rule; wire offsets/format variants are equivalent.
+	normalized, err := normalizeEventTimestamps(prefix, raw)
+	if err != nil {
+		return nil, ParsedEvent{}, err
+	}
 	eventTime, _, err := timestampValue(prefix+".EventTime", raw["EventTime"])
 	if err != nil {
 		return nil, ParsedEvent{}, err
@@ -449,6 +292,16 @@ func validateEventConditionals(prefix string, raw map[string]any) error {
 			}
 		}
 		return nil
+	}
+
+	if raw["Subject_Type"] == "SERVICE" {
+		if err := require("Subject_Owner_UUID"); err != nil {
+			return err
+		}
+	} else if raw["Subject_Type"] == "HUMAN" {
+		if err := forbid("Subject_Owner_UUID"); err != nil {
+			return err
+		}
 	}
 
 	if raw["ConnectionMode"] == "VIA_TRANSPORT_HOP" {

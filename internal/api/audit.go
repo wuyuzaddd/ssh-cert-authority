@@ -127,8 +127,14 @@ func readAuditBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 func writeAuditProblem(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, domain.ErrAuditBatchConflict):
-		writeProblem(w, r, http.StatusConflict, "IDEMPOTENCY_CONFLICT",
+		// OpenAPI /v1/audit/events documents 400/401/403/413/422/429/503 and
+		// no 409, so an idempotency conflict is a 422 like every other
+		// semantic failure on this endpoint.
+		writeProblem(w, r, http.StatusUnprocessableEntity, "IDEMPOTENCY_CONFLICT",
 			"batch_id was already stored with different canonical bytes")
+	case errors.Is(err, domain.ErrAuditEventConflict):
+		writeProblem(w, r, http.StatusUnprocessableEntity, "IDEMPOTENCY_CONFLICT",
+			"an event_id in this batch was already stored with a different payload or device")
 	case errors.Is(err, domain.ErrAuditBatchHashMismatch):
 		writeProblem(w, r, http.StatusUnprocessableEntity, "VALIDATION_FAILED",
 			"batch_hash does not match the canonical batch bytes")
