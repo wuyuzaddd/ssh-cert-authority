@@ -214,7 +214,7 @@ func verifyHeaderBatchSignature(header ExportHeader, lookup DeviceKeyLookup) err
 		return fmt.Errorf("export batch signature algorithm %q is not ED25519 or ECDSA_P256",
 			header.Signature.Algorithm)
 	}
-	if header.Signature.KeyID != header.DeviceUUID {
+	if !SameUUIDValue(header.Signature.KeyID, header.DeviceUUID) {
 		return fmt.Errorf("export batch signature key_id %q does not match device_uuid %q",
 			header.Signature.KeyID, header.DeviceUUID)
 	}
@@ -376,7 +376,7 @@ func ReadExportFileWithKeys(reader io.Reader, lookup DeviceKeyLookup) (*ExportFi
 				Reason:   fmt.Sprintf("record_hash is %s, want %s", record.RecordHash, wantHash),
 			}
 		}
-		if record.BatchID != file.Header.BatchID {
+		if !SameUUIDValue(record.BatchID, file.Header.BatchID) {
 			return nil, &Issue{
 				Index:    count,
 				ChainSeq: record.ChainSeq,
@@ -451,7 +451,7 @@ func verifyBatchMembership(file *ExportFile) error {
 			Reason:   err.Error(),
 		}
 	}
-	if membership.BatchID != file.Header.BatchID {
+	if !SameUUIDValue(membership.BatchID, file.Header.BatchID) {
 		return &Issue{
 			Index:    0,
 			ChainSeq: file.Header.StartSeq,
@@ -461,7 +461,7 @@ func verifyBatchMembership(file *ExportFile) error {
 				membership.BatchID, file.Header.BatchID),
 		}
 	}
-	if membership.DeviceUUID != file.Header.DeviceUUID {
+	if !SameUUIDValue(membership.DeviceUUID, file.Header.DeviceUUID) {
 		return &Issue{
 			Index:    0,
 			ChainSeq: file.Header.StartSeq,
@@ -589,7 +589,8 @@ func VerifyExportChain(files []*ExportFile, anchor ChainAnchor) *Issue {
 		if file.Header.BatchID == "" {
 			continue
 		}
-		if first, ok := seenBatch[file.Header.BatchID]; ok {
+		batchKey := UUIDValueKey(file.Header.BatchID)
+		if first, ok := seenBatch[batchKey]; ok {
 			return &Issue{
 				Index:    index,
 				ChainSeq: file.Header.StartSeq,
@@ -599,7 +600,7 @@ func VerifyExportChain(files []*ExportFile, anchor ChainAnchor) *Issue {
 					file.Header.BatchID, first, file.Header.StartSeq),
 			}
 		}
-		seenBatch[file.Header.BatchID] = file.Header.StartSeq
+		seenBatch[batchKey] = file.Header.StartSeq
 	}
 	return nil
 }
