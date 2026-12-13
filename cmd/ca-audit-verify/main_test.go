@@ -59,6 +59,44 @@ func TestRunChecksExpectedHead(t *testing.T) {
 	}
 }
 
+// TestRunVerifiesPurgedStreamFromAnchor covers the offline verifier after the
+// first records were purged: the JSONL stream starts at seq 3 and only verifies
+// when the operator supplies the persisted audit_chain.start_seq/start_hash.
+func TestRunVerifiesPurgedStreamFromAnchor(t *testing.T) {
+	all := t57CLIEnvelopes(t, 2)
+	path := t57WriteJSONL(t, all[1:], "purged.jsonl")
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-input", path}, &stdout, &stderr); code != 1 {
+		t.Fatalf("genesis verify of purged stream exit=%d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "CHAIN_SEQUENCE") {
+		t.Fatalf("stderr = %q, want sequence break", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"-input", path,
+		"-start-seq", "2",
+		"-start-hash", all[0].RecordHash}, &stdout, &stderr); code != 0 {
+		t.Fatalf("anchored verify exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "head_seq=2") {
+		t.Fatalf("stdout = %q, want head_seq=2", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"-input", path,
+		"-start-seq", "2",
+		"-start-hash", strings.Repeat("a", 64)}, &stdout, &stderr); code != 1 {
+		t.Fatalf("tampered anchor exit=%d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "PREV_RECORD_HASH") {
+		t.Fatalf("stderr = %q, want prev hash break", stderr.String())
+	}
+}
+
 func t57WriteJSONL(t *testing.T, envelopes []audit.Envelope, name string) string {
 	t.Helper()
 	lines := make([]string, 0, len(envelopes))

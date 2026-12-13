@@ -136,18 +136,51 @@ func (s *Store) MarkAuditExportFailed(_ context.Context, eventIDs []string, at, 
 
 func (s *Store) PurgePublishedAuditEvents(_ context.Context, publishedBefore time.Time, limit int) (int, error) {
 	defer s.lock()()
-	removed := 0
-	kept := s.state.events[:0]
-	for _, event := range s.state.events {
-		if removed < limit && event.OutboxState == "PUBLISHED" &&
-			event.PublishedAt != nil && event.PublishedAt.Before(publishedBefore) {
-			removed++
-			continue
-		}
-		kept = append(kept, event)
+	if limit <= 0 {
+		limit = 1000
 	}
-	s.state.events = kept
+	// Mirror Postgres: only remove a contiguous prefix in chain order. A gap or
+	// a PENDING/FAILED row stops the purge so the surviving chain stays
+	// verifiable from its new anchor.
+	cut := 0
+	removed := 0
+	expectedSeq := int64(0)
+	for cut < len(s.state.events) && removed < limit {
+		event := s.state.events[cut]
+		if expectedSeq != 0 && event.ChainSeq != expectedSeq+1 {
+			break
+		}
+		if event.OutboxState != "PUBLISHED" || event.PublishedAt == nil ||
+			!event.PublishedAt.Before(publishedBefore) {
+			break
+		}
+		expectedSeq = event.ChainSeq
+		cut++
+		removed++
+	}
+	if removed == 0 {
+		return 0, nil
+	}
+	s.state.events = append([]audit.Event(nil), s.state.events[cut:]...)
+	// The head deliberately keeps its last_seq/last_hash so a deleted tail is
+	// still detectable; ChainAnchor reports the first survivor instead.
 	return removed, nil
+}
+
+// ChainAnchor returns the purge anchor implied by the surviving in-memory
+// chain: the first surviving chain_seq and its predecessor hash, or
+// last_seq+1/last_hash when the table is empty.
+func (s *Store) ChainAnchor() audit.ChainAnchor {
+	defer s.lock()()
+	if len(s.state.events) == 0 {
+		hash := s.state.chainLastHash
+		if hash == "" {
+			hash = audit.GenesisHash
+		}
+		return audit.ChainAnchor{StartSeq: s.state.chainLastSeq + 1, StartHash: hash}
+	}
+	first := s.state.events[0]
+	return audit.ChainAnchor{StartSeq: first.ChainSeq, StartHash: first.PrevRecordHash}
 }
 
 func stringSet(values []string) map[string]bool {

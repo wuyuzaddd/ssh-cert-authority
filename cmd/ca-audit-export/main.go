@@ -37,6 +37,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	wormRetention := flags.Duration("worm-retention", envDuration("SSHCA_AUDIT_WORM_RETENTION_SECONDS", 7*365*24*time.Hour), "immutable WORM file retention")
 	nowText := flags.String("now", "", "override now (RFC3339) for deterministic retry/purge tests")
 	publicKeyPath := flags.String("device-public-key", "", "PEM device key used to verify batch signatures")
+	startSeq := flags.Int64("start-seq", 1, "first chain_seq present in the export (audit_chain.start_seq)")
+	startHash := flags.String("start-hash", audit.GenesisHash, "predecessor hash of -start-seq (audit_chain.start_hash)")
 	expectHeadSeq := flags.Int64("expect-head-seq", -1, "expected final chain_seq (verify)")
 	expectHeadHash := flags.String("expect-head-hash", "", "expected final record hash (verify)")
 	if err := flags.Parse(args); err != nil {
@@ -55,7 +57,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	switch *action {
 	case "verify":
-		return verify(*dir, *publicKeyPath, *expectHeadSeq, *expectHeadHash, stdout, stderr)
+		return verify(*dir, *publicKeyPath, audit.ChainAnchor{StartSeq: *startSeq, StartHash: *startHash},
+			*expectHeadSeq, *expectHeadHash, stdout, stderr)
 	case "export", "purge":
 	default:
 		fmt.Fprintf(stderr, "ca-audit-export: unknown -action %q\n", *action)
@@ -109,7 +112,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func verify(dir, publicKeyPath string, expectSeq int64, expectHash string, stdout, stderr io.Writer) int {
+func verify(dir, publicKeyPath string, anchor audit.ChainAnchor, expectSeq int64, expectHash string, stdout, stderr io.Writer) int {
 	var publicKeyPEM string
 	if strings.TrimSpace(publicKeyPath) != "" {
 		keyBytes, err := os.ReadFile(publicKeyPath)
@@ -119,12 +122,12 @@ func verify(dir, publicKeyPath string, expectSeq int64, expectHash string, stdou
 		}
 		publicKeyPEM = string(keyBytes)
 	}
-	envelopes, err := worm.VerifyDirectory(dir, publicKeyPEM)
+	envelopes, err := worm.VerifyDirectoryFrom(dir, publicKeyPEM, anchor)
 	if err != nil {
 		fmt.Fprintf(stderr, "ca-audit-export: %v\n", err)
 		return 1
 	}
-	head := audit.ChainHead{LastSeq: 0, LastHash: audit.GenesisHash}
+	head := anchor.Head()
 	if len(envelopes) > 0 {
 		last := envelopes[len(envelopes)-1]
 		head = audit.ChainHead{LastSeq: last.ChainSeq, LastHash: last.RecordHash}

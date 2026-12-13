@@ -70,8 +70,10 @@ type Repository interface {
 	MarkAuditExportFailed(ctx context.Context, eventIDs []string, at, nextAttempt time.Time, reason string) error
 
 	// PurgePublishedAuditEvents drops hot audit rows that were already exported
-	// to WORM and whose hot retention window ended. WORM files are purged
-	// separately by the export worker.
+	// to WORM and whose hot retention window ended. Only the contiguous
+	// PUBLISHED prefix is removed, so the surviving chain stays contiguous from
+	// the persisted purge anchor. WORM files are purged separately by the
+	// export worker.
 	PurgePublishedAuditEvents(ctx context.Context, publishedBefore time.Time, limit int) (int, error)
 
 	// ------------------------------------------------------------ devices ---

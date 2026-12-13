@@ -48,7 +48,7 @@ func TestMemoryAuditChainGenesisSingleAndTwo(t *testing.T) {
 	if events[0].RecordHash == "" || events[0].RecordHash == audit.GenesisHash {
 		t.Fatalf("first record hash was not computed: %q", events[0].RecordHash)
 	}
-	if issue := audit.VerifyChain(events); issue != nil {
+	if issue := audit.VerifyChain(events, audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("single-event chain failed: %v", issue)
 	}
 
@@ -64,7 +64,7 @@ func TestMemoryAuditChainGenesisSingleAndTwo(t *testing.T) {
 		t.Fatalf("second chain fields = seq %d prev %s, want seq 2 prev %s",
 			events[1].ChainSeq, events[1].PrevRecordHash, events[0].RecordHash)
 	}
-	if issue := audit.VerifyChain(events); issue != nil {
+	if issue := audit.VerifyChain(events, audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("two-event chain failed: %v", issue)
 	}
 	if head := store.ChainHead(); head.LastSeq != 2 || head.LastHash != events[1].RecordHash {
@@ -94,6 +94,147 @@ func TestMemoryAuditChainDoesNotMutatePayload(t *testing.T) {
 	}
 	if _, ok := payload["Prev_Record_Hash"]; ok {
 		t.Fatal("Prev_Record_Hash was written back into the payload")
+	}
+}
+
+// TestMemoryPurgePrefixAdvancesAnchor proves the in-memory store mirrors the
+// Postgres purge: only a contiguous PUBLISHED prefix is removed, the head is
+// preserved, and the returned anchor verifies the surviving chain.
+func TestMemoryPurgePrefixAdvancesAnchor(t *testing.T) {
+	ctx := context.Background()
+	store := memory.New()
+	for i := 1; i <= 4; i++ {
+		if err := store.AppendAudit(ctx, t57MemoryEvent(i)); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+	}
+	events := store.Events()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	if err := store.MarkAuditExportPublished(ctx,
+		[]string{events[0].EventID, events[1].EventID}, now.Add(-2*time.Hour)); err != nil {
+		t.Fatalf("mark published: %v", err)
+	}
+
+	removed, err := store.PurgePublishedAuditEvents(ctx, now.Add(-time.Hour), 1000)
+	if err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("purged %d rows, want 2", removed)
+	}
+	surviving := store.Events()
+	if len(surviving) != 2 || surviving[0].ChainSeq != 3 {
+		t.Fatalf("surviving chain = %+v, want seq 3,4", surviving)
+	}
+	anchor := store.ChainAnchor()
+	if anchor.StartSeq != 3 || anchor.StartHash != events[1].RecordHash {
+		t.Fatalf("anchor = %+v, want seq 3 hash %s", anchor, events[1].RecordHash)
+	}
+	head := store.ChainHead()
+	if head.LastSeq != 4 || head.LastHash != events[3].RecordHash {
+		t.Fatalf("head = %+v, want seq 4 hash %s", head, events[3].RecordHash)
+	}
+	if issue := audit.VerifyChainHead(surviving, anchor, head); issue != nil {
+		t.Fatalf("purged chain failed verification: %v", issue)
+	}
+
+	fifth := t57MemoryEvent(5)
+	if err := store.AppendAudit(ctx, fifth); err != nil {
+		t.Fatalf("append after purge: %v", err)
+	}
+	all := store.Events()
+	if all[len(all)-1].ChainSeq != 5 || all[len(all)-1].PrevRecordHash != events[3].RecordHash {
+		t.Fatalf("post-purge append = %+v, want seq 5 after preserved head", all[len(all)-1])
+	}
+	if issue := audit.VerifyChain(all, anchor); issue != nil {
+		t.Fatalf("chain after post-purge append failed: %v", issue)
+	}
+}
+
+// TestMemoryPurgeAllPreservesHead proves a full purge leaves an empty but
+// anchor-verifiable chain and does not reset the tail.
+func TestMemoryPurgeAllPreservesHead(t *testing.T) {
+	ctx := context.Background()
+	store := memory.New()
+	for i := 1; i <= 3; i++ {
+		if err := store.AppendAudit(ctx, t57MemoryEvent(i)); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+	}
+	events := store.Events()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	ids := []string{events[0].EventID, events[1].EventID, events[2].EventID}
+	if err := store.MarkAuditExportPublished(ctx, ids, now.Add(-2*time.Hour)); err != nil {
+		t.Fatalf("mark published: %v", err)
+	}
+	if removed, err := store.PurgePublishedAuditEvents(ctx, now.Add(-time.Hour), 1000); err != nil || removed != 3 {
+		t.Fatalf("purge = %d, %v; want 3, nil", removed, err)
+	}
+	if remaining := store.Events(); len(remaining) != 0 {
+		t.Fatalf("remaining events = %d, want 0", len(remaining))
+	}
+	head := store.ChainHead()
+	anchor := store.ChainAnchor()
+	if head.LastSeq != 3 || head.LastHash != events[2].RecordHash {
+		t.Fatalf("head after full purge = %+v", head)
+	}
+	if anchor.StartSeq != 4 || anchor.StartHash != events[2].RecordHash {
+		t.Fatalf("anchor after full purge = %+v, want seq 4 hash %s", anchor, events[2].RecordHash)
+	}
+	if issue := audit.VerifyChainHead(nil, anchor, head); issue != nil {
+		t.Fatalf("fully purged chain failed verification: %v", issue)
+	}
+
+	fourth := t57MemoryEvent(4)
+	if err := store.AppendAudit(ctx, fourth); err != nil {
+		t.Fatalf("append after full purge: %v", err)
+	}
+	all := store.Events()
+	if len(all) != 1 || all[0].ChainSeq != 4 || all[0].PrevRecordHash != events[2].RecordHash {
+		t.Fatalf("post-purge append = %+v, want seq 4 prev %s", all, events[2].RecordHash)
+	}
+	if issue := audit.VerifyChain(all, anchor); issue != nil {
+		t.Fatalf("chain after full purge append failed: %v", issue)
+	}
+}
+
+// TestMemoryPurgeStopsAtFailedHole proves a FAILED row stops the prefix purge.
+func TestMemoryPurgeStopsAtFailedHole(t *testing.T) {
+	ctx := context.Background()
+	store := memory.New()
+	for i := 1; i <= 5; i++ {
+		if err := store.AppendAudit(ctx, t57MemoryEvent(i)); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+	}
+	events := store.Events()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	if err := store.MarkAuditExportPublished(ctx, []string{
+		events[0].EventID, events[1].EventID, events[3].EventID, events[4].EventID,
+	}, now.Add(-2*time.Hour)); err != nil {
+		t.Fatalf("mark published: %v", err)
+	}
+	if err := store.MarkAuditExportFailed(ctx, []string{events[2].EventID},
+		now, now.Add(time.Minute), "export failed"); err != nil {
+		t.Fatalf("mark failed: %v", err)
+	}
+	removed, err := store.PurgePublishedAuditEvents(ctx, now.Add(-time.Hour), 1000)
+	if err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("purged %d rows, want 2 (stop before FAILED seq 3)", removed)
+	}
+	surviving := store.Events()
+	if len(surviving) != 3 || surviving[0].ChainSeq != 3 {
+		t.Fatalf("surviving chain = %+v, want seq 3,4,5", surviving)
+	}
+	anchor := store.ChainAnchor()
+	if anchor.StartSeq != 3 || anchor.StartHash != events[1].RecordHash {
+		t.Fatalf("anchor = %+v, want seq 3 hash %s", anchor, events[1].RecordHash)
+	}
+	if issue := audit.VerifyChain(surviving, anchor); issue != nil {
+		t.Fatalf("chain after FAILED hole failed: %v", issue)
 	}
 }
 
@@ -132,7 +273,7 @@ func TestMemoryAuditChainConcurrentAppendsNoFork(t *testing.T) {
 			t.Fatalf("event %d chain_seq = %d, want %d", i, event.ChainSeq, i+1)
 		}
 	}
-	if issue := audit.VerifyChain(events); issue != nil {
+	if issue := audit.VerifyChain(events, audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("concurrent chain failed: %v", issue)
 	}
 	if head := store.ChainHead(); head.LastSeq != writers || head.LastHash != events[len(events)-1].RecordHash {

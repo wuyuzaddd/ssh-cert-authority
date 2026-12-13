@@ -111,21 +111,122 @@ func TestRecordHashExcludesSelf(t *testing.T) {
 func TestVerifyChainGenesisSingleAndTwo(t *testing.T) {
 	events := t57ChainedEvents(t, 2)
 
-	if issue := audit.VerifyChain(nil); issue != nil {
+	if issue := audit.VerifyChain(nil, audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("empty chain reported a break: %v", issue)
 	}
-	if issue := audit.VerifyChain(events[:1]); issue != nil {
+	if issue := audit.VerifyChain(events[:1], audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("single-record chain reported a break: %v", issue)
 	}
-	if issue := audit.VerifyChain(events); issue != nil {
+	if issue := audit.VerifyChain(events, audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("two-record chain reported a break: %v", issue)
 	}
 	head := audit.ChainHeadOf(events)
 	if head.LastSeq != 2 || head.LastHash != events[1].RecordHash {
 		t.Fatalf("head = %+v, want seq 2 hash %s", head, events[1].RecordHash)
 	}
-	if issue := audit.VerifyChainHead(events, head); issue != nil {
+	if issue := audit.VerifyChainHead(events, audit.GenesisAnchor(), head); issue != nil {
 		t.Fatalf("head verification reported a break: %v", issue)
+	}
+}
+
+// TestVerifyChainFromPurgeAnchor proves the verifier resumes at
+// audit_chain.start_seq/start_hash instead of assuming seq 1, and still
+// rejects streams that begin before the anchor.
+func TestVerifyChainFromPurgeAnchor(t *testing.T) {
+	events := t57ChainedEvents(t, 4)
+	anchor := audit.ChainAnchor{StartSeq: 3, StartHash: events[1].RecordHash}
+
+	if issue := audit.VerifyChain(events[2:], anchor); issue != nil {
+		t.Fatalf("chain from purge anchor failed: %v", issue)
+	}
+	head := audit.ChainHeadOf(events)
+	if issue := audit.VerifyChainHead(events[2:], anchor, head); issue != nil {
+		t.Fatalf("head verification from purge anchor failed: %v", issue)
+	}
+	if issue := audit.VerifyChain(events, anchor); issue == nil || issue.Kind != audit.BreakSequence {
+		t.Fatalf("pre-anchor records = %+v, want sequence break", issue)
+	}
+	if issue := audit.VerifyChain(events[1:], anchor); issue == nil || issue.Kind != audit.BreakSequence {
+		t.Fatalf("record before anchor = %+v, want sequence break at seq 3", issue)
+	}
+}
+
+// TestVerifyChainFullyPurged proves an empty hot table verifies against the
+// anchor carried forward after the purge, while a different head is still a
+// detectable tail deletion.
+func TestVerifyChainFullyPurged(t *testing.T) {
+	events := t57ChainedEvents(t, 3)
+	head := audit.ChainHeadOf(events)
+	anchor := audit.ChainAnchor{StartSeq: 4, StartHash: events[2].RecordHash}
+
+	if issue := audit.VerifyChain(nil, anchor); issue != nil {
+		t.Fatalf("fully purged chain reported a break: %v", issue)
+	}
+	if issue := audit.VerifyChainHead(nil, anchor, head); issue != nil {
+		t.Fatalf("fully purged head verification failed: %v", issue)
+	}
+	if got := anchor.Head(); got != head {
+		t.Fatalf("anchor head = %+v, want %+v", got, head)
+	}
+	wrongHead := audit.ChainHead{LastSeq: head.LastSeq + 1, LastHash: strings.Repeat("a", 64)}
+	if issue := audit.VerifyChainHead(nil, anchor, wrongHead); issue == nil || issue.Kind != audit.BreakHead {
+		t.Fatalf("empty chain with wrong head = %+v, want head break", issue)
+	}
+}
+
+// TestVerifyChainRejectsTamperedAnchor covers both anchor fields: a different
+// predecessor hash breaks the first surviving record and a shifted start_seq
+// breaks sequence numbering. A malformed anchor is reported, not trusted.
+func TestVerifyChainRejectsTamperedAnchor(t *testing.T) {
+	events := t57ChainedEvents(t, 3)
+	records := events[1:]
+	good := audit.ChainAnchor{StartSeq: 2, StartHash: events[0].RecordHash}
+	if issue := audit.VerifyChain(records, good); issue != nil {
+		t.Fatalf("valid anchor failed: %v", issue)
+	}
+
+	badHash := audit.ChainAnchor{StartSeq: 2, StartHash: strings.Repeat("a", 64)}
+	if issue := audit.VerifyChain(records, badHash); issue == nil || issue.Kind != audit.BreakPrevHash || issue.ChainSeq != 2 {
+		t.Fatalf("tampered anchor hash = %+v, want prev hash break at seq 2", issue)
+	}
+
+	badSeq := audit.ChainAnchor{StartSeq: 3, StartHash: events[0].RecordHash}
+	if issue := audit.VerifyChain(records, badSeq); issue == nil || issue.Kind != audit.BreakSequence {
+		t.Fatalf("tampered anchor seq = %+v, want sequence break", issue)
+	}
+
+	malformed := audit.ChainAnchor{StartSeq: 2, StartHash: "not-a-hash"}
+	if issue := audit.VerifyChain(records, malformed); issue == nil || issue.Kind != audit.BreakPrevHash {
+		t.Fatalf("malformed anchor hash = %+v, want prev hash break", issue)
+	}
+}
+
+// TestVerifyEnvelopesFromPurgeAnchor covers the offline JSONL path after the
+// WORM retention purge removed the first envelopes.
+func TestVerifyEnvelopesFromPurgeAnchor(t *testing.T) {
+	events := t57ChainedEvents(t, 3)
+	envelopes := make([]audit.Envelope, 0, len(events))
+	for _, event := range events {
+		projected, err := audit.ProjectEvent(event)
+		if err != nil {
+			t.Fatalf("project event: %v", err)
+		}
+		envelopes = append(envelopes, audit.Envelope{
+			Event:          projected,
+			ChainSeq:       event.ChainSeq,
+			PrevRecordHash: event.PrevRecordHash,
+			RecordHash:     event.RecordHash,
+		})
+	}
+	anchor := audit.ChainAnchor{StartSeq: 3, StartHash: events[1].RecordHash}
+	if issue := audit.VerifyEnvelopes(envelopes[2:], anchor, ""); issue != nil {
+		t.Fatalf("envelopes from purge anchor failed: %v", issue)
+	}
+	if issue := audit.VerifyEnvelopes(nil, anchor, ""); issue != nil {
+		t.Fatalf("empty envelope stream failed: %v", issue)
+	}
+	if issue := audit.VerifyEnvelopes(envelopes[1:], anchor, ""); issue == nil || issue.Kind != audit.BreakSequence {
+		t.Fatalf("envelope before anchor = %+v, want sequence break", issue)
 	}
 }
 
@@ -134,7 +235,7 @@ func TestVerifyChainDetectsTamper(t *testing.T) {
 	tampered := append([]audit.Event(nil), events...)
 	tampered[0].Payload = []byte(`{"Subject_UUID":"` + t57SubjectID + `","TTL_Seconds":301}`)
 
-	issue := audit.VerifyChain(tampered)
+	issue := audit.VerifyChain(tampered, audit.GenesisAnchor())
 	if issue == nil {
 		t.Fatal("tampered chain passed verification")
 	}
@@ -146,16 +247,16 @@ func TestVerifyChainDetectsTamper(t *testing.T) {
 func TestVerifyChainDetectsDeletedMiddleAndLast(t *testing.T) {
 	events := t57ChainedEvents(t, 3)
 	deletedMiddle := []audit.Event{events[0], events[2]}
-	if issue := audit.VerifyChain(deletedMiddle); issue == nil || issue.ChainSeq != 3 {
+	if issue := audit.VerifyChain(deletedMiddle, audit.GenesisAnchor()); issue == nil || issue.ChainSeq != 3 {
 		t.Fatalf("deleted middle break = %+v, want seq 3", issue)
 	}
 
 	head := audit.ChainHeadOf(events)
 	deletedLast := events[:2]
-	if issue := audit.VerifyChain(deletedLast); issue != nil {
+	if issue := audit.VerifyChain(deletedLast, audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("internal chain without head should be contiguous: %v", issue)
 	}
-	issue := audit.VerifyChainHead(deletedLast, head)
+	issue := audit.VerifyChainHead(deletedLast, audit.GenesisAnchor(), head)
 	if issue == nil || issue.Kind != audit.BreakHead {
 		t.Fatalf("deleted last break = %+v, want head break", issue)
 	}
@@ -167,7 +268,7 @@ func TestVerifyChainReportsFirstBreak(t *testing.T) {
 	tampered[1].Payload = []byte(`{"Decision_Reason":"changed"}`)
 	tampered[2].Payload = []byte(`{"Decision_Reason":"also changed"}`)
 
-	issue := audit.VerifyChain(tampered)
+	issue := audit.VerifyChain(tampered, audit.GenesisAnchor())
 	if issue == nil || issue.ChainSeq != 2 {
 		t.Fatalf("first break = %+v, want seq 2", issue)
 	}
@@ -177,13 +278,13 @@ func TestVerifyChainDetectsBadGenesisAndContiguity(t *testing.T) {
 	events := t57ChainedEvents(t, 1)
 	badGenesis := append([]audit.Event(nil), events...)
 	badGenesis[0].PrevRecordHash = strings.Repeat("f", 64)
-	if issue := audit.VerifyChain(badGenesis); issue == nil || issue.Kind != audit.BreakPrevHash {
+	if issue := audit.VerifyChain(badGenesis, audit.GenesisAnchor()); issue == nil || issue.Kind != audit.BreakPrevHash {
 		t.Fatalf("bad genesis break = %+v, want prev hash break", issue)
 	}
 
 	gap := append([]audit.Event(nil), events...)
 	gap[0].ChainSeq = 2
-	if issue := audit.VerifyChain(gap); issue == nil || issue.Kind != audit.BreakSequence {
+	if issue := audit.VerifyChain(gap, audit.GenesisAnchor()); issue == nil || issue.Kind != audit.BreakSequence {
 		t.Fatalf("gap break = %+v, want sequence break", issue)
 	}
 }
@@ -266,7 +367,7 @@ func TestEnvelopeJSONLRoundTripAndBatchSignature(t *testing.T) {
 	if len(read) != len(envs) {
 		t.Fatalf("decoded %d envelopes, want %d", len(read), len(envs))
 	}
-	if issue := audit.VerifyEnvelopes(read, t57PublicKeyPEM(t, publicKey)); issue != nil {
+	if issue := audit.VerifyEnvelopes(read, audit.GenesisAnchor(), t57PublicKeyPEM(t, publicKey)); issue != nil {
 		t.Fatalf("valid envelopes failed verification: %v", issue)
 	}
 
@@ -274,13 +375,13 @@ func TestEnvelopeJSONLRoundTripAndBatchSignature(t *testing.T) {
 	batchCopy := *tampered[0].Batch
 	tampered[0].Batch = &batchCopy
 	tampered[0].Batch.CanonicalBytes = base64.StdEncoding.EncodeToString([]byte(`{"batch_id":"x"}`))
-	if issue := audit.VerifyEnvelopes(tampered, t57PublicKeyPEM(t, publicKey)); issue == nil || issue.Kind != audit.BreakBatchHash {
+	if issue := audit.VerifyEnvelopes(tampered, audit.GenesisAnchor(), t57PublicKeyPEM(t, publicKey)); issue == nil || issue.Kind != audit.BreakBatchHash {
 		t.Fatalf("tampered batch issue = %+v, want batch hash break", issue)
 	}
 
 	badChain := append([]audit.Envelope(nil), read...)
 	badChain[1].Event = json.RawMessage(`{"EventID":"` + t57EventID2 + `","EventType":"APPROVAL_GRANTED"}`)
-	if issue := audit.VerifyEnvelopes(badChain, t57PublicKeyPEM(t, publicKey)); issue == nil || issue.Kind != audit.BreakRecordHash {
+	if issue := audit.VerifyEnvelopes(badChain, audit.GenesisAnchor(), t57PublicKeyPEM(t, publicKey)); issue == nil || issue.Kind != audit.BreakRecordHash {
 		t.Fatalf("tampered event issue = %+v, want record hash break", issue)
 	}
 }

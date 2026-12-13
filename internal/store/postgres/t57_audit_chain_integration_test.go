@@ -60,14 +60,14 @@ func TestIntegrationAuditChainAppendAndConcurrentNoFork(t *testing.T) {
 			t.Fatalf("event %d prev = %s, want %s", event.ChainSeq, event.PrevRecordHash, events[i-1].RecordHash)
 		}
 	}
-	if issue := audit.VerifyChain(events); issue != nil {
+	if issue := audit.VerifyChain(events, audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("postgres chain failed verification: %v", issue)
 	}
 	head := t57ReadHead(t, store.Pool())
 	if head.LastSeq != writers || head.LastHash != events[len(events)-1].RecordHash {
 		t.Fatalf("head = %+v, want seq %d hash %s", head, writers, events[len(events)-1].RecordHash)
 	}
-	if issue := audit.VerifyChainHead(events, head); issue != nil {
+	if issue := audit.VerifyChainHead(events, audit.GenesisAnchor(), head); issue != nil {
 		t.Fatalf("postgres head verification failed: %v", issue)
 	}
 }
@@ -86,7 +86,7 @@ func TestIntegrationAuditChainDetectsTamperAndDeletion(t *testing.T) {
 		}
 	}
 	events := t57ReadEvents(t, store.Pool())
-	if issue := audit.VerifyChain(events); issue != nil {
+	if issue := audit.VerifyChain(events, audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("clean chain failed: %v", issue)
 	}
 
@@ -96,7 +96,7 @@ func TestIntegrationAuditChainDetectsTamperAndDeletion(t *testing.T) {
 		WHERE chain_seq = 1`); err != nil {
 		t.Fatal(err)
 	}
-	if issue := audit.VerifyChain(t57ReadEvents(t, store.Pool())); issue == nil || issue.ChainSeq != 1 {
+	if issue := audit.VerifyChain(t57ReadEvents(t, store.Pool()), audit.GenesisAnchor()); issue == nil || issue.ChainSeq != 1 {
 		t.Fatalf("tampered chain break = %+v, want seq 1", issue)
 	}
 
@@ -113,7 +113,7 @@ func TestIntegrationAuditChainDetectsTamperAndDeletion(t *testing.T) {
 	if _, err := store.Pool().Exec(ctx, `DELETE FROM audit_events WHERE chain_seq = 2`); err != nil {
 		t.Fatal(err)
 	}
-	if issue := audit.VerifyChain(t57ReadEvents(t, store.Pool())); issue == nil || issue.ChainSeq != 3 {
+	if issue := audit.VerifyChain(t57ReadEvents(t, store.Pool()), audit.GenesisAnchor()); issue == nil || issue.ChainSeq != 3 {
 		t.Fatalf("deleted-middle break = %+v, want seq 3", issue)
 	}
 
@@ -122,7 +122,7 @@ func TestIntegrationAuditChainDetectsTamperAndDeletion(t *testing.T) {
 	if _, err := store.Pool().Exec(ctx, `DELETE FROM audit_events WHERE chain_seq = 3`); err != nil {
 		t.Fatal(err)
 	}
-	if issue := audit.VerifyChainHead(t57ReadEvents(t, store.Pool()), head); issue == nil || issue.Kind != audit.BreakHead {
+	if issue := audit.VerifyChainHead(t57ReadEvents(t, store.Pool()), audit.GenesisAnchor(), head); issue == nil || issue.Kind != audit.BreakHead {
 		t.Fatalf("deleted-last break = %+v, want head break", issue)
 	}
 }
@@ -173,7 +173,7 @@ func TestIntegrationAuditChainBackfill(t *testing.T) {
 			t.Fatalf("event %d was not backfilled", event.ChainSeq)
 		}
 	}
-	if issue := audit.VerifyChain(events); issue != nil {
+	if issue := audit.VerifyChain(events, audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("backfilled chain failed: %v", issue)
 	}
 	head := t57ReadHead(t, store.Pool())
@@ -312,6 +312,13 @@ func TestIntegrationAuditChainMigrationBackfillOrder(t *testing.T) {
 	if _, err := pool.Exec(ctx, string(migration)); err != nil {
 		t.Fatalf("apply 0011: %v", err)
 	}
+	anchorMigration, err := os.ReadFile("migrations/0013_s7_audit_chain_anchor.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, string(anchorMigration)); err != nil {
+		t.Fatalf("apply 0013: %v", err)
+	}
 
 	rowsResult, err := pool.Query(ctx, `SELECT event_id::text FROM audit_events ORDER BY chain_seq`)
 	if err != nil {
@@ -340,7 +347,7 @@ func TestIntegrationAuditChainMigrationBackfillOrder(t *testing.T) {
 		t.Fatalf("backfill scratch schema: %v", err)
 	}
 	events := t57ReadEvents(t, pool)
-	if issue := audit.VerifyChain(events); issue != nil {
+	if issue := audit.VerifyChain(events, audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("migrated scratch chain failed: %v", issue)
 	}
 	head := t57ReadHead(t, pool)
@@ -412,9 +419,10 @@ func t57ResetChain(t *testing.T, pool *pgxpool.Pool) {
 		t.Fatalf("truncate audit_events: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `
-		INSERT INTO audit_chain (id, last_seq, last_hash)
-		VALUES (1, 0, repeat('0', 64))
-		ON CONFLICT (id) DO UPDATE SET last_seq = 0, last_hash = repeat('0', 64), updated_at = now()`,
+		INSERT INTO audit_chain (id, last_seq, last_hash, start_seq, start_hash)
+		VALUES (1, 0, repeat('0', 64), 1, repeat('0', 64))
+		ON CONFLICT (id) DO UPDATE SET last_seq = 0, last_hash = repeat('0', 64),
+			start_seq = 1, start_hash = repeat('0', 64), updated_at = now()`,
 	); err != nil {
 		t.Fatalf("reset audit_chain: %v", err)
 	}
