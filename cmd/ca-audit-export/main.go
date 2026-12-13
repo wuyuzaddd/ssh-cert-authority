@@ -34,7 +34,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	limit := flags.Int("limit", envInt("SSHCA_AUDIT_EXPORT_LIMIT", 1000), "maximum events per anchored CA export file (a device batch is never split)")
 	backoff := flags.Duration("backoff", envDuration("SSHCA_AUDIT_EXPORT_BACKOFF_SECONDS", 30*time.Second), "retry backoff for a failed export")
 	hotRetention := flags.Duration("hot-retention", envDuration("SSHCA_AUDIT_HOT_RETENTION_SECONDS", 365*24*time.Hour), "published-row hot retention")
-	wormRetention := flags.Duration("worm-retention", envDuration("SSHCA_AUDIT_WORM_RETENTION_SECONDS", 7*365*24*time.Hour), "immutable WORM file retention")
+	wormRetention := flags.Duration("worm-retention", envDuration("SSHCA_AUDIT_WORM_RETENTION_SECONDS", 7*365*24*time.Hour), "immutable WORM file retention (0 disables purge)")
 	nowText := flags.String("now", "", "override now (RFC3339) for deterministic retry/purge tests")
 	publicKeyPath := flags.String("device-public-key", "", "PEM device key used to verify batch signatures")
 	keyDir := flags.String("device-key-dir", "", "directory of per-device PEM public keys (multiple keys per device support rotation)")
@@ -104,13 +104,24 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ca-audit-export: purge hot rows: %v\n", err)
 		return 1
 	}
-	removedFiles, err := worm.PurgeFiles(*dir, now.Add(-*wormRetention))
+	removedFiles, err := purgeWORM(*dir, now, *wormRetention, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "ca-audit-export: purge WORM files: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "purged_hot_rows=%d purged_worm_files=%d\n", removedRows, removedFiles)
 	return 0
+}
+
+// purgeWORM applies the same retention guard as ca-service: only a positive
+// retention deletes immutable files. Zero (or a negative override) disables
+// WORM purge; computing now.Add(-0) would otherwise delete every file.
+func purgeWORM(dir string, now time.Time, retention time.Duration, stdout io.Writer) (int, error) {
+	if retention <= 0 {
+		fmt.Fprintln(stdout, "WORM purge disabled: -worm-retention must be > 0; no WORM files were removed")
+		return 0, nil
+	}
+	return worm.PurgeFiles(dir, now.Add(-retention))
 }
 
 func verify(dir, publicKeyPath, keyDir string, anchor audit.ChainAnchor, expectSeq int64, expectHash string, stdout, stderr io.Writer) int {

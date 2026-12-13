@@ -37,16 +37,17 @@ func cloneAuditBatch(in *domain.AuditBatch) *domain.AuditBatch {
 
 func (s *Store) CreateAuditBatch(_ context.Context, batch *domain.AuditBatch) error {
 	defer s.lock()()
-	if _, ok := s.state.auditBatches[batch.BatchID]; ok {
+	key := audit.UUIDValueKey(batch.BatchID)
+	if _, ok := s.state.auditBatches[key]; ok {
 		return domain.ErrAuditBatchConflict
 	}
-	s.state.auditBatches[batch.BatchID] = cloneAuditBatch(batch)
+	s.state.auditBatches[key] = cloneAuditBatch(batch)
 	return nil
 }
 
 func (s *Store) GetAuditBatch(_ context.Context, batchID string) (*domain.AuditBatch, error) {
 	defer s.lock()()
-	batch, ok := s.state.auditBatches[batchID]
+	batch, ok := s.state.auditBatches[audit.UUIDValueKey(batchID)]
 	if !ok {
 		return nil, domain.ErrAuditBatchNotFound
 	}
@@ -55,7 +56,7 @@ func (s *Store) GetAuditBatch(_ context.Context, batchID string) (*domain.AuditB
 
 func (s *Store) UpdateAuditBatchReceipt(_ context.Context, batchID string, receipt []byte) error {
 	defer s.lock()()
-	batch, ok := s.state.auditBatches[batchID]
+	batch, ok := s.state.auditBatches[audit.UUIDValueKey(batchID)]
 	if !ok {
 		return domain.ErrAuditBatchNotFound
 	}
@@ -67,13 +68,13 @@ func (s *Store) GetAuditEvent(_ context.Context, eventID string) (*audit.Event, 
 	defer s.lock()()
 	for i := range s.state.events {
 		event := s.state.events[i]
-		if event.EventID != eventID {
+		if !audit.SameUUIDValue(event.EventID, eventID) {
 			continue
 		}
 		cloned := cloneAuditEvent(event)
 		var batch *domain.AuditBatch
 		if event.BatchID != "" {
-			batch = cloneAuditBatch(s.state.auditBatches[event.BatchID])
+			batch = cloneAuditBatch(s.state.auditBatches[audit.UUIDValueKey(event.BatchID)])
 		}
 		return &cloned, batch, nil
 	}
@@ -101,6 +102,7 @@ func (s *Store) ClaimPendingAuditExport(_ context.Context, now time.Time, limit 
 		// order. A batch is exported as one file, so any published/waiting row
 		// (including the first or last) or a chain gap makes the whole unit
 		// unexportable; the due tail is never written as a partial file.
+		headBatchKey := audit.UUIDValueKey(headEvent.BatchID)
 		var (
 			events      []audit.Event
 			notDue      bool
@@ -109,7 +111,7 @@ func (s *Store) ClaimPendingAuditExport(_ context.Context, now time.Time, limit 
 		)
 		for i := range s.state.events {
 			event := s.state.events[i]
-			if event.BatchID != headEvent.BatchID {
+			if audit.UUIDValueKey(event.BatchID) != headBatchKey {
 				continue
 			}
 			if expectedSeq != 0 && event.ChainSeq != expectedSeq+1 {
@@ -126,7 +128,7 @@ func (s *Store) ClaimPendingAuditExport(_ context.Context, now time.Time, limit 
 			return nil, nil
 		}
 		claim := &domain.AuditExportClaim{
-			Batch:  cloneAuditBatch(s.state.auditBatches[headEvent.BatchID]),
+			Batch:  cloneAuditBatch(s.state.auditBatches[headBatchKey]),
 			Events: events,
 		}
 		switch {
@@ -171,7 +173,7 @@ func memoryAuditExportDue(event audit.Event, now time.Time) bool {
 
 func (s *Store) GetAuditEventTombstone(_ context.Context, eventID string) (*domain.AuditEventTombstone, error) {
 	defer s.lock()()
-	tombstone, ok := s.state.auditTombstones[eventID]
+	tombstone, ok := s.state.auditTombstones[audit.UUIDValueKey(eventID)]
 	if !ok {
 		return nil, domain.ErrNotFound
 	}
@@ -181,10 +183,10 @@ func (s *Store) GetAuditEventTombstone(_ context.Context, eventID string) (*doma
 
 func (s *Store) MarkAuditExportPublished(_ context.Context, eventIDs []string, at time.Time) error {
 	defer s.lock()()
-	ids := stringSet(eventIDs)
+	ids := uuidValueSet(eventIDs)
 	for i := range s.state.events {
 		event := &s.state.events[i]
-		if !ids[event.EventID] {
+		if !ids[audit.UUIDValueKey(event.EventID)] {
 			continue
 		}
 		event.OutboxState = "PUBLISHED"
@@ -197,10 +199,10 @@ func (s *Store) MarkAuditExportPublished(_ context.Context, eventIDs []string, a
 
 func (s *Store) MarkAuditExportFailed(_ context.Context, eventIDs []string, at, nextAttempt time.Time, reason string) error {
 	defer s.lock()()
-	ids := stringSet(eventIDs)
+	ids := uuidValueSet(eventIDs)
 	for i := range s.state.events {
 		event := &s.state.events[i]
-		if !ids[event.EventID] {
+		if !ids[audit.UUIDValueKey(event.EventID)] {
 			continue
 		}
 		event.OutboxState = "FAILED"
@@ -253,20 +255,20 @@ func (s *Store) PurgePublishedAuditEvents(_ context.Context, publishedBefore tim
 			PurgedAt:    purgedAt,
 		}
 		if event.BatchID != "" {
-			if batch := s.state.auditBatches[event.BatchID]; batch != nil {
+			if batch := s.state.auditBatches[audit.UUIDValueKey(event.BatchID)]; batch != nil {
 				tombstone.DeviceUUID = batch.DeviceUUID
 			}
 		}
-		s.state.auditTombstones[event.EventID] = tombstone
+		s.state.auditTombstones[audit.UUIDValueKey(event.EventID)] = tombstone
 	}
 	s.state.events = append([]audit.Event(nil), s.state.events[cut:]...)
 
 	// Drop batch provenance once nothing hot references it and its tombstone is
 	// written; the WORM file keeps the canonical bytes.
-	for batchID := range s.state.auditBatches {
+	for batchKey := range s.state.auditBatches {
 		referenced := false
 		for _, event := range s.state.events {
-			if event.BatchID == batchID {
+			if audit.UUIDValueKey(event.BatchID) == batchKey {
 				referenced = true
 				break
 			}
@@ -276,13 +278,13 @@ func (s *Store) PurgePublishedAuditEvents(_ context.Context, publishedBefore tim
 		}
 		tombstoned := false
 		for _, tombstone := range s.state.auditTombstones {
-			if tombstone.BatchID == batchID {
+			if audit.UUIDValueKey(tombstone.BatchID) == batchKey {
 				tombstoned = true
 				break
 			}
 		}
 		if tombstoned {
-			delete(s.state.auditBatches, batchID)
+			delete(s.state.auditBatches, batchKey)
 		}
 	}
 	// The head deliberately keeps its last_seq/last_hash so a deleted tail is
@@ -317,10 +319,10 @@ func (s *Store) ChainAnchor() audit.ChainAnchor {
 	return audit.ChainAnchor{StartSeq: first.ChainSeq, StartHash: first.PrevRecordHash}
 }
 
-func stringSet(values []string) map[string]bool {
+func uuidValueSet(values []string) map[string]bool {
 	set := make(map[string]bool, len(values))
 	for _, value := range values {
-		set[value] = true
+		set[audit.UUIDValueKey(value)] = true
 	}
 	return set
 }

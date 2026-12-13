@@ -57,7 +57,9 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 
 	var result AuditIngestResult
 	err := s.repo.WithTx(ctx, func(repo Repository) error {
-		if err := repo.LockIdempotency(ctx, "audit_batch", batch.BatchID); err != nil {
+		// audit_batches.batch_id is a uuid column. Serialize on the UUID value so
+		// uppercase/lowercase spellings of one batch never take two locks.
+		if err := repo.LockIdempotency(ctx, "audit_batch", audit.UUIDValueKey(batch.BatchID)); err != nil {
 			return err
 		}
 		existing, err := repo.GetAuditBatch(ctx, batch.BatchID)
@@ -162,11 +164,12 @@ func planBatchEvents(ctx context.Context, repo Repository, batch *audit.ParsedBa
 	plan := &batchPlan{}
 	seen := make(map[string]struct{}, len(batch.Events))
 	for _, event := range batch.Events {
-		if _, duplicate := seen[event.EventID]; duplicate {
+		eventKey := audit.UUIDValueKey(event.EventID)
+		if _, duplicate := seen[eventKey]; duplicate {
 			return nil, fmt.Errorf("%w: event_id %s appears more than once in the batch",
 				ErrAuditEventConflict, event.EventID)
 		}
-		seen[event.EventID] = struct{}{}
+		seen[eventKey] = struct{}{}
 
 		_, _, err := repo.GetAuditEvent(ctx, event.EventID)
 		switch {
