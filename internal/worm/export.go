@@ -209,14 +209,11 @@ func (e *Exporter) exportUnit(ctx context.Context, repo domain.Repository, claim
 		return e.failUnit(ctx, repo, claim, now, err)
 	}
 
-	manifest, err := LoadManifest(e.cfg.Directory)
-	if err != nil {
+	// The manifest is a whole-file rewrite. Serialize the load-modify-save with
+	// every other exporter and PurgeFiles through the shared directory lock, or
+	// a concurrent purge could drop this entry.
+	if err := recordExportEntry(e.cfg.Directory, EntryFromHeader(fileName, checksum, header)); err != nil {
 		return e.failUnit(ctx, repo, claim, now, err)
-	}
-	if manifest.Upsert(EntryFromHeader(fileName, checksum, header)) {
-		if err := manifest.Save(e.cfg.Directory); err != nil {
-			return e.failUnit(ctx, repo, claim, now, err)
-		}
 	}
 
 	// Only this unit's rows are published: a batch is never partially visible.
@@ -320,6 +317,26 @@ func exportHeader(claim *domain.AuditExportClaim) (audit.ExportHeader, error) {
 		return audit.ExportHeader{}, fmt.Errorf(
 			"audit batch %s signature.key_id %s does not match device_uuid %s",
 			claim.Batch.BatchID, signature.KeyID, claim.Batch.DeviceUUID)
+	}
+	// The signed canonical payload is the only authority on how many events the
+	// batch contains. A claim holding a subset (for example because one row was
+	// already PUBLISHED) must never become an immutable file: the T61 verifier
+	// would reject it forever, and the missing rows would look exported.
+	membership, err := audit.ParseBatchMembership(claim.Batch.CanonicalBytes)
+	if err != nil {
+		return audit.ExportHeader{}, fmt.Errorf(
+			"audit batch %s signed canonical payload is not a valid batch: %w",
+			claim.Batch.BatchID, err)
+	}
+	if membership.BatchID != claim.Batch.BatchID || membership.DeviceUUID != claim.Batch.DeviceUUID {
+		return audit.ExportHeader{}, fmt.Errorf(
+			"audit batch %s signed canonical payload names batch %q device %q",
+			claim.Batch.BatchID, membership.BatchID, membership.DeviceUUID)
+	}
+	if header.EventCount != len(events) || len(membership.EventIDs) != header.EventCount {
+		return audit.ExportHeader{}, fmt.Errorf(
+			"audit batch %s event_count is %d, claim has %d events and the signed canonical payload has %d; refusing to write a partial batch",
+			claim.Batch.BatchID, header.EventCount, len(events), len(membership.EventIDs))
 	}
 	header.RecordType = audit.ExportRecordTypeBatchHeader
 	header.Source = audit.ExportSourceDevice

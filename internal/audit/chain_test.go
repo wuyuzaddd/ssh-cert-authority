@@ -317,7 +317,12 @@ func t57ChainedEvents(t *testing.T, count int) []audit.Event {
 	return out
 }
 
-func TestEnvelopeJSONLRoundTripAndBatchSignature(t *testing.T) {
+// TestEnvelopeJSONLUnsignedChainVerifiesAndLegacyBatchIsRejected covers T65:
+// an unsigned chain-only legacy stream still verifies, while any legacy
+// envelope that carries a batch is rejected as unverifiable. The legacy batch
+// format repeats the signed payload per line but cannot prove event membership,
+// so it is never reported as verified.
+func TestEnvelopeJSONLUnsignedChainVerifiesAndLegacyBatchIsRejected(t *testing.T) {
 	events := t57ChainedEvents(t, 2)
 	envs := make([]audit.Envelope, 0, len(events))
 	for _, event := range events {
@@ -338,8 +343,8 @@ func TestEnvelopeJSONLRoundTripAndBatchSignature(t *testing.T) {
 		t.Fatal(err)
 	}
 	canonical := []byte(`{"batch_id":"55555555-5555-4555-8555-555555555555","device_uuid":"66666666-6666-4666-8666-666666666666","event_ids":["` + t57EventID1 + `","` + t57EventID2 + `"],"sent_at":"2026-12-12T09:32:00Z"}`)
-	environment := envs[0]
-	environment.Batch = &audit.BatchEnvelope{
+	signed := append([]audit.Envelope(nil), envs...)
+	signed[0].Batch = &audit.BatchEnvelope{
 		BatchID:        "55555555-5555-4555-8555-555555555555",
 		DeviceUUID:     "66666666-6666-4666-8666-666666666666",
 		CanonicalBytes: base64.StdEncoding.EncodeToString(canonical),
@@ -350,10 +355,9 @@ func TestEnvelopeJSONLRoundTripAndBatchSignature(t *testing.T) {
 			BatchHash: audit.SHA256Hex(canonical),
 		},
 	}
-	envs[0] = environment
 
-	lines := make([]string, 0, len(envs))
-	for _, env := range envs {
+	lines := make([]string, 0, len(signed))
+	for _, env := range signed {
 		encoded, err := json.Marshal(env)
 		if err != nil {
 			t.Fatal(err)
@@ -364,22 +368,35 @@ func TestEnvelopeJSONLRoundTripAndBatchSignature(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode JSONL: %v", err)
 	}
-	if len(read) != len(envs) {
-		t.Fatalf("decoded %d envelopes, want %d", len(read), len(envs))
-	}
-	if issue := audit.VerifyEnvelopes(read, audit.GenesisAnchor(), t57PublicKeyPEM(t, publicKey)); issue != nil {
-		t.Fatalf("valid envelopes failed verification: %v", issue)
+	if len(read) != len(signed) {
+		t.Fatalf("decoded %d envelopes, want %d", len(read), len(signed))
 	}
 
+	// The unsigned chain-only prefix is what a legacy export without batch
+	// provenance looks like, and it still verifies.
+	if issue := audit.VerifyEnvelopes(envs, audit.GenesisAnchor(), t57PublicKeyPEM(t, publicKey)); issue != nil {
+		t.Fatalf("unsigned legacy chain failed verification: %v", issue)
+	}
+
+	// A valid signature is not enough: the legacy signed-batch format is
+	// unverifiable offline.
+	if issue := audit.VerifyEnvelopes(read, audit.GenesisAnchor(), t57PublicKeyPEM(t, publicKey)); issue == nil || issue.Kind != audit.BreakLegacyBatch {
+		t.Fatalf("legacy signed batch issue = %+v, want %s", issue, audit.BreakLegacyBatch)
+	}
+
+	// Tampered batch metadata is still rejected for the same reason, not
+	// partially checked.
 	tampered := append([]audit.Envelope(nil), read...)
 	batchCopy := *tampered[0].Batch
 	tampered[0].Batch = &batchCopy
 	tampered[0].Batch.CanonicalBytes = base64.StdEncoding.EncodeToString([]byte(`{"batch_id":"x"}`))
-	if issue := audit.VerifyEnvelopes(tampered, audit.GenesisAnchor(), t57PublicKeyPEM(t, publicKey)); issue == nil || issue.Kind != audit.BreakBatchHash {
-		t.Fatalf("tampered batch issue = %+v, want batch hash break", issue)
+	if issue := audit.VerifyEnvelopes(tampered, audit.GenesisAnchor(), t57PublicKeyPEM(t, publicKey)); issue == nil || issue.Kind != audit.BreakLegacyBatch {
+		t.Fatalf("tampered legacy batch issue = %+v, want %s", issue, audit.BreakLegacyBatch)
 	}
 
-	badChain := append([]audit.Envelope(nil), read...)
+	// A broken chain is still reported as a chain break before the batch is
+	// considered, so operators see the real integrity failure.
+	badChain := append([]audit.Envelope(nil), envs...)
 	badChain[1].Event = json.RawMessage(`{"EventID":"` + t57EventID2 + `","EventType":"APPROVAL_GRANTED"}`)
 	if issue := audit.VerifyEnvelopes(badChain, audit.GenesisAnchor(), t57PublicKeyPEM(t, publicKey)); issue == nil || issue.Kind != audit.BreakRecordHash {
 		t.Fatalf("tampered event issue = %+v, want record hash break", issue)

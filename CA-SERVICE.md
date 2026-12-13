@@ -407,8 +407,14 @@ the signed canonical events and proves each one appears exactly once in the file
 with the same normalized content (chain fields removed, database timestamps at
 microsecond precision); a valid signature attached to an unrelated event, a
 missing event, a duplicate or an extra event is rejected. A legacy
-single-record T57/T58 envelope stream is still accepted; `-start-seq`/
-`-start-hash` supply the persisted purge anchor for that format.
+single-record T57/T58 envelope stream is still accepted only when it is
+chain-only. A legacy envelope that carries a `batch` object is rejected as
+unverifiable (`LEGACY_BATCH`) even with a valid detached signature and device
+key: the legacy format repeats the signed payload on every line and has no
+file-level anchor or event count, so it cannot prove that the stream contains
+exactly the signed events. Re-export such a batch in the T61
+`format_version=1` format, which verifies full membership. For the chain-only
+legacy format `-start-seq`/`-start-hash` supply the persisted purge anchor.
 `-expect-head-seq` and
 `-expect-head-hash` compare the export tail with an independently stored
 `audit_chain` head, which is what detects deletion of the last record. The first
@@ -479,11 +485,22 @@ The worker (`cmd/ca-audit-export`, or ca-service when
 complete device batch, or a contiguous run of CA-originated events bounded by
 `SSHCA_AUDIT_EXPORT_LIMIT`. A batch is never split by that limit. Claims are
 serialized with the `audit_export` advisory lock so two workers cannot interleave
-inside one chain range. Each unit is streamed to a deterministic file name
+inside one chain range. A claim is all-or-nothing: when any stored row of the
+batch is already `PUBLISHED`, still waiting for a retry, or the batch is not
+contiguous in the chain (a gap, including at the first or last row), the claim
+carries a `Problem`, the due rows stay retryable and no file is written; the due
+tail of a batch is never exported alone. Before the header is written it is
+checked against the signed canonical payload: `event_count`, the claimed event
+count and the signed canonical event count must all be equal, otherwise the
+unit fails with no file. Each unit is streamed to a deterministic file name
 (`audit-v1-batch-<batch_id>.jsonl` or `audit-v1-ca-<start_seq>.jsonl`), fsynced,
 linked into place without overwriting (`O_EXCL`, or adopted when the retry
 produces byte-identical content), and given a detached SHA-256 sidecar.
-`manifest.jsonl` records the cross-file order. Success marks exactly that unit's
+`manifest.jsonl` records the cross-file order. The exporter and file purge take
+the same `.audit-export.lock` `flock` around every manifest load-modify-save, so
+a concurrent purge or a second exporter can never drop an entry (a lost
+update); the Postgres advisory lock does not cover the pure filesystem helper.
+Success marks exactly that unit's
 rows `PUBLISHED`; a failed write marks them `FAILED` with an incremented attempt
 count, `last_error` and `next_attempt_at`, so a later run retries them without
 duplicating a chain sequence. `-action purge` removes published hot rows after

@@ -206,9 +206,12 @@ func (b *baseRepo) ClaimPendingAuditExport(ctx context.Context, now time.Time, l
 }
 
 // claimAuditExportBatch claims the due rows of one batch. A batch is appended in
-// a single transaction, so its rows are contiguous in chain_seq. When the due
-// rows are not contiguous (an older exporter split the batch, or a row is still
-// waiting to retry) the unit is marked with a Problem instead of being split.
+// a single transaction, so its rows are contiguous in chain_seq. A batch is
+// exported as exactly one immutable file, so a claim is only usable when every
+// stored row of the batch is due and the whole batch is contiguous. Any
+// published/waiting row (including the first or the last) or a chain_seq gap
+// marks the claim with a Problem instead of exporting the remaining tail: a
+// partial file could never verify against the signed canonical event count.
 func (b *baseRepo) claimAuditExportBatch(ctx context.Context, batchID string, now time.Time) (*domain.AuditExportClaim, error) {
 	rows, err := b.q.Query(ctx, `
 		SELECT `+auditEventColumns+`
@@ -222,23 +225,25 @@ func (b *baseRepo) claimAuditExportBatch(ctx context.Context, batchID string, no
 	defer rows.Close()
 
 	var (
-		events []audit.Event
-		notDue bool
-		hole   bool
+		events      []audit.Event
+		notDue      bool
+		nonContig   bool
+		expectedSeq int64
 	)
 	for rows.Next() {
 		event, err := scanAuditEvent(rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan audit batch %s: %w", batchID, err)
 		}
-		if !auditExportDue(event, now) {
-			if len(events) > 0 {
-				notDue = true
-			}
-			continue
+		if expectedSeq != 0 && event.ChainSeq != expectedSeq+1 {
+			nonContig = true
 		}
-		if notDue {
-			hole = true
+		expectedSeq = event.ChainSeq
+		if !auditExportDue(event, now) {
+			// The row is already PUBLISHED or still in backoff. Keep scanning:
+			// a due row after it must not be exported on its own.
+			notDue = true
+			continue
 		}
 		events = append(events, event)
 	}
@@ -253,19 +258,16 @@ func (b *baseRepo) claimAuditExportBatch(ctx context.Context, batchID string, no
 		return nil, fmt.Errorf("read audit batch %s provenance: %w", batchID, err)
 	}
 	claim := &domain.AuditExportClaim{Batch: batch, Events: events}
-	if hole {
+	switch {
+	case nonContig:
 		claim.Problem = fmt.Sprintf(
-			"audit batch %s cannot be exported as one file: an already published or waiting row sits between due rows",
+			"audit batch %s is not contiguous in the chain; refusing to export a partial batch",
 			batchID)
-		return claim, nil
-	}
-	for i := 1; i < len(events); i++ {
-		if events[i].ChainSeq != events[i-1].ChainSeq+1 {
-			claim.Problem = fmt.Sprintf(
-				"audit batch %s is not contiguous in the chain: chain_seq %d follows %d",
-				batchID, events[i].ChainSeq, events[i-1].ChainSeq)
-			return claim, nil
-		}
+	case notDue:
+		claim.Problem = fmt.Sprintf(
+			"audit batch %s cannot be exported as one file: a row is already published or waiting, "+
+				"so exporting the due rows would write a partial batch",
+			batchID)
 	}
 	return claim, nil
 }

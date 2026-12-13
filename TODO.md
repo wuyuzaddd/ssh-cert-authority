@@ -61,6 +61,15 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       validates every uploaded event against the full frozen
       `audit-event.schema.json`, keeps exact event replays idempotent and
       rejects event_id reuse with a `422` whole-batch conflict. (T58, T63)
+- [x] **S7 legacy/partial export hardening** — a legacy T57/T58 envelope with
+      a `batch` object is now rejected as unverifiable (`LEGACY_BATCH`) instead
+      of passing on signature alone; only chain-only legacy streams still
+      verify. Batch claims are all-or-nothing: a published/waiting row (first or
+      tail) or a chain gap sets a `Problem`, and `exportHeader` checks
+      `event_count == len(events) == signed canonical event count`, so a partial
+      batch never becomes an immutable file. The exporter and `PurgeFiles` share
+      a `.audit-export.lock` flock around manifest load-modify-save. (2026-12-13
+      T65)
 - [ ] **S12 BreakGlass** — `break_glass_entitlements` and the
       `BREAK_GLASS_CACHE` domain validation exist; offline activation and
       entitlement issuance are S12.

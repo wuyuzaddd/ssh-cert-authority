@@ -4,15 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
-
-	"github.com/cloudtools/ssh-cert-authority/internal/approvalassert"
 )
 
 // GenesisHash is the predecessor of the first audit record and the initial
@@ -89,6 +86,12 @@ const (
 	BreakBatchSignature BreakKind = "BATCH_SIGNATURE"
 	BreakBatchKey       BreakKind = "BATCH_KEY"
 	BreakEnvelope       BreakKind = "ENVELOPE"
+	// BreakLegacyBatch marks a legacy T57/T58 envelope that embeds a batch
+	// object. The legacy format repeats the signed canonical payload on every
+	// event line but has no file-level anchor, so offline verification cannot
+	// prove that the exported events are exactly the signed batch members.
+	// Such a stream is unverifiable, never "verified with a warning".
+	BreakLegacyBatch BreakKind = "LEGACY_BATCH"
 )
 
 // Issue is the first chain or batch verification failure. Index is the
@@ -290,9 +293,11 @@ type Envelope struct {
 	Batch          *BatchEnvelope  `json:"batch,omitempty"`
 }
 
-// BatchEnvelope carries the canonical bytes and detached device signature a
-// T58 batch was verified with, so an offline verifier can re-check the batch
-// without trusting the CA's stored JSON.
+// BatchEnvelope is the legacy T57/T58 per-line batch object. VerifyEnvelopes
+// decodes it only to fail closed: the legacy stream has no file-level anchor or
+// event count, so it cannot prove that the events in the stream are exactly the
+// signed batch members. A T61 format_version=1 file carries its batch metadata
+// once in ExportHeader instead.
 type BatchEnvelope struct {
 	BatchID        string         `json:"batch_id,omitempty"`
 	DeviceUUID     string         `json:"device_uuid,omitempty"`
@@ -338,11 +343,23 @@ func DecodeEnvelopeJSONL(reader io.Reader) ([]Envelope, error) {
 	return envelopes, nil
 }
 
-// VerifyEnvelopes verifies chain order/hashes starting at anchor and, when
-// present, each batch's canonical bytes, batch_hash and device signature.
-// publicKeyPEM is the enrolled device key used for the batch signature; without
-// it a batch that carries a signature is reported as a missing-key break rather
-// than silently accepted.
+// VerifyEnvelopes verifies chain order/hashes starting at anchor for a legacy
+// T57/T58 single-record JSONL stream.
+//
+// A legacy envelope with a "batch" object is rejected as unverifiable
+// (BreakLegacyBatch), even when its canonical bytes and detached signature are
+// valid. The legacy format carries no file-level anchor or event_count and
+// repeats the batch payload on every line, so it cannot prove that the events
+// in the stream are exactly the events the device signed; attaching a valid
+// batch signature to an unrelated event would otherwise pass. Re-export the
+// batch as a T61 format_version=1 per-batch file to verify membership.
+//
+// Unsigned chain-only legacy envelopes (no "batch" object) are still verified:
+// they carry no batch provenance to check beyond the chain itself.
+//
+// publicKeyPEM is retained for compatibility with existing callers. It is never
+// used for legacy batch envelopes because those are rejected before any
+// signature can be accepted.
 func VerifyEnvelopes(envelopes []Envelope, anchor ChainAnchor, publicKeyPEM string) *Issue {
 	anchor = anchor.Normalize()
 	if !validHash(anchor.StartHash) {
@@ -396,43 +413,18 @@ func VerifyEnvelopes(envelopes []Envelope, anchor ChainAnchor, publicKeyPEM stri
 			}
 		}
 		if envelope.Batch != nil {
-			if issue := verifyBatch(index, envelope.ChainSeq, eventID, envelope.Batch, publicKeyPEM); issue != nil {
-				return issue
+			return &Issue{
+				Index:    index,
+				ChainSeq: envelope.ChainSeq,
+				EventID:  eventID,
+				Kind:     BreakLegacyBatch,
+				Reason: "legacy envelope carries a signed batch, which cannot be verified offline " +
+					"(no file-level anchor or event-count membership); re-export the batch as a " +
+					"T61 format_version=1 file and verify that instead",
 			}
 		}
 		prev = envelope.RecordHash
 		wantSeq++
-	}
-	return nil
-}
-
-func verifyBatch(index int, chainSeq int64, eventID string, batch *BatchEnvelope, publicKeyPEM string) *Issue {
-	if batch.Signature.Algorithm != "ED25519" && batch.Signature.Algorithm != "ECDSA_P256" {
-		return &Issue{Index: index, ChainSeq: chainSeq, EventID: eventID, Kind: BreakBatchSignature,
-			Reason: fmt.Sprintf("unsupported batch signature algorithm %q", batch.Signature.Algorithm)}
-	}
-	canonical, err := base64.StdEncoding.DecodeString(batch.CanonicalBytes)
-	if err != nil {
-		return &Issue{Index: index, ChainSeq: chainSeq, EventID: eventID, Kind: BreakBatchCanonical,
-			Reason: fmt.Sprintf("canonical_bytes is not base64: %v", err)}
-	}
-	recanonical, err := CanonicalJSON(canonical)
-	if err != nil || !bytes.Equal(recanonical, canonical) {
-		return &Issue{Index: index, ChainSeq: chainSeq, EventID: eventID, Kind: BreakBatchCanonical,
-			Reason: "canonical_bytes is not RFC 8785 canonical JSON"}
-	}
-	wantHash := SHA256Hex(canonical)
-	if batch.Signature.BatchHash != wantHash {
-		return &Issue{Index: index, ChainSeq: chainSeq, EventID: eventID, Kind: BreakBatchHash,
-			Reason: fmt.Sprintf("batch_hash is %s, want %s", batch.Signature.BatchHash, wantHash)}
-	}
-	if strings.TrimSpace(publicKeyPEM) == "" {
-		return &Issue{Index: index, ChainSeq: chainSeq, EventID: eventID, Kind: BreakBatchKey,
-			Reason: "batch signature present but no device public key was supplied"}
-	}
-	if err := approvalassert.Verify(publicKeyPEM, canonical, batch.Signature.Signature); err != nil {
-		return &Issue{Index: index, ChainSeq: chainSeq, EventID: eventID, Kind: BreakBatchSignature,
-			Reason: fmt.Sprintf("batch signature verification failed: %v", err)}
 	}
 	return nil
 }
