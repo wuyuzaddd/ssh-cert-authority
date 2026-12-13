@@ -20,7 +20,7 @@ func t61ExportFixture(t *testing.T) (string, string) {
 	store := memory.New()
 	dir := t.TempDir()
 	private, publicPEM := t61BatchKey(t)
-	batch := t61Batch(t, private, "b0000000-0000-4000-8000-000000000001", 0)
+	batch := t61Batch(t, private, "b0000000-0000-4000-8000-000000000001", 0, 2)
 	t61SeedBatch(t, store, batch, 2)
 	if err := store.AppendAudit(ctx, t61Event(2, "", 0)); err != nil {
 		t.Fatal(err)

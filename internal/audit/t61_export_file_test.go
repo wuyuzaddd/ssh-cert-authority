@@ -34,16 +34,6 @@ func t61FileWithCanonicalBytes(t *testing.T, padding int) ([]byte, string) {
 	private, publicPEM := t61SigningKey(t)
 	batchID := "b0000000-0000-4000-8000-000000000001"
 	deviceUUID := "d0000000-0000-4000-8000-000000000001"
-	canonical, err := audit.CanonicalizeValue(map[string]any{
-		"batch_id":    batchID,
-		"device_uuid": deviceUUID,
-		"events":      []any{},
-		"padding":     strings.Repeat("a", padding),
-		"sent_at":     "2026-12-12T12:00:00Z",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	event := audit.Event{
 		EventID:       "e0000000-0000-4000-8000-000000000001",
 		SchemaVersion: audit.SchemaVersion,
@@ -57,6 +47,20 @@ func t61FileWithCanonicalBytes(t *testing.T, padding int) ([]byte, string) {
 		Source:        "DEVICE",
 	}
 	projected, err := audit.ProjectEvent(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var signedEvent map[string]any
+	if err := json.Unmarshal(projected, &signedEvent); err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := audit.CanonicalizeValue(map[string]any{
+		"batch_id":    batchID,
+		"device_uuid": deviceUUID,
+		"events":      []any{signedEvent},
+		"padding":     strings.Repeat("a", padding),
+		"sent_at":     "2026-12-12T12:00:00Z",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
