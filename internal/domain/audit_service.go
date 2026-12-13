@@ -175,7 +175,23 @@ func planBatchEvents(ctx context.Context, repo Repository, device *Device, batch
 			}
 			plan.duplicates++
 		case errors.Is(err, ErrNotFound):
-			plan.accepted = append(plan.accepted, event)
+			// The hot row may already have been purged after its WORM export.
+			// The tombstone keeps the dedup identity, so a retry is still a
+			// duplicate (or a conflict) instead of a second chain record.
+			tombstone, terr := repo.GetAuditEventTombstone(ctx, event.EventID)
+			switch {
+			case terr == nil:
+				contentHash, hashErr := audit.PayloadContentHash(event.Payload)
+				sameDevice := tombstone.DeviceUUID != "" && tombstone.DeviceUUID == device.UUID
+				if hashErr != nil || !sameDevice || tombstone.ContentHash != contentHash {
+					return nil, fmt.Errorf("%w: event_id %s", ErrAuditEventConflict, event.EventID)
+				}
+				plan.duplicates++
+			case errors.Is(terr, ErrNotFound):
+				plan.accepted = append(plan.accepted, event)
+			default:
+				return nil, terr
+			}
 		default:
 			return nil, err
 		}

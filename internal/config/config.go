@@ -66,7 +66,9 @@ type Config struct {
 	AuditWORMRetention  time.Duration
 	AuditExportInterval time.Duration
 	AuditExportBackoff  time.Duration
-	AuditExportLimit    int
+	// AuditExportLimit bounds one anchored CA export file. A device batch is
+	// exported whole, so a batch larger than this is never split.
+	AuditExportLimit int
 
 	SignerBackend     string
 	SignerKeyID       string

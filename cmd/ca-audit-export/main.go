@@ -31,7 +31,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	action := flags.String("action", "export", "export | purge | verify")
 	dsn := flags.String("db", os.Getenv("SSHCA_DATABASE_URL"), "Postgres DSN (default SSHCA_DATABASE_URL)")
 	dir := flags.String("dir", envString("SSHCA_AUDIT_EXPORT_DIR", "audit-worm"), "append-only WORM export directory")
-	limit := flags.Int("limit", envInt("SSHCA_AUDIT_EXPORT_LIMIT", 1000), "maximum rows per export claim")
+	limit := flags.Int("limit", envInt("SSHCA_AUDIT_EXPORT_LIMIT", 1000), "maximum events per anchored CA export file (a device batch is never split)")
 	backoff := flags.Duration("backoff", envDuration("SSHCA_AUDIT_EXPORT_BACKOFF_SECONDS", 30*time.Second), "retry backoff for a failed export")
 	hotRetention := flags.Duration("hot-retention", envDuration("SSHCA_AUDIT_HOT_RETENTION_SECONDS", 365*24*time.Hour), "published-row hot retention")
 	wormRetention := flags.Duration("worm-retention", envDuration("SSHCA_AUDIT_WORM_RETENTION_SECONDS", 7*365*24*time.Hour), "immutable WORM file retention")
@@ -122,15 +122,19 @@ func verify(dir, publicKeyPath string, anchor audit.ChainAnchor, expectSeq int64
 		}
 		publicKeyPEM = string(keyBytes)
 	}
-	envelopes, err := worm.VerifyDirectoryFrom(dir, publicKeyPEM, anchor)
+	files, err := worm.VerifyDirectoryFrom(dir, publicKeyPEM, anchor)
 	if err != nil {
 		fmt.Fprintf(stderr, "ca-audit-export: %v\n", err)
 		return 1
 	}
 	head := anchor.Head()
-	if len(envelopes) > 0 {
-		last := envelopes[len(envelopes)-1]
-		head = audit.ChainHead{LastSeq: last.ChainSeq, LastHash: last.RecordHash}
+	records := 0
+	if len(files) > 0 {
+		last := files[len(files)-1]
+		head = last.Head()
+		for _, file := range files {
+			records += len(file.Records)
+		}
 	}
 	if expectSeq >= 0 || strings.TrimSpace(expectHash) != "" {
 		if expectSeq < 0 || strings.TrimSpace(expectHash) == "" {
@@ -143,8 +147,8 @@ func verify(dir, publicKeyPath string, anchor audit.ChainAnchor, expectSeq int64
 			return 1
 		}
 	}
-	fmt.Fprintf(stdout, "verified %d audit records; head_seq=%d head_hash=%s\n",
-		len(envelopes), head.LastSeq, head.LastHash)
+	fmt.Fprintf(stdout, "verified %d audit records in %d files; head_seq=%d head_hash=%s\n",
+		records, len(files), head.LastSeq, head.LastHash)
 	return 0
 }
 

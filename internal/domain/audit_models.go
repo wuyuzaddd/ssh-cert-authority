@@ -21,11 +21,48 @@ type AuditBatch struct {
 	ReceivedAt     time.Time
 }
 
-// AuditExportRecord couples one outbox event with its batch provenance. Batch
-// is nil for CA-originated events.
-type AuditExportRecord struct {
-	Event audit.Event
-	Batch *AuditBatch
+// AuditExportClaim is exactly one export unit claimed in one transaction: a
+// complete device batch, or a contiguous run of CA-originated events. Events are
+// in chain order and contiguous, so the file it produces is a verifiable chain
+// segment. Batch is nil for the CA case, which is written to a separate anchored
+// file.
+//
+// Problem is set when the unit cannot be exported as one file (a batch whose due
+// rows are not contiguous, for example because an older exporter split it). The
+// exporter then marks the rows FAILED with this reason and moves on instead of
+// writing a file that claims a false contiguous range.
+type AuditExportClaim struct {
+	Batch   *AuditBatch
+	Events  []audit.Event
+	Problem string
+}
+
+// EventIDs returns the claimed event ids in chain order.
+func (c *AuditExportClaim) EventIDs() []string {
+	if c == nil {
+		return nil
+	}
+	ids := make([]string, 0, len(c.Events))
+	for _, event := range c.Events {
+		ids = append(ids, event.EventID)
+	}
+	return ids
+}
+
+// IsZero reports whether the claim holds no events.
+func (c *AuditExportClaim) IsZero() bool {
+	return c == nil || len(c.Events) == 0
+}
+
+// AuditEventTombstone is the dedup record written before a PUBLISHED hot audit
+// row is purged. ContentHash is audit.PayloadContentHash of the stored payload;
+// DeviceUUID is set for device-uploaded events and empty for CA events.
+type AuditEventTombstone struct {
+	EventID     string
+	BatchID     string
+	ContentHash string
+	DeviceUUID  string
+	PurgedAt    time.Time
 }
 
 // AuditEventKey identifies a stored event for duplicate detection.

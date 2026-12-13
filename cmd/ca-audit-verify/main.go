@@ -1,11 +1,13 @@
 // Command ca-audit-verify verifies an exported S7 audit JSONL stream offline.
 //
-// Each line is one audit.Envelope: the projected contract event plus the stored
-// chain_seq/prev_record_hash/record_hash and, when the row came from a T58
-// batch upload, the canonical batch bytes and device signature. The command
-// checks chain contiguity from -start-seq/-start-hash (the persisted purge
-// anchor), predecessor links, every record hash, and (with -device-public-key)
-// every batch hash and signature. It prints the first break and exits non-zero.
+// Two formats are accepted. The T61 per-batch export file starts with a header
+// line (format_version=1) that carries the batch metadata once and the file's
+// chain anchor, followed by one projected event line per record; the header
+// anchor is what the verifier starts from. A legacy single-record T57/T58
+// envelope stream (one event per line, no header) is still accepted. In both
+// cases the command checks chain contiguity, predecessor links, every record
+// hash and (with -device-public-key) every batch hash and detached signature. It
+// prints the first break and exits non-zero.
 package main
 
 import (
@@ -16,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
+	"github.com/cloudtools/ssh-cert-authority/internal/worm"
 )
 
 func main() {
@@ -61,7 +64,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		publicKeyPEM = string(keyBytes)
 	}
 
-	envelopes, err := audit.DecodeEnvelopeJSONL(reader)
+	firstLine, stream, err := worm.FirstLine(reader)
+	if err != nil {
+		fmt.Fprintf(stderr, "ca-audit-verify: %v\n", err)
+		return 2
+	}
+	if worm.IsExportFileStream(firstLine) {
+		return verifyExportFile(stream, publicKeyPEM, *expectHeadSeq, *expectHeadHash, stdout, stderr)
+	}
+
+	envelopes, err := audit.DecodeEnvelopeJSONL(stream)
 	if err != nil {
 		fmt.Fprintf(stderr, "ca-audit-verify: %v\n", err)
 		return 2
@@ -97,5 +109,37 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	fmt.Fprintf(stdout, "verified %d audit records; head_seq=%d head_hash=%s\n",
 		len(envelopes), head.LastSeq, head.LastHash)
+	return 0
+}
+
+// verifyExportFile verifies a T61 per-batch export file from the anchor in its
+// header. -start-seq/-start-hash are not needed: the header carries them, and
+// they are part of what the checksum protects.
+func verifyExportFile(reader io.Reader, publicKeyPEM string, expectSeq int64, expectHash string, stdout, stderr io.Writer) int {
+	file, err := worm.VerifyStream(reader, publicKeyPEM)
+	if err != nil {
+		fmt.Fprintf(stderr, "ca-audit-verify: %v\n", err)
+		return 1
+	}
+	head := file.Head()
+	if expectSeq >= 0 || strings.TrimSpace(expectHash) != "" {
+		if expectSeq < 0 || strings.TrimSpace(expectHash) == "" {
+			fmt.Fprintln(stderr, "ca-audit-verify: -expect-head-seq and -expect-head-hash must be supplied together")
+			return 2
+		}
+		if head.LastSeq != expectSeq || head.LastHash != expectHash {
+			fmt.Fprintf(stderr, "ca-audit-verify: %v\n", &audit.Issue{
+				Index:    len(file.Records),
+				ChainSeq: expectSeq,
+				EventID:  "chain-head",
+				Kind:     audit.BreakHead,
+				Reason: fmt.Sprintf("chain head is seq=%d hash=%s, want seq=%d hash=%s",
+					head.LastSeq, head.LastHash, expectSeq, expectHash),
+			})
+			return 1
+		}
+	}
+	fmt.Fprintf(stdout, "verified %d audit records in format_version=%d file; head_seq=%d head_hash=%s\n",
+		len(file.Records), file.Header.FormatVersion, head.LastSeq, head.LastHash)
 	return 0
 }

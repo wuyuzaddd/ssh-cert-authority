@@ -137,8 +137,8 @@ func TestIntegrationAuditBatchIngestIdempotencyAndExport(t *testing.T) {
 		t.Fatalf("conflicting batch wrote an audit_batches row: %v", err)
 	}
 
-	// WORM export uses the shared T57 envelope and verifies offline with the
-	// device key.
+	// T61 WORM export writes one file per batch; the batch header carries the
+	// canonical bytes and the detached signature once, not once per event.
 	dir := t.TempDir()
 	exporter := worm.NewExporter(store, worm.Config{Directory: dir, Limit: 100}).
 		WithClock(func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) })
@@ -146,20 +146,23 @@ func TestIntegrationAuditBatchIngestIdempotencyAndExport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("export: %v", err)
 	}
-	if exported.Exported != 2 || exported.Failed != 0 {
+	if exported.Exported != 2 || exported.Failed != 0 || exported.Files != 1 {
 		t.Fatalf("export result = %+v", exported)
 	}
-	envelopes, err := worm.VerifyDirectory(dir, device.SigningPublicKeyPEM)
+	files, err := worm.VerifyDirectory(dir, device.SigningPublicKeyPEM)
 	if err != nil {
 		t.Fatalf("verify WORM: %v", err)
 	}
-	if len(envelopes) != 2 {
-		t.Fatalf("WORM envelopes = %d, want 2", len(envelopes))
+	if len(files) != 1 {
+		t.Fatalf("WORM files = %d, want one file per batch", len(files))
 	}
-	for _, envelope := range envelopes {
-		if envelope.Batch == nil || envelope.Batch.CanonicalBytes == "" {
-			t.Fatalf("WORM envelope missing batch provenance: %+v", envelope)
-		}
+	header := files[0].Header
+	if header.BatchID != batch.BatchID || header.CanonicalBytes == "" || header.Signature == nil {
+		t.Fatalf("WORM header missing batch provenance: %+v", header)
+	}
+	if header.EventCount != 2 || len(files[0].Records) != 2 {
+		t.Fatalf("WORM file has %d records (header event_count %d), want 2",
+			len(files[0].Records), header.EventCount)
 	}
 	if err := store.Pool().QueryRow(ctx, `
 		SELECT count(*) FROM audit_events

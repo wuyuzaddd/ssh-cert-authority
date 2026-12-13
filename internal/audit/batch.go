@@ -414,6 +414,20 @@ func EventPayloadEqual(left, right []byte) bool {
 	return subtle.ConstantTimeCompare(a, b) == 1
 }
 
+// PayloadContentHash returns the SHA-256 of the canonical event payload after
+// the server-owned chain fields are removed. It is the dedup identity of an
+// event: the same value is computed when the event is first stored, compared on
+// a duplicate upload, and written into the audit_event_tombstone when the hot
+// row is purged, so a retried upload is still recognised after the row (and its
+// batch) are gone from the hot tables.
+func PayloadContentHash(payload []byte) (string, error) {
+	canonical, err := payloadWithoutChain(payload)
+	if err != nil {
+		return "", err
+	}
+	return SHA256Hex(canonical), nil
+}
+
 func payloadWithoutChain(raw []byte) ([]byte, error) {
 	value, err := decodeCanonicalValue(raw)
 	if err != nil {

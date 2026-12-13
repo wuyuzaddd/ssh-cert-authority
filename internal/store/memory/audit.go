@@ -2,12 +2,27 @@ package memory
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 )
+
+func cloneAuditEvent(in audit.Event) audit.Event {
+	out := in
+	out.Payload = append([]byte(nil), in.Payload...)
+	if in.PublishedAt != nil {
+		at := *in.PublishedAt
+		out.PublishedAt = &at
+	}
+	if in.NextAttemptAt != nil {
+		at := *in.NextAttemptAt
+		out.NextAttemptAt = &at
+	}
+	return out
+}
 
 func cloneAuditBatch(in *domain.AuditBatch) *domain.AuditBatch {
 	if in == nil {
@@ -55,50 +70,111 @@ func (s *Store) GetAuditEvent(_ context.Context, eventID string) (*audit.Event, 
 		if event.EventID != eventID {
 			continue
 		}
-		event.Payload = append([]byte(nil), event.Payload...)
-		if event.PublishedAt != nil {
-			at := *event.PublishedAt
-			event.PublishedAt = &at
-		}
-		if event.NextAttemptAt != nil {
-			at := *event.NextAttemptAt
-			event.NextAttemptAt = &at
-		}
+		cloned := cloneAuditEvent(event)
 		var batch *domain.AuditBatch
 		if event.BatchID != "" {
 			batch = cloneAuditBatch(s.state.auditBatches[event.BatchID])
 		}
-		return &event, batch, nil
+		return &cloned, batch, nil
 	}
 	return nil, nil, domain.ErrNotFound
 }
 
-func (s *Store) ListPendingAuditExports(_ context.Context, now time.Time, limit int) ([]domain.AuditExportRecord, error) {
+func (s *Store) ClaimPendingAuditExport(_ context.Context, now time.Time, limit int) (*domain.AuditExportClaim, error) {
 	defer s.lock()()
-	var out []domain.AuditExportRecord
+	if limit <= 0 {
+		limit = 1000
+	}
+	head := -1
 	for i := range s.state.events {
+		if memoryAuditExportDue(s.state.events[i], now) {
+			head = i
+			break
+		}
+	}
+	if head < 0 {
+		return nil, nil
+	}
+	headEvent := s.state.events[head]
+	if headEvent.BatchID != "" {
+		// One complete batch: every due hot row of that batch, in chain order.
+		var events []audit.Event
+		notDue := false
+		hole := false
+		for i := range s.state.events {
+			event := s.state.events[i]
+			if event.BatchID != headEvent.BatchID {
+				continue
+			}
+			if !memoryAuditExportDue(event, now) {
+				if len(events) > 0 {
+					notDue = true
+				}
+				continue
+			}
+			if notDue {
+				hole = true
+			}
+			events = append(events, cloneAuditEvent(event))
+		}
+		if len(events) == 0 {
+			return nil, nil
+		}
+		claim := &domain.AuditExportClaim{
+			Batch:  cloneAuditBatch(s.state.auditBatches[headEvent.BatchID]),
+			Events: events,
+		}
+		if hole {
+			claim.Problem = fmt.Sprintf(
+				"audit batch %s cannot be exported as one file: an already published or waiting row sits between due rows",
+				headEvent.BatchID)
+			return claim, nil
+		}
+		for i := 1; i < len(events); i++ {
+			if events[i].ChainSeq != events[i-1].ChainSeq+1 {
+				claim.Problem = fmt.Sprintf(
+					"audit batch %s is not contiguous in the chain: chain_seq %d follows %d",
+					headEvent.BatchID, events[i].ChainSeq, events[i-1].ChainSeq)
+				return claim, nil
+			}
+		}
+		return claim, nil
+	}
+
+	var events []audit.Event
+	for i := head; i < len(s.state.events) && len(events) < limit; i++ {
 		event := s.state.events[i]
-		if event.OutboxState != "" && event.OutboxState != "PENDING" && event.OutboxState != "FAILED" {
-			continue
+		if event.BatchID != "" || !memoryAuditExportDue(event, now) {
+			break
 		}
-		if event.OutboxState == "FAILED" {
-			// FAILED rows are retryable; only retry once next_attempt_at passes.
+		if len(events) > 0 && event.ChainSeq != events[len(events)-1].ChainSeq+1 {
+			break
 		}
-		if event.NextAttemptAt != nil && event.NextAttemptAt.After(now) {
-			continue
-		}
-		event.Payload = append([]byte(nil), event.Payload...)
-		record := domain.AuditExportRecord{Event: event}
-		if event.BatchID != "" {
-			record.Batch = cloneAuditBatch(s.state.auditBatches[event.BatchID])
-		}
-		out = append(out, record)
+		events = append(events, cloneAuditEvent(event))
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Event.ChainSeq < out[j].Event.ChainSeq })
-	if len(out) > limit {
-		out = out[:limit]
+	if len(events) == 0 {
+		return nil, nil
 	}
-	return out, nil
+	return &domain.AuditExportClaim{Events: events}, nil
+}
+
+func memoryAuditExportDue(event audit.Event, now time.Time) bool {
+	switch event.OutboxState {
+	case "", "PENDING", "FAILED":
+	default:
+		return false
+	}
+	return event.NextAttemptAt == nil || !event.NextAttemptAt.After(now)
+}
+
+func (s *Store) GetAuditEventTombstone(_ context.Context, eventID string) (*domain.AuditEventTombstone, error) {
+	defer s.lock()()
+	tombstone, ok := s.state.auditTombstones[eventID]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	out := *tombstone
+	return &out, nil
 }
 
 func (s *Store) MarkAuditExportPublished(_ context.Context, eventIDs []string, at time.Time) error {
@@ -141,7 +217,8 @@ func (s *Store) PurgePublishedAuditEvents(_ context.Context, publishedBefore tim
 	}
 	// Mirror Postgres: only remove a contiguous prefix in chain order. A gap or
 	// a PENDING/FAILED row stops the purge so the surviving chain stays
-	// verifiable from its new anchor.
+	// verifiable from its new anchor. Every removed event leaves a tombstone so
+	// a later device retry is still deduplicated.
 	cut := 0
 	removed := 0
 	expectedSeq := int64(0)
@@ -161,10 +238,65 @@ func (s *Store) PurgePublishedAuditEvents(_ context.Context, publishedBefore tim
 	if removed == 0 {
 		return 0, nil
 	}
+	purgedAt := time.Now().UTC()
+	for _, event := range s.state.events[:cut] {
+		contentHash, err := audit.PayloadContentHash(event.Payload)
+		if err != nil {
+			return 0, fmt.Errorf("hash purged audit event %s: %w", event.EventID, err)
+		}
+		tombstone := &domain.AuditEventTombstone{
+			EventID:     event.EventID,
+			BatchID:     event.BatchID,
+			ContentHash: contentHash,
+			PurgedAt:    purgedAt,
+		}
+		if event.BatchID != "" {
+			if batch := s.state.auditBatches[event.BatchID]; batch != nil {
+				tombstone.DeviceUUID = batch.DeviceUUID
+			}
+		}
+		s.state.auditTombstones[event.EventID] = tombstone
+	}
 	s.state.events = append([]audit.Event(nil), s.state.events[cut:]...)
+
+	// Drop batch provenance once nothing hot references it and its tombstone is
+	// written; the WORM file keeps the canonical bytes.
+	for batchID := range s.state.auditBatches {
+		referenced := false
+		for _, event := range s.state.events {
+			if event.BatchID == batchID {
+				referenced = true
+				break
+			}
+		}
+		if referenced {
+			continue
+		}
+		tombstoned := false
+		for _, tombstone := range s.state.auditTombstones {
+			if tombstone.BatchID == batchID {
+				tombstoned = true
+				break
+			}
+		}
+		if tombstoned {
+			delete(s.state.auditBatches, batchID)
+		}
+	}
 	// The head deliberately keeps its last_seq/last_hash so a deleted tail is
 	// still detectable; ChainAnchor reports the first survivor instead.
 	return removed, nil
+}
+
+// AuditTombstones returns the retained tombstone rows.
+func (s *Store) AuditTombstones() []domain.AuditEventTombstone {
+	defer s.lock()()
+	out := make([]domain.AuditEventTombstone, 0, len(s.state.auditTombstones))
+	for _, tombstone := range s.state.auditTombstones {
+		out = append(out, *tombstone)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].EventID < out[j].EventID })
+	return out
 }
 
 // ChainAnchor returns the purge anchor implied by the surviving in-memory
