@@ -123,11 +123,25 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		LocalGrantValid:          grantValid,
 	})
 	// An invalid or mismatched LocalGrant is a denial, not something policy can
-	// ignore. Provider errors already fail closed and keep their 503 mapping.
-	if grantPresented && !grantValid && policyErr == nil && decision.Allowed() {
-		reasons := append([]string{policy.ReasonLocalGrantInvalid, grantFailure}, decision.Reasons...)
-		decision = policy.Denied(decision.PolicyID, reasons...)
-		policyErr = errors.New("local grant rejected")
+	// ignore. Merge the stable codes into any policy decision (including the
+	// YAMLProvider's DENY/LOCAL_GRANT_INVALID) so the specific verifier failure
+	// reaches both the HTTP detail and the persisted/audited Policy_Reasons.
+	// Provider errors already fail closed and keep their 503 mapping.
+	if grantPresented && !grantValid && policyErr == nil {
+		reasons := make([]string, 0, len(decision.Reasons)+2)
+		reasons = domain.AppendUnique(reasons, policy.ReasonLocalGrantInvalid)
+		if grantFailure != "" {
+			reasons = domain.AppendUnique(reasons, grantFailure)
+		}
+		for _, reason := range decision.Reasons {
+			reasons = domain.AppendUnique(reasons, reason)
+		}
+		if decision.Allowed() {
+			decision = policy.Denied(decision.PolicyID, reasons...)
+			policyErr = errors.New("local grant rejected")
+		} else {
+			decision.Reasons = reasons
+		}
 	}
 	// Policy fields are security inputs, not suggestions. Reject contradictory
 	// approval semantics before any request state is derived from them. Only an
