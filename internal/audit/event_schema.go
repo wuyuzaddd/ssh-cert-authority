@@ -68,6 +68,7 @@ var (
 	serialPattern           = regexp.MustCompile(`^[0-9]{1,40}$`)
 	fingerprintPattern      = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/]{43}=?$`)
 	routingDenialPattern    = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,63}$`)
+	localGrantStatusPattern = regexp.MustCompile(`^(VERIFIED|REJECTED:[A-Z0-9_]+)$`)
 	transportSessionPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,128}$`)
 )
 
@@ -75,6 +76,8 @@ var (
 var eventSchema = map[string]eventField{
 	"App_Context":                  {kind: fieldString, pattern: appContextPattern, minLen: 1, maxLen: 64},
 	"App_Context_Source":           {kind: fieldEnum, enum: enumSet("DECLARED", "PROCESS_TREE", "UNAVAILABLE")},
+	"Approval_Assertion_Verified":  {kind: fieldBoolean},
+	"Approval_Authenticated_At":    {kind: fieldTimestamp},
 	"Approval_Method":              {kind: fieldEnum, enum: enumSet("WINDOWS_HELLO", "FIDO2", "TPM", "PASSWORD", "SSO", "LOCAL_GRANT")},
 	"ApprovedAt":                   {kind: fieldTimestamp},
 	"Approver_Account":             {kind: fieldString, maxLen: 256},
@@ -83,6 +86,7 @@ var eventSchema = map[string]eventField{
 	"AttemptedAt":                  {kind: fieldTimestamp},
 	"Attestation":                  {kind: fieldAttestation},
 	"Attestation_Verified":         {kind: fieldBoolean},
+	"Auto_Sign":                    {kind: fieldBoolean},
 	"CA_Key_ID":                    {kind: fieldString, maxLen: 128},
 	"Certificate_Key_ID":           {kind: fieldString, maxLen: 128},
 	"Certificate_Purpose":          {kind: fieldEnum, enum: enumSet("STANDARD", "BREAK_GLASS_CACHE")},
@@ -98,12 +102,15 @@ var eventSchema = map[string]eventField{
 	"EventID":                      {kind: fieldUUID},
 	"EventTime":                    {kind: fieldTimestamp},
 	"EventType":                    {kind: fieldEnum, enum: enumSet("REQUEST_RECEIVED", "APPROVAL_GRANTED", "APPROVAL_DENIED", "APPROVAL_ROUTING_DENIED", "CERTIFICATE_ISSUED", "ISSUANCE_FAILED", "REQUEST_EXPIRED", "REQUEST_CANCELLED", "CERTIFICATE_REVOKED")},
+	"Grant_ID":                     {kind: fieldUUID},
+	"Grant_Type":                   {kind: fieldEnum, enum: enumSet("LOCAL_GRANT")},
 	"IP_Resolution":                {kind: fieldEnum, enum: enumSet("MATCH", "OBSERVED_PUBLIC_OVER_PRIVATE", "DECLARED_PUBLIC_OVER_OBSERVED_PRIVATE", "VPN_EGRESS_RESOLVED", "AMBIGUOUS", "DECLARED_ONLY")},
 	"Initiator_Account":            {kind: fieldString, maxLen: 256},
 	"Initiator_Hostname":           {kind: fieldHostname, pattern: hostnamePattern, minLen: 1, maxLen: 253},
 	"Initiator_IP":                 {kind: fieldIP},
 	"Initiator_Platform":           {kind: fieldEnum, enum: enumSet("LINUX", "WINDOWS", "MACOS", "OTHER")},
 	"Initiator_UUID":               {kind: fieldUUID},
+	"Local_Grant_Status":           {kind: fieldString, pattern: localGrantStatusPattern},
 	"Observed_IP_Class":            {kind: fieldEnum, enum: enumSet("PRIVATE", "PUBLIC", "VPN", "UNKNOWN")},
 	"Observed_Source_IP":           {kind: fieldIP},
 	"Policy_Decision":              {kind: fieldEnum, enum: enumSet("ALLOW", "DENY")},

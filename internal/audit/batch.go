@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/approvalassert"
@@ -335,6 +336,46 @@ func validateEventConditionals(prefix string, raw map[string]any) error {
 		}
 		if err := forbid("ApprovedAt", "Decision_Reason"); err != nil {
 			return err
+		}
+	}
+
+	// v1.4.0 LocalGrant audit conditionals. The schema is intentionally
+	// forward-only: there is no Approval_Method=LOCAL_GRANT -> Auto_Sign=true
+	// rule, so legacy v1.3.0 LOCAL_GRANT approval events remain valid.
+	if _, ok := raw["Grant_ID"]; ok {
+		if err := require("Grant_Type", "Local_Grant_Status"); err != nil {
+			return err
+		}
+	}
+	if autoSign, _ := raw["Auto_Sign"].(bool); autoSign {
+		if err := require("EventType", "Grant_ID", "Grant_Type", "Local_Grant_Status", "Approval_Method"); err != nil {
+			return err
+		}
+		if raw["EventType"] != "APPROVAL_GRANTED" {
+			return invalid(prefix+".EventType", "must be APPROVAL_GRANTED when Auto_Sign is true")
+		}
+		if raw["Grant_Type"] != "LOCAL_GRANT" {
+			return invalid(prefix+".Grant_Type", "must be LOCAL_GRANT when Auto_Sign is true")
+		}
+		if raw["Local_Grant_Status"] != "VERIFIED" {
+			return invalid(prefix+".Local_Grant_Status", "must be VERIFIED when Auto_Sign is true")
+		}
+		if raw["Approval_Method"] != "LOCAL_GRANT" {
+			return invalid(prefix+".Approval_Method", "must be LOCAL_GRANT when Auto_Sign is true")
+		}
+	}
+	if status, _ := raw["Local_Grant_Status"].(string); strings.HasPrefix(status, "REJECTED:") {
+		if err := require("EventType", "Grant_ID", "Grant_Type"); err != nil {
+			return err
+		}
+		if raw["EventType"] != "ISSUANCE_FAILED" {
+			return invalid(prefix+".EventType", "must be ISSUANCE_FAILED for a rejected LocalGrant")
+		}
+		if raw["Grant_Type"] != "LOCAL_GRANT" {
+			return invalid(prefix+".Grant_Type", "must be LOCAL_GRANT for a rejected grant")
+		}
+		if autoSign, _ := raw["Auto_Sign"].(bool); autoSign {
+			return invalid(prefix+".Auto_Sign", "must not be true for a rejected grant")
 		}
 	}
 	return nil
