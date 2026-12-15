@@ -55,8 +55,18 @@ func (contractDeviceService) GetSubject(context.Context, string) (*domain.Subjec
 	return nil, domain.ErrNotFound
 }
 
-func (contractDeviceService) GetDevice(context.Context, string) (*domain.Device, error) {
-	return nil, domain.ErrDeviceNotFound
+func (contractDeviceService) GetDevice(_ context.Context, deviceUUID string) (*domain.Device, error) {
+	if !domain.IsUUID(deviceUUID) {
+		return nil, domain.ErrDeviceNotFound
+	}
+	return &domain.Device{
+		UUID:            deviceUUID,
+		Hostname:        "win-alice-01.corp.example.com",
+		Platform:        domain.PlatformWindows,
+		ClientType:      domain.ClientTypeWindowsGUI,
+		ApprovalCapable: true,
+		SubjectUUID:     "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+	}, nil
 }
 
 func (contractDeviceService) AuthorizeApprover(context.Context, string) (*domain.Device, error) {
@@ -64,6 +74,48 @@ func (contractDeviceService) AuthorizeApprover(context.Context, string) (*domain
 }
 
 func (contractDeviceService) RecordApprovalActivity(context.Context, string) error { return nil }
+
+func (contractDeviceService) GetDeviceStatus(_ context.Context, deviceUUID string) (*domain.DeviceStatus, error) {
+	now := time.Date(2026, 12, 15, 7, 59, 30, 0, time.UTC)
+	created := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	account := "alice@corp.example.com"
+	return &domain.DeviceStatus{
+		DeviceUUID:                      deviceUUID,
+		SubjectUUID:                     "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+		SubjectAccount:                  &account,
+		ClientType:                      domain.ClientTypeWindowsGUI,
+		Platform:                        domain.PlatformWindows,
+		Hostname:                        "win-alice-01.corp.example.com",
+		ApprovalCapable:                 true,
+		LastSeenAt:                      &now,
+		Revision:                        3,
+		CreatedAt:                       created,
+		UpdatedAt:                       now,
+		ApprovalIdleRevokeAfterSeconds:  5184000,
+		HeartbeatIdleRevokeAfterSeconds: 2592000,
+	}, nil
+}
+
+func (contractDeviceService) ListDeviceEvents(_ context.Context, deviceUUID string, _ *domain.DeviceEventCursor, _ int) ([]domain.DeviceEvent, error) {
+	now := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
+	return []domain.DeviceEvent{{
+		ID:         "e5f6a7b8-c9d0-4e1f-9a2b-3c4d5e6f7081",
+		DeviceUUID: deviceUUID,
+		EventType:  domain.DeviceEventEnrolled,
+		Actor:      "mdm:cmdb-sync",
+		Reason:     "Initial device enrollment via MDM one-time token",
+		Details: map[string]any{
+			"client_type":                "WINDOWS_GUI",
+			"platform":                   "WINDOWS",
+			"hostname":                   "win-alice-01.corp.example.com",
+			"approval_capable":           true,
+			"approver_token_ttl_seconds": float64(3600),
+			"subject_uuid":               "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+			"approval_capability_policy": "legacy-policy",
+		},
+		CreatedAt: now,
+	}}, nil
+}
 
 func assertContractResponse(t *testing.T, docs *contractDocs, method, path string, resp *http.Response, payload []byte, wantStatus int) {
 	t.Helper()
@@ -340,6 +392,24 @@ func TestImplementedResponsesMatchContract(t *testing.T) {
 		rec = httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		assertContractResponse(t, docs, http.MethodPost, "/v1/devices/{device_uuid}/revoke", rec.Result(), rec.Body.Bytes(), http.StatusUnauthorized)
+
+		statusReq := httptest.NewRequest(http.MethodGet, "/v1/devices/"+s5Initiator, nil)
+		statusReq.Header.Set("Authorization", "Bearer admin-token")
+		statusRec := httptest.NewRecorder()
+		handler.ServeHTTP(statusRec, statusReq)
+		assertContractResponse(t, docs, http.MethodGet, "/v1/devices/{device_uuid}", statusRec.Result(), statusRec.Body.Bytes(), http.StatusOK)
+
+		eventsReq := httptest.NewRequest(http.MethodGet, "/v1/devices/"+s5Initiator+"/events?limit=50", nil)
+		eventsReq.Header.Set("Authorization", "Bearer admin-token")
+		eventsRec := httptest.NewRecorder()
+		handler.ServeHTTP(eventsRec, eventsReq)
+		assertContractResponse(t, docs, http.MethodGet, "/v1/devices/{device_uuid}/events", eventsRec.Result(), eventsRec.Body.Bytes(), http.StatusOK)
+
+		eventsReq = httptest.NewRequest(http.MethodGet, "/v1/devices/"+s5Initiator+"/events?limit=0", nil)
+		eventsReq.Header.Set("Authorization", "Bearer admin-token")
+		eventsRec = httptest.NewRecorder()
+		handler.ServeHTTP(eventsRec, eventsReq)
+		assertContractResponse(t, docs, http.MethodGet, "/v1/devices/{device_uuid}/events", eventsRec.Result(), eventsRec.Body.Bytes(), http.StatusBadRequest)
 	})
 }
 
@@ -356,6 +426,8 @@ func TestOpenAPIOperationsAreOwned(t *testing.T) {
 		"GET /v1/approvals/{request_id}":           true,
 		"POST /v1/approvals/{request_id}/decision": true,
 		"POST /v1/devices/enroll":                  true,
+		"GET /v1/devices/{device_uuid}":            true,
+		"GET /v1/devices/{device_uuid}/events":     true,
 		"POST /v1/devices/{device_uuid}/revoke":    true,
 		"GET /v1/ca/public-keys":                   true,
 		"GET /v1/revocations/krl":                  true,

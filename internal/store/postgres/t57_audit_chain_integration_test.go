@@ -319,6 +319,13 @@ func TestIntegrationAuditChainMigrationBackfillOrder(t *testing.T) {
 	if _, err := pool.Exec(ctx, string(anchorMigration)); err != nil {
 		t.Fatalf("apply 0013: %v", err)
 	}
+	projectionMigration, err := os.ReadFile("migrations/0015_s10_audit_projection_version.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, string(projectionMigration)); err != nil {
+		t.Fatalf("apply 0015: %v", err)
+	}
 
 	rowsResult, err := pool.Query(ctx, `SELECT event_id::text FROM audit_events ORDER BY chain_seq`)
 	if err != nil {
@@ -373,7 +380,7 @@ func t57ReadEvents(t *testing.T, pool *pgxpool.Pool) []audit.Event {
 	t.Helper()
 	rows, err := pool.Query(context.Background(), `
 		SELECT event_id, schema_version, request_id, event_type, event_time, recorded_at,
-		       payload, chain_seq, prev_record_hash, record_hash
+		       payload, chain_seq, prev_record_hash, record_hash, projection_version
 		FROM audit_events
 		ORDER BY chain_seq`)
 	if err != nil {
@@ -389,7 +396,7 @@ func t57ReadEvents(t *testing.T, pool *pgxpool.Pool) []audit.Event {
 		)
 		if err := rows.Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
 			&event.EventTime, &event.RecordedAt, &payload, &event.ChainSeq,
-			&event.PrevRecordHash, &event.RecordHash); err != nil {
+			&event.PrevRecordHash, &event.RecordHash, &event.ProjectionVersion); err != nil {
 			t.Fatal(err)
 		}
 		event.Payload = payload

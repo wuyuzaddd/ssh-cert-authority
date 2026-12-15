@@ -369,6 +369,13 @@ func (s *Store) PutIdempotency(_ context.Context, rec *domain.IdempotencyRecord)
 
 func (s *Store) AppendAudit(_ context.Context, e audit.Event) error {
 	defer s.lock()()
+	if _, err := audit.NormalizeProjectionVersion(e.ProjectionVersion); err != nil {
+		return err
+	}
+	// Match Postgres: validate the caller's explicit version, then force every
+	// new row to the current projection. Historical rows keep their stored
+	// version only when read/backfilled/exported.
+	e.ProjectionVersion = audit.ProjectionVersionCurrent
 	projected, err := audit.ProjectEvent(e)
 	if err != nil {
 		return err

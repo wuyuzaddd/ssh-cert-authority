@@ -655,14 +655,17 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 	if _, ok := payload["Approver_Device_UUID"]; !ok && req.Audit.ApproverDeviceUUID != "" {
 		payload["Approver_Device_UUID"] = req.Audit.ApproverDeviceUUID
 	}
-	// Record the boolean for every approval actor, including the policy-gated
-	// path where no assertion was presented: omitting it would look the same
-	// as a verified assertion to an audit consumer.
-	if actor.SubjectUUID != "" {
+	// Human approval trust evidence. Record the boolean for every human
+	// approval actor, including the policy-gated path where no assertion was
+	// presented: omitting it would look the same as a verified assertion to an
+	// audit consumer. LOCAL_GRANT auto-sign and rejected-grant events are
+	// machine outcomes and must omit these human-only fields per contract
+	// v1.4.0.
+	if actor.SubjectUUID != "" && actor.AuthMethod != AuthMethodLocalGrant && req.LocalGrantFailure == "" {
 		payload["Approval_Assertion_Verified"] = actor.AssertionVerified
-	}
-	if !actor.AuthenticatedAt.IsZero() {
-		payload["Approval_Authenticated_At"] = actor.AuthenticatedAt.UTC()
+		if !actor.AuthenticatedAt.IsZero() {
+			payload["Approval_Authenticated_At"] = actor.AuthenticatedAt.UTC()
+		}
 	}
 	if req.PolicyID != "" {
 		payload["Policy_ID"] = req.PolicyID
@@ -673,22 +676,23 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 	if len(req.PolicyReasons) > 0 {
 		payload["Policy_Reasons"] = req.PolicyReasons
 	}
-	// LocalGrant audit evidence: grant id is recorded even when the grant was
-	// rejected, so a denial can be correlated with the client's remembered
-	// authorization. Auto_Sign is only true after policy + verifier both pass.
-	if req.LocalGrantID != "" {
+	// LocalGrant audit evidence is projected only onto the two events the
+	// contract v1.4.0 conditions describe: Auto_Sign=true + VERIFIED on the
+	// APPROVAL_GRANTED auto-sign, and REJECTED:<REASON> on ISSUANCE_FAILED.
+	// Earlier events (REQUEST_RECEIVED) and later CERTIFICATE_ISSUED events
+	// omit grant metadata so no event can violate the conditional rules.
+	switch {
+	case eventType == audit.EventTypeApprovalGranted && req.AutoSignAuthorized &&
+		req.LocalGrantVerified && req.LocalGrantID != "" && actor.AuthMethod == AuthMethodLocalGrant:
 		payload["Grant_ID"] = req.LocalGrantID
 		payload["Grant_Type"] = "LOCAL_GRANT"
-	}
-	switch {
-	case req.LocalGrantVerified:
 		payload["Local_Grant_Status"] = "VERIFIED"
-	case req.LocalGrantFailure != "":
-		payload["Local_Grant_Status"] = "REJECTED:" + req.LocalGrantFailure
-	}
-	if req.AutoSignAuthorized {
 		payload["Auto_Sign"] = true
 		payload["Remembered_Authorization"] = true
+	case eventType == audit.EventTypeIssuanceFailed && req.LocalGrantFailure != "" && req.LocalGrantID != "":
+		payload["Grant_ID"] = req.LocalGrantID
+		payload["Grant_Type"] = "LOCAL_GRANT"
+		payload["Local_Grant_Status"] = "REJECTED:" + req.LocalGrantFailure
 	}
 	for k, v := range extra {
 		payload[k] = v

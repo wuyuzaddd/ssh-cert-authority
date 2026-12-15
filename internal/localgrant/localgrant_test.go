@@ -154,8 +154,9 @@ func TestVerifyRejectsBadLifetime(t *testing.T) {
 	}
 }
 
-// TestVerifyEnforcesLifetimeBounds pins the server-side 1–1440 minute limit.
-// The grant is re-signed for each case so only the lifetime can fail.
+// TestVerifyEnforcesLifetimeBounds pins the v1.4.0 CA verifier window
+// 0 < expires_at - issued_at <= 24h. The grant is re-signed for each case so
+// only the lifetime can fail.
 func TestVerifyEnforcesLifetimeBounds(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -169,10 +170,12 @@ func TestVerifyEnforcesLifetimeBounds(t *testing.T) {
 		lifetime time.Duration
 		want     string
 	}{
-		{name: "minimum one minute", lifetime: time.Minute},
-		{name: "below minimum 59 seconds", lifetime: 59 * time.Second, want: localgrant.ReasonLifetimeInvalid},
-		{name: "maximum 1440 minutes", lifetime: 1440 * time.Minute},
-		{name: "above maximum 1441 minutes", lifetime: 1441 * time.Minute, want: localgrant.ReasonLifetimeInvalid},
+		{name: "positive sub-minute lifetime is accepted", lifetime: time.Second},
+		{name: "59 seconds is accepted", lifetime: 59 * time.Second},
+		{name: "maximum 24 hours", lifetime: 24 * time.Hour},
+		{name: "zero lifetime", lifetime: 0, want: localgrant.ReasonLifetimeInvalid},
+		{name: "negative lifetime", lifetime: -time.Second, want: localgrant.ReasonLifetimeInvalid},
+		{name: "above maximum 24 hours plus one second", lifetime: 24*time.Hour + time.Second, want: localgrant.ReasonLifetimeInvalid},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

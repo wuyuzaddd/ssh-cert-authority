@@ -16,6 +16,7 @@ var contractExampleCases = []struct {
 	{"certificate-request.schema.json", "certificate-request.transport-hop.json"},
 	{"certificate-request.schema.json", "certificate-request.direct.json"},
 	{"audit-event.schema.json", "audit-event.issued.json"},
+	{"audit-event.schema.json", "audit-event.local-grant.json"},
 	{"audit-event.schema.json", "audit-event.routing-denied.json"},
 	{"ca-public-key.schema.json", "ca-public-key-bundle.json"},
 	{"approval-decision.schema.json", "approval-decision.json"},
@@ -23,6 +24,9 @@ var contractExampleCases = []struct {
 	{"certificate-status.schema.json", "certificate-status.pending.json"},
 	{"pending-approval.schema.json", "pending-approval.list.json"},
 	{"device-enrollment.schema.json", "device-enrollment.json"},
+	{"device-lifecycle-event.schema.json", "device-lifecycle-event.json"},
+	{"device-lifecycle-event.schema.json#/$defs/DeviceLifecycleEventList", "device-lifecycle-event.list.json"},
+	{"device-status.schema.json", "device-status.json"},
 	{"audit-batch.schema.json", "audit-batch.json"},
 	{"local-grant.schema.json", "local-grant.json"},
 	{"certificate-request.schema.json", "certificate-request.local-grant.json"},
@@ -40,6 +44,9 @@ var contractInvalidExampleCases = []struct {
 	{"local-grant.schema.json", "invalid/local-grant.missing-target.json"},
 	{"audit-event.schema.json", "invalid/audit-event.routing-denied-approved-at.json"},
 	{"audit-event.schema.json", "invalid/audit-event.routing-denied-missing-attempt.json"},
+	{"audit-event.schema.json", "invalid/audit-event.auto-sign-without-grant.json"},
+	{"audit-event.schema.json", "invalid/audit-event.rejected-grant-approved.json"},
+	{"audit-event.schema.json", "invalid/audit-event.rejected-grant-missing-grant-id.json"},
 }
 
 // TestContractSchemasLoadAndValidateExamples proves the contract test can load
@@ -67,13 +74,18 @@ func TestContractSchemasLoadAndValidateExamples(t *testing.T) {
 
 	for _, tc := range contractExampleCases {
 		t.Run(tc.Example, func(t *testing.T) {
-			schemaPath := filepath.Join(docs.root, "schemas", tc.Schema)
+			schemaFile, fragment, _ := strings.Cut(tc.Schema, "#")
+			schemaPath := filepath.Join(docs.root, "schemas", schemaFile)
 			examplePath := filepath.Join(docs.root, "schemas", "examples", tc.Example)
 			raw, err := os.ReadFile(examplePath)
 			if err != nil {
 				t.Fatalf("read example: %v", err)
 			}
-			failures := docs.validateRef(t, schemaPath, schemaPath, decodeJSONValue(t, raw))
+			ref := schemaPath
+			if fragment != "" {
+				ref += "#" + fragment
+			}
+			failures := docs.validateRef(t, schemaPath, ref, decodeJSONValue(t, raw))
 			if len(failures) > 0 {
 				t.Fatalf("%s should satisfy %s:\n%s", tc.Example, tc.Schema, strings.Join(failures, "\n"))
 			}
