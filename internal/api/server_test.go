@@ -44,6 +44,8 @@ func TestBusinessRoutesAreContractStubs(t *testing.T) {
 		{http.MethodGet, "/v1/ca/public-keys"},
 		{http.MethodGet, "/v1/revocations/krl"},
 		{http.MethodPost, "/v1/devices/enroll"},
+		{http.MethodGet, "/v1/devices/00000000-0000-4000-8000-000000000001"},
+		{http.MethodGet, "/v1/devices/00000000-0000-4000-8000-000000000001/events"},
 		{http.MethodPost, "/v1/devices/00000000-0000-4000-8000-000000000001/revoke"},
 		{http.MethodPost, "/v1/audit/events"},
 	}

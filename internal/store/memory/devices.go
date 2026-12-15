@@ -3,6 +3,8 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
@@ -134,6 +136,43 @@ func (s *Store) CreateDeviceEvent(_ context.Context, event *domain.DeviceEvent) 
 	defer s.lock()()
 	s.state.deviceEvents = append(s.state.deviceEvents, *clone(event))
 	return nil
+}
+
+func (s *Store) ListDeviceEvents(_ context.Context, deviceUUID string, after *domain.DeviceEventCursor, limit int) ([]domain.DeviceEvent, error) {
+	if !domain.IsUUID(deviceUUID) {
+		return nil, domain.ErrInvalidRequest
+	}
+	defer s.lock()()
+	out := make([]domain.DeviceEvent, 0)
+	for i := range s.state.deviceEvents {
+		event := s.state.deviceEvents[i]
+		if event.DeviceUUID != deviceUUID {
+			continue
+		}
+		if after != nil && !deviceEventBeforeCursor(event, after) {
+			continue
+		}
+		out = append(out, *clone(&event))
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return strings.ToLower(out[i].ID) > strings.ToLower(out[j].ID)
+		}
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// deviceEventBeforeCursor reports whether event sorts strictly after cursor in
+// the newest-first (created_at DESC, event_id DESC) order.
+func deviceEventBeforeCursor(event domain.DeviceEvent, after *domain.DeviceEventCursor) bool {
+	if !event.CreatedAt.Equal(after.CreatedAt) {
+		return event.CreatedAt.Before(after.CreatedAt)
+	}
+	return strings.ToLower(event.ID) < strings.ToLower(after.EventID)
 }
 
 func (s *Store) CreatePendingRevocation(_ context.Context, revocation *domain.PendingRevocation) (bool, error) {

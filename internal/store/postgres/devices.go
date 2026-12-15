@@ -223,6 +223,63 @@ func (b *baseRepo) CreateDeviceEvent(ctx context.Context, e *domain.DeviceEvent)
 	return nil
 }
 
+func (b *baseRepo) ListDeviceEvents(ctx context.Context, deviceUUID string, after *domain.DeviceEventCursor, limit int) ([]domain.DeviceEvent, error) {
+	if !domain.IsUUID(deviceUUID) {
+		return nil, domain.ErrInvalidRequest
+	}
+	rows, err := b.q.Query(ctx, `
+		SELECT event_id, device_uuid, event_type, actor, reason, details, created_at
+		FROM device_events
+		WHERE device_uuid = $1
+		  AND ($2::timestamptz IS NULL
+		       OR (created_at, event_id) < ($2::timestamptz, $3::uuid))
+		ORDER BY created_at DESC, event_id DESC
+		LIMIT $4`,
+		deviceUUID, deviceEventCursorCreatedAt(after), deviceEventCursorID(after), limit)
+	if err != nil {
+		return nil, fmt.Errorf("list device events: %w", err)
+	}
+	defer rows.Close()
+
+	var out []domain.DeviceEvent
+	for rows.Next() {
+		var (
+			event   domain.DeviceEvent
+			typ     string
+			details []byte
+		)
+		if err := rows.Scan(&event.ID, &event.DeviceUUID, &typ, &event.Actor,
+			&event.Reason, &details, &event.CreatedAt); err != nil {
+			return nil, err
+		}
+		event.EventType = domain.DeviceEventType(typ)
+		if len(details) > 0 {
+			if err := json.Unmarshal(details, &event.Details); err != nil {
+				return nil, fmt.Errorf("decode device event details: %w", err)
+			}
+		}
+		if event.Details == nil {
+			event.Details = map[string]any{}
+		}
+		out = append(out, event)
+	}
+	return out, rows.Err()
+}
+
+func deviceEventCursorCreatedAt(after *domain.DeviceEventCursor) *time.Time {
+	if after == nil {
+		return nil
+	}
+	return &after.CreatedAt
+}
+
+func deviceEventCursorID(after *domain.DeviceEventCursor) *string {
+	if after == nil {
+		return nil
+	}
+	return &after.EventID
+}
+
 func (b *baseRepo) CreatePendingRevocation(ctx context.Context, r *domain.PendingRevocation) (bool, error) {
 	tag, err := b.q.Exec(ctx, `
 		INSERT INTO pending_revocations (revocation_id, serial, ca_key_id, request_id, device_uuid,

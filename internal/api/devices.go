@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"time"
 
 	contract "sshca.local/contract"
 
@@ -21,6 +22,14 @@ type DeviceService interface {
 	RecordApprovalActivity(ctx context.Context, deviceUUID string) error
 }
 
+// DeviceLifecycleService is the v1.4.0 device status / lifecycle event read
+// surface. It is optional on DeviceService so older S2/S5 test doubles keep
+// compiling; production *domain.DeviceService implements it.
+type DeviceLifecycleService interface {
+	GetDeviceStatus(ctx context.Context, deviceUUID string) (*domain.DeviceStatus, error)
+	ListDeviceEvents(ctx context.Context, deviceUUID string, after *domain.DeviceEventCursor, limit int) ([]domain.DeviceEvent, error)
+}
+
 // AdminAuth verifies an adminToken and returns the administrator account for
 // audit. It must return a non-nil error when the token is invalid.
 type AdminAuth func(token string) (account string, err error)
@@ -29,20 +38,32 @@ type AdminAuth func(token string) (account string, err error)
 type DeviceOptions struct {
 	Service DeviceService
 	Admin   AdminAuth
-	// RequirePeerCert rejects revocation calls that did not arrive over mTLS.
-	// It is enabled when the service is configured with TLS.
+	// RequirePeerCert rejects device management calls that did not arrive over
+	// mTLS. It is enabled when the service is configured with TLS.
 	RequirePeerCert bool
+	// Clock is the injectable time source for device responses such as
+	// server_time. Nil means the real clock.
+	Clock Clock
 }
 
-// registerDeviceRoutes mounts the two S2 endpoints. The route owner decides
-// between the real handler and the contract stub, so the central server does
-// not need to filter device paths.
+func (o DeviceOptions) now() time.Time {
+	if o.Clock != nil {
+		return o.Clock.Now().UTC()
+	}
+	return systemClock{}.Now().UTC()
+}
+
+// registerDeviceRoutes mounts the S2 device and v1.4.0 lifecycle endpoints.
+// The route owner decides between the real handler and the contract stub, so
+// the central server does not need to filter device paths.
 func registerDeviceRoutes(mux *http.ServeMux, opts DeviceOptions, logger interface {
 	Debug(msg string, args ...any)
 }) {
 	if opts.Service == nil {
 		registerStub(mux, http.MethodPost, "/v1/devices/enroll")
 		registerStub(mux, http.MethodPost, "/v1/devices/{device_uuid}/revoke")
+		registerStub(mux, http.MethodGet, "/v1/devices/{device_uuid}")
+		registerStub(mux, http.MethodGet, "/v1/devices/{device_uuid}/events")
 		return
 	}
 	mux.HandleFunc("POST /v1/devices/enroll", func(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +71,12 @@ func registerDeviceRoutes(mux *http.ServeMux, opts DeviceOptions, logger interfa
 	})
 	mux.HandleFunc("POST /v1/devices/{device_uuid}/revoke", func(w http.ResponseWriter, r *http.Request) {
 		handleRevoke(w, r, opts, logger)
+	})
+	mux.HandleFunc("GET /v1/devices/{device_uuid}", func(w http.ResponseWriter, r *http.Request) {
+		handleGetDeviceStatus(w, r, opts, logger)
+	})
+	mux.HandleFunc("GET /v1/devices/{device_uuid}/events", func(w http.ResponseWriter, r *http.Request) {
+		handleListDeviceEvents(w, r, opts, logger)
 	})
 }
 
