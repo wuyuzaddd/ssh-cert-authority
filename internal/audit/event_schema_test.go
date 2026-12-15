@@ -133,6 +133,15 @@ func TestParseBatchValidatesEventSchemaFields(t *testing.T) {
 		{name: "Certificate_Valid_After is not a timestamp", mutate: set("Certificate_Valid_After", "2026-12-12"), field: "Certificate_Valid_After"},
 		{name: "ApprovedAt is not a timestamp", mutate: set("ApprovedAt", "noon"), field: "ApprovedAt"},
 		{name: "AttemptedAt is not a timestamp", mutate: set("AttemptedAt", "soon"), field: "AttemptedAt"},
+		{name: "Approval_Authenticated_At is not a timestamp", mutate: set("Approval_Authenticated_At", "earlier"), field: "Approval_Authenticated_At"},
+
+		// v1.4.0 LocalGrant and approval trust fields.
+		{name: "Approval_Assertion_Verified is not boolean", mutate: set("Approval_Assertion_Verified", "true"), field: "Approval_Assertion_Verified"},
+		{name: "Auto_Sign is not boolean", mutate: set("Auto_Sign", "true"), field: "Auto_Sign"},
+		{name: "Grant_ID is not a UUID", mutate: set("Grant_ID", "grant-1"), field: "Grant_ID"},
+		{name: "Grant_Type outside enum", mutate: set("Grant_Type", "AUTO_SIGN"), field: "Grant_Type"},
+		{name: "Local_Grant_Status is not VERIFIED or REJECTED", mutate: set("Local_Grant_Status", "PENDING"), field: "Local_Grant_Status"},
+		{name: "Local_Grant_Status has prose after REJECTED", mutate: set("Local_Grant_Status", "REJECTED:bad reason"), field: "Local_Grant_Status"},
 	}
 
 	for _, tc := range cases {
@@ -281,6 +290,113 @@ func TestParseBatchValidatesEventSchemaConditionals(t *testing.T) {
 			},
 			field: "Decision_Reason",
 		},
+		{
+			name: "Grant_ID without Grant_Type",
+			event: func() map[string]any {
+				event := fullyPopulatedEvent()
+				delete(event, "Grant_Type")
+				return event
+			},
+			field: "Grant_Type",
+		},
+		{
+			name: "Grant_ID without Local_Grant_Status",
+			event: func() map[string]any {
+				event := fullyPopulatedEvent()
+				delete(event, "Local_Grant_Status")
+				return event
+			},
+			field: "Local_Grant_Status",
+		},
+		{
+			name: "Auto_Sign true without Grant_ID",
+			event: func() map[string]any {
+				event := localGrantApprovalEvent()
+				event["Auto_Sign"] = true
+				delete(event, "Grant_ID")
+				delete(event, "Grant_Type")
+				delete(event, "Local_Grant_Status")
+				return event
+			},
+			field: "Grant_ID",
+		},
+		{
+			name: "Auto_Sign true on CERTIFICATE_ISSUED",
+			event: func() map[string]any {
+				event := fullyPopulatedEvent()
+				event["Grant_ID"] = "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b"
+				event["Grant_Type"] = "LOCAL_GRANT"
+				event["Local_Grant_Status"] = "VERIFIED"
+				event["Approval_Method"] = "LOCAL_GRANT"
+				event["Auto_Sign"] = true
+				return event
+			},
+			field: "EventType",
+		},
+		{
+			name: "Auto_Sign true with human approval method",
+			event: func() map[string]any {
+				event := localGrantApprovalEvent()
+				event["Auto_Sign"] = true
+				event["Approval_Method"] = "WINDOWS_HELLO"
+				return event
+			},
+			field: "Approval_Method",
+		},
+		{
+			name: "Auto_Sign true with rejected status",
+			event: func() map[string]any {
+				event := localGrantApprovalEvent()
+				event["Auto_Sign"] = true
+				event["Local_Grant_Status"] = "REJECTED:SIGNATURE_INVALID"
+				return event
+			},
+			field: "Local_Grant_Status",
+		},
+		{
+			name: "rejected grant status on APPROVAL_GRANTED",
+			event: func() map[string]any {
+				event := localGrantApprovalEvent()
+				event["Local_Grant_Status"] = "REJECTED:SIGNATURE_INVALID"
+				return event
+			},
+			field: "EventType",
+		},
+		{
+			name: "rejected grant status without Grant_ID",
+			event: func() map[string]any {
+				event := validEvent(0)
+				event["EventType"] = "ISSUANCE_FAILED"
+				event["Grant_Type"] = "LOCAL_GRANT"
+				event["Local_Grant_Status"] = "REJECTED:SIGNATURE_INVALID"
+				return event
+			},
+			field: "Grant_ID",
+		},
+		{
+			name: "rejected grant status without Grant_Type",
+			event: func() map[string]any {
+				event := validEvent(0)
+				event["EventType"] = "ISSUANCE_FAILED"
+				event["Grant_ID"] = "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b"
+				event["Local_Grant_Status"] = "REJECTED:SIGNATURE_INVALID"
+				return event
+			},
+			field: "Grant_Type",
+		},
+		{
+			name: "rejected grant with Auto_Sign true",
+			event: func() map[string]any {
+				event := fullyPopulatedEvent()
+				event["EventType"] = "ISSUANCE_FAILED"
+				event["Grant_ID"] = "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b"
+				event["Grant_Type"] = "LOCAL_GRANT"
+				event["Local_Grant_Status"] = "REJECTED:SIGNATURE_INVALID"
+				event["Auto_Sign"] = true
+				return event
+			},
+			field: "EventType",
+		},
 	}
 
 	for _, tc := range cases {
@@ -320,6 +436,23 @@ func TestParseBatchAcceptsSchemaValidEvents(t *testing.T) {
 			event["Approval_Method"] = "WINDOWS_HELLO"
 			event["AttemptedAt"] = event["EventTime"]
 			event["Routing_Denial_Reason"] = "APPROVER_ROUTING_DENIED"
+			return event
+		}(),
+		"legacy v1.3.0 LOCAL_GRANT without Auto_Sign": func() map[string]any {
+			event := localGrantApprovalEvent()
+			return event
+		}(),
+		"auto sign LocalGrant approval": func() map[string]any {
+			event := localGrantApprovalEvent()
+			event["Auto_Sign"] = true
+			return event
+		}(),
+		"rejected LocalGrant issuance failed": func() map[string]any {
+			event := validEvent(4)
+			event["EventType"] = "ISSUANCE_FAILED"
+			event["Grant_ID"] = "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b"
+			event["Grant_Type"] = "LOCAL_GRANT"
+			event["Local_Grant_Status"] = "REJECTED:SIGNATURE_INVALID"
 			return event
 		}(),
 	}
@@ -382,6 +515,11 @@ func fullyPopulatedEvent() map[string]any {
 	event["Approval_Method"] = "WINDOWS_HELLO"
 	event["ApprovedAt"] = event["EventTime"]
 	event["Decision_Reason"] = "ticket INC-42"
+	event["Approval_Assertion_Verified"] = true
+	event["Approval_Authenticated_At"] = event["EventTime"]
+	event["Grant_ID"] = "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b"
+	event["Grant_Type"] = "LOCAL_GRANT"
+	event["Local_Grant_Status"] = "VERIFIED"
 	event["Remembered_Authorization"] = true
 	event["Policy_ID"] = "default"
 	event["Policy_Decision"] = "ALLOW"
@@ -397,6 +535,20 @@ func fullyPopulatedEvent() map[string]any {
 	}
 	event["Prev_Record_Hash"] = strings.Repeat("0", 64)
 	event["Record_Hash"] = strings.Repeat("f", 64)
+	return event
+}
+
+func localGrantApprovalEvent() map[string]any {
+	event := validEvent(5)
+	event["EventType"] = "APPROVAL_GRANTED"
+	event["Approver_UUID"] = "70000000-0000-4000-8000-000000000001"
+	event["Approver_Account"] = "alice@example.com"
+	event["Approver_Device_UUID"] = "60000000-0000-4000-8000-000000000001"
+	event["Approval_Method"] = "LOCAL_GRANT"
+	event["ApprovedAt"] = event["EventTime"]
+	event["Grant_ID"] = "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b"
+	event["Grant_Type"] = "LOCAL_GRANT"
+	event["Local_Grant_Status"] = "VERIFIED"
 	return event
 }
 
