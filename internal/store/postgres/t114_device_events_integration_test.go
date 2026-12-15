@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -57,5 +58,14 @@ func TestIntegrationT114DeviceEventsParityWithMemory(t *testing.T) {
 		}
 		last := pgPage[len(pgPage)-1]
 		after = &domain.DeviceEventCursor{CreatedAt: last.CreatedAt, EventID: last.ID}
+	}
+
+	for _, limit := range []int{0, -1} {
+		if _, err := store.ListDeviceEvents(ctx, device, nil, limit); !errors.Is(err, domain.ErrInvalidRequest) {
+			t.Fatalf("postgres limit=%d error = %v, want ErrInvalidRequest", limit, err)
+		}
+		if _, err := mem.ListDeviceEvents(ctx, device, nil, limit); !errors.Is(err, domain.ErrInvalidRequest) {
+			t.Fatalf("memory limit=%d error = %v, want ErrInvalidRequest", limit, err)
+		}
 	}
 }

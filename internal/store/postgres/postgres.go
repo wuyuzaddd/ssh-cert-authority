@@ -486,6 +486,13 @@ func (b *baseRepo) AppendAudit(ctx context.Context, event audit.Event) error {
 }
 
 func (b *baseRepo) appendAudit(ctx context.Context, event audit.Event) error {
+	if _, err := audit.NormalizeProjectionVersion(event.ProjectionVersion); err != nil {
+		return err
+	}
+	// Every new row is written with the current projection, regardless of the
+	// caller's zero-value in-memory field. Historical rows keep their stored
+	// version when read/backfilled/exported.
+	event.ProjectionVersion = audit.ProjectionVersionCurrent
 	if _, err := b.q.Exec(ctx, `
 		INSERT INTO audit_chain (id, last_seq, last_hash)
 		VALUES (1, 0, $1)
@@ -516,11 +523,12 @@ func (b *baseRepo) appendAudit(ctx context.Context, event audit.Event) error {
 	if _, err := b.q.Exec(ctx, `
 		INSERT INTO audit_events
 			(event_id, schema_version, request_id, event_type, event_time, recorded_at,
-			 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id, source)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'PENDING',$11,$12)`,
+			 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id, source,
+			 projection_version)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'PENDING',$11,$12,$13)`,
 		event.EventID, event.SchemaVersion, event.RequestID, string(event.EventType),
 		event.EventTime, event.RecordedAt, event.Payload, nextSeq, lastHash, recordHash,
-		nullableText(event.BatchID), auditSource(event.Source)); err != nil {
+		nullableText(event.BatchID), auditSource(event.Source), event.ProjectionVersion); err != nil {
 		// Two devices can pass the S7 pre-flight event_id check concurrently.
 		// The loser hits the primary key, which is an event_id conflict (422),
 		// not an internal error. The caller's transaction rolls back, so no

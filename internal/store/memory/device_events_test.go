@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -59,5 +60,15 @@ func TestListDeviceEventsRejectsInvalidDeviceUUID(t *testing.T) {
 	store := New()
 	if _, err := store.ListDeviceEvents(context.Background(), "not-a-uuid", nil, 10); err == nil {
 		t.Fatal("expected an error for a malformed device UUID")
+	}
+}
+
+func TestListDeviceEventsRejectsNonPositiveLimit(t *testing.T) {
+	store := New()
+	const device = "d0000000-0000-4000-8000-000000000201"
+	for _, limit := range []int{0, -1} {
+		if _, err := store.ListDeviceEvents(context.Background(), device, nil, limit); !errors.Is(err, domain.ErrInvalidRequest) {
+			t.Fatalf("limit=%d error=%v, want ErrInvalidRequest", limit, err)
+		}
 	}
 }

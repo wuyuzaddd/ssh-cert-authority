@@ -15,6 +15,18 @@ import (
 // SchemaVersion is the audit event schema version from the frozen contract.
 const SchemaVersion = "1.0"
 
+// Audit projection versions. The record hash is computed over the projected
+// contract event, so changing the projection allowlist changes the preimage.
+// Historical rows must keep the version they were hashed with; only new rows
+// use ProjectionVersionCurrent.
+const (
+	// ProjectionVersionLegacy is the frozen pre-T115 allowlist (contract
+	// v1.3.0): the six v1.4.0 approval/LocalGrant fields are excluded.
+	ProjectionVersionLegacy = 1
+	// ProjectionVersionCurrent is the v1.4.0 projection allowlist.
+	ProjectionVersionCurrent = 2
+)
+
 // EventType matches the contract's AuditEvent.EventType enum.
 type EventType string
 
@@ -51,6 +63,12 @@ type Event struct {
 	ChainSeq       int64
 	PrevRecordHash string
 	RecordHash     string
+
+	// ProjectionVersion is the persisted audit_events.projection_version used
+	// to project Payload for RecordHash. Zero on an in-memory event defaults to
+	// ProjectionVersionCurrent; persisted rows carry an explicit 1 or 2, and
+	// any unknown value fails closed.
+	ProjectionVersion int
 
 	// BatchID and Source are persisted audit_events columns. BatchID is empty
 	// for CA-originated events and names the audit_batches provenance row for

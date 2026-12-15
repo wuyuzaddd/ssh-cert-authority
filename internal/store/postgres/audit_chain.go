@@ -67,7 +67,7 @@ func BackfillAuditChain(ctx context.Context, pool *pgxpool.Pool) error {
 	for {
 		rows, err := tx.Query(ctx, `
 			SELECT event_id, schema_version, request_id, event_type, event_time, recorded_at,
-			       payload, chain_seq, prev_record_hash, record_hash
+			       payload, chain_seq, prev_record_hash, record_hash, projection_version
 			FROM audit_events
 			WHERE chain_seq > $1
 			ORDER BY chain_seq
@@ -84,7 +84,7 @@ func BackfillAuditChain(ctx context.Context, pool *pgxpool.Pool) error {
 			)
 			if err := rows.Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
 				&event.EventTime, &event.RecordedAt, &payload, &event.ChainSeq,
-				&event.PrevRecordHash, &event.RecordHash); err != nil {
+				&event.PrevRecordHash, &event.RecordHash, &event.ProjectionVersion); err != nil {
 				rows.Close()
 				return fmt.Errorf("scan audit event for backfill: %w", err)
 			}
@@ -124,9 +124,30 @@ func BackfillAuditChain(ctx context.Context, pool *pgxpool.Pool) error {
 				return fmt.Errorf("audit chain break at chain_seq %d: prev_record_hash %s, want %s",
 					event.ChainSeq, event.PrevRecordHash, prev)
 			}
+			if event.ProjectionVersion == 0 {
+				return fmt.Errorf("audit event chain_seq %d has projection_version=0; persisted rows must have an explicit projection version",
+					event.ChainSeq)
+			}
 			if event.RecordHash != "" && event.RecordHash != wantHash {
-				return fmt.Errorf("audit chain break at chain_seq %d: record_hash %s, want %s",
-					event.ChainSeq, event.RecordHash, wantHash)
+				if event.ProjectionVersion == audit.ProjectionVersionLegacy {
+					// A pre-release T115 build hashed v2 rows before
+					// projection_version existed, so the migration default marks
+					// them v1. If the stored hash matches v2 instead, refuse to
+					// guess: rewriting or re-labelling would break the chain.
+					alt := event
+					alt.ProjectionVersion = audit.ProjectionVersionCurrent
+					if altProjected, altErr := audit.ProjectEvent(alt); altErr == nil {
+						if altHash, altHashErr := audit.RecordHash(altProjected, prev); altHashErr == nil &&
+							altHash == event.RecordHash {
+							return fmt.Errorf("audit_events contains pre-release T115 rows: chain_seq %d event_id %s has projection_version=1 but record_hash %s matches projection v2 (v1 hash %s); refusing to guess projection version",
+								event.ChainSeq, event.EventID, event.RecordHash, wantHash)
+						}
+					}
+					return fmt.Errorf("audit chain break at chain_seq %d event_id %s: projection_version=1 record_hash %s matches neither v1 (%s) nor v2",
+						event.ChainSeq, event.EventID, event.RecordHash, wantHash)
+				}
+				return fmt.Errorf("audit chain break at chain_seq %d event_id %s: projection_version=%d record_hash %s, want %s",
+					event.ChainSeq, event.EventID, event.ProjectionVersion, event.RecordHash, wantHash)
 			}
 			if event.RecordHash == "" || event.PrevRecordHash == "" {
 				if _, err := tx.Exec(ctx, `
