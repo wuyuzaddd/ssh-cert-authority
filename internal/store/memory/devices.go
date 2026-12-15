@@ -139,7 +139,7 @@ func (s *Store) CreateDeviceEvent(_ context.Context, event *domain.DeviceEvent) 
 }
 
 func (s *Store) ListDeviceEvents(_ context.Context, deviceUUID string, after *domain.DeviceEventCursor, limit int) ([]domain.DeviceEvent, error) {
-	if !domain.IsUUID(deviceUUID) {
+	if !domain.IsUUID(deviceUUID) || limit <= 0 {
 		return nil, domain.ErrInvalidRequest
 	}
 	defer s.lock()()
@@ -160,7 +160,7 @@ func (s *Store) ListDeviceEvents(_ context.Context, deviceUUID string, after *do
 		}
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
-	if limit > 0 && len(out) > limit {
+	if len(out) > limit {
 		out = out[:limit]
 	}
 	return out, nil

@@ -72,7 +72,13 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	grantID := ""
 	if grantPresented {
 		grant := localGrantFromContract(*body.LocalGrant)
-		grantID = grant.GrantID
+		// Only a canonical UUID may reach the audit projection. The contract's
+		// v1.4.0 conditional requires Grant_ID to be a UUID; copying a malformed
+		// or empty value here would poison the outbox and fail export/schema
+		// validation. The rejection reason is still carried in Policy_Reasons.
+		if domain.IsUUID(grant.GrantID) {
+			grantID = grant.GrantID
+		}
 		scope := localgrant.Scope{
 			DeviceUUID:                 device.UUID,
 			TargetUUID:                 string(body.Audit.TargetUUID),

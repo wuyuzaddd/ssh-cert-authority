@@ -224,7 +224,7 @@ func (b *baseRepo) CreateDeviceEvent(ctx context.Context, e *domain.DeviceEvent)
 }
 
 func (b *baseRepo) ListDeviceEvents(ctx context.Context, deviceUUID string, after *domain.DeviceEventCursor, limit int) ([]domain.DeviceEvent, error) {
-	if !domain.IsUUID(deviceUUID) {
+	if !domain.IsUUID(deviceUUID) || limit <= 0 {
 		return nil, domain.ErrInvalidRequest
 	}
 	rows, err := b.q.Query(ctx, `

@@ -96,13 +96,14 @@ func (b *baseRepo) GetAuditEvent(ctx context.Context, eventID string) (*audit.Ev
 	err := b.q.QueryRow(ctx, `
 		SELECT event_id, schema_version, request_id, event_type, event_time, recorded_at,
 		       payload, chain_seq, prev_record_hash, record_hash, batch_id, source,
-		       outbox_state, published_at, worm_attempts, next_attempt_at, last_error
+		       outbox_state, published_at, worm_attempts, next_attempt_at, last_error,
+		       projection_version
 		FROM audit_events WHERE event_id = $1`, eventID).
 		Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
 			&event.EventTime, &event.RecordedAt, &event.Payload, &event.ChainSeq,
 			&event.PrevRecordHash, &event.RecordHash, &batchID, &event.Source,
 			&event.OutboxState, &published, &event.WORMAttempts, &event.NextAttemptAt,
-			&event.LastError)
+			&event.LastError, &event.ProjectionVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, domain.ErrNotFound
 	}
@@ -126,7 +127,7 @@ const auditEventColumns = `
 	e.event_id, e.schema_version, e.request_id, e.event_type, e.event_time,
 	e.recorded_at, e.payload, e.chain_seq, e.prev_record_hash, e.record_hash,
 	e.batch_id, e.source, e.outbox_state, e.published_at, e.worm_attempts,
-	e.next_attempt_at, e.last_error`
+	e.next_attempt_at, e.last_error, e.projection_version`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -143,7 +144,7 @@ func scanAuditEvent(row rowScanner) (audit.Event, error) {
 		&event.EventTime, &event.RecordedAt, &event.Payload, &event.ChainSeq,
 		&event.PrevRecordHash, &event.RecordHash, &batchID, &event.Source,
 		&event.OutboxState, &published, &event.WORMAttempts, &event.NextAttemptAt,
-		&event.LastError,
+		&event.LastError, &event.ProjectionVersion,
 	); err != nil {
 		return audit.Event{}, err
 	}

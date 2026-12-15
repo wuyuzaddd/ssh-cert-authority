@@ -369,6 +369,11 @@ func (s *Store) PutIdempotency(_ context.Context, rec *domain.IdempotencyRecord)
 
 func (s *Store) AppendAudit(_ context.Context, e audit.Event) error {
 	defer s.lock()()
+	version, err := audit.NormalizeProjectionVersion(e.ProjectionVersion)
+	if err != nil {
+		return err
+	}
+	e.ProjectionVersion = version
 	projected, err := audit.ProjectEvent(e)
 	if err != nil {
 		return err

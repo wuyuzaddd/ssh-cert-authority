@@ -84,6 +84,73 @@ var contractPayloadKeys = []string{
 	"TransportHop_UUID",
 }
 
+// legacyContractPayloadKeys is the frozen pre-T115 (contract v1.3.0)
+// allowlist. It must never grow: it excludes all six v1.4.0 fields
+// (Approval_Assertion_Verified, Approval_Authenticated_At, Auto_Sign, Grant_ID,
+// Grant_Type, Local_Grant_Status) so historical record hashes stay
+// reproducible. Do not derive this from contractPayloadKeys.
+var legacyContractPayloadKeys = []string{
+	"App_Context",
+	"App_Context_Source",
+	"Approval_Method",
+	"ApprovedAt",
+	"Approver_Account",
+	"Approver_Device_UUID",
+	"Approver_UUID",
+	"AttemptedAt",
+	"Attestation",
+	"Attestation_Verified",
+	"CA_Key_ID",
+	"Certificate_Key_ID",
+	"Certificate_Purpose",
+	"Certificate_Serial",
+	"Certificate_Valid_After",
+	"Certificate_Valid_Before",
+	"ConnectionMode",
+	"Decision_Reason",
+	"Declared_IP_Class",
+	"Declared_Initiator_IP",
+	"Declared_TransportHop_IP",
+	"Effective_Public_IP",
+	"EventID",
+	"EventTime",
+	"EventType",
+	"IP_Resolution",
+	"Initiator_Account",
+	"Initiator_Hostname",
+	"Initiator_IP",
+	"Initiator_Platform",
+	"Initiator_UUID",
+	"Observed_IP_Class",
+	"Observed_Source_IP",
+	"Policy_Decision",
+	"Policy_ID",
+	"Policy_Reasons",
+	"Prev_Record_Hash",
+	"Principals",
+	"PublicKey_Algorithm",
+	"PublicKey_Fingerprint_SHA256",
+	"Record_Hash",
+	"RecordedAt",
+	"Remembered_Authorization",
+	"RequestID",
+	"Request_Origin",
+	"Routing_Denial_Reason",
+	"SchemaVersion",
+	"Subject_Account",
+	"Subject_Owner_UUID",
+	"Subject_Type",
+	"Subject_UUID",
+	"TTL_Seconds",
+	"Target_Hostname",
+	"Target_IP",
+	"Target_UUID",
+	"TransportHop_Hostname",
+	"TransportHop_IP",
+	"TransportHop_Session_ID",
+	"TransportHop_UUID",
+}
+
 var contractPayloadKeySet = func() map[string]struct{} {
 	set := make(map[string]struct{}, len(contractPayloadKeys))
 	for _, key := range contractPayloadKeys {
@@ -91,6 +158,27 @@ var contractPayloadKeySet = func() map[string]struct{} {
 	}
 	return set
 }()
+
+var legacyContractPayloadKeySet = func() map[string]struct{} {
+	set := make(map[string]struct{}, len(legacyContractPayloadKeys))
+	for _, key := range legacyContractPayloadKeys {
+		set[key] = struct{}{}
+	}
+	return set
+}()
+
+// NormalizeProjectionVersion resolves the zero-value default to the current
+// projection and rejects unknown versions fail closed.
+func NormalizeProjectionVersion(version int) (int, error) {
+	switch version {
+	case 0, ProjectionVersionCurrent:
+		return ProjectionVersionCurrent, nil
+	case ProjectionVersionLegacy:
+		return ProjectionVersionLegacy, nil
+	default:
+		return 0, fmt.Errorf("unknown audit projection_version %d", version)
+	}
+}
 
 // ContractPayloadKeys returns the sorted top-level AuditEvent property names
 // that ProjectEvent preserves. Callers/tests can compare it with the frozen
@@ -106,7 +194,17 @@ func ContractPayloadKeys() []string {
 // to SchemaVersion), and payload keys outside the contract allowlist are
 // dropped. The result is canonical JSON suitable for the S7 forwarder.
 func ProjectEvent(event Event) ([]byte, error) {
-	projected := make(map[string]any, len(contractPayloadKeys))
+	version, err := NormalizeProjectionVersion(event.ProjectionVersion)
+	if err != nil {
+		return nil, fmt.Errorf("project audit event %s: %w", event.EventID, err)
+	}
+	allowedKeys := contractPayloadKeySet
+	allowedKeyList := contractPayloadKeys
+	if version == ProjectionVersionLegacy {
+		allowedKeys = legacyContractPayloadKeySet
+		allowedKeyList = legacyContractPayloadKeys
+	}
+	projected := make(map[string]any, len(allowedKeyList))
 	if len(event.Payload) > 0 {
 		value, err := decodeCanonicalValue(event.Payload)
 		if err != nil {
@@ -117,7 +215,7 @@ func ProjectEvent(event Event) ([]byte, error) {
 			return nil, fmt.Errorf("decode audit payload for %s: payload is not an object", event.EventID)
 		}
 		for key, value := range payload {
-			if _, ok := contractPayloadKeySet[key]; ok {
+			if _, ok := allowedKeys[key]; ok {
 				projected[key] = value
 			}
 		}
