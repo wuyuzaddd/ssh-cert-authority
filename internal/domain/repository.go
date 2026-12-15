@@ -112,6 +112,10 @@ type Repository interface {
 	ConsumeEnrollmentToken(ctx context.Context, tokenHash, deviceUUID string, now time.Time) (*EnrollmentToken, error)
 
 	CreateDeviceEvent(ctx context.Context, e *DeviceEvent) error
+	// ListDeviceEvents returns events for one device ordered newest first by
+	// (created_at DESC, event_id DESC). A non-nil after cursor starts strictly
+	// after that position.
+	ListDeviceEvents(ctx context.Context, deviceUUID string, after *DeviceEventCursor, limit int) ([]DeviceEvent, error)
 
 	// CreatePendingRevocation inserts a serial into the next-KRL queue. It
 	// returns false when the (ca_key_id, serial) pair was already queued.
