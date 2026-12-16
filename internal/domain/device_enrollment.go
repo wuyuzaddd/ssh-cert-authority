@@ -50,17 +50,35 @@ type EnrollmentTokenSpec struct {
 	SubjectType      SubjectType
 	OwnerSubjectUUID string
 	TTL              time.Duration
+	// CreatedBy identifies the operator or provisioning tool. It is stored
+	// with the token metadata; the plaintext token never is.
+	CreatedBy string
 }
 
-// IssueEnrollmentToken creates a one-time opaque token and stores only its
-// SHA-256 hash. This is an administrative/bootstrap entry point; the frozen
-// contract does not expose an HTTP endpoint for token issuance.
-func (s *DeviceService) IssueEnrollmentToken(ctx context.Context, spec EnrollmentTokenSpec) (string, error) {
+// EnrollmentTokenIssue is the one-time issuance result. Token is the only
+// place the plaintext exists; callers must emit it once and never log it.
+type EnrollmentTokenIssue struct {
+	Token            string
+	DeviceUUID       string
+	ClientType       ClientType
+	SubjectUUID      string
+	SubjectAccount   string
+	SubjectType      SubjectType
+	OwnerSubjectUUID string
+	CreatedBy        string
+	CreatedAt        time.Time
+	ExpiresAt        time.Time
+}
+
+// ValidateEnrollmentTokenSpec applies the binding rules shared by issuance and
+// CLI dry-runs. The token's Subject binding and client capability are
+// authoritative for enrolment, so they are validated before any write.
+func ValidateEnrollmentTokenSpec(spec EnrollmentTokenSpec) error {
 	if !IsUUID(spec.DeviceUUID) {
-		return "", ErrDeviceMismatch
+		return ErrDeviceMismatch
 	}
 	if !spec.ClientType.Valid() {
-		return "", ErrInvalidRequest
+		return ErrInvalidRequest
 	}
 	subject := Subject{
 		UUID:             spec.SubjectUUID,
@@ -68,8 +86,25 @@ func (s *DeviceService) IssueEnrollmentToken(ctx context.Context, spec Enrollmen
 		Type:             spec.SubjectType,
 		OwnerSubjectUUID: spec.OwnerSubjectUUID,
 	}
-	if err := ValidateSubjectBinding(subject); err != nil {
+	return ValidateSubjectBinding(subject)
+}
+
+// IssueEnrollmentToken creates a one-time opaque token and stores only its
+// SHA-256 hash. This is an administrative/bootstrap entry point; the frozen
+// contract does not expose an HTTP endpoint for token issuance.
+func (s *DeviceService) IssueEnrollmentToken(ctx context.Context, spec EnrollmentTokenSpec) (string, error) {
+	issued, err := s.IssueEnrollmentTokenResult(ctx, spec)
+	if err != nil {
 		return "", err
+	}
+	return issued.Token, nil
+}
+
+// IssueEnrollmentTokenResult is IssueEnrollmentToken plus the non-secret
+// metadata callers need to display expiry and binding information exactly once.
+func (s *DeviceService) IssueEnrollmentTokenResult(ctx context.Context, spec EnrollmentTokenSpec) (*EnrollmentTokenIssue, error) {
+	if err := ValidateEnrollmentTokenSpec(spec); err != nil {
+		return nil, err
 	}
 	ttl := spec.TTL
 	if ttl <= 0 {
@@ -77,10 +112,11 @@ func (s *DeviceService) IssueEnrollmentToken(ctx context.Context, spec Enrollmen
 	}
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
-		return "", fmt.Errorf("generate enrollment token: %w", err)
+		return nil, fmt.Errorf("generate enrollment token: %w", err)
 	}
 	plaintext := base64.RawURLEncoding.EncodeToString(raw)
 	now := s.clock().UTC()
+	createdBy := strings.TrimSpace(spec.CreatedBy)
 	token := &EnrollmentToken{
 		TokenHash:        sha256Hex([]byte(plaintext)),
 		DeviceUUID:       spec.DeviceUUID,
@@ -89,13 +125,25 @@ func (s *DeviceService) IssueEnrollmentToken(ctx context.Context, spec Enrollmen
 		SubjectAccount:   spec.SubjectAccount,
 		SubjectType:      spec.SubjectType,
 		OwnerSubjectUUID: spec.OwnerSubjectUUID,
+		CreatedBy:        createdBy,
 		ExpiresAt:        now.Add(ttl),
 		CreatedAt:        now,
 	}
 	if err := s.repo.CreateEnrollmentToken(ctx, token); err != nil {
-		return "", err
+		return nil, err
 	}
-	return plaintext, nil
+	return &EnrollmentTokenIssue{
+		Token:            plaintext,
+		DeviceUUID:       token.DeviceUUID,
+		ClientType:       token.ClientType,
+		SubjectUUID:      token.SubjectUUID,
+		SubjectAccount:   token.SubjectAccount,
+		SubjectType:      token.SubjectType,
+		OwnerSubjectUUID: token.OwnerSubjectUUID,
+		CreatedBy:        token.CreatedBy,
+		CreatedAt:        token.CreatedAt,
+		ExpiresAt:        token.ExpiresAt,
+	}, nil
 }
 
 // Enroll validates a one-time token and CSR, registers the device, issues the

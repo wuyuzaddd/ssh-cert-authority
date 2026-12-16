@@ -159,10 +159,10 @@ func (b *baseRepo) ListStaleApprovalDevices(ctx context.Context, approvalCutoff,
 func (b *baseRepo) CreateEnrollmentToken(ctx context.Context, t *domain.EnrollmentToken) error {
 	_, err := b.q.Exec(ctx, `
 		INSERT INTO enrollment_tokens (token_hash, device_uuid, client_type, subject_uuid, subject_account,
-		                               subject_type, owner_subject_uuid, expires_at, used_at, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+		                               subject_type, owner_subject_uuid, created_by, expires_at, used_at, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
 		t.TokenHash, t.DeviceUUID, string(t.ClientType), t.SubjectUUID, t.SubjectAccount,
-		string(t.SubjectType), nullableText(t.OwnerSubjectUUID), t.ExpiresAt, t.UsedAt, t.CreatedAt)
+		string(t.SubjectType), nullableText(t.OwnerSubjectUUID), t.CreatedBy, t.ExpiresAt, t.UsedAt, t.CreatedAt)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -186,10 +186,10 @@ func (b *baseRepo) ConsumeEnrollmentToken(ctx context.Context, tokenHash, device
 		SET used_at = $3
 		WHERE token_hash = $1 AND device_uuid = $2 AND used_at IS NULL AND expires_at > $3
 		RETURNING token_hash, device_uuid, client_type, subject_uuid, subject_account, subject_type,
-		          owner_subject_uuid, expires_at, used_at, created_at`,
+		          owner_subject_uuid, created_by, expires_at, used_at, created_at`,
 		tokenHash, deviceUUID, now).
 		Scan(&token.TokenHash, &token.DeviceUUID, &clientType, &token.SubjectUUID, &token.SubjectAccount,
-			&typ, &owner, &token.ExpiresAt, &usedAt, &token.CreatedAt)
+			&typ, &owner, &token.CreatedBy, &token.ExpiresAt, &usedAt, &token.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrEnrollmentTokenInvalid
 	}

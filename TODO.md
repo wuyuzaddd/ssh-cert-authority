@@ -146,9 +146,19 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
 - [ ] **Device attestation** — the enrolment schema accepts `attestation`, but
       S2 does not verify TPM/device attestation. Add verification and risk
       flags before relying on it for approval capability.
-- [ ] **Enrolment token provisioning** — the contract has no HTTP endpoint for
-      issuing one-time tokens. S2 exposes `DeviceService.IssueEnrollmentToken`
-      for bootstrap/tests; integrate MDM/CMDB provisioning before production.
+- [x] **Enrolment token provisioning CLI (S13/T147)** — the contract has no
+      HTTP endpoint for issuing one-time tokens; `ca-admin enrollment-token
+      issue` is the scriptable out-of-band bootstrap/admin path (binding
+      validation, hash-only storage, `created_by` operator metadata, plaintext
+      printed once and never logged). Production issuance remains an MDM/CMDB
+      responsibility delivered through the same operator path; integrating a
+      specific MDM/CMDB connector is deployment-specific and not part of the
+      frozen contract. (2026-12-16 T147)
+- [x] **Readiness probes (S13/T147)** — `/healthz` stays liveness; `/readyz`
+      now checks Postgres and performs a live signer/KMS sign+verify probe,
+      failing closed with `503 SERVICE_UNAVAILABLE` Problem without leaking
+      errors or secrets. Both remain internal ops endpoints outside the client
+      OpenAPI contract; no `/metrics` listener was added. (2026-12-16 T147)
 - [ ] **Reverse-proxy mTLS** — revocation requires a peer certificate and
       `cmd/ca-service` verifies it directly. If TLS terminates at a trusted
       reverse proxy, the proxy must forward the verified client certificate and

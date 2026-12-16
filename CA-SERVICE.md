@@ -29,7 +29,7 @@ signed-batch WORM export are implemented (T135/T139/T140).
 ```text
 cmd/ca-service        process entrypoint: migrate, HTTP/TLS server, expiry/device workers
 cmd/ca-migrate        apply embedded migrations and exit
-cmd/ca-admin          S6 management CLI: CA keys, bundles and KRL export
+cmd/ca-admin          management CLI: CA keys, bundles/KRL export and one-time enrollment tokens
 cmd/ca-audit-verify   offline verifier for the S7 audit hash chain JSONL export
 internal/admin        S6 management planner and dry-run checks
 cmd/ca-audit-export   S7 audit WORM export/retry, retention purge and verification worker
@@ -84,6 +84,14 @@ atomic `UPDATE ... WHERE used_at IS NULL AND expires_at > now`. A replay is
 rejected. The CSR's requested subject is ignored: the internal device CA fixes
 the certificate CN to the server-supplied device UUID and binds the device token
 to the SHA-256 of the DER certificate.
+
+One-time enrolment tokens are provisioned out of band by
+`ca-admin enrollment-token issue` (see “Enrollment token bootstrap” below).
+The frozen contract exposes **no HTTP admin endpoint** for token issuance.
+`enrollment_tokens.created_by` records the operator/automation that issued the
+token; the plaintext token is never stored, logged, audited or included in
+error messages. Production issuance remains an MDM/CMDB responsibility delivered
+through the same out-of-band operator path.
 
 - Subject binding (`HUMAN`/`SERVICE`, owner rule) and `client_type` come from
   the enrolment token (the MDM/CMDB pre-provision record), not from the client
@@ -656,11 +664,22 @@ service refuses to start without them. Environment variables:
 | `SSHCA_OPENBAO_ADDRESS` / `SSHCA_OPENBAO_TOKEN` / `SSHCA_OPENBAO_MOUNT` / `SSHCA_OPENBAO_KEY_NAME` / `SSHCA_OPENBAO_NAMESPACE` | OpenBao Transit inputs |
 | `SSHCA_GCP_KMS_KEY_NAME` | GCP KMS key resource |
 
-`/healthz` is liveness; `/readyz` checks Postgres. S2 device, S5
-certificate/approval, S6 trust/KRL, S7 audit ingestion/WORM and S12 BreakGlass
-entitlement routes are implemented; unconfigured services (including the S12
-entitlement routes when no `BreakGlassOptions` service is wired) return the
-contract `501` stub.
+`/healthz` is liveness only: it returns `200 ok` while the process is running,
+regardless of dependency state. `/readyz` is fail-closed readiness and requires
+**both** a working Postgres connection (`store.Ping`) and a successful live
+signer/KMS probe (`signer.ProbeSigning`: sign a fresh random challenge and
+verify the signature against the current signer public key). If either check
+fails, returns an error or is unconfigured (`nil`), `/readyz` returns `503`
+with the contract `Problem` envelope `code=SERVICE_UNAVAILABLE` and a generic
+detail; dependency errors, tokens, keys and internal configuration details are
+never returned or logged by the probe. `/healthz` and `/readyz` are internal
+operational endpoints and are intentionally absent from the client OpenAPI
+contract. No `/metrics` listener is implemented in this ticket; if added it
+must listen on an internal address only and must not be anonymously exposed.
+S2 device, S5 certificate/approval, S6 trust/KRL, S7 audit ingestion/WORM and
+S12 BreakGlass entitlement routes are implemented; unconfigured services
+(including the S12 entitlement routes when no `BreakGlassOptions` service is
+wired) return the contract `501` stub.
 
 An `EXPIRED` request remains readable through `SSHCA_REQUEST_RETENTION_SECONDS`;
 after the cleanup worker purges it, polling returns `410 REQUEST_EXPIRED`.
@@ -694,6 +713,9 @@ go test ./internal/api -run 'Trust|CAPublicKeys|RevocationsKRL|KRLUpdate' -v
 # S6 management CLI: dry-run no writes, private key rejection, last-ACTIVE
 # rotation rejection, atomic bundle/KRL export and ssh-keygen -Q parsing.
 go test ./internal/admin ./cmd/ca-admin -v
+
+# S13/T147: enrollment-token bootstrap CLI, readiness probes and signer probe.
+go test ./internal/signer ./internal/api ./internal/admin ./cmd/ca-admin -run 'ProbeSigning|Readyz|Healthz|EnrollmentToken' -v
 
 # Postgres integration tests (migrations, concurrent revision, duplicate
 # approval, idempotency conflict, expiry outbox, request options, pending
@@ -939,6 +961,49 @@ check and version allocation cannot race.
   **Accepted risk:** `trust_events` is not forwarded to S7 WORM and is not part
   of the hash-chained audit stream; it is protected by Postgres permissions and
   backup/retention controls only.
+
+### Enrollment token bootstrap (`ca-admin enrollment-token issue`)
+
+`ca-admin enrollment-token issue` provisions a one-time enrollment token via the
+S2 `DeviceService` mechanism. It is the scriptable bootstrap/ops path used by
+compose/E2E and release deployments; there is no enrollment-token HTTP API.
+
+```bash
+export SSHCA_DATABASE_URL='postgres://...'
+ca-admin --dry-run enrollment-token issue \
+  --device-uuid 22222222-2222-4222-8222-222222222222 \
+  --client-type LINUX_HEADLESS \
+  --subject-uuid 11111111-1111-4111-8111-111111111111 \
+  --subject-account alice@corp.example.com \
+  --subject-type HUMAN --ttl 1h --actor ca-operator
+
+ca-admin enrollment-token issue \
+  --device-uuid 22222222-2222-4222-8222-222222222222 \
+  --client-type LINUX_HEADLESS \
+  --subject-uuid 11111111-1111-4111-8111-111111111111 \
+  --subject-account alice@corp.example.com \
+  --subject-type HUMAN --ttl 1h --actor ca-operator \
+  | sed -n 's/^token: //p'
+```
+
+- Required binding flags: `--device-uuid`, `--client-type` (`WINDOWS_GUI`,
+  `LINUX_GUI`, `LINUX_HEADLESS` or `ANDROID_GUI`), `--subject-uuid`,
+  `--subject-account`, `--subject-type` (`HUMAN` default, or `SERVICE`) and
+  `--owner-subject-uuid` for `SERVICE` subjects (forbidden for `HUMAN`).
+- `--ttl` defaults to `SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS` or `24h`; the token
+  is bound to the provisioned device, client capability, Subject binding and
+  operator (`--actor` / `SSHCA_ADMIN_ACTOR` / `USER` / `LOGNAME`) and expires
+  at `created_at + ttl`.
+- Only the SHA-256 token hash and metadata are stored in `enrollment_tokens`.
+  The plaintext token is printed **exactly once** as `token: <value>` on
+  stdout; it is never written to stderr, logs, audit events or error messages.
+  Scripts should capture stdout and avoid persisting it. `--dry-run` validates
+  the binding, prints the planned metadata without a token and writes nothing.
+- The CLI requires direct Postgres access (`SSHCA_DATABASE_URL` or
+  `--database-url`). In production, enrollment-token issuance stays an
+  MDM/CMDB responsibility delivered through this same operator path (or an
+  equivalent seed tool calling `DeviceService.IssueEnrollmentToken`); the CA
+  service itself never exposes a token-issuance endpoint.
 
 ### Management CLI (`cmd/ca-admin`)
 

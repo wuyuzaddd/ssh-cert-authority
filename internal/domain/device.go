@@ -112,9 +112,12 @@ type EnrollmentToken struct {
 	SubjectAccount   string
 	SubjectType      SubjectType
 	OwnerSubjectUUID string
-	ExpiresAt        time.Time
-	UsedAt           *time.Time
-	CreatedAt        time.Time
+	// CreatedBy records the operator/automation that provisioned the token.
+	// The plaintext token is never stored or logged.
+	CreatedBy string
+	ExpiresAt time.Time
+	UsedAt    *time.Time
+	CreatedAt time.Time
 }
 
 // PendingRevocation is a certificate serial queued for the next KRL generated

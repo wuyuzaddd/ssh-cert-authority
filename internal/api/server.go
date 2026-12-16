@@ -72,12 +72,27 @@ func NewHandlerWithServices(ready func(context.Context) error, logger *slog.Logg
 	return NewHandlerWithAll(ready, logger, devices, certs, TrustOptions{}, AuditOptions{}, BreakGlassOptions{})
 }
 
+// Probes configures the internal operational readiness checks used by /readyz.
+// Both probes are required; a nil or failing probe fails closed with a 503
+// SERVICE_UNAVAILABLE problem. These endpoints are intentionally not part of
+// the client OpenAPI contract.
+type Probes struct {
+	Database func(context.Context) error
+	Signer   func(context.Context) error
+}
+
 // NewHandlerWithAll returns the routed handler with S2 device, S5
 // certificate/approval, S6 trust, S7 audit (POST /v1/audit/events) and S12
 // BreakGlass entitlement routes wired when their typed options carry services;
 // unconfigured routes stay contract stubs. Options are explicit typed values so
 // an unknown or misspelled option is a compile-time error.
 func NewHandlerWithAll(ready func(context.Context) error, logger *slog.Logger, devices DeviceOptions, certs CertificateOptions, trust TrustOptions, auditOpts AuditOptions, breakGlassOpts BreakGlassOptions) http.Handler {
+	return NewHandlerWithProbes(Probes{Database: ready}, logger, devices, certs, trust, auditOpts, breakGlassOpts)
+}
+
+// NewHandlerWithProbes is NewHandlerWithAll with explicit Postgres and signer
+// readiness probes. /healthz remains a pure liveness endpoint.
+func NewHandlerWithProbes(probes Probes, logger *slog.Logger, devices DeviceOptions, certs CertificateOptions, trust TrustOptions, auditOpts AuditOptions, breakGlassOpts BreakGlassOptions) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -102,13 +117,10 @@ func NewHandlerWithAll(ready func(context.Context) error, logger *slog.Logger, d
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
-		if ready != nil {
-			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-			defer cancel()
-			if err := ready(ctx); err != nil {
-				writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "database not ready")
-				return
-			}
+		if !probeReady(r.Context(), probes.Database) || !probeReady(r.Context(), probes.Signer) {
+			// Fail closed without echoing dependency errors or secrets.
+			writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "service not ready")
+			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("ready\n"))
@@ -124,6 +136,15 @@ func NewHandlerWithAll(ready func(context.Context) error, logger *slog.Logger, d
 	registerBreakGlassRoutes(mux, breakGlassOpts, logger)
 
 	return requestIDMiddleware(mux)
+}
+
+func probeReady(parent context.Context, check func(context.Context) error) bool {
+	if check == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	return check(ctx) == nil
 }
 
 func requestIDMiddleware(next http.Handler) http.Handler {
