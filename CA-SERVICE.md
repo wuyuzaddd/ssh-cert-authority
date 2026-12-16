@@ -617,17 +617,25 @@ API, field, event type or receipt code:
   manifest/sidecar noise and missing keys), WORM purge anchor/head and
   hot-row purge anchor/head verification.
 - The offline verifier now fails closed on non-canonical/duplicate JSON keys,
-  trailing data or unknown header/record/signature/manifest fields; validates
-  exported events against the frozen AuditEvent schema and normalized UTC
-  microsecond `EventTime`/`RecordedAt`; requires exported event
-  `Prev_Record_Hash`/`Record_Hash` to equal the record chain columns; validates
-  the exact `{batch_id, device_uuid, sent_at, events}` canonical root shape,
-  signed canonical batch event schema/timestamps, and requires accepted batch
-  members to preserve signed wire order after filtering rejected events; rejects
-  unsorted/duplicate/unknown manifest entries and manifest/files mismatch; and
-  rejects sidecars that are not lowercase 64-hex. `ca-audit-verify` honors an
-  explicit `-start-seq`/`-start-hash` anchor against a T61 export header
-  (without requiring it when omitted).
+  trailing data or unknown header/record/signature/manifest fields, with
+  per-record-type header allowlists (`anchor_header` accepts only anchor fields
+  and rejects batch/provenance fields such as `device_uuid`, `batch_hash`,
+  `received_at` and `rejected_event_ids`; `batch_header` retains its declared
+  fields); validates exported events against the frozen AuditEvent schema and
+  normalized UTC microsecond `EventTime`/`RecordedAt`; requires batch-header
+  `received_at` and `signature.signed_at` to be canonical normalized UTC
+  RFC3339Nano (offset and non-canonical fractional precision rejected); requires
+  exported event `Prev_Record_Hash`/`Record_Hash` to equal the record chain
+  columns; validates the exact `{batch_id, device_uuid, sent_at, events}`
+  canonical root shape, signed canonical batch event schema/timestamps, and
+  requires accepted batch members to preserve signed wire order after filtering
+  rejected events; rejects unsorted/duplicate/unknown manifest entries,
+  unsafe manifest `file_name` values (must be a plain `audit-v1-*.jsonl`
+  basename) and manifest/files mismatch; and rejects sidecars that are not
+  lowercase 64-hex. `ca-audit-verify` and single-file verification require the
+  implicit `{1, genesis}` anchor when `-start-seq`/`-start-hash` are omitted;
+  any non-genesis T61 file requires the explicit persisted anchor, so an
+  attacker re-anchoring the unauthenticated header fails.
 - Existing T121/T135 Postgres projection compatibility tests remain green:
   historical v1.3 `projection_version=1` and v1.4 `projection_version=2` rows
   keep their original allowlists and frozen `record_hash` values through
@@ -636,12 +644,36 @@ API, field, event type or receipt code:
 - `scripts/audit-export-e2e.sh` runs the same T153 flow against the T148
   compose stack (real CA, Postgres, mock OpenBao/IdP, Target sshd) using
   `ca-admin` enrollment, real mTLS upload, `ca-audit-export` export to a 0700
-  local temporary directory, independent host-side Python chain/header/manifest
-  checks, and both offline verifier commands including tamper failures and an
-  independent expected-chain-head check. The temporary directory (keys, tokens,
-  audit JSONL/sidecars) is removed on exit and only local temp directories are
-  used for Postgres/export data; operators may copy reports/exports to the NAS
-  evidence share, never Postgres data/WAL or credentials.
+  local temporary directory, independent host-side Python structural/hash-chain
+  checks (manifest ordering and SHA-256 sidecars, headers/anchor/head,
+  canonical bytes and batch_hash/signature metadata fields, record-hash
+  recomputation, accepted event ID order/exclusion and activation projection),
+  and both offline verifier commands (which recompute device signatures, batch
+  membership and `rejected_event_ids` legality) with explicit anchors for
+  non-genesis files, an independent expected-chain-head check and fail-closed
+  tamper failures. The temporary directory (keys, tokens, audit JSONL/sidecars)
+  is removed on exit and only local temp directories are used for
+  Postgres/export data; operators may copy reports/exports to the NAS evidence
+  share, never Postgres data/WAL or credentials.
+- Performance baseline/deviation note (contract `docs/performance-baseline.md`
+  §5 and review checklist): T153 changes the offline audit
+  export/verification parse path, not the online request/issuance hot path. The
+  exporter now also validates every signed canonical event against the frozen
+  AuditEvent schema and timestamp canonicalization before writing, and the
+  offline verifier performs strict JSON decoding, per-record-type header
+  allowlists, event-schema validation and timestamp checks per record line. The
+  work remains linear in export bytes under the unchanged line cap
+  `MaxExportLineBytes = 4/3 * MaxAuditBatchBytes + 256 KiB`. The large-batch
+  proportionality test bound is `4/3*len(canonical) + len(canonical) + 2 MiB`
+  (widened from `4/3*len(canonical) + 2 MiB`) because the legal large-batch
+  fixture now carries padding inside schema-valid projected events: the
+  canonical bytes appear once base64-encoded in the header and each event line
+  carries its own projected event, never a per-event copy of the whole
+  canonical batch. A full/CI-scale load profile was not rerun for this
+  offline-only T153 change; this is a recorded deviation from the §5 rerun
+  expectation, with the targeted T153/export tests and large-batch
+  proportionality test as local evidence, and the release baseline remains
+  required before release.
 
 ## Run
 

@@ -139,14 +139,17 @@ through `POST /v1/certificates`, uploads signed device audit batches containing
 BreakGlass activation success/failure and timing-invalid per-event rejections,
 replays the batch idempotently, and exports the chain with `ca-audit-export`
 (baked into the compose CA image together with `ca-audit-verify`) to a private
-0700 local temporary directory mounted into the one-shot container. It checks
-header/manifest/SHA-256 sidecar, genesis/anchor/head, canonical bytes/signature,
-member ordering/completeness, `rejected_event_ids` legality and activation
-projection independently on the host, then runs the offline verifier commands
-with `-device-key-dir` and an independent Postgres chain-head expectation,
-including fail-closed tamper cases (event payload, header metadata/unknown
-fields, signature, rejected metadata and sidecar). All keys, tokens, audit
-exports and the compose project/volumes are removed on exit (unless
+0700 local temporary directory mounted into the one-shot container. A
+host-side Python check independently verifies manifest ordering, SHA-256
+sidecars, file headers/anchor/head, canonical bytes and batch_hash/signature
+metadata fields, record-hash chain recomputation, accepted event ID order and
+activation projection; the offline verifier commands then run with
+`-device-key-dir`, explicit start anchors for non-genesis files and an
+independent Postgres chain-head expectation, recomputing device signatures,
+batch membership and `rejected_event_ids` legality, including fail-closed
+tamper cases (event payload, header metadata/unknown fields, signature,
+rejected metadata and sidecar). All keys, tokens, audit exports and the compose
+project/volumes are removed on exit (unless
 `SSHCA_COMPOSE_KEEP=1` keeps the compose project for debugging; the host temp
 directory is still removed). Export evidence may be copied to the dedicated NAS
 evidence directory by an operator; Postgres data/WAL and credentials never go

@@ -79,6 +79,9 @@ func LoadManifest(dir string) (*Manifest, error) {
 		if strings.TrimSpace(entry.FileName) == "" {
 			return nil, fmt.Errorf("export manifest line %d has no file_name", line)
 		}
+		if !validExportFileName(entry.FileName) {
+			return nil, fmt.Errorf("export manifest line %d has invalid file_name %q", line, entry.FileName)
+		}
 		if !validLowerHex64(entry.SHA256) {
 			return nil, fmt.Errorf("export manifest line %d sha256 %q is not 64 lowercase hex characters", line, entry.SHA256)
 		}
@@ -107,6 +110,22 @@ func LoadManifest(dir string) (*Manifest, error) {
 		return nil, fmt.Errorf("read export manifest: %w", err)
 	}
 	return manifest, nil
+}
+
+// validExportFileName requires a plain basename of a T61 export shard. A
+// manifest is an index, not trusted path input: separators, traversal names or
+// non-shard names must never resolve outside the export directory.
+func validExportFileName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, "/\\") || strings.ContainsRune(name, 0) {
+		return false
+	}
+	if filepath.Base(name) != name {
+		return false
+	}
+	return strings.HasPrefix(name, "audit-v1-") && strings.HasSuffix(name, ".jsonl")
 }
 
 func validLowerHex64(value string) bool {

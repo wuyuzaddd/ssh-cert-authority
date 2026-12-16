@@ -1025,13 +1025,19 @@ func TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E(t *testing.T) {
 
 	// 6. Negative/tamper matrix against the real exported file and manifest.
 	batch1Path := filepath.Join(exportDir, filepath.Base(batch1File.Path))
+	batch1Anchor := audit.ChainAnchor{StartSeq: batch1File.Header.StartSeq, StartHash: batch1File.Header.PrevRecordHash}
+	t.Run("implicit verifier rejects non-genesis header anchor", func(t *testing.T) {
+		if _, err := worm.VerifyFileWithKeys(batch1Path, keyring.LookupFunc()); err == nil {
+			t.Fatal("single-file verifier trusted the non-genesis header anchor without explicit -start-seq/-start-hash")
+		}
+	})
 	t.Run("tamper event payload fails checksum and record hash", func(t *testing.T) {
 		path := t153RewrittenBatchFile(t, batch1Path, func(header map[string]any, records []map[string]any) (bool, bool) {
 			event := records[0]["event"].(map[string]any)
 			event["Activation_Reason"] = "tampered reason"
 			return false, false
 		})
-		if _, err := worm.VerifyFileWithKeys(path, keyring.LookupFunc()); err == nil {
+		if _, err := worm.VerifyFileFromWithKeys(path, keyring.LookupFunc(), batch1Anchor); err == nil {
 			t.Fatal("verifier accepted a tampered event with a stale sidecar")
 		} else if !strings.Contains(err.Error(), "checksum") {
 			t.Fatalf("tampered event error = %v, want checksum mismatch", err)
@@ -1041,7 +1047,7 @@ func TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E(t *testing.T) {
 			event["Activation_Reason"] = "tampered reason"
 			return false, true
 		})
-		if _, err := worm.VerifyFileWithKeys(path, keyring.LookupFunc()); err == nil || !strings.Contains(err.Error(), "RECORD_HASH") {
+		if _, err := worm.VerifyFileFromWithKeys(path, keyring.LookupFunc(), batch1Anchor); err == nil || !strings.Contains(err.Error(), "RECORD_HASH") {
 			t.Fatalf("rehashed event tamper error = %v, want RECORD_HASH", err)
 		}
 	})
@@ -1051,7 +1057,7 @@ func TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E(t *testing.T) {
 			records[0]["event"].(map[string]any)["Record_Hash"] = strings.Repeat("a", 64)
 			return false, true
 		})
-		if _, err := worm.VerifyFileWithKeys(path, keyring.LookupFunc()); err == nil {
+		if _, err := worm.VerifyFileFromWithKeys(path, keyring.LookupFunc(), batch1Anchor); err == nil {
 			t.Fatal("verifier accepted an event Record_Hash that differs from the record chain column")
 		}
 	})
@@ -1072,7 +1078,7 @@ func TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E(t *testing.T) {
 					mutate(header)
 					return false, true
 				})
-				if _, err := worm.VerifyFileWithKeys(path, keyring.LookupFunc()); err == nil {
+				if _, err := worm.VerifyFileFromWithKeys(path, keyring.LookupFunc(), batch1Anchor); err == nil {
 					t.Fatalf("verifier accepted tampered header %s", name)
 				}
 			})
@@ -1085,7 +1091,7 @@ func TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E(t *testing.T) {
 			signature["signature"] = base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
 			return false, true
 		})
-		if _, err := worm.VerifyFileWithKeys(path, keyring.LookupFunc()); err == nil {
+		if _, err := worm.VerifyFileFromWithKeys(path, keyring.LookupFunc(), batch1Anchor); err == nil {
 			t.Fatal("verifier accepted a tampered batch signature")
 		}
 	})
@@ -1095,21 +1101,21 @@ func TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E(t *testing.T) {
 			header["rejected_event_ids"] = []any{invalidEventTimeID}
 			return false, true
 		})
-		if _, err := worm.VerifyFileWithKeys(path, keyring.LookupFunc()); err == nil {
+		if _, err := worm.VerifyFileFromWithKeys(path, keyring.LookupFunc(), batch1Anchor); err == nil {
 			t.Fatal("verifier accepted a rejected_event_ids list omitting a signed rejected event")
 		}
 		path = t153RewrittenBatchFile(t, batch1Path, func(header map[string]any, records []map[string]any) (bool, bool) {
 			header["rejected_event_ids"] = []any{invalidEventTimeID, validSuccessID, invalidRecordedAtID}
 			return false, true
 		})
-		if _, err := worm.VerifyFileWithKeys(path, keyring.LookupFunc()); err == nil {
+		if _, err := worm.VerifyFileFromWithKeys(path, keyring.LookupFunc(), batch1Anchor); err == nil {
 			t.Fatal("verifier accepted a legal activation listed as rejected")
 		}
 		path = t153RewrittenBatchFile(t, batch1Path, func(header map[string]any, records []map[string]any) (bool, bool) {
 			header["rejected_event_ids"] = []any{invalidEventTimeID, invalidRecordedAtID, plainAcceptedID}
 			return false, true
 		})
-		if _, err := worm.VerifyFileWithKeys(path, keyring.LookupFunc()); err == nil {
+		if _, err := worm.VerifyFileFromWithKeys(path, keyring.LookupFunc(), batch1Anchor); err == nil {
 			t.Fatal("verifier accepted a non-activation event listed as rejected")
 		}
 	})
@@ -1119,7 +1125,7 @@ func TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E(t *testing.T) {
 			records[1], records[2] = records[2], records[1]
 			return true, true
 		})
-		if _, err := worm.VerifyFileWithKeys(path, keyring.LookupFunc()); err == nil || !strings.Contains(err.Error(), "order") {
+		if _, err := worm.VerifyFileFromWithKeys(path, keyring.LookupFunc(), batch1Anchor); err == nil || !strings.Contains(err.Error(), "order") {
 			t.Fatalf("reordered member error = %v, want order failure", err)
 		}
 	})
@@ -1132,7 +1138,7 @@ func TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E(t *testing.T) {
 		// Recompute the chain/header so only membership completeness can catch
 		// the omitted accepted signed event.
 		t153SealExportedFile(t, path)
-		if _, err := worm.VerifyFileWithKeys(path, keyring.LookupFunc()); err == nil ||
+		if _, err := worm.VerifyFileFromWithKeys(path, keyring.LookupFunc(), batch1Anchor); err == nil ||
 			!strings.Contains(err.Error(), "missing from the export file") {
 			t.Fatalf("omitted member error = %v, want missing signed event", err)
 		}
@@ -1207,7 +1213,7 @@ func TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E(t *testing.T) {
 		if _, err := worm.LoadDeviceKeyDirectory(emptyKeyDir); err == nil {
 			t.Fatal("ambiguous device key directory was accepted")
 		}
-		if _, err := worm.VerifyFileWithKeys(batch1Path, keyring.LookupFunc()); err != nil {
+		if _, err := worm.VerifyFileFromWithKeys(batch1Path, keyring.LookupFunc(), batch1Anchor); err != nil {
 			t.Fatalf("baseline batch1 verify failed: %v", err)
 		}
 		wrongDir := t.TempDir()
@@ -1218,11 +1224,11 @@ func TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := worm.VerifyFileWithKeys(batch1Path, wrongRing.LookupFunc()); err == nil {
+		if _, err := worm.VerifyFileFromWithKeys(batch1Path, wrongRing.LookupFunc(), batch1Anchor); err == nil {
 			t.Fatal("verifier accepted the wrong device public key")
 		}
 		missingRing := worm.NewDeviceKeyring(nil)
-		if _, err := worm.VerifyFileWithKeys(batch1Path, missingRing.LookupFunc()); err == nil ||
+		if _, err := worm.VerifyFileFromWithKeys(batch1Path, missingRing.LookupFunc(), batch1Anchor); err == nil ||
 			!strings.Contains(err.Error(), "public key") {
 			t.Fatalf("missing device key error = %v, want explicit key failure", err)
 		}
@@ -1233,12 +1239,22 @@ func TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E(t *testing.T) {
 	t.Run("purge anchor and head", func(t *testing.T) {
 		dir := t153CopyDir(t, exportDir)
 		first := verified[0]
-		oldTime := time.Now().UTC().Add(-48 * time.Hour)
+		// Use fixed times relative to exportNow, never the wall clock, so the
+		// retention window is deterministic regardless of when the test runs.
+		oldTime := exportNow.Add(-48 * time.Hour)
+		newerTime := exportNow.Add(-time.Hour)
+		cutoff := exportNow.Add(-24 * time.Hour)
 		firstPath := filepath.Join(dir, filepath.Base(first.Path))
 		if err := os.Chtimes(firstPath, oldTime, oldTime); err != nil {
 			t.Fatal(err)
 		}
-		removed, err := worm.PurgeFiles(dir, time.Now().UTC().Add(-24*time.Hour))
+		for _, file := range verified[1:] {
+			path := filepath.Join(dir, filepath.Base(file.Path))
+			if err := os.Chtimes(path, newerTime, newerTime); err != nil {
+				t.Fatal(err)
+			}
+		}
+		removed, err := worm.PurgeFiles(dir, cutoff)
 		if err != nil || removed != 1 {
 			t.Fatalf("PurgeFiles = %d, %v; want 1 purged prefix file", removed, err)
 		}

@@ -142,36 +142,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// verifyExportFile verifies a T61 per-batch export file. When the operator
-// supplies an explicit -start-seq/-start-hash anchor it must match the file
-// header; without those flags the self-describing header anchor is used.
+// verifyExportFile verifies a T61 export file from the supplied anchor. When
+// the operator supplies explicit -start-seq/-start-hash flags that anchor is
+// used; without them only the implicit {1, genesis} anchor is accepted, never
+// an unauthenticated non-genesis header anchor.
 func verifyExportFile(reader io.Reader, lookup audit.DeviceKeyLookup, anchor audit.ChainAnchor, explicitAnchor bool, expectSeq int64, expectHash string, stdout, stderr io.Writer) int {
-	file, err := worm.VerifyStreamWithKeys(reader, lookup)
+	file, err := worm.VerifyStreamFromWithKeys(reader, lookup, anchor)
 	if err != nil {
-		fmt.Fprintf(stderr, "ca-audit-verify: %v\n", err)
+		if !explicitAnchor && strings.Contains(err.Error(), "first export file") {
+			fmt.Fprintf(stderr, "ca-audit-verify: %v (non-genesis export files require explicit -start-seq and -start-hash)\n", err)
+		} else {
+			fmt.Fprintf(stderr, "ca-audit-verify: %v\n", err)
+		}
 		return 1
-	}
-	if explicitAnchor {
-		if file.Header.StartSeq != anchor.StartSeq {
-			fmt.Fprintf(stderr, "ca-audit-verify: %v\n", &audit.Issue{
-				Index:    0,
-				ChainSeq: file.Header.StartSeq,
-				EventID:  "export-anchor",
-				Kind:     audit.BreakSequence,
-				Reason:   fmt.Sprintf("export file starts at chain_seq %d, want the explicit anchor %d", file.Header.StartSeq, anchor.StartSeq),
-			})
-			return 1
-		}
-		if file.Header.PrevRecordHash != anchor.StartHash {
-			fmt.Fprintf(stderr, "ca-audit-verify: %v\n", &audit.Issue{
-				Index:    0,
-				ChainSeq: file.Header.StartSeq,
-				EventID:  "export-anchor",
-				Kind:     audit.BreakPrevHash,
-				Reason:   fmt.Sprintf("export file prev_record_hash %s, want the explicit anchor %s", file.Header.PrevRecordHash, anchor.StartHash),
-			})
-			return 1
-		}
 	}
 	head := file.Head()
 	if expectSeq >= 0 || strings.TrimSpace(expectHash) != "" {

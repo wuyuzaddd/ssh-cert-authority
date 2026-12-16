@@ -118,8 +118,29 @@ func t153CAFilePath(t *testing.T) (string, string) {
 	return dir, filepath.Join(dir, "audit-v1-ca-000000000003.jsonl")
 }
 
+func t153BatchFixturePath(t *testing.T) (string, string) {
+	t.Helper()
+	dir, publicPEM := t61ExportFixture(t)
+	return filepath.Join(dir, "audit-v1-batch-b0000000-0000-4000-8000-000000000001.jsonl"), publicPEM
+}
+
+func t153ExportFileAnchor(t *testing.T, path string) audit.ChainAnchor {
+	t.Helper()
+	header, _ := t153ReadExportLines(t, path)
+	seq, ok := header["start_seq"].(float64)
+	if !ok {
+		t.Fatalf("export header start_seq is %T, want number", header["start_seq"])
+	}
+	prev, ok := header["prev_record_hash"].(string)
+	if !ok || prev == "" {
+		t.Fatalf("export header prev_record_hash is %v, want string", header["prev_record_hash"])
+	}
+	return audit.ChainAnchor{StartSeq: int64(seq), StartHash: prev}
+}
+
 func TestT153VerifyFileRejectsEventChainFieldMismatch(t *testing.T) {
 	_, path := t153CAFilePath(t)
+	anchor := t153ExportFileAnchor(t, path)
 	header, records := t153ReadExportLines(t, path)
 	event := records[0]["event"].(map[string]any)
 	recordHash := event["Record_Hash"].(string)
@@ -129,58 +150,62 @@ func TestT153VerifyFileRejectsEventChainFieldMismatch(t *testing.T) {
 	event["Record_Hash"] = strings.Repeat("a", 64)
 	t153WriteExportLines(t, path, header, records)
 
-	if _, err := VerifyFile(path, ""); err == nil {
-		t.Fatal("VerifyFile accepted an exported event whose Record_Hash differs from the record chain column")
+	if _, err := VerifyFileFrom(path, "", anchor); err == nil {
+		t.Fatal("VerifyFileFrom accepted an exported event whose Record_Hash differs from the record chain column")
 	} else if !strings.Contains(err.Error(), "Record_Hash") && !strings.Contains(err.Error(), "record_hash") {
-		t.Fatalf("VerifyFile error = %v, want an event chain-field mismatch", err)
+		t.Fatalf("VerifyFileFrom error = %v, want an event chain-field mismatch", err)
 	}
 }
 
 func TestT153VerifyFileRejectsSchemaInvalidOrUnknownEventFields(t *testing.T) {
 	_, path := t153CAFilePath(t)
+	anchor := t153ExportFileAnchor(t, path)
 	header, records := t153ReadExportLines(t, path)
 	event := records[0]["event"].(map[string]any)
 	event["Unknown_Field"] = "not-part-of-the-contract"
 	t153WriteExportLines(t, path, header, records)
 	t153SealExport(t, path)
 
-	if _, err := VerifyFile(path, ""); err == nil {
-		t.Fatal("VerifyFile accepted an exported event with an unknown contract field and recomputed chain")
+	if _, err := VerifyFileFrom(path, "", anchor); err == nil {
+		t.Fatal("VerifyFileFrom accepted an exported event with an unknown contract field and recomputed chain")
 	} else if !strings.Contains(err.Error(), "Unknown_Field") && !strings.Contains(err.Error(), "additional property") {
-		t.Fatalf("VerifyFile error = %v, want a schema rejection", err)
+		t.Fatalf("VerifyFileFrom error = %v, want a schema rejection", err)
 	}
 }
 
 func TestT153VerifyFileRejectsNonCanonicalProjectedTimestamps(t *testing.T) {
 	_, path := t153CAFilePath(t)
+	anchor := t153ExportFileAnchor(t, path)
 	header, records := t153ReadExportLines(t, path)
 	event := records[0]["event"].(map[string]any)
 	event["EventTime"] = "2026-12-12T12:00:00.123456789Z"
 	t153WriteExportLines(t, path, header, records)
 	t153SealExport(t, path)
 
-	if _, err := VerifyFile(path, ""); err == nil {
-		t.Fatal("VerifyFile accepted an exported event timestamp that is not UTC microsecond-normalized")
+	if _, err := VerifyFileFrom(path, "", anchor); err == nil {
+		t.Fatal("VerifyFileFrom accepted an exported event timestamp that is not UTC microsecond-normalized")
 	} else if !strings.Contains(err.Error(), "EventTime") {
-		t.Fatalf("VerifyFile error = %v, want an EventTime canonicalization failure", err)
+		t.Fatalf("VerifyFileFrom error = %v, want an EventTime canonicalization failure", err)
 	}
 }
 
 func TestT153VerifyFileRejectsDuplicateAndUnknownJSONFields(t *testing.T) {
 	t.Run("unknown header field", func(t *testing.T) {
 		_, path := t153CAFilePath(t)
+		anchor := t153ExportFileAnchor(t, path)
 		header, records := t153ReadExportLines(t, path)
 		header["untrusted_extra"] = true
 		t153WriteExportLines(t, path, header, records)
-		if _, err := VerifyFile(path, ""); err == nil {
-			t.Fatal("VerifyFile accepted an unknown header field")
+		if _, err := VerifyFileFrom(path, "", anchor); err == nil {
+			t.Fatal("VerifyFileFrom accepted an unknown header field")
 		} else if !strings.Contains(err.Error(), "untrusted_extra") && !strings.Contains(err.Error(), "unknown") {
-			t.Fatalf("VerifyFile error = %v, want an unknown header field rejection", err)
+			t.Fatalf("VerifyFileFrom error = %v, want an unknown header field rejection", err)
 		}
 	})
 
 	t.Run("duplicate header key", func(t *testing.T) {
 		_, path := t153CAFilePath(t)
+		anchor := t153ExportFileAnchor(t, path)
 		body, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
@@ -198,20 +223,94 @@ func TestT153VerifyFileRejectsDuplicateAndUnknownJSONFields(t *testing.T) {
 		if err := os.WriteFile(path+".sha256", []byte(checksum+"  "+filepath.Base(path)+"\n"), 0o640); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := VerifyFile(path, ""); err == nil {
-			t.Fatal("VerifyFile accepted a duplicate JSON key in the header")
+		if _, err := VerifyFileFrom(path, "", anchor); err == nil {
+			t.Fatal("VerifyFileFrom accepted a duplicate JSON key in the header")
 		}
 	})
 
 	t.Run("unknown record field", func(t *testing.T) {
 		_, path := t153CAFilePath(t)
+		anchor := t153ExportFileAnchor(t, path)
 		header, records := t153ReadExportLines(t, path)
 		records[0]["untrusted_extra"] = true
 		t153WriteExportLines(t, path, header, records)
-		if _, err := VerifyFile(path, ""); err == nil {
-			t.Fatal("VerifyFile accepted an unknown record-line field")
+		if _, err := VerifyFileFrom(path, "", anchor); err == nil {
+			t.Fatal("VerifyFileFrom accepted an unknown record-line field")
 		}
 	})
+
+	t.Run("anchor header rejects batch provenance fields", func(t *testing.T) {
+		fields := map[string]any{
+			"batch_id":           "",
+			"device_uuid":        "",
+			"batch_hash":         "",
+			"canonical_bytes":    "",
+			"signature":          nil,
+			"received_at":        "",
+			"rejected_event_ids": []any{},
+		}
+		for field, value := range fields {
+			t.Run(field, func(t *testing.T) {
+				_, path := t153CAFilePath(t)
+				anchor := t153ExportFileAnchor(t, path)
+				header, records := t153ReadExportLines(t, path)
+				header[field] = value
+				t153WriteExportLines(t, path, header, records)
+				if _, err := VerifyFileFrom(path, "", anchor); err == nil {
+					t.Fatalf("VerifyFileFrom accepted anchor_header with batch field %s", field)
+				} else if !strings.Contains(err.Error(), field) && !strings.Contains(err.Error(), "unknown") {
+					t.Fatalf("VerifyFileFrom error = %v, want unknown field %s", err, field)
+				}
+			})
+		}
+	})
+
+	t.Run("batch header retains declared fields but rejects unknown", func(t *testing.T) {
+		path, publicPEM := t153BatchFixturePath(t)
+		if _, err := VerifyFile(path, publicPEM); err != nil {
+			t.Fatalf("valid batch header was rejected: %v", err)
+		}
+		header, records := t153ReadExportLines(t, path)
+		header["unexpected"] = "x"
+		t153WriteExportLines(t, path, header, records)
+		if _, err := VerifyFile(path, publicPEM); err == nil {
+			t.Fatal("VerifyFile accepted an unknown batch header field")
+		} else if !strings.Contains(err.Error(), "unexpected") {
+			t.Fatalf("VerifyFile error = %v, want unknown field unexpected", err)
+		}
+	})
+}
+
+func TestT153VerifyFileRejectsNonCanonicalHeaderTimestamps(t *testing.T) {
+	cases := []struct {
+		name   string
+		nested bool
+		field  string
+		value  string
+	}{
+		{"received_at offset", false, "received_at", "2026-12-12T20:00:00+08:00"},
+		{"received_at trailing fraction", false, "received_at", "2026-12-12T12:00:00.000Z"},
+		{"signed_at offset", true, "signed_at", "2026-12-12T20:00:00+08:00"},
+		{"signed_at trailing fraction", true, "signed_at", "2026-12-12T12:00:00.000Z"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path, publicPEM := t153BatchFixturePath(t)
+			header, records := t153ReadExportLines(t, path)
+			if tc.nested {
+				header["signature"].(map[string]any)[tc.field] = tc.value
+			} else {
+				header[tc.field] = tc.value
+			}
+			t153WriteExportLines(t, path, header, records)
+			if _, err := VerifyFile(path, publicPEM); err == nil {
+				t.Fatalf("VerifyFile accepted non-canonical header %s %q", tc.field, tc.value)
+			} else if !strings.Contains(err.Error(), tc.field) &&
+				!strings.Contains(err.Error(), "normalized UTC RFC3339Nano") {
+				t.Fatalf("VerifyFile error = %v, want a %s canonicalization failure", err, tc.field)
+			}
+		})
+	}
 }
 
 func TestT153VerifierRejectsReorderedAcceptedBatchMembers(t *testing.T) {
@@ -260,7 +359,7 @@ func TestT153VerifyFileRejectsNonNormalizedSignedCanonicalTimestamps(t *testing.
 			Algorithm: "ED25519",
 			KeyID:     t62Device1,
 			Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(private, canonical)),
-			SignedAt:  "2026-12-12T20:00:00+08:00",
+			SignedAt:  "2026-12-12T12:00:00Z",
 			BatchHash: audit.SHA256Hex(canonical),
 		},
 		ReceivedAt:     "2026-12-12T12:00:00Z",
@@ -314,6 +413,8 @@ func TestT153VerifyFileRejectsNonNormalizedSignedCanonicalTimestamps(t *testing.
 	}
 	if _, err := VerifyStreamWithKeys(strings.NewReader(string(data)), lookup); err == nil {
 		t.Fatal("verifier accepted non-normalized signed canonical timestamps")
+	} else if !strings.Contains(err.Error(), "EventTime") && !strings.Contains(err.Error(), "sent_at") {
+		t.Fatalf("verifier error = %v, want canonical timestamp rejection", err)
 	}
 }
 
@@ -384,6 +485,41 @@ func TestT153VerifyDirectoryRejectsManifestTampering(t *testing.T) {
 		}
 		if _, err := VerifyDirectory(dir, publicPEM); err == nil {
 			t.Fatal("VerifyDirectory accepted an unlisted export file")
+		}
+	})
+
+	t.Run("unsafe manifest file_name", func(t *testing.T) {
+		for _, bad := range []string{
+			"../audit-v1-evil.jsonl",
+			"sub/audit-v1-evil.jsonl",
+			"..",
+			"audit-v1-evil.txt",
+		} {
+			t.Run(bad, func(t *testing.T) {
+				dir, _ := t61ExportFixture(t)
+				manifestPath := filepath.Join(dir, ManifestFileName)
+				body, err := os.ReadFile(manifestPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				lines := strings.Split(strings.TrimSuffix(string(body), "\n"), "\n")
+				var entry map[string]any
+				if err := json.Unmarshal([]byte(lines[0]), &entry); err != nil {
+					t.Fatal(err)
+				}
+				entry["file_name"] = bad
+				raw, err := json.Marshal(entry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				lines[0] = string(raw)
+				if err := os.WriteFile(manifestPath, []byte(strings.Join(lines, "\n")+"\n"), 0o640); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := LoadManifest(dir); err == nil {
+					t.Fatalf("LoadManifest accepted unsafe file_name %q", bad)
+				}
+			})
 		}
 	})
 }

@@ -508,7 +508,7 @@ if ! printf '%s' "$head_hash" | grep -Eq '^[0-9a-f]{64}$'; then
 fi
 
 # Independent host-side structural and hash-chain verification of the export.
-python3 - "$TMP/export" "$TMP/batch-canonical.json" "$TMP/batch-meta.json" "$head_seq" "$head_hash" "$TMP/tamper" "$TMP/final-file.txt" <<'PY'
+python3 - "$TMP/export" "$TMP/batch-canonical.json" "$TMP/batch-meta.json" "$head_seq" "$head_hash" "$TMP/tamper" "$TMP/final-file.txt" "$TMP/batch-anchor.txt" "$TMP/final-anchor.txt" <<'PY'
 import base64
 import hashlib
 import json
@@ -618,6 +618,10 @@ with open(final_file_path, "w", encoding="utf-8") as f:
 
 # Prepare fail-closed tamper artifacts for the offline verifier container.
 batch_entry = entries[1]
+with open(sys.argv[8], "w", encoding="utf-8") as f:
+    f.write("%d %s\n" % (batch_entry["start_seq"], batch_entry["prev_record_hash"]))
+with open(sys.argv[9], "w", encoding="utf-8") as f:
+    f.write("%d %s\n" % (entries[-1]["start_seq"], entries[-1]["prev_record_hash"]))
 batch_path = os.path.join(export_dir, batch_entry["file_name"])
 lines = open(batch_path, encoding="utf-8").read().splitlines()
 header_line, record_lines = lines[0], lines[1:]
@@ -675,12 +679,19 @@ PY
 
 # 5. Offline verifier commands inside the CA container: clean directory/file
 # verification with device key directory and expected persisted chain head,
-# explicit anchor flags, and fail-closed tamper cases.
+# explicit anchors for the non-genesis batch/final files, and fail-closed
+# tamper cases.
+read -r batch_start_seq batch_start_hash < "$TMP/batch-anchor.txt"
+read -r final_start_seq final_start_hash < "$TMP/final-anchor.txt"
 compose run --rm --no-deps -T \
   --volume "$TMP/export:/export" \
   --volume "$TMP/keys:/keys" \
   --volume "$TMP/tamper:/tamper" \
   -e "FINAL_FILE=$(cat "$TMP/final-file.txt")" \
+  -e "BATCH_START_SEQ=$batch_start_seq" \
+  -e "BATCH_START_HASH=$batch_start_hash" \
+  -e "FINAL_START_SEQ=$final_start_seq" \
+  -e "FINAL_START_HASH=$final_start_hash" \
   -e "HEAD_SEQ=$head_seq" \
   -e "HEAD_HASH=$head_hash" \
   -e "BATCH_ID=$batch_id" \
@@ -688,18 +699,22 @@ compose run --rm --no-deps -T \
     set -eu
     test -f /export/manifest.jsonl
     test -f "/export/$FINAL_FILE"
-    ca-audit-verify -input "/export/audit-v1-batch-$BATCH_ID.jsonl" -device-key-dir /keys
+    ca-audit-verify -input "/export/audit-v1-batch-$BATCH_ID.jsonl" -device-key-dir /keys \
+      -start-seq "$BATCH_START_SEQ" -start-hash "$BATCH_START_HASH"
     ca-audit-verify -input "/export/$FINAL_FILE" -device-key-dir /keys \
+      -start-seq "$FINAL_START_SEQ" -start-hash "$FINAL_START_HASH" \
       -expect-head-seq "$HEAD_SEQ" -expect-head-hash "$HEAD_HASH"
     ca-audit-export -action verify -dir /export -device-key-dir /keys \
       -expect-head-seq "$HEAD_SEQ" -expect-head-hash "$HEAD_HASH"
     if ca-audit-verify -input "/export/$FINAL_FILE" -device-key-dir /keys \
+      -start-seq "$FINAL_START_SEQ" -start-hash "$FINAL_START_HASH" \
       -expect-head-seq "$HEAD_SEQ" -expect-head-hash 0000000000000000000000000000000000000000000000000000000000000000 >/dev/null 2>&1; then
       echo "expected-head mismatch was accepted" >&2
       exit 1
     fi
     for tamper in payload-tamper.jsonl rejected-tamper.jsonl signature-tamper.jsonl header-tamper.jsonl; do
-      if ca-audit-verify -input "/tamper/$tamper" -device-key-dir /keys >/dev/null 2>&1; then
+      if ca-audit-verify -input "/tamper/$tamper" -device-key-dir /keys \
+        -start-seq "$BATCH_START_SEQ" -start-hash "$BATCH_START_HASH" >/dev/null 2>&1; then
         echo "tampered file $tamper was accepted" >&2
         exit 1
       fi

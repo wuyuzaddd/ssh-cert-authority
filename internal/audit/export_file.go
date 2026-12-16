@@ -92,11 +92,20 @@ type ExportRecord struct {
 }
 
 var (
-	exportHeaderFields = map[string]struct{}{
+	exportBatchHeaderFields = map[string]struct{}{
 		"format_version": {}, "record_type": {}, "source": {}, "batch_id": {},
 		"device_uuid": {}, "batch_hash": {}, "canonical_bytes": {}, "signature": {},
 		"received_at": {}, "start_seq": {}, "end_seq": {}, "prev_record_hash": {},
 		"head_hash": {}, "event_count": {}, "rejected_event_ids": {},
+	}
+	// An anchor_header (CA-originated file) has no batch provenance. Its strict
+	// field set is deliberately narrower than a batch header so an
+	// unauthenticated header cannot carry device_uuid/batch_hash/received_at or
+	// any rejected_event_ids metadata.
+	exportAnchorHeaderFields = map[string]struct{}{
+		"format_version": {}, "record_type": {}, "source": {},
+		"start_seq": {}, "end_seq": {}, "prev_record_hash": {},
+		"head_hash": {}, "event_count": {},
 	}
 	exportSignatureFields = map[string]struct{}{
 		"algorithm": {}, "key_id": {}, "signature": {}, "signed_at": {}, "batch_hash": {},
@@ -107,11 +116,11 @@ var (
 	}
 )
 
-// decodeStrictExportJSON rejects duplicate object keys, trailing data and
-// unknown fields. The offline verifier may not silently swallow a field that
-// the format does not define, because an unauthenticated header or record
-// extension would otherwise sit outside every semantic check.
-func decodeStrictExportJSON(raw []byte, allowed map[string]struct{}, out any, label string) (map[string]any, error) {
+// decodeStrictExportObject rejects duplicate object keys, trailing data and
+// non-object values. The offline verifier may not silently swallow a field or
+// duplicate key that the format does not define, because an unauthenticated
+// header or record extension would otherwise sit outside every semantic check.
+func decodeStrictExportObject(raw []byte, label string) (map[string]any, error) {
 	value, err := decodeCanonicalValue(bytes.TrimSpace(raw))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", label, err)
@@ -120,10 +129,25 @@ func decodeStrictExportJSON(raw []byte, allowed map[string]struct{}, out any, la
 	if !ok {
 		return nil, fmt.Errorf("%s is not a JSON object", label)
 	}
+	return object, nil
+}
+
+func checkExportFields(object map[string]any, allowed map[string]struct{}, label string) error {
 	for key := range object {
 		if _, ok := allowed[key]; !ok {
-			return nil, fmt.Errorf("%s has unknown field %q", label, key)
+			return fmt.Errorf("%s has unknown field %q", label, key)
 		}
+	}
+	return nil
+}
+
+func decodeStrictExportJSON(raw []byte, allowed map[string]struct{}, out any, label string) (map[string]any, error) {
+	object, err := decodeStrictExportObject(raw, label)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkExportFields(object, allowed, label); err != nil {
+		return nil, err
 	}
 	if out != nil {
 		if err := json.Unmarshal(bytes.TrimSpace(raw), out); err != nil {
@@ -131,6 +155,22 @@ func decodeStrictExportJSON(raw []byte, allowed map[string]struct{}, out any, la
 		}
 	}
 	return object, nil
+}
+
+// canonicalUTCTimestamp parses an RFC3339Nano timestamp and requires the
+// canonical normalized UTC spelling used by the export format: a Z suffix (no
+// numeric offset) and no non-canonical fractional precision (Go's RFC3339Nano
+// drops trailing fractional zeros, so an input that does not round-trip is
+// rejected).
+func canonicalUTCTimestamp(text string) (time.Time, error) {
+	parsed, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("not RFC3339Nano: %w", err)
+	}
+	if text != parsed.UTC().Format(time.RFC3339Nano) {
+		return time.Time{}, fmt.Errorf("%q is not normalized UTC RFC3339Nano", text)
+	}
+	return parsed.UTC(), nil
 }
 
 // ExportFile is one verified export file: its header plus the event records in
@@ -224,8 +264,8 @@ func VerifyExportHeaderWithKeys(header ExportHeader, lookup DeviceKeyLookup) err
 		if strings.TrimSpace(header.ReceivedAt) == "" {
 			return fmt.Errorf("batch header is missing received_at")
 		}
-		if _, err := time.Parse(time.RFC3339Nano, header.ReceivedAt); err != nil {
-			return fmt.Errorf("batch header received_at is not RFC3339Nano: %w", err)
+		if _, err := canonicalUTCTimestamp(header.ReceivedAt); err != nil {
+			return fmt.Errorf("batch header received_at is not canonical UTC RFC3339Nano: %w", err)
 		}
 		if header.Signature == nil {
 			return fmt.Errorf("batch header is missing the batch signature")
@@ -233,8 +273,8 @@ func VerifyExportHeaderWithKeys(header ExportHeader, lookup DeviceKeyLookup) err
 		if strings.TrimSpace(header.Signature.SignedAt) == "" {
 			return fmt.Errorf("batch header signature is missing signed_at")
 		}
-		if _, err := time.Parse(time.RFC3339Nano, header.Signature.SignedAt); err != nil {
-			return fmt.Errorf("batch header signature.signed_at is not RFC3339Nano: %w", err)
+		if _, err := canonicalUTCTimestamp(header.Signature.SignedAt); err != nil {
+			return fmt.Errorf("batch header signature.signed_at is not canonical UTC RFC3339Nano: %w", err)
 		}
 		if err := verifyHeaderBatchSignature(header, lookup); err != nil {
 			return err
@@ -243,7 +283,8 @@ func VerifyExportHeaderWithKeys(header ExportHeader, lookup DeviceKeyLookup) err
 		if header.Source != ExportSourceCA {
 			return fmt.Errorf("anchor header source is %q, want %q", header.Source, ExportSourceCA)
 		}
-		if header.BatchID != "" || header.CanonicalBytes != "" || header.Signature != nil ||
+		if header.BatchID != "" || header.DeviceUUID != "" || header.BatchHash != "" ||
+			header.CanonicalBytes != "" || header.Signature != nil || header.ReceivedAt != "" ||
 			len(header.RejectedEventIDs) != 0 {
 			return fmt.Errorf("anchor header must not carry batch provenance")
 		}
@@ -359,11 +400,21 @@ func ReadExportFileWithKeys(reader io.Reader, lookup DeviceKeyLookup) (*ExportFi
 			continue
 		}
 		if file == nil {
-			var header ExportHeader
-			headerFields, err := decodeStrictExportJSON(raw, exportHeaderFields, &header,
-				fmt.Sprintf("decode export header on line %d", line))
+			label := fmt.Sprintf("decode export header on line %d", line)
+			headerFields, err := decodeStrictExportObject(raw, label)
 			if err != nil {
 				return nil, err
+			}
+			allowedHeaderFields := exportBatchHeaderFields
+			if recordType, _ := headerFields["record_type"].(string); recordType == ExportRecordTypeAnchorHeader {
+				allowedHeaderFields = exportAnchorHeaderFields
+			}
+			if err := checkExportFields(headerFields, allowedHeaderFields, label); err != nil {
+				return nil, err
+			}
+			var header ExportHeader
+			if err := json.Unmarshal(bytes.TrimSpace(raw), &header); err != nil {
+				return nil, fmt.Errorf("%s: %w", label, err)
 			}
 			if signatureValue, ok := headerFields["signature"]; ok && signatureValue != nil {
 				signatureObject, ok := signatureValue.(map[string]any)
