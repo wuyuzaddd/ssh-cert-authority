@@ -9,6 +9,7 @@ on:
       - "compose.yaml"
       - "deploy/compose/**"
       - "scripts/compose-smoke.sh"
+      - "scripts/audit-export-e2e.sh"
       - "scripts/check_contract_pin.py"
       - ".dockerignore"
       - ".github/workflows/compose-smoke.yml"
@@ -49,3 +50,5 @@ jobs:
         run: scripts/compose-smoke.sh
       - name: Compose smoke repeatability (second fresh deployment)
         run: scripts/compose-smoke.sh
+      - name: Compose audit export and offline verifier E2E
+        run: scripts/audit-export-e2e.sh

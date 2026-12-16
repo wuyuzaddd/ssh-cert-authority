@@ -435,11 +435,16 @@ Every following line is one event and never repeats the batch payload:
 
 CA-originated events (`batch_id IS NULL`) have no batch provenance, so they are
 written to their own file with `"record_type":"anchor_header","source":"CA"` and
-no signature. Verification starts from the header's `start_seq`/
-`prev_record_hash` anchor, checks sequence contiguity, every predecessor link and
-record hash, `event_count`, the header `head_hash`, each record's `batch_id`
-membership, and (with a device key) the canonical bytes, `batch_hash` and
-detached Ed25519/ECDSA-P256 batch signature. For a device batch it also parses
+no signature. The header's `start_seq`/`prev_record_hash` anchor is not trusted
+as a starting point: by default verification starts only from the implicit
+`{1, genesis}` anchor and rejects a non-genesis file. A stream whose prefix was
+purged must be verified with explicit `-start-seq`/`-start-hash` taken from the
+independently persisted `audit_chain` anchor, and the header's `start_seq`/
+`prev_record_hash` must match that supplied anchor. Verification then checks
+sequence contiguity, every predecessor link and record hash, `event_count`, the
+header `head_hash`, each record's `batch_id` membership, and (with a device key)
+the canonical bytes, `batch_hash` and detached Ed25519/ECDSA-P256 batch
+signature. For a device batch it also parses
 the signed canonical events and proves each one appears exactly once in the file
 with the same normalized content (chain fields removed, database timestamps at
 microsecond precision); a valid signature attached to an unrelated event, a
@@ -595,12 +600,91 @@ rows `PUBLISHED`; a failed write marks them `FAILED` with an incremented attempt
 count, `last_error` and `next_attempt_at`, so a later run retries them without
 duplicating a chain sequence. `-action purge` removes published hot rows after
 the one-year hot window and JSONL files after the seven-year WORM window.
-`-worm-retention 0` (or any non-positive value) disables WORM file purge,
+**Known pre-existing gap (not fixed by T153):** `internal/worm.PurgeFiles`
+deletes any `*.jsonl` file in the export directory whose mtime is older than
+the cutoff (except `manifest.jsonl`) without verifying that the deleted files
+form a contiguous published chain prefix in manifest order. A prefix-order- and
+anchor-aware purge is required before relying on file purge alone to preserve a
+verifiable WORM tail; see `TODO.md`. `-worm-retention 0` (or any non-positive
+value) disables WORM file purge,
 matching ca-service's `AuditWORMRetention > 0` guard: the command prints an
 explicit disabled message, still applies hot-row retention, and deletes no WORM
 files. `-action verify` rechecks sidecars, headers, the cross-file chain and
 batch signatures offline. The per-line scanner limit is above 4/3 of
 `MaxAuditBatchBytes`, so a maximum-size batch header reads back.
+
+T153 adds the S13 end-to-end audit export/verification evidence and hardens the
+offline verifier against the normative T146 rules without changing any wire
+API, field, event type or receipt code:
+- `TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E` drives the real
+  HTTPS/mTLS CA handler over Postgres: a CA-originated `REQUEST_RECEIVED`
+  event, two device-signed batches (multi-device, RFC3339 offset
+  canonicalization, BreakGlass activation `SUCCEEDED`/`FAILED` plus two
+  timing-invalid activations rejected per event), exact replay idempotency,
+  same-`batch_id` and cross-batch `event_id` conflicts, deterministic export
+  (`ca-audit-export`), independent structural/hash-chain checks, device key
+  directory verification, tamper matrix (`record`/`event` chain fields,
+  header metadata, signature, `rejected_event_ids`, member order/omission,
+  manifest/sidecar noise and missing keys), WORM purge anchor/head and
+  hot-row purge anchor/head verification.
+- The offline verifier now fails closed on non-canonical/duplicate JSON keys,
+  trailing data or unknown header/record/signature/manifest fields, with
+  per-record-type header allowlists (`anchor_header` accepts only anchor fields
+  and rejects batch/provenance fields such as `device_uuid`, `batch_hash`,
+  `received_at` and `rejected_event_ids`; `batch_header` retains its declared
+  fields); validates exported events against the frozen AuditEvent schema and
+  normalized UTC microsecond `EventTime`/`RecordedAt`; requires batch-header
+  `received_at` and `signature.signed_at` to be canonical normalized UTC
+  RFC3339Nano (offset and non-canonical fractional precision rejected); requires
+  exported event `Prev_Record_Hash`/`Record_Hash` to equal the record chain
+  columns; validates the exact `{batch_id, device_uuid, sent_at, events}`
+  canonical root shape, signed canonical batch event schema/timestamps, and
+  requires accepted batch members to preserve signed wire order after filtering
+  rejected events; rejects unsorted/duplicate/unknown manifest entries,
+  unsafe manifest `file_name` values (must be a plain `audit-v1-*.jsonl`
+  basename) and manifest/files mismatch; and rejects sidecars that are not
+  lowercase 64-hex. `ca-audit-verify` and single-file verification require the
+  implicit `{1, genesis}` anchor when `-start-seq`/`-start-hash` are omitted;
+  any non-genesis T61 file requires the explicit persisted anchor, so an
+  attacker re-anchoring the unauthenticated header fails.
+- Existing T121/T135 Postgres projection compatibility tests remain green:
+  historical v1.3 `projection_version=1` and v1.4 `projection_version=2` rows
+  keep their original allowlists and frozen `record_hash` values through
+  upgrade, while new rows persist v1.5 `projection_version=3` and mixed-version
+  chains export and verify offline.
+- `scripts/audit-export-e2e.sh` runs the same T153 flow against the T148
+  compose stack (real CA, Postgres, mock OpenBao/IdP, Target sshd) using
+  `ca-admin` enrollment, real mTLS upload, `ca-audit-export` export to a 0700
+  local temporary directory, independent host-side Python structural/hash-chain
+  checks (manifest ordering and SHA-256 sidecars, headers/anchor/head,
+  canonical bytes and batch_hash/signature metadata fields, record-hash
+  recomputation, accepted event ID order/exclusion and activation projection),
+  and both offline verifier commands (which recompute device signatures, batch
+  membership and `rejected_event_ids` legality) with explicit anchors for
+  non-genesis files, an independent expected-chain-head check and fail-closed
+  tamper failures. The temporary directory (keys, tokens, audit JSONL/sidecars)
+  is removed on exit and only local temp directories are used for
+  Postgres/export data; operators may copy reports/exports to the NAS evidence
+  share, never Postgres data/WAL or credentials.
+- Performance baseline/deviation note (contract `docs/performance-baseline.md`
+  §5 and review checklist): T153 changes the offline audit
+  export/verification parse path, not the online request/issuance hot path. The
+  exporter now also validates every signed canonical event against the frozen
+  AuditEvent schema and timestamp canonicalization before writing, and the
+  offline verifier performs strict JSON decoding, per-record-type header
+  allowlists, event-schema validation and timestamp checks per record line. The
+  work remains linear in export bytes under the unchanged line cap
+  `MaxExportLineBytes = 4/3 * MaxAuditBatchBytes + 256 KiB`. The large-batch
+  proportionality test bound is `4/3*len(canonical) + len(canonical) + 2 MiB`
+  (widened from `4/3*len(canonical) + 2 MiB`) because the legal large-batch
+  fixture now carries padding inside schema-valid projected events: the
+  canonical bytes appear once base64-encoded in the header and each event line
+  carries its own projected event, never a per-event copy of the whole
+  canonical batch. A full/CI-scale load profile was not rerun for this
+  offline-only T153 change; this is a recorded deviation from the §5 rerun
+  expectation, with the targeted T153/export tests and large-batch
+  proportionality test as local evidence, and the release baseline remains
+  required before release.
 
 ## Run
 
@@ -741,6 +825,19 @@ go test ./internal/admin ./cmd/ca-admin -v
 
 # S13/T147: enrollment-token bootstrap CLI, readiness probes and signer probe.
 go test ./internal/signer ./internal/api ./internal/admin ./cmd/ca-admin -run 'ProbeSigning|Readyz|Healthz|EnrollmentToken' -v
+
+# S13/T153: strict WORM/offline verifier hardening, projection compatibility
+# and offline CLI anchor checks.
+go test ./internal/audit ./internal/worm ./cmd/ca-audit-verify -run 'T153|T121|T135|T61|T62|T65' -v
+
+# S13/T153: real CA HTTPS/mTLS + Postgres e2e export/offline verify/tamper test
+# (also covered by the CI Integration suite with 0 skips).
+SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
+  go test ./internal/store/postgres -run '^TestIntegrationT153' -count=1 -v
+
+# S13/T153: compose stack audit hash-chain/WORM/offline verifier E2E
+# (uses local temp directories; requires Docker and the pinned contract checkout).
+SSHCA_CONTRACT_DIR=../sshCA-center scripts/audit-export-e2e.sh
 
 # S13/T152: security negative/fail-closed suite, redaction and exposure checks.
 go test ./internal/devicetoken ./internal/api ./internal/policy ./internal/signer ./cmd/ca-service ./deploy/compose -run 'T152' -v
