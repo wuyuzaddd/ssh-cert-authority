@@ -397,6 +397,7 @@ class Harness:
             "mtls_fingerprint_sha256": device.cert_fingerprint,
             "iss": "sshca",
             "iat": now,
+            "auth_time": now,
             "exp": now + 300,
             "jti": secrets.token_hex(16),
         })
