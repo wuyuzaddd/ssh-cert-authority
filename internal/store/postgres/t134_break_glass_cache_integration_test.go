@@ -52,6 +52,19 @@ func TestIntegrationBreakGlassCacheIssuanceRollbackAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := store.CreateDevice(ctx, &domain.Device{
+		UUID:            "22222222-2222-4222-8222-222222222222",
+		Hostname:        "win-alice-01",
+		Platform:        domain.PlatformWindows,
+		ClientType:      domain.ClientTypeWindowsGUI,
+		ApprovalCapable: true,
+		SubjectUUID:     "11111111-1111-4111-8111-111111111111",
+		Revision:        1,
+		CreatedAt:       now.Add(-time.Hour),
+		UpdatedAt:       now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("seed device: %v", err)
+	}
 
 	bgRequest := func(now time.Time) *domain.Request {
 		req := integrationRequest()

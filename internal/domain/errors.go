@@ -64,6 +64,11 @@ var (
 	ErrBreakGlassEntitlementExpired = errors.New("break glass entitlement is expired")
 	ErrBreakGlassEntitlementRevoked = errors.New("break glass entitlement is revoked")
 	ErrBreakGlassTargetNotAllowed   = errors.New("target is not allowed by break glass entitlement")
+	// ErrBreakGlassAuthorizationChanged is returned after MarkIssued commits
+	// the terminal FAILED state when break-glass authorization/validity no
+	// longer holds at commit time (revocation, device revocation, expired
+	// window or a certificate crossing entitlement.NotAfter).
+	ErrBreakGlassAuthorizationChanged = errors.New("break-glass authorization changed before commit")
 
 	// S7 audit ingestion and WORM export.
 	ErrAuditBatchTooLarge         = errors.New("audit batch exceeds 500 events")

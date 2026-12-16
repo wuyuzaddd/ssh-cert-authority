@@ -73,7 +73,7 @@ func t67RunEnvelopeRoundTrip(t *testing.T, transform func(string) string) {
 	auditSvc := domain.NewAuditService(store)
 	handler := api.NewHandlerWithAll(nil, slog.New(slog.NewTextHandler(io.Discard, nil)),
 		api.DeviceOptions{}, api.CertificateOptions{}, api.TrustOptions{},
-		api.AuditOptions{Service: auditSvc, Devices: t66Devices{device: device}})
+		api.AuditOptions{Service: auditSvc, Devices: t66Devices{device: device}}, api.BreakGlassOptions{})
 
 	event := t67Event(transform)
 	batchID := transform("b7000000-0000-4000-8000-000000000001")

@@ -236,6 +236,26 @@ func TestT133BreakGlassCreateAuthValidationAndIdempotency(t *testing.T) {
 			t.Fatalf("same key different body status = %d: %s", code, raw)
 		}
 		requireProblemCode(t, raw, "IDEMPOTENCY_CONFLICT")
+
+		// Same key with a different body that is itself invalid (16-day window
+		// or empty reason) still conflicts before field validation.
+		overWindow := t133CreateBody(baseNow, tlsSubject)
+		overWindow.NotAfter = baseNow.Add(16 * 24 * time.Hour)
+		overWindowRaw, _ := json.Marshal(overWindow)
+		code, raw, _ = t133Do(client, http.MethodPost, h.server.URL+"/v1/break-glass/entitlements", h.adminTok, overWindowRaw, createKey)
+		if code != http.StatusConflict {
+			t.Fatalf("same key invalid different window status = %d: %s", code, raw)
+		}
+		requireProblemCode(t, raw, "IDEMPOTENCY_CONFLICT")
+
+		emptyReason := body
+		emptyReason.Reason = ""
+		emptyReasonRaw, _ := json.Marshal(emptyReason)
+		code, raw, _ = t133Do(client, http.MethodPost, h.server.URL+"/v1/break-glass/entitlements", h.adminTok, emptyReasonRaw, createKey)
+		if code != http.StatusConflict {
+			t.Fatalf("same key invalid different reason status = %d: %s", code, raw)
+		}
+		requireProblemCode(t, raw, "IDEMPOTENCY_CONFLICT")
 	})
 }
 
@@ -507,6 +527,14 @@ func TestT133BreakGlassRevokeFlowIdempotencyAndCache(t *testing.T) {
 		code, raw, _ = t133Do(client, http.MethodPost, revokeURL, h.adminTok, revokeBody("different reason"), revokeKey)
 		if code != http.StatusConflict {
 			t.Fatalf("same key different body status = %d: %s", code, raw)
+		}
+		requireProblemCode(t, raw, "IDEMPOTENCY_CONFLICT")
+
+		// An invalid different body (empty reason) still conflicts before field
+		// validation when the key+path already has a stored result.
+		code, raw, _ = t133Do(client, http.MethodPost, revokeURL, h.adminTok, revokeBody(""), revokeKey)
+		if code != http.StatusConflict {
+			t.Fatalf("same key invalid different reason status = %d: %s", code, raw)
 		}
 		requireProblemCode(t, raw, "IDEMPOTENCY_CONFLICT")
 

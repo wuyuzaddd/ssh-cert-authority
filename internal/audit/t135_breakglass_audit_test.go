@@ -1,9 +1,11 @@
 package audit
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // T135: the v1.5.0 AuditEvent mirror must validate every BreakGlass activation
@@ -350,17 +352,46 @@ func TestT135ParseBatchAcceptsValidBreakGlassActivationEvents(t *testing.T) {
 	}
 }
 
-func TestT135ParseBatchRejectsNonStrictActivationTimestamps(t *testing.T) {
+func TestT135ActivationTimestampWireOffsetsNormalizeToCanonicalUTC(t *testing.T) {
+	t.Run("EventTime offset accepted and canonicalized", func(t *testing.T) {
+		event := activationEvent(0, "SUCCEEDED")
+		event["EventTime"] = "2026-12-12T20:00:00+08:00"
+		event["RecordedAt"] = "2026-12-12T12:00:05Z"
+		raw := batchJSON(t, []map[string]any{event}, testDeviceUUID, "2026-12-12T12:01:00Z", 0)
+		batch, err := ParseBatch(raw)
+		if err != nil {
+			t.Fatalf("offset activation timestamp rejected: %v", err)
+		}
+		if !bytes.Contains(batch.CanonicalBytes, []byte(`"EventTime":"2026-12-12T12:00:00Z"`)) ||
+			bytes.Contains(batch.CanonicalBytes, []byte("+08:00")) {
+			t.Fatalf("canonical activation timestamp not normalized to UTC: %s", batch.CanonicalBytes)
+		}
+		if !batch.Events[0].EventTime.Equal(batch.Events[0].RecordedAt.Add(-5 * time.Second)) {
+			t.Fatalf("parsed EventTime/RecordedAt do not preserve instants: %+v", batch.Events[0])
+		}
+	})
+
+	t.Run("sent_at offset accepted and canonicalized", func(t *testing.T) {
+		event := activationEvent(0, "SUCCEEDED")
+		raw := batchJSON(t, []map[string]any{event}, testDeviceUUID, "2026-12-12T20:00:00+08:00", 0)
+		batch, err := ParseBatch(raw)
+		if err != nil {
+			t.Fatalf("offset sent_at rejected: %v", err)
+		}
+		if !bytes.Contains(batch.CanonicalBytes, []byte(`"sent_at":"2026-12-12T12:00:00Z"`)) ||
+			bytes.Contains(batch.CanonicalBytes, []byte("+08:00")) {
+			t.Fatalf("canonical sent_at not normalized to UTC: %s", batch.CanonicalBytes)
+		}
+		if !batch.SentAt.Equal(time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)) {
+			t.Fatalf("SentAt = %s", batch.SentAt)
+		}
+	})
+
 	cases := []struct {
 		name   string
 		mutate func(map[string]any)
 		field  string
 	}{
-		{
-			name:   "EventTime has offset",
-			mutate: func(event map[string]any) { event["EventTime"] = "2026-12-12T12:00:00+00:00" },
-			field:  "events[0].EventTime",
-		},
 		{
 			name:   "RecordedAt has too many fractional digits",
 			mutate: func(event map[string]any) { event["RecordedAt"] = "2026-12-12T12:00:00.1234567890Z" },
@@ -387,9 +418,9 @@ func TestT135ParseBatchRejectsNonStrictActivationTimestamps(t *testing.T) {
 		})
 	}
 
-	t.Run("sent_at has offset", func(t *testing.T) {
+	t.Run("sent_at with too many fractional digits rejected", func(t *testing.T) {
 		event := activationEvent(0, "SUCCEEDED")
-		raw := batchJSON(t, []map[string]any{event}, testDeviceUUID, "2026-12-12T12:00:00+00:00", 0)
+		raw := batchJSON(t, []map[string]any{event}, testDeviceUUID, "2026-12-12T12:00:00.1234567890Z", 0)
 		_, err := ParseBatch(raw)
 		var validation *BatchValidationError
 		if !errors.As(err, &validation) {
@@ -400,7 +431,6 @@ func TestT135ParseBatchRejectsNonStrictActivationTimestamps(t *testing.T) {
 		}
 	})
 }
-
 func activationEvent(index int, result string) map[string]any {
 	event := validEvent(index)
 	event["EventType"] = "BREAK_GLASS_ACTIVATION"

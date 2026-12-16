@@ -23,6 +23,14 @@ type RequestService interface {
 	ListApprovals(ctx context.Context, requestID string) ([]domain.Approval, error)
 }
 
+// IdempotentRequestLookup is implemented by the domain service so the
+// certificate-create handler can return a stored idempotent result before
+// re-validating time-sensitive inputs (for example an entitlement later
+// revoked or expired). It stays optional for existing RequestService doubles.
+type IdempotentRequestLookup interface {
+	LookupCreateRequestIdempotency(ctx context.Context, idempotencyKey, requestHash string) (*domain.Request, bool, error)
+}
+
 // RoutedPendingApprovalLister is implemented by the domain service to include
 // the device's primary route and two-person secondary routes, not just the
 // request Subject. The optional interface keeps older test doubles working.

@@ -53,7 +53,7 @@ func newTrustAPIHarness(t *testing.T, requirePeerCert bool) *trustAPIHarness {
 			Service:         svc,
 			Devices:         devices,
 			RequirePeerCert: requirePeerCert,
-		})
+		}, AuditOptions{}, BreakGlassOptions{})
 	return &trustAPIHarness{store: store, svc: svc, handler: handler, now: now}
 }
 

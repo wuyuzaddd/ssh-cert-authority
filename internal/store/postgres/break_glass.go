@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -11,6 +12,14 @@ import (
 
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 )
+
+func (b *baseRepo) LockBreakGlassDevice(ctx context.Context, deviceUUID string) error {
+	return b.lockAdvisory(ctx, "break_glass_device", strings.ToLower(deviceUUID))
+}
+
+func (b *baseRepo) LockBreakGlassEntitlement(ctx context.Context, entitlementID string) error {
+	return b.lockAdvisory(ctx, "break_glass_entitlement", domain.NormalizeBreakGlassEntitlementID(entitlementID))
+}
 
 const breakGlassEntitlementColumns = `
 	entitlement_id, subject_uuid, target_uuids, ttl_seconds, not_before, not_after,

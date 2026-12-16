@@ -44,6 +44,9 @@ func (s *DeviceService) Revoke(ctx context.Context, deviceUUID string, in Revoke
 
 	status, body, replayed, err := runIdempotent(ctx, s.repo, s.clock, s.cfg.IdempotencyTTL, "revokeDevice:"+deviceUUID, idempotencyKey, requestHash,
 		func(repo Repository) (int, []byte, error) {
+			if err := repo.LockBreakGlassDevice(ctx, strings.ToLower(deviceUUID)); err != nil {
+				return 0, nil, err
+			}
 			device, err := repo.GetDevice(ctx, deviceUUID)
 			if err != nil {
 				return 0, nil, err
