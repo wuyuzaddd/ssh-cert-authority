@@ -249,3 +249,133 @@ func TestResourceSamplerFailsOversizedBudget(t *testing.T) {
 		t.Fatalf("violations = %v", metrics.Violations)
 	}
 }
+
+func TestPostgresContainerDataSizeParsesSuccessAndRejectsBadInput(t *testing.T) {
+	original := dockerExecFunc
+	t.Cleanup(func() { dockerExecFunc = original })
+
+	var gotContainer string
+	var gotArgs []string
+	dockerExecFunc = func(ctx context.Context, container string, args ...string) ([]byte, error) {
+		gotContainer = container
+		gotArgs = append([]string(nil), args...)
+		return []byte("4096\t/var/lib/postgresql/data\n"), nil
+	}
+	bytes, err := postgresContainerDataSize(context.Background(), "pg-test")
+	if err != nil || bytes != 4096 {
+		t.Fatalf("postgresContainerDataSize = %d, %v; want 4096, nil", bytes, err)
+	}
+	if gotContainer != "pg-test" || strings.Join(gotArgs, " ") != "du -sb /var/lib/postgresql/data" {
+		t.Fatalf("docker exec called with container=%q args=%v", gotContainer, gotArgs)
+	}
+
+	dockerExecFunc = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("du: cannot access: No such file or directory\n"), errors.New("exit status 1")
+	}
+	if _, err := postgresContainerDataSize(context.Background(), "pg-test"); err == nil || !strings.Contains(err.Error(), "docker exec du failed") {
+		t.Fatalf("command failure error = %v", err)
+	}
+
+	for _, output := range []string{"", "not-a-number\t/var/lib/postgresql/data\n", "123 /data extra\n", "123\t/data\n456\t/wal\n"} {
+		dockerExecFunc = func(context.Context, string, ...string) ([]byte, error) {
+			return []byte(output), nil
+		}
+		if _, err := postgresContainerDataSize(context.Background(), "pg-test"); err == nil {
+			t.Fatalf("malformed output %q accepted", output)
+		}
+	}
+
+	called := false
+	dockerExecFunc = func(context.Context, string, ...string) ([]byte, error) {
+		called = true
+		return []byte("1\t/var/lib/postgresql/data\n"), nil
+	}
+	if _, err := postgresContainerDataSize(context.Background(), "   "); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("empty container error = %v", err)
+	}
+	if called {
+		t.Fatal("empty container invoked docker exec")
+	}
+}
+
+func TestResourceSamplerUsesContainerPostgresDataAndFailsClosed(t *testing.T) {
+	originalExec := dockerExecFunc
+	t.Cleanup(func() { dockerExecFunc = originalExec })
+	profile, _ := ProfileSpec("smoke")
+	dir := t.TempDir()
+	components := []ComponentSpec{
+		{Name: "postgres", Self: true},
+		{Name: "ca", Self: true},
+		{Name: "mocks", Self: true},
+		{Name: "harness", Self: true},
+	}
+
+	// Container sampling takes precedence over a host PGDATA path that is not
+	// readable/walkable (missing here), matching non-root CI runners.
+	dockerExecFunc = func(_ context.Context, container string, args ...string) ([]byte, error) {
+		if container != "pg-test" {
+			return nil, errors.New("unexpected container")
+		}
+		return []byte("8192\t/var/lib/postgresql/data\n"), nil
+	}
+	sampler := NewResourceSampler(profile, components, StorageConfig{
+		PostgresDataContainer: "pg-test",
+		PostgresDataDir:       filepath.Join(dir, "missing-host-pgdata"),
+		FreeSpacePath:         dir,
+	})
+	if err := sampler.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	metrics := sampler.Stop()
+	if !metrics.Passed || metrics.Storage == nil || metrics.Storage.PostgresDataBytes != 8192 {
+		t.Fatalf("container storage sample = %+v, violations=%v", metrics.Storage, metrics.Violations)
+	}
+	if len(metrics.Storage.Errors) != 0 {
+		t.Fatalf("container storage errors = %v", metrics.Storage.Errors)
+	}
+
+	// Exec failure, malformed output and whitespace-only container must all
+	// produce storage sampler errors and fail evaluation.
+	for name, fake := range map[string]func(context.Context, string, ...string) ([]byte, error){
+		"exec failure": func(context.Context, string, ...string) ([]byte, error) {
+			return []byte("Error response from daemon: no such container\n"), errors.New("exit status 1")
+		},
+		"malformed output": func(context.Context, string, ...string) ([]byte, error) {
+			return []byte("garbage\n"), nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dockerExecFunc = fake
+			sampler := NewResourceSampler(profile, components, StorageConfig{
+				PostgresDataContainer: "pg-test", FreeSpacePath: dir,
+			})
+			if err := sampler.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			metrics := sampler.Stop()
+			if metrics.Passed || metrics.Storage == nil || len(metrics.Storage.Errors) == 0 {
+				t.Fatalf("%s did not fail closed: %+v", name, metrics)
+			}
+			if !strings.Contains(strings.Join(metrics.Violations, ";"), "storage: sampler errors") {
+				t.Fatalf("%s violations = %v", name, metrics.Violations)
+			}
+		})
+	}
+
+	t.Run("blank container", func(t *testing.T) {
+		dockerExecFunc = func(context.Context, string, ...string) ([]byte, error) {
+			t.Fatal("blank container invoked docker exec")
+			return nil, nil
+		}
+		sampler := NewResourceSampler(profile, components, StorageConfig{
+			PostgresDataContainer: "   ", FreeSpacePath: dir,
+		})
+		if err := sampler.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		metrics := sampler.Stop()
+		if metrics.Passed || metrics.Storage == nil || len(metrics.Storage.Errors) == 0 {
+			t.Fatalf("blank container did not fail closed: %+v", metrics)
+		}
+	})
+}

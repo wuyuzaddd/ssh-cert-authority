@@ -468,6 +468,7 @@ HARNESS_ARGS=(
   --git-commit "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
   --contract-tag "$CONTRACT_TAG"
   --postgres-data-dir "$WORK/postgres-data"
+  --postgres-data-container "$PG_NAME"
   --free-space-path "$WORK"
   --component "postgres=pid:${PG_PID}"
   --component "ca=pid:${CA_PID}"

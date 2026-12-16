@@ -68,7 +68,8 @@ func runLoad(args []string) int {
 	adminBin := fs.String("admin-bin", "ca-admin", "external ca-admin CLI used for the controlled bundle/ETag change")
 	gitCommit := fs.String("git-commit", "", "Git commit SHA for the report")
 	contractTag := fs.String("contract-tag", "", "contract tag for the report")
-	postgresDataDir := fs.String("postgres-data-dir", "", "local Postgres data+WAL directory for storage budget sampling")
+	postgresDataDir := fs.String("postgres-data-dir", "", "local Postgres data+WAL directory for storage budget sampling (host-accessible fallback)")
+	postgresDataContainer := fs.String("postgres-data-container", "", "running Postgres container whose /var/lib/postgresql/data is sampled for the storage budget")
 	freeSpacePath := fs.String("free-space-path", "", "path whose filesystem free space is sampled")
 	quiet := fs.Bool("quiet", false, "suppress progress logs on stderr")
 	var components stringList
@@ -135,7 +136,8 @@ func runLoad(args []string) int {
 		AdminBinary: *adminBin, LogFiles: logFiles,
 		Components: parsedComponents,
 		Storage: loadtest.StorageConfig{
-			PostgresDataDir: *postgresDataDir, TempDirs: tempDirs, FreeSpacePath: *freeSpacePath,
+			PostgresDataDir: *postgresDataDir, PostgresDataContainer: *postgresDataContainer,
+			TempDirs: tempDirs, FreeSpacePath: *freeSpacePath,
 		},
 		GitCommit: *gitCommit, ContractTag: *contractTag,
 	}

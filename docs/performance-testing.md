@@ -117,12 +117,18 @@ leaves a non-zero exit status, a report with `findings` and bounded
   monitors both mock PIDs as one `mocks` component and asserts combined peak
   RSS ≤ 512MiB and CPU ≤ 1 core; CI otherwise leaves CA/harness CPU
   unrestricted per repository CI rules, while Postgres keeps its 4-CPU cgroup
-  quota. Postgres data/WAL are measured from the local work directory; NAS
-  paths are never passed to the storage sampler or Postgres.
+  quota. Postgres data/WAL are measured from the local work directory by
+  default and, when `--postgres-data-container` is configured (as
+  `scripts/loadtest.sh` does with the running Postgres container), through
+  `docker exec <container> du -sb /var/lib/postgresql/data` so non-root CI
+  runners never walk container-owned (`uid 999`, `0700`) bind-mounted PGDATA.
+  NAS paths are never passed to the storage sampler or Postgres.
 - Storage sampling is fail-closed: a `WalkDir`/`Info` error, missing directory,
-  `statfs` error, or missing/zero available-space reading is recorded as a
-  violation (`storage.errors`/`storage.free_bytes_valid=false`) and fails the
-  round rather than being ignored.
+  container `docker exec`/parse error, empty container name, `statfs` error, or
+  missing/zero available-space reading is recorded as a violation
+  (`storage.errors`/`storage.free_bytes_valid=false`) and fails the round
+  rather than being ignored. The container `du -sb` output must be a single
+  non-negative integer byte count with an optional path.
 - The controlled bundle ETag change invokes the external `ca-admin bundle
   generate` process with the harness database URL and a per-round local staging
   output file; it does not call `domain.NewTrustService` in-process as workload

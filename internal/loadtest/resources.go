@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -52,12 +53,16 @@ func ParseComponentSpec(raw string) (ComponentSpec, error) {
 }
 
 // StorageConfig configures local-disk budget sampling. PostgresDataDir is the
-// local PGDATA (including its pg_wal directory); TempDirs are temporary keys,
-// logs and scratch space. NAS/evidence paths must never be passed here.
+// local PGDATA (including its pg_wal directory); PostgresDataContainer, when
+// set, samples PGDATA+WAL inside that running container instead (needed when
+// PGDATA is container-owned/0700 and the host runner runs non-root). TempDirs
+// are temporary keys, logs and scratch space. NAS/evidence paths must never be
+// passed here.
 type StorageConfig struct {
-	PostgresDataDir string
-	TempDirs        []string
-	FreeSpacePath   string
+	PostgresDataDir       string
+	PostgresDataContainer string
+	TempDirs              []string
+	FreeSpacePath         string
 }
 
 type componentMonitor struct {
@@ -97,9 +102,18 @@ type ResourceSampler struct {
 
 // Test seams for failure-path sampling tests. Production uses the OS calls.
 var (
-	walkDirFunc = filepath.WalkDir
-	statfsFunc  = syscall.Statfs
+	walkDirFunc    = filepath.WalkDir
+	statfsFunc     = syscall.Statfs
+	dockerExecFunc = dockerExecOutput
 )
+
+// dockerExecOutput runs `docker exec <container> <args...>` and returns its
+// combined output. The container data directory is expected to contain PGDATA
+// (and pg_wal), owned by the container's postgres user.
+func dockerExecOutput(ctx context.Context, container string, args ...string) ([]byte, error) {
+	cmdArgs := append([]string{"exec", container}, args...)
+	return exec.CommandContext(ctx, "docker", cmdArgs...).CombinedOutput()
+}
 
 // NewResourceSampler builds a sampler with profile budgets attached to each
 // component by name.
@@ -276,7 +290,16 @@ func EvaluateResourceBudgets(profile BenchmarkProfile, metrics *ResourceMetrics)
 func (s *ResourceSampler) sampleStorage() {
 	var pgBytes, tempBytes uint64
 	var errs []string
-	if s.storage.PostgresDataDir != "" {
+	if s.storage.PostgresDataContainer != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		n, err := postgresContainerDataSize(ctx, s.storage.PostgresDataContainer)
+		cancel()
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("postgres data container %s: %v", s.storage.PostgresDataContainer, err))
+		} else {
+			pgBytes = n
+		}
+	} else if s.storage.PostgresDataDir != "" {
 		n, err := directorySize(s.storage.PostgresDataDir)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("postgres data directory %s: %v", s.storage.PostgresDataDir, err))
@@ -361,6 +384,37 @@ func (s *ResourceSampler) sampleStorage() {
 			s.storageErrors = append(s.storageErrors, message)
 		}
 	}
+}
+
+// postgresContainerDataSize measures PGDATA+WAL through the running Postgres
+// container so non-root runners never walk container-owned host bind mounts.
+// Errors and malformed output fail closed.
+func postgresContainerDataSize(ctx context.Context, container string) (uint64, error) {
+	container = strings.TrimSpace(container)
+	if container == "" {
+		return 0, errors.New("postgres data container is empty")
+	}
+	output, err := dockerExecFunc(ctx, container, "du", "-sb", "/var/lib/postgresql/data")
+	if err != nil {
+		detail := strings.TrimSpace(string(output))
+		if detail != "" {
+			return 0, fmt.Errorf("docker exec du failed: %w (output: %s)", err, detail)
+		}
+		return 0, fmt.Errorf("docker exec du failed: %w", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	if len(lines) != 1 {
+		return 0, fmt.Errorf("unexpected du output %q", strings.TrimSpace(string(output)))
+	}
+	fields := strings.Fields(lines[0])
+	if len(fields) == 0 || len(fields) > 2 {
+		return 0, fmt.Errorf("malformed du output %q", strings.TrimSpace(string(output)))
+	}
+	bytes, err := strconv.ParseUint(fields[0], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("malformed du byte count %q: %w", fields[0], err)
+	}
+	return bytes, nil
 }
 
 func directorySize(root string) (uint64, error) {
