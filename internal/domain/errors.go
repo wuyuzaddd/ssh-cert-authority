@@ -55,6 +55,21 @@ var (
 	ErrTooManyCAKeys           = errors.New("bundle supports at most 16 CA keys")
 	ErrKRLInvalidRevocation    = errors.New("KRL revocation references an unknown CA key or invalid serial")
 
+	// S12 BreakGlass entitlement management.
+	ErrBreakGlassValidation                = errors.New("invalid break glass entitlement request")
+	ErrBreakGlassEntitlementNotFound       = errors.New("break glass entitlement not found")
+	ErrBreakGlassEntitlementAlreadyRevoked = errors.New("break glass entitlement is already revoked")
+	// S12 BreakGlass cache issuance authorization errors (HTTP 422 mapping).
+	ErrBreakGlassEntitlementInvalid = errors.New("break glass entitlement is invalid")
+	ErrBreakGlassEntitlementExpired = errors.New("break glass entitlement is expired")
+	ErrBreakGlassEntitlementRevoked = errors.New("break glass entitlement is revoked")
+	ErrBreakGlassTargetNotAllowed   = errors.New("target is not allowed by break glass entitlement")
+	// ErrBreakGlassAuthorizationChanged is returned after MarkIssued commits
+	// the terminal FAILED state when break-glass authorization/validity no
+	// longer holds at commit time (revocation, device revocation, expired
+	// window or a certificate crossing entitlement.NotAfter).
+	ErrBreakGlassAuthorizationChanged = errors.New("break-glass authorization changed before commit")
+
 	// S7 audit ingestion and WORM export.
 	ErrAuditBatchTooLarge         = errors.New("audit batch exceeds 500 events")
 	ErrAuditBatchInvalid          = errors.New("audit batch is invalid")

@@ -95,6 +95,7 @@ func run(logger *slog.Logger) error {
 		ClockSkew: cfg.ClockSkew,
 	})
 	auditSvc := domain.NewAuditService(store)
+	breakGlassSvc := domain.NewBreakGlassService(store, logger)
 
 	// S7 WORM worker: exports PENDING/FAILED-retry audit rows to append-only
 	// JSONL files. Disabled unless a target directory is configured.
@@ -253,21 +254,23 @@ func run(logger *slog.Logger) error {
 		requireApprovalAssertion = assertionPolicy.RequireApprovalAssertion()
 	}
 
+	adminAuth := func(token string) (string, error) {
+		claims, err := tokenManager.VerifyAdminToken(token)
+		if err != nil {
+			return "", err
+		}
+		return claims.Subject, nil
+	}
 	handler := api.NewHandlerWithAll(store.Ping, logger, api.DeviceOptions{
-		Service: deviceSvc,
-		Admin: func(token string) (string, error) {
-			claims, err := tokenManager.VerifyAdminToken(token)
-			if err != nil {
-				return "", err
-			}
-			return claims.Subject, nil
-		},
+		Service:         deviceSvc,
+		Admin:           adminAuth,
 		RequirePeerCert: cfg.TLSCertFile != "",
 	}, api.CertificateOptions{
-		Requests: svc,
-		Devices:  deviceSvc,
-		Policy:   policyProvider,
-		Issuer:   issuer,
+		Requests:   svc,
+		Devices:    deviceSvc,
+		Policy:     policyProvider,
+		Issuer:     issuer,
+		BreakGlass: breakGlassSvc,
 		ApproverAuth: func(token, mtlsFingerprint string) (api.ApproverPrincipal, error) {
 			claims, err := tokenManager.VerifyApproverToken(token, mtlsFingerprint)
 			if err != nil {
@@ -292,6 +295,11 @@ func run(logger *slog.Logger) error {
 	}, api.AuditOptions{
 		Service:         auditSvc,
 		Devices:         deviceSvc,
+		RequirePeerCert: cfg.TLSCertFile != "",
+	}, api.BreakGlassOptions{
+		Service:         breakGlassSvc,
+		Devices:         deviceSvc,
+		Admin:           adminAuth,
 		RequirePeerCert: cfg.TLSCertFile != "",
 	})
 	srv := api.NewServerWithHandler(cfg.ListenAddr, handler)

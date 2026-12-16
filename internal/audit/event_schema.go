@@ -38,12 +38,13 @@ const (
 )
 
 type eventField struct {
-	kind    eventFieldKind
-	constV  string
-	enum    map[string]struct{}
-	pattern *regexp.Regexp
-	minLen  int
-	maxLen  int
+	kind      eventFieldKind
+	constV    string
+	notConstV string
+	enum      map[string]struct{}
+	pattern   *regexp.Regexp
+	minLen    int
+	maxLen    int
 
 	minItems   int
 	maxItems   int
@@ -70,10 +71,15 @@ var (
 	routingDenialPattern    = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,63}$`)
 	localGrantStatusPattern = regexp.MustCompile(`^(VERIFIED|REJECTED:[A-Z0-9_]+)$`)
 	transportSessionPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,128}$`)
+	entitlementPattern      = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
+	breakGlassTextPattern   = regexp.MustCompile(`^[^\x00\r\n]+$`)
 )
 
 // eventSchema mirrors schemas/audit-event.schema.json#properties.
 var eventSchema = map[string]eventField{
+	"Activation_Mode":              {kind: fieldEnum, enum: enumSet("OFFLINE")},
+	"Activation_Reason":            {kind: fieldString, pattern: breakGlassTextPattern, minLen: 1, maxLen: 1024},
+	"Activation_Result":            {kind: fieldEnum, enum: enumSet("SUCCEEDED", "FAILED")},
 	"App_Context":                  {kind: fieldString, pattern: appContextPattern, minLen: 1, maxLen: 64},
 	"App_Context_Source":           {kind: fieldEnum, enum: enumSet("DECLARED", "PROCESS_TREE", "UNAVAILABLE")},
 	"Approval_Assertion_Verified":  {kind: fieldBoolean},
@@ -87,7 +93,9 @@ var eventSchema = map[string]eventField{
 	"Attestation":                  {kind: fieldAttestation},
 	"Attestation_Verified":         {kind: fieldBoolean},
 	"Auto_Sign":                    {kind: fieldBoolean},
+	"Break_Glass_Entitlement_ID":   {kind: fieldString, pattern: entitlementPattern, minLen: 1, maxLen: 128},
 	"CA_Key_ID":                    {kind: fieldString, maxLen: 128},
+	"Cached_Certificate_Serial":    {kind: fieldString, pattern: serialPattern},
 	"Certificate_Key_ID":           {kind: fieldString, maxLen: 128},
 	"Certificate_Purpose":          {kind: fieldEnum, enum: enumSet("STANDARD", "BREAK_GLASS_CACHE")},
 	"Certificate_Serial":           {kind: fieldString, pattern: serialPattern},
@@ -101,7 +109,9 @@ var eventSchema = map[string]eventField{
 	"Effective_Public_IP":          {kind: fieldIP},
 	"EventID":                      {kind: fieldUUID},
 	"EventTime":                    {kind: fieldTimestamp},
-	"EventType":                    {kind: fieldEnum, enum: enumSet("REQUEST_RECEIVED", "APPROVAL_GRANTED", "APPROVAL_DENIED", "APPROVAL_ROUTING_DENIED", "CERTIFICATE_ISSUED", "ISSUANCE_FAILED", "REQUEST_EXPIRED", "REQUEST_CANCELLED", "CERTIFICATE_REVOKED")},
+	"EventType":                    {kind: fieldEnum, enum: enumSet("REQUEST_RECEIVED", "APPROVAL_GRANTED", "APPROVAL_DENIED", "APPROVAL_ROUTING_DENIED", "CERTIFICATE_ISSUED", "ISSUANCE_FAILED", "REQUEST_EXPIRED", "REQUEST_CANCELLED", "CERTIFICATE_REVOKED", "BREAK_GLASS_ACTIVATION")},
+	"Explicit_Confirmed":           {kind: fieldBoolean},
+	"Failure_Reason":               {kind: fieldString, pattern: breakGlassTextPattern, minLen: 1, maxLen: 1024},
 	"Grant_ID":                     {kind: fieldUUID},
 	"Grant_Type":                   {kind: fieldEnum, enum: enumSet("LOCAL_GRANT")},
 	"IP_Resolution":                {kind: fieldEnum, enum: enumSet("MATCH", "OBSERVED_PUBLIC_OVER_PRIVATE", "DECLARED_PUBLIC_OVER_OBSERVED_PRIVATE", "VPN_EGRESS_RESOLVED", "AMBIGUOUS", "DECLARED_ONLY")},
@@ -120,11 +130,13 @@ var eventSchema = map[string]eventField{
 	"Principals":                   {kind: fieldPrincipals, minItems: 1, maxItems: 16, unique: true},
 	"PublicKey_Algorithm":          {kind: fieldEnum, enum: enumSet("ssh-ed25519", "ecdsa-sha2-nistp256", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")},
 	"PublicKey_Fingerprint_SHA256": {kind: fieldString, pattern: fingerprintPattern},
+	"Reauth_Method":                {kind: fieldEnum, enum: enumSet("WINDOWS_HELLO", "FIDO2", "TPM", "PASSWORD", "SSO", "LOCAL_GRANT"), notConstV: "LOCAL_GRANT"},
+	"Reauthenticated":              {kind: fieldBoolean},
 	"Record_Hash":                  {kind: fieldHex64},
 	"RecordedAt":                   {kind: fieldTimestamp},
 	"Remembered_Authorization":     {kind: fieldBoolean},
 	"RequestID":                    {kind: fieldUUID},
-	"Request_Origin":               {kind: fieldEnum, enum: enumSet("CLI", "WINDOWS_APPROVAL", "SYSTEM")},
+	"Request_Origin":               {kind: fieldEnum, enum: enumSet("CLI", "WINDOWS_APPROVAL", "SYSTEM", "BREAK_GLASS")},
 	"Routing_Denial_Reason":        {kind: fieldString, pattern: routingDenialPattern, minLen: 1, maxLen: 64},
 	"SchemaVersion":                {kind: fieldConst, constV: SchemaVersion},
 	"Subject_Account":              {kind: fieldString, maxLen: 256},
@@ -184,6 +196,7 @@ func (kind eventFieldKind) String() string {
 type EventSchemaRule struct {
 	Kind       string
 	ConstValue string
+	NotConst   string
 	Enum       []string
 	Pattern    string
 	MinLen     int
@@ -223,6 +236,7 @@ func exportEventRules(rules map[string]eventField) map[string]EventSchemaRule {
 		exported := EventSchemaRule{
 			Kind:       rule.kind.String(),
 			ConstValue: rule.constV,
+			NotConst:   rule.notConstV,
 			MinLen:     rule.minLen,
 			MaxLen:     rule.maxLen,
 			MinItems:   rule.minItems,
@@ -368,6 +382,9 @@ func validateEventField(path string, rule eventField, value any) error {
 		}
 		if _, ok := rule.enum[text]; !ok {
 			return invalid(path, "is not an allowed value")
+		}
+		if rule.notConstV != "" && text == rule.notConstV {
+			return invalid(path, "must not be %s", rule.notConstV)
 		}
 	case fieldTTL:
 		number, ok := value.(jsonNumber)

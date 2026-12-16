@@ -126,7 +126,28 @@ type Repository interface {
 
 	CreateBreakGlassCacheEntry(ctx context.Context, e *BreakGlassCacheEntry) error
 	ListBreakGlassCacheForDevice(ctx context.Context, deviceUUID string, now time.Time) ([]BreakGlassCacheEntry, error)
+	ListBreakGlassCacheForEntitlement(ctx context.Context, entitlementID string, now time.Time) ([]BreakGlassCacheEntry, error)
 	ClearBreakGlassCacheForDevice(ctx context.Context, deviceUUID string, at time.Time, reason string) (int, error)
+	ClearBreakGlassCacheForEntitlement(ctx context.Context, entitlementID string, at time.Time, reason string) (int, error)
+
+	// LockBreakGlassDevice and LockBreakGlassEntitlement serialize every
+	// transaction that can observe or mutate BreakGlass cache authorization.
+	// Callers must always acquire the device lock before the entitlement lock
+	// when both are needed (device revoke locks only the device, entitlement
+	// revoke locks only the entitlement, MarkIssued locks device then
+	// entitlement) so concurrent issuance/revocation cannot deadlock.
+	LockBreakGlassDevice(ctx context.Context, deviceUUID string) error
+	LockBreakGlassEntitlement(ctx context.Context, entitlementID string) error
+
+	// ---------------------------------------------------- S12 breakglass ---
+	// BreakGlass entitlement persistence and lookup. Entitlement records are
+	// retained indefinitely; status is derived by the domain layer on each read.
+	CreateBreakGlassEntitlement(ctx context.Context, e *BreakGlassEntitlement) error
+	GetBreakGlassEntitlement(ctx context.Context, entitlementID string) (*BreakGlassEntitlement, error)
+	// MarkBreakGlassEntitlementRevoked atomically sets revoked_at/revocation_reason
+	// when the row is not yet revoked. It returns false when already revoked and
+	// ErrNotFound when the entitlement does not exist.
+	MarkBreakGlassEntitlementRevoked(ctx context.Context, entitlementID string, revokedAt time.Time, reason string) (bool, error)
 
 	// ------------------------------------------------------------- trust ---
 	// S6 CA key lifecycle, monotonic bundle/KRL versions and the internal

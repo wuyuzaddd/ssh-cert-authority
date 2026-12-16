@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -139,6 +140,7 @@ func ParseBatch(raw []byte) (*ParsedBatch, error) {
 
 	normalizedEvents := make([]any, 0, len(rawEvents))
 	events := make([]ParsedEvent, 0, len(rawEvents))
+	hasActivation := false
 	for index, rawEvent := range rawEvents {
 		eventMap, ok := rawEvent.(map[string]any)
 		if !ok {
@@ -148,8 +150,16 @@ func ParseBatch(raw []byte) (*ParsedBatch, error) {
 		if err != nil {
 			return nil, err
 		}
+		if parsed.EventType == EventTypeBreakGlassActivation {
+			hasActivation = true
+		}
 		normalizedEvents = append(normalizedEvents, normalized)
 		events = append(events, parsed)
+	}
+	if hasActivation {
+		if err := validateRFC3339NanoTimestamp("sent_at", root["sent_at"]); err != nil {
+			return nil, err
+		}
 	}
 
 	signature, err := parseBatchSignature(root["signature"])
@@ -239,6 +249,18 @@ func parseEvent(index int, raw map[string]any) (map[string]any, ParsedEvent, err
 	if err := validateEventSchema(prefix, raw); err != nil {
 		return nil, ParsedEvent{}, err
 	}
+	eventType, _ := raw["EventType"].(string)
+	if eventType == string(EventTypeBreakGlassActivation) {
+		// v1.5.0 activation timestamps follow contract Timestamp/T59: legal
+		// RFC3339 inputs including timezone offsets are accepted and
+		// normalized to UTC RFC3339Nano below. Malformed values or
+		// non-nanosecond fractional precision remain a whole-batch 400.
+		for _, key := range []string{"EventTime", "RecordedAt"} {
+			if err := validateRFC3339NanoTimestamp(prefix+"."+key, raw[key]); err != nil {
+				return nil, ParsedEvent{}, err
+			}
+		}
+	}
 	// Timestamps are normalized to UTC RFC3339Nano before hashing. This is the
 	// T59 canonicalization rule; wire offsets/format variants are equivalent.
 	normalized, err := normalizeEventTimestamps(prefix, raw)
@@ -255,7 +277,6 @@ func parseEvent(index int, raw map[string]any) (map[string]any, ParsedEvent, err
 	}
 	eventID, _ := raw["EventID"].(string)
 	requestID, _ := raw["RequestID"].(string)
-	eventType, _ := raw["EventType"].(string)
 	payload, err := CanonicalizeValue(normalized)
 	if err != nil {
 		return nil, ParsedEvent{}, invalid(prefix, "canonicalize event: %v", err)
@@ -378,6 +399,68 @@ func validateEventConditionals(prefix string, raw map[string]any) error {
 			return invalid(prefix+".Auto_Sign", "must not be true for a rejected grant")
 		}
 	}
+
+	// v1.5.0 BreakGlass activation conditionals. Activation events must carry
+	// the BreakGlass-only fields and Request_Origin=BREAK_GLASS; every other
+	// event type must not carry them.
+	activationFields := []string{
+		"Break_Glass_Entitlement_ID", "Cached_Certificate_Serial", "Activation_Result",
+		"Activation_Mode", "Activation_Reason", "Failure_Reason", "Reauthenticated",
+		"Explicit_Confirmed", "Reauth_Method",
+	}
+	if raw["EventType"] == "BREAK_GLASS_ACTIVATION" {
+		if err := require("Certificate_Purpose", "Request_Origin", "Activation_Mode",
+			"Break_Glass_Entitlement_ID", "Cached_Certificate_Serial", "PublicKey_Fingerprint_SHA256",
+			"Activation_Result", "Activation_Reason", "Reauthenticated", "Explicit_Confirmed"); err != nil {
+			return err
+		}
+		if raw["Certificate_Purpose"] != "BREAK_GLASS_CACHE" {
+			return invalid(prefix+".Certificate_Purpose", "must be BREAK_GLASS_CACHE")
+		}
+		if raw["Request_Origin"] != "BREAK_GLASS" {
+			return invalid(prefix+".Request_Origin", "must be BREAK_GLASS")
+		}
+		if raw["Activation_Mode"] != "OFFLINE" {
+			return invalid(prefix+".Activation_Mode", "must be OFFLINE")
+		}
+		if err := forbid("Certificate_Serial"); err != nil {
+			return err
+		}
+	} else {
+		if err := forbid(activationFields...); err != nil {
+			return err
+		}
+		if raw["Request_Origin"] == "BREAK_GLASS" {
+			return invalid(prefix+".Request_Origin", "must be absent for this event")
+		}
+	}
+	if raw["Activation_Result"] == "SUCCEEDED" {
+		if err := require("Reauthenticated", "Explicit_Confirmed", "Reauth_Method"); err != nil {
+			return err
+		}
+		if reauth, _ := raw["Reauthenticated"].(bool); !reauth {
+			return invalid(prefix+".Reauthenticated", "must be true for SUCCEEDED activations")
+		}
+		if confirmed, _ := raw["Explicit_Confirmed"].(bool); !confirmed {
+			return invalid(prefix+".Explicit_Confirmed", "must be true for SUCCEEDED activations")
+		}
+		if err := forbid("Failure_Reason"); err != nil {
+			return err
+		}
+	}
+	if raw["Activation_Result"] == "FAILED" {
+		if err := require("Failure_Reason"); err != nil {
+			return err
+		}
+		if reauth, _ := raw["Reauthenticated"].(bool); reauth {
+			if err := require("Reauth_Method"); err != nil {
+				return err
+			}
+		}
+	}
+	if raw["Reauth_Method"] == "LOCAL_GRANT" {
+		return invalid(prefix+".Reauth_Method", "must not be LOCAL_GRANT")
+	}
 	return nil
 }
 
@@ -399,6 +482,26 @@ func requiredTimestamp(object map[string]any, field string) (time.Time, string, 
 		return time.Time{}, "", invalid(field, "is required")
 	}
 	return timestampValue(field, value)
+}
+
+// rfc3339NanoTimestampPattern accepts RFC3339 timestamps with either a Z
+// suffix or a numeric timezone offset and at most nine fractional digits.
+// Offsets are valid wire input; canonical output and comparisons always use
+// the normalized UTC RFC3339Nano value.
+var rfc3339NanoTimestampPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$`)
+
+func validateRFC3339NanoTimestamp(field string, value any) error {
+	text, ok := value.(string)
+	if !ok {
+		return invalid(field, "must be a timestamp string")
+	}
+	if !rfc3339NanoTimestampPattern.MatchString(text) {
+		return invalid(field, "must be RFC3339Nano timestamp with optional timezone offset")
+	}
+	if _, err := time.Parse(time.RFC3339Nano, text); err != nil {
+		return invalid(field, "must be RFC3339Nano: %v", err)
+	}
+	return nil
 }
 
 func timestampValue(field string, value any) (time.Time, string, error) {

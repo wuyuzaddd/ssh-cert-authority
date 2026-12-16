@@ -150,13 +150,12 @@ func (s *Service) ListApprovalsForRequests(ctx context.Context, requestIDs []str
 // canonical request hash and Idempotency-Key; replays return the first stored
 // response and set replayed=true.
 func (s *Service) CreateRequest(ctx context.Context, req *Request, idempotencyKey, requestHash string) (result *Request, replayed bool, err error) {
-	now := s.clock().UTC()
-	if err := s.prepareNewRequest(req, now); err != nil {
-		return nil, false, err
-	}
-
 	statusCode, body, replayed, err := runIdempotent(ctx, s.repo, s.clock, s.cfg.IdempotencyTTL, "createCertificateRequest", idempotencyKey, requestHash,
 		func(repo Repository) (int, []byte, error) {
+			now := s.clock().UTC()
+			if err := s.prepareNewRequest(req, now); err != nil {
+				return 0, nil, err
+			}
 			if err := repo.CreateRequest(ctx, req); err != nil {
 				return 0, nil, err
 			}
@@ -171,7 +170,7 @@ func (s *Service) CreateRequest(ctx context.Context, req *Request, idempotencyKe
 					return 0, nil, err
 				}
 			}
-			if req.Status == StatusApproved {
+			if req.Status == StatusApproved && !req.EntitlementApproved {
 				// The CA is the approver on the authorized auto-sign path. Name
 				// the request Subject as the approver and the initiating device
 				// as the decision device so the projected event satisfies the
@@ -341,13 +340,128 @@ func (s *Service) Cancel(ctx context.Context, requestID string, expectedRevision
 	})
 }
 
-// MarkIssued records a successful signing result.
+// LookupCreateRequestIdempotency returns the stored request result for an
+// existing certificate-create Idempotency-Key before the HTTP handler performs
+// body/entitlement validation. Same key+body returns the stored request; same
+// key with a different requestHash returns ErrIdempotencyConflict; an unseen
+// key returns (nil, false, nil).
+func (s *Service) LookupCreateRequestIdempotency(ctx context.Context, idempotencyKey, requestHash string) (*Request, bool, error) {
+	if idempotencyKey == "" || requestHash == "" {
+		return nil, false, ErrInvalidRequest
+	}
+	var body []byte
+	var found bool
+	err := s.repo.WithTx(ctx, func(repo Repository) error {
+		if err := repo.LockIdempotency(ctx, "createCertificateRequest", idempotencyKey); err != nil {
+			return err
+		}
+		existing, err := repo.GetIdempotency(ctx, "createCertificateRequest", idempotencyKey)
+		switch {
+		case err == nil:
+			if existing.RequestHash != requestHash {
+				return ErrIdempotencyConflict
+			}
+			body = append([]byte(nil), existing.Response...)
+			found = true
+			return nil
+		case errors.Is(err, ErrNotFound):
+			return nil
+		default:
+			return err
+		}
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if !found {
+		return nil, false, nil
+	}
+	var stored Request
+	if err := json.Unmarshal(body, &stored); err != nil {
+		return nil, false, err
+	}
+	return &stored, true, nil
+}
+
+// MarkIssued records a successful signing result. For BREAK_GLASS_CACHE it
+// locks device then entitlement, reloads the request/entitlement/device and
+// revalidates authorization and certificate timing before inserting the
+// break_glass_cache row in the same transaction as the request transition and
+// CERTIFICATE_ISSUED audit event. A validation failure commits the terminal
+// FAILED state (INTERNAL_ERROR, retryable=false, ISSUANCE_FAILED) with no
+// cache row, certificate or CERTIFICATE_ISSUED event; infrastructure failures
+// such as a cache insert conflict still roll back so an APPROVED request can
+// be retried. STANDARD issuance keeps its existing path.
 func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevision int64, certificateJSON []byte) error {
 	now := s.clock().UTC()
-	return s.repo.WithTx(ctx, func(repo Repository) error {
+	authorizationFailed := false
+	err := s.repo.WithTx(ctx, func(repo Repository) error {
 		req, err := repo.GetRequest(ctx, requestID)
 		if err != nil {
 			return err
+		}
+		if req.CertificatePurpose != PurposeBreakGlassCache {
+			if err := req.MarkIssued(now, expectedRevision, certificateJSON); err != nil {
+				return err
+			}
+			cacheEntry, err := breakGlassCacheEntryForIssued(req, certificateJSON, now)
+			if err != nil {
+				return err
+			}
+			if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
+				return err
+			}
+			if cacheEntry != nil {
+				return fmt.Errorf("standard certificate unexpectedly produced a break glass cache entry")
+			}
+			return s.emit(ctx, repo, req, audit.EventTypeCertificateIssued, now, Actor{}, nil)
+		}
+
+		// Unified lock order: device_uuid before entitlement_id. Reload every
+		// authority after taking both locks so a concurrent revoke cannot slip
+		// between validation and commit.
+		deviceUUID := strings.ToLower(req.Audit.InitiatorUUID)
+		entitlementID := NormalizeBreakGlassEntitlementID(req.BreakGlassEntitlementID)
+		if deviceUUID != "" {
+			if err := repo.LockBreakGlassDevice(ctx, deviceUUID); err != nil {
+				return err
+			}
+		}
+		if entitlementID != "" {
+			if err := repo.LockBreakGlassEntitlement(ctx, entitlementID); err != nil {
+				return err
+			}
+		}
+		req, err = repo.GetRequest(ctx, requestID)
+		if err != nil {
+			return err
+		}
+		if req.Status != StatusApproved {
+			return ErrRequestNotPending
+		}
+		if req.Revision != expectedRevision {
+			return ErrRevisionConflict
+		}
+		cacheEntry, validationErr := validateBreakGlassMarkIssued(ctx, repo, req, certificateJSON, now)
+		if validationErr != nil {
+			failure := Failure{
+				Code:      "INTERNAL_ERROR",
+				Message:   ErrBreakGlassAuthorizationChanged.Error(),
+				Retryable: false,
+			}
+			if err := req.MarkFailed(now, expectedRevision, failure); err != nil {
+				return err
+			}
+			if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
+				return err
+			}
+			if err := s.emit(ctx, repo, req, audit.EventTypeIssuanceFailed, now, Actor{}, map[string]any{
+				"failure_code": failure.Code,
+			}); err != nil {
+				return err
+			}
+			authorizationFailed = true
+			return nil
 		}
 		if err := req.MarkIssued(now, expectedRevision, certificateJSON); err != nil {
 			return err
@@ -355,8 +469,121 @@ func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevi
 		if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
 			return err
 		}
+		cacheID, err := s.newID()
+		if err != nil {
+			return err
+		}
+		cacheEntry.ID = cacheID
+		if err := repo.CreateBreakGlassCacheEntry(ctx, cacheEntry); err != nil {
+			return fmt.Errorf("insert break glass cache entry: %w", err)
+		}
 		return s.emit(ctx, repo, req, audit.EventTypeCertificateIssued, now, Actor{}, nil)
 	})
+	if err != nil {
+		return err
+	}
+	if authorizationFailed {
+		return ErrBreakGlassAuthorizationChanged
+	}
+	return nil
+}
+
+// validateBreakGlassMarkIssued rechecks the full BreakGlass cache issuance
+// authorization inside the MarkIssued transaction after both authority locks
+// are held. Any error is a fail-closed validation failure (not an
+// infrastructure error) and converts the request to terminal FAILED.
+func validateBreakGlassMarkIssued(ctx context.Context, repo Repository, req *Request, certificateJSON []byte, now time.Time) (*BreakGlassCacheEntry, error) {
+	if req == nil || req.CertificatePurpose != PurposeBreakGlassCache {
+		return nil, ErrInvalidRequest
+	}
+	entitlementID := NormalizeBreakGlassEntitlementID(req.BreakGlassEntitlementID)
+	if !ValidBreakGlassEntitlementID(entitlementID) {
+		return nil, ErrBreakGlassEntitlementInvalid
+	}
+	ent, err := repo.GetBreakGlassEntitlement(ctx, entitlementID)
+	if err != nil {
+		return nil, err
+	}
+	if ent == nil || NormalizeBreakGlassEntitlementID(ent.EntitlementID) != entitlementID {
+		return nil, ErrBreakGlassEntitlementInvalid
+	}
+	if err := ValidateBreakGlassCacheAuthorization(ent, req.Audit.SubjectUUID, req.Audit.TargetUUID, now); err != nil {
+		return nil, err
+	}
+	if req.EffectiveTTLSeconds <= 0 || req.EffectiveTTLSeconds > ent.TTLSeconds {
+		return nil, ErrBreakGlassEntitlementInvalid
+	}
+	if !IsUUID(req.Audit.InitiatorUUID) {
+		return nil, ErrInvalidRequest
+	}
+	device, err := repo.GetDevice(ctx, req.Audit.InitiatorUUID)
+	if err != nil {
+		return nil, err
+	}
+	if device == nil || device.Revoked() || !strings.EqualFold(device.UUID, req.Audit.InitiatorUUID) {
+		return nil, ErrDeviceRevoked
+	}
+	cacheEntry, err := breakGlassCacheEntryForIssued(req, certificateJSON, now)
+	if err != nil {
+		return nil, err
+	}
+	if cacheEntry == nil {
+		return nil, ErrBreakGlassEntitlementInvalid
+	}
+	if cacheEntry.ExpiresAt.After(ent.NotAfter) {
+		return nil, ErrBreakGlassAuthorizationChanged
+	}
+	return cacheEntry, nil
+}
+
+// breakGlassCacheEntryForIssued validates the stored IssuedCertificate shape
+// for the request purpose and builds the matching cache row. STANDARD must not
+// carry break_glass_entitlement_id; BREAK_GLASS_CACHE must carry a valid id
+// equal to the request entitlement and enough metadata for revocation.
+func breakGlassCacheEntryForIssued(req *Request, certificateJSON []byte, now time.Time) (*BreakGlassCacheEntry, error) {
+	meta := struct {
+		CAKeyID                 string    `json:"ca_key_id"`
+		Serial                  string    `json:"serial"`
+		ValidBefore             time.Time `json:"valid_before"`
+		CertificatePurpose      string    `json:"certificate_purpose"`
+		BreakGlassEntitlementID string    `json:"break_glass_entitlement_id"`
+	}{}
+	if len(certificateJSON) > 0 {
+		if err := json.Unmarshal(certificateJSON, &meta); err != nil {
+			return nil, fmt.Errorf("decode issued certificate: %w", err)
+		}
+	}
+	if req.CertificatePurpose != PurposeBreakGlassCache {
+		if meta.BreakGlassEntitlementID != "" {
+			return nil, fmt.Errorf("standard certificate must not carry break_glass_entitlement_id")
+		}
+		return nil, nil
+	}
+	if meta.CertificatePurpose != "" && meta.CertificatePurpose != string(PurposeBreakGlassCache) {
+		return nil, fmt.Errorf("break glass certificate has purpose %q", meta.CertificatePurpose)
+	}
+	if !ValidBreakGlassEntitlementID(meta.BreakGlassEntitlementID) {
+		return nil, fmt.Errorf("break glass certificate is missing a valid break_glass_entitlement_id")
+	}
+	if !ValidBreakGlassEntitlementID(req.BreakGlassEntitlementID) ||
+		NormalizeBreakGlassEntitlementID(meta.BreakGlassEntitlementID) != NormalizeBreakGlassEntitlementID(req.BreakGlassEntitlementID) {
+		return nil, fmt.Errorf("break glass entitlement id does not match request")
+	}
+	if meta.CAKeyID == "" || meta.Serial == "" || meta.ValidBefore.IsZero() {
+		return nil, fmt.Errorf("break glass certificate is missing cache revocation metadata")
+	}
+	if req.Audit.InitiatorUUID == "" || !IsUUID(req.Audit.InitiatorUUID) {
+		return nil, fmt.Errorf("break glass certificate request has no authenticated initiator device")
+	}
+	return &BreakGlassCacheEntry{
+		EntitlementID: NormalizeBreakGlassEntitlementID(req.BreakGlassEntitlementID),
+		DeviceUUID:    req.Audit.InitiatorUUID,
+		RequestID:     req.ID,
+		Serial:        meta.Serial,
+		CAKeyID:       meta.CAKeyID,
+		ExpiresAt:     meta.ValidBefore.UTC(),
+		CreatedAt:     now,
+	}, nil
 }
 
 // MarkFailed records a terminal signing failure.
@@ -474,7 +701,7 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 	}
 	// A policy denial is persisted for audit even when the counts that caused
 	// the denial would otherwise be invalid for an issuable request.
-	if !req.PolicyDenied && req.SingleDeviceMode && req.RequiredApprovals != 1 {
+	if !req.PolicyDenied && !req.EntitlementApproved && req.SingleDeviceMode && req.RequiredApprovals != 1 {
 		return ErrSingleDeviceMode
 	}
 	if err := ValidatePrincipals(req.Principals); err != nil {
@@ -536,6 +763,14 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 	if req.PolicyDenied {
 		req.Status = StatusDenied
 		req.Revision = 1
+	} else if req.EntitlementApproved {
+		// BREAK_GLASS_CACHE entitlement authorization replaces per-issuance
+		// human approval/LocalGrant and moves directly to APPROVED rev 1.
+		if req.CertificatePurpose != PurposeBreakGlassCache || req.RequiredApprovals != 0 {
+			return ErrInvalidRequest
+		}
+		req.Status = StatusApproved
+		req.Revision = 1
 	} else if req.RequiredApprovals == 0 {
 		// Zero approvals are an auto-sign candidate only. Until S5 verifies a
 		// LocalGrant assertion and sets AutoSignAuthorized, fail closed instead
@@ -548,7 +783,7 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 		req.Status = StatusApproved
 		req.Revision = 1
 	}
-	if !req.PolicyDenied && req.SingleDeviceMode {
+	if !req.PolicyDenied && !req.EntitlementApproved && req.SingleDeviceMode {
 		req.PolicyReasons = AppendUnique(req.PolicyReasons, PolicyReasonSingleDeviceException)
 	}
 	return nil

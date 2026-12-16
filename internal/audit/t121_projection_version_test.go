@@ -51,7 +51,7 @@ func TestT121ProjectionVersionV1DropsAllSixV14Fields(t *testing.T) {
 		t.Fatalf("v1 projection dropped pre-T115 field: %s", rawV1)
 	}
 
-	event.ProjectionVersion = audit.ProjectionVersionCurrent
+	event.ProjectionVersion = audit.ProjectionVersionV14
 	rawV2, err := audit.ProjectEvent(event)
 	if err != nil {
 		t.Fatalf("ProjectEvent v2: %v", err)

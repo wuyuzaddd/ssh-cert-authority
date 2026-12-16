@@ -31,6 +31,44 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		return
 	}
 	requestHash := hashRequest(raw, []byte(device.UUID))
+	// Idempotency lookup/conflict must precede body, identity and entitlement
+	// revalidation: a same-key/same-body replay returns the stored result even
+	// after the entitlement was revoked or expired, and a same-key/different
+	// body conflicts even when the new body is invalid. Only the first
+	// execution performs full validation.
+	if lookup, ok := opts.Requests.(IdempotentRequestLookup); ok {
+		stored, found, err := lookup.LookupCreateRequestIdempotency(r.Context(), idempotencyKey, requestHash)
+		if err != nil {
+			writeDomainProblem(w, r, err, problemCertificate)
+			return
+		}
+		if found {
+			if stored.Status == domain.StatusDenied {
+				writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", reasonDetail(stored.PolicyReasons))
+				return
+			}
+			writeCertificateRequestReceipt(w, r, opts, stored, true)
+			return
+		}
+	}
+	purpose := domain.NormalizePurpose(domain.CertificatePurpose(body.CertificatePurpose))
+	isBreakGlass := purpose == domain.PurposeBreakGlassCache
+	if isBreakGlass {
+		if string(body.BreakGlassEntitlementID) == "" {
+			// Missing/empty conditional-required field is a schema failure (400),
+			// handled before any entitlement-reference 422 branch.
+			writeProblem(w, r, http.StatusBadRequest, "VALIDATION_FAILED",
+				"break_glass_entitlement_id is required when certificate_purpose is BREAK_GLASS_CACHE")
+			return
+		}
+		normalizedID := domain.NormalizeBreakGlassEntitlementID(string(body.BreakGlassEntitlementID))
+		if !domain.ValidBreakGlassEntitlementID(normalizedID) {
+			writeProblem(w, r, http.StatusUnprocessableEntity, "BREAK_GLASS_ENTITLEMENT_INVALID",
+				"break_glass_entitlement_id is invalid")
+			return
+		}
+		body.BreakGlassEntitlementID = contract.EntitlementID(normalizedID)
+	}
 	// The authenticated device and its stored Subject are authoritative. A
 	// TransportHop is only a declared hop; it can never stand in for the
 	// Initiator or authenticate the caller.
@@ -52,6 +90,39 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		writeDomainProblem(w, r, err, problemCertificate)
 		return
 	}
+	var entitlement *domain.BreakGlassEntitlement
+	authNow := opts.now()
+	if isBreakGlass {
+		if err := domain.ValidateAudit(auditFromContract(body.Audit)); err != nil {
+			writeDomainProblem(w, r, err, problemCertificate)
+			return
+		}
+		if opts.BreakGlass == nil {
+			writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE",
+				"break glass entitlement service is not configured")
+			return
+		}
+		loaded, err := opts.BreakGlass.GetEntitlement(r.Context(), string(body.BreakGlassEntitlementID))
+		if err != nil {
+			if errors.Is(err, domain.ErrBreakGlassEntitlementNotFound) || errors.Is(err, domain.ErrNotFound) {
+				writeProblem(w, r, http.StatusUnprocessableEntity, "BREAK_GLASS_ENTITLEMENT_INVALID",
+					"break glass entitlement is unknown")
+				return
+			}
+			if opts.Logger != nil {
+				opts.Logger.Error("load break glass entitlement", "entitlement_id", string(body.BreakGlassEntitlementID), "error", err)
+			}
+			writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "internal error")
+			return
+		}
+		if err := domain.ValidateBreakGlassCacheAuthorization(loaded, device.SubjectUUID, string(body.Audit.TargetUUID), authNow); err != nil {
+			writeDomainProblem(w, r, err, problemCertificate)
+			return
+		}
+		entitlement = loaded
+		// Persist the canonical stored entitlement ID on the request/cache row.
+		body.BreakGlassEntitlementID = contract.EntitlementID(entitlement.EntitlementID)
+	}
 	requestKey, err := signer.ValidatePublicKey(body.PublicKey, body.PublicKeyFingerprintSHA256)
 	if err != nil {
 		writeProblem(w, r, http.StatusUnprocessableEntity, "PUBLIC_KEY_INVALID", err.Error())
@@ -65,8 +136,10 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 
 	// A presented LocalGrant is verified before policy runs: the provider only
 	// decides whether a *valid* grant may take the auto-sign path. Any mismatch
-	// is rejected below and persisted for audit.
-	grantPresented := body.LocalGrant != nil
+	// is rejected below and persisted for audit. BREAK_GLASS_CACHE ignores any
+	// LocalGrant after decoding: entitlement authorization is the only input and
+	// a valid/invalid grant must not alter issuance or audit.
+	grantPresented := !isBreakGlass && body.LocalGrant != nil
 	grantValid := false
 	grantFailure := ""
 	grantID := ""
@@ -146,11 +219,18 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	// Policy fields are security inputs, not suggestions. Reject contradictory
 	// approval semantics before any request state is derived from them. Only an
 	// ALLOW can be contradictory; an existing DENY already fails closed.
-	if decision.Allowed() {
+	if decision.Allowed() && !isBreakGlass {
 		if reason, denied := approvalSemanticsDenial(decision, grantPresented, grantValid); denied {
 			decision = policy.Denied(decision.PolicyID, append([]string{reason}, decision.Reasons...)...)
 			policyErr = errors.New(reason)
 		}
+	}
+	// BreakGlass cache issuance is fail-closed on the explicit policy switch even
+	// if a custom provider returned ALLOW without consulting it.
+	if decision.Allowed() && isBreakGlass && !decision.BreakGlassAllowed {
+		decision = policy.Denied(decision.PolicyID,
+			append([]string{policy.ReasonBreakGlassNotAllowed}, decision.Reasons...)...)
+		policyErr = errors.New(policy.ReasonBreakGlassNotAllowed)
 	}
 	req.PolicyID = decision.PolicyID
 	req.PolicyReasons = append([]string(nil), decision.Reasons...)
@@ -172,54 +252,81 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		writeProblem(w, r, http.StatusUnprocessableEntity, "TTL_OUT_OF_POLICY", "policy returned an invalid TTL cap")
 		return
 	}
-	req.PolicyTTLCapSeconds = int(decision.TTLCap / time.Second)
-	req.RequiredApprovals = decision.RequiredApprovals
-	req.SingleDeviceMode = decision.SingleDeviceMode
-	req.ApproverFallbackSeconds = int(decision.ApproverFallback / time.Second)
-	req.ApproverFallbackEnabled = decision.ApproverFallbackEnabled
 	req.PolicyDecision = string(decision.Effect)
-	req.PrimaryApproverRoute = decision.PrimaryApproverRoute
-	if req.RequiredApprovals == 0 {
-		// approvalSemanticsDenial guarantees this zero-approval path has both
-		// an explicit policy allowance and a verified LocalGrant. Without it the
-		// domain refuses to issue (fail closed).
-		req.AutoSignAuthorized = true
-		req.LocalGrantID = grantID
-		req.LocalGrantVerified = true
-	}
-	if req.RequiredApprovals > 0 {
-		approverUUID := decision.ApproverDeviceUUID
-		if approverUUID == "" {
-			writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", "policy did not resolve an approval-capable GUI device")
-			return
-		}
-		approver, err := opts.Devices.AuthorizeApprover(r.Context(), approverUUID)
-		if err != nil {
-			writeDomainProblem(w, r, err, problemDevice)
-			return
-		}
-		req.Audit.ApproverDeviceUUID = approverUUID
-		req.ApproverDeviceUUIDs = normalizeApproverDeviceUUIDs(decision.ApproverDeviceUUIDs, approverUUID)
-		// Rule 18b: the primary route must belong to the request Subject, the
-		// SERVICE owner, or (with the policy switch on) a policy-resolved
-		// device. A body-supplied Approver_Device_UUID is not authorization.
-		// The routing function returns the audit reason to persist, or a
-		// non-empty denial detail; create never re-derives eligibility.
-		routeAudit := approverSubjectRoutingDenial(req, approver.SubjectUUID)
-		if !routeAudit.Allowed() {
-			// Persist the denial so the authenticated Subject, resolved
-			// Approver_Device_UUID and reason reach the audit outbox.
-			denied := policy.Denied(decision.PolicyID,
-				append(append([]string(nil), req.PolicyReasons...), policy.ReasonApproverRoutingDenied, routeAudit.DenialReason)...)
-			req.PolicyReasons = denied.Reasons
-			if !persistDenied(w, r, opts, req, idempotencyKey, requestHash) {
+	if isBreakGlass {
+		remaining := entitlement.NotAfter.Sub(authNow)
+		effective := domain.EffectiveBreakGlassCacheTTL(
+			req.RequestedTTLSeconds, int(decision.TTLCap/time.Second), entitlement.TTLSeconds, remaining)
+		// A requested TTL below the schema minimum keeps the existing
+		// TTL_OUT_OF_POLICY path in prepareNewRequest. Any policy/entitlement/
+		// remaining-window cap below the 300s minimum (or a cert that would
+		// extend past not_after) is an entitlement reference failure.
+		if req.RequestedTTLSeconds >= domain.BreakGlassEntitlementMinTTL {
+			if effective < domain.BreakGlassEntitlementMinTTL ||
+				authNow.Add(time.Duration(effective)*time.Second).After(entitlement.NotAfter) {
+				writeProblem(w, r, http.StatusUnprocessableEntity, "BREAK_GLASS_ENTITLEMENT_INVALID",
+					"break glass entitlement remaining window or TTL cap is insufficient")
 				return
 			}
-			writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", routeAudit.DenialReason)
-			return
 		}
-		if routeAudit.AuditReason != "" {
-			req.PolicyReasons = domain.AppendUnique(req.PolicyReasons, routeAudit.AuditReason)
+		req.PolicyTTLCapSeconds = effective
+		req.RequiredApprovals = 0
+		req.EntitlementApproved = true
+		req.SingleDeviceMode = false
+		req.AutoSignAuthorized = false
+		req.LocalGrantID = ""
+		req.LocalGrantVerified = false
+		req.LocalGrantFailure = ""
+		req.ApproverDeviceUUIDs = nil
+	} else {
+		req.PolicyTTLCapSeconds = int(decision.TTLCap / time.Second)
+		req.RequiredApprovals = decision.RequiredApprovals
+		req.SingleDeviceMode = decision.SingleDeviceMode
+		req.ApproverFallbackSeconds = int(decision.ApproverFallback / time.Second)
+		req.ApproverFallbackEnabled = decision.ApproverFallbackEnabled
+		req.PrimaryApproverRoute = decision.PrimaryApproverRoute
+		if req.RequiredApprovals == 0 {
+			// approvalSemanticsDenial guarantees this zero-approval path has both
+			// an explicit policy allowance and a verified LocalGrant. Without it the
+			// domain refuses to issue (fail closed).
+			req.AutoSignAuthorized = true
+			req.LocalGrantID = grantID
+			req.LocalGrantVerified = true
+		}
+		if req.RequiredApprovals > 0 {
+			approverUUID := decision.ApproverDeviceUUID
+			if approverUUID == "" {
+				writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", "policy did not resolve an approval-capable GUI device")
+				return
+			}
+			approver, err := opts.Devices.AuthorizeApprover(r.Context(), approverUUID)
+			if err != nil {
+				writeDomainProblem(w, r, err, problemDevice)
+				return
+			}
+			req.Audit.ApproverDeviceUUID = approverUUID
+			req.ApproverDeviceUUIDs = normalizeApproverDeviceUUIDs(decision.ApproverDeviceUUIDs, approverUUID)
+			// Rule 18b: the primary route must belong to the request Subject, the
+			// SERVICE owner, or (with the policy switch on) a policy-resolved
+			// device. A body-supplied Approver_Device_UUID is not authorization.
+			// The routing function returns the audit reason to persist, or a
+			// non-empty denial detail; create never re-derives eligibility.
+			routeAudit := approverSubjectRoutingDenial(req, approver.SubjectUUID)
+			if !routeAudit.Allowed() {
+				// Persist the denial so the authenticated Subject, resolved
+				// Approver_Device_UUID and reason reach the audit outbox.
+				denied := policy.Denied(decision.PolicyID,
+					append(append([]string(nil), req.PolicyReasons...), policy.ReasonApproverRoutingDenied, routeAudit.DenialReason)...)
+				req.PolicyReasons = denied.Reasons
+				if !persistDenied(w, r, opts, req, idempotencyKey, requestHash) {
+					return
+				}
+				writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", routeAudit.DenialReason)
+				return
+			}
+			if routeAudit.AuditReason != "" {
+				req.PolicyReasons = domain.AppendUnique(req.PolicyReasons, routeAudit.AuditReason)
+			}
 		}
 	}
 
@@ -237,10 +344,13 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	if created.Status == domain.StatusApproved && !replayed {
 		created = issueApproved(r.Context(), opts, created)
 	}
+	writeCertificateRequestReceipt(w, r, opts, created, replayed)
+}
+
+func writeCertificateRequestReceipt(w http.ResponseWriter, r *http.Request, opts CertificateOptions, created *domain.Request, replayed bool) {
 	if opts.Logger != nil {
 		opts.Logger.Debug("certificate request accepted", "request_id", created.ID, "status", created.Status, "replayed", replayed)
 	}
-
 	w.Header().Set("Location", "/v1/certificates/"+created.ID)
 	w.Header().Set("ETag", etag(created.Revision))
 	writeJSON(w, http.StatusAccepted, contract.RequestReceipt{

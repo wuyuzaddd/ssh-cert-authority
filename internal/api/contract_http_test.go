@@ -17,6 +17,7 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 	"github.com/cloudtools/ssh-cert-authority/internal/policy"
+	"github.com/cloudtools/ssh-cert-authority/internal/store/memory"
 )
 
 // contractDeviceService is a minimal S2 service double for contract tests.
@@ -194,6 +195,19 @@ func TestContractRequestFixturesMatchSchemas(t *testing.T) {
 	})
 	assertContractRequest(t, docs, http.MethodPost, "/v1/devices/{device_uuid}/revoke",
 		contract.DeviceRevocationRequest{Reason: "lost device"})
+	bgNow := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	assertContractRequest(t, docs, http.MethodPost, "/v1/break-glass/entitlements",
+		contract.BreakGlassEntitlementCreateRequest{
+			SubjectUUID: contract.UUID("c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f"),
+			TargetUUIDs: []contract.UUID{"9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"},
+			TTLSeconds:  86400,
+			NotBefore:   bgNow,
+			NotAfter:    bgNow.Add(5 * 24 * time.Hour),
+			ApprovedBy:  "alice.admin@corp.example.com",
+			Reason:      "Regional CA outage contingency",
+		})
+	assertContractRequest(t, docs, http.MethodPost, "/v1/break-glass/entitlements/{entitlement_id}/revoke",
+		contract.BreakGlassEntitlementRevokeRequest{Reason: "Primary CA restored"})
 }
 
 // TestImplementedResponsesMatchContract drives every S2-S5 handler through its
@@ -411,6 +425,95 @@ func TestImplementedResponsesMatchContract(t *testing.T) {
 		handler.ServeHTTP(eventsRec, eventsReq)
 		assertContractResponse(t, docs, http.MethodGet, "/v1/devices/{device_uuid}/events", eventsRec.Result(), eventsRec.Body.Bytes(), http.StatusBadRequest)
 	})
+
+	t.Run("break glass entitlement create get revoke", func(t *testing.T) {
+		store := memory.New()
+		bgNow := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		bgClock := bgNow
+		bgService := domain.NewBreakGlassService(store, slog.New(slog.NewTextHandler(io.Discard, nil))).
+			WithClock(func() time.Time { return bgClock })
+		admin := func(string) (string, error) { return "admin@corp.example.com", nil }
+		handler := NewHandlerWithAll(nil, nil, DeviceOptions{Admin: admin}, CertificateOptions{}, TrustOptions{}, AuditOptions{}, BreakGlassOptions{
+			Service: bgService,
+			Admin:   admin,
+		})
+		doJSON := func(method, path string, body any, idemKey string) (*http.Response, []byte) {
+			var reader io.Reader
+			if body != nil {
+				raw, err := json.Marshal(body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reader = strings.NewReader(string(raw))
+			}
+			req := httptest.NewRequest(method, path, reader)
+			req.Header.Set("Authorization", "Bearer admin-token")
+			if body != nil {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			if idemKey != "" {
+				req.Header.Set("Idempotency-Key", idemKey)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			return rec.Result(), rec.Body.Bytes()
+		}
+
+		createReq := contract.BreakGlassEntitlementCreateRequest{
+			SubjectUUID: contract.UUID("c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f"),
+			TargetUUIDs: []contract.UUID{"9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"},
+			TTLSeconds:  86400,
+			NotBefore:   bgNow,
+			NotAfter:    bgNow.Add(5 * 24 * time.Hour),
+			ApprovedBy:  "alice.admin@corp.example.com",
+			Reason:      "Regional CA outage contingency",
+		}
+		resp, payload := doJSON(http.MethodPost, "/v1/break-glass/entitlements", createReq, "contract-bg-create-0001")
+		assertContractResponse(t, docs, http.MethodPost, "/v1/break-glass/entitlements", resp, payload, http.StatusCreated)
+		var created contract.BreakGlassEntitlement
+		if err := json.Unmarshal(payload, &created); err != nil {
+			t.Fatal(err)
+		}
+
+		// Same key + body replay is a 201 with recomputed status.
+		bgClock = bgNow.Add(6 * 24 * time.Hour)
+		resp, payload = doJSON(http.MethodPost, "/v1/break-glass/entitlements", createReq, "contract-bg-create-0001")
+		assertContractResponse(t, docs, http.MethodPost, "/v1/break-glass/entitlements", resp, payload, http.StatusCreated)
+		var replay contract.BreakGlassEntitlement
+		if err := json.Unmarshal(payload, &replay); err != nil {
+			t.Fatal(err)
+		}
+		if replay.Status != contract.BreakGlassEntitlementStatusExpired {
+			t.Fatalf("replayed status = %s, want EXPIRED", replay.Status)
+		}
+
+		// Invalid body is 400 VALIDATION_FAILED.
+		invalidCreate := createReq
+		invalidCreate.NotAfter = createReq.NotBefore.Add(16 * 24 * time.Hour)
+		resp, payload = doJSON(http.MethodPost, "/v1/break-glass/entitlements", invalidCreate, "contract-bg-create-0002")
+		assertContractResponse(t, docs, http.MethodPost, "/v1/break-glass/entitlements", resp, payload, http.StatusBadRequest)
+
+		bgClock = bgNow
+		getPath := "/v1/break-glass/entitlements/" + string(created.EntitlementID)
+		resp, payload = doJSON(http.MethodGet, getPath, nil, "")
+		assertContractResponse(t, docs, http.MethodGet, "/v1/break-glass/entitlements/{entitlement_id}", resp, payload, http.StatusOK)
+
+		resp, payload = doJSON(http.MethodGet, "/v1/break-glass/entitlements/does-not-exist", nil, "")
+		assertContractResponse(t, docs, http.MethodGet, "/v1/break-glass/entitlements/{entitlement_id}", resp, payload, http.StatusNotFound)
+
+		revokeReq := contract.BreakGlassEntitlementRevokeRequest{Reason: "Primary CA restored"}
+		resp, payload = doJSON(http.MethodPost, getPath+"/revoke", revokeReq, "contract-bg-revoke-0001")
+		assertContractResponse(t, docs, http.MethodPost, "/v1/break-glass/entitlements/{entitlement_id}/revoke", resp, payload, http.StatusOK)
+
+		resp, payload = doJSON(http.MethodPost, getPath+"/revoke", revokeReq, "contract-bg-revoke-0002")
+		assertContractResponse(t, docs, http.MethodPost, "/v1/break-glass/entitlements/{entitlement_id}/revoke", resp, payload, http.StatusConflict)
+		requireProblemCode(t, resp, payload, http.StatusConflict, "BREAK_GLASS_ENTITLEMENT_ALREADY_REVOKED")
+
+		conflictReq := contract.BreakGlassEntitlementRevokeRequest{Reason: "different"}
+		resp, payload = doJSON(http.MethodPost, getPath+"/revoke", conflictReq, "contract-bg-revoke-0001")
+		assertContractResponse(t, docs, http.MethodPost, "/v1/break-glass/entitlements/{entitlement_id}/revoke", resp, payload, http.StatusConflict)
+		requireProblemCode(t, resp, payload, http.StatusConflict, "IDEMPOTENCY_CONFLICT")
+	})
 }
 
 // TestOpenAPIOperationsAreOwned covers every contract operation exactly once:
@@ -420,18 +523,21 @@ func TestOpenAPIOperationsAreOwned(t *testing.T) {
 	docs := loadContractDocs(t)
 
 	implemented := map[string]bool{
-		"POST /v1/certificates":                    true,
-		"GET /v1/certificates/{request_id}":        true,
-		"GET /v1/approvals/pending":                true,
-		"GET /v1/approvals/{request_id}":           true,
-		"POST /v1/approvals/{request_id}/decision": true,
-		"POST /v1/devices/enroll":                  true,
-		"GET /v1/devices/{device_uuid}":            true,
-		"GET /v1/devices/{device_uuid}/events":     true,
-		"POST /v1/devices/{device_uuid}/revoke":    true,
-		"GET /v1/ca/public-keys":                   true,
-		"GET /v1/revocations/krl":                  true,
-		"POST /v1/audit/events":                    true,
+		"POST /v1/certificates":                                     true,
+		"GET /v1/certificates/{request_id}":                         true,
+		"GET /v1/approvals/pending":                                 true,
+		"GET /v1/approvals/{request_id}":                            true,
+		"POST /v1/approvals/{request_id}/decision":                  true,
+		"POST /v1/devices/enroll":                                   true,
+		"GET /v1/devices/{device_uuid}":                             true,
+		"GET /v1/devices/{device_uuid}/events":                      true,
+		"POST /v1/devices/{device_uuid}/revoke":                     true,
+		"GET /v1/ca/public-keys":                                    true,
+		"GET /v1/revocations/krl":                                   true,
+		"POST /v1/audit/events":                                     true,
+		"POST /v1/break-glass/entitlements":                         true,
+		"GET /v1/break-glass/entitlements/{entitlement_id}":         true,
+		"POST /v1/break-glass/entitlements/{entitlement_id}/revoke": true,
 	}
 	unimplemented := map[string]bool{}
 
@@ -446,6 +552,10 @@ func TestOpenAPIOperationsAreOwned(t *testing.T) {
 	auditHandler := NewHandlerWithAll(nil, nil, DeviceOptions{}, CertificateOptions{}, TrustOptions{}, AuditOptions{
 		Service: contractAuditService{},
 		Devices: &fakeDevices{byUUID: map[string]*domain.Device{}},
+	}, BreakGlassOptions{})
+	breakGlassHandler := NewHandlerWithAll(nil, nil, DeviceOptions{}, CertificateOptions{}, TrustOptions{}, AuditOptions{}, BreakGlassOptions{
+		Service: contractBreakGlassService{},
+		Admin:   func(string) (string, error) { return "admin", nil },
 	})
 	stubHandler := NewHandler(nil, nil)
 
@@ -463,6 +573,8 @@ func TestOpenAPIOperationsAreOwned(t *testing.T) {
 			handler = trustHandler
 		case key == "POST /v1/audit/events":
 			handler = auditHandler
+		case strings.HasPrefix(key, "POST /v1/break-glass/"), strings.HasPrefix(key, "GET /v1/break-glass/"):
+			handler = breakGlassHandler
 		case implemented[key]:
 			handler = certHandler
 		default:
@@ -471,6 +583,7 @@ func TestOpenAPIOperationsAreOwned(t *testing.T) {
 
 		path := strings.ReplaceAll(op.Path, "{request_id}", "6f9619ff-8b86-4c8f-a3f5-2b7c1e9d0123")
 		path = strings.ReplaceAll(path, "{device_uuid}", s5Initiator)
+		path = strings.ReplaceAll(path, "{entitlement_id}", "bge-2026-12-15-001")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest(op.Method, path, nil))
 
@@ -495,6 +608,20 @@ func TestOpenAPIOperationsAreOwned(t *testing.T) {
 	if len(seen) != len(implemented)+len(unimplemented) {
 		t.Fatalf("OpenAPI declares %d operations, classified %d", len(seen), len(implemented)+len(unimplemented))
 	}
+}
+
+type contractBreakGlassService struct{}
+
+func (contractBreakGlassService) Create(context.Context, domain.BreakGlassEntitlementInput, string, string, string) (*domain.BreakGlassEntitlement, bool, error) {
+	return nil, false, domain.ErrForbidden
+}
+
+func (contractBreakGlassService) GetEntitlement(context.Context, string) (*domain.BreakGlassEntitlement, error) {
+	return nil, domain.ErrBreakGlassEntitlementNotFound
+}
+
+func (contractBreakGlassService) Revoke(context.Context, string, string, string, string, string) (*domain.BreakGlassEntitlementRevocationResponse, bool, error) {
+	return nil, false, domain.ErrBreakGlassEntitlementNotFound
 }
 
 type contractAuditService struct{}

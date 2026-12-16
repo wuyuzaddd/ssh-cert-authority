@@ -191,7 +191,7 @@ func emitCertificateRevokedEventFor(t *testing.T, fixture revokedEventFixture) a
 	if err != nil {
 		t.Fatalf("create request: %v", err)
 	}
-	certJSON, err := json.Marshal(map[string]any{
+	certFields := map[string]any{
 		"certificate":        "ssh-ed25519-cert-v01@openssh.com AAAA",
 		"ca_key_id":          "ca-t42-test",
 		"serial":             fixture.serial,
@@ -202,24 +202,51 @@ func emitCertificateRevokedEventFor(t *testing.T, fixture revokedEventFixture) a
 		"fingerprint_sha256": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
 		"certificate_type":   "user",
 		"issued_at":          now.Format(time.RFC3339),
-	})
+	}
+	if fixture.request.CertificatePurpose == domain.PurposeBreakGlassCache {
+		certFields["certificate_purpose"] = "BREAK_GLASS_CACHE"
+		certFields["break_glass_entitlement_id"] = fixture.request.BreakGlassEntitlementID
+	}
+	certJSON, err := json.Marshal(certFields)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := requests.MarkIssued(ctx, created.ID, created.Revision, certJSON); err != nil {
-		t.Fatalf("mark issued: %v", err)
-	}
-	if err := store.CreateDevice(ctx, &domain.Device{
+	device := &domain.Device{
 		UUID:            fixture.deviceUUID,
 		Hostname:        fixture.hostname,
 		Platform:        domain.PlatformWindows,
 		ClientType:      domain.ClientTypeWindowsGUI,
 		ApprovalCapable: true,
 		SubjectUUID:     fixture.subjectUUID,
+		Revision:        1,
 		CreatedAt:       now,
 		UpdatedAt:       now,
-	}); err != nil {
-		t.Fatalf("create device: %v", err)
+	}
+	if fixture.request.CertificatePurpose == domain.PurposeBreakGlassCache {
+		if err := store.CreateBreakGlassEntitlement(ctx, &domain.BreakGlassEntitlement{
+			EntitlementID: fixture.request.BreakGlassEntitlementID,
+			SubjectUUID:   fixture.request.Audit.SubjectUUID,
+			TargetUUIDs:   []string{fixture.request.Audit.TargetUUID},
+			TTLSeconds:    86400,
+			NotBefore:     now.Add(-time.Hour),
+			NotAfter:      now.Add(24 * time.Hour),
+			ApprovedBy:    "alice.admin@corp.example.com",
+			Reason:        "Regional CA outage contingency",
+			CreatedAt:     now.Add(-time.Hour),
+		}); err != nil {
+			t.Fatalf("seed entitlement: %v", err)
+		}
+		if err := store.CreateDevice(ctx, device); err != nil {
+			t.Fatalf("create device: %v", err)
+		}
+	}
+	if err := requests.MarkIssued(ctx, created.ID, created.Revision, certJSON); err != nil {
+		t.Fatalf("mark issued: %v", err)
+	}
+	if fixture.request.CertificatePurpose != domain.PurposeBreakGlassCache {
+		if err := store.CreateDevice(ctx, device); err != nil {
+			t.Fatalf("create device: %v", err)
+		}
 	}
 	if _, _, err := devices.Revoke(ctx, fixture.deviceUUID, domain.RevokeInput{
 		Reason: "device stolen",

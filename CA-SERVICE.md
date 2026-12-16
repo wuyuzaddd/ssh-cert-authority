@@ -15,6 +15,15 @@ S5 is implemented: `POST /v1/certificates`, `GET /v1/certificates/{id}`,
 approver routing/fallback, optimistic-concurrency decisions, ETag/long-poll
 status, and online signing through the S4 issuer.
 
+S12 BreakGlass is implemented against `contract-v1.5.0`: entitlement management
+(T133) via `POST /v1/break-glass/entitlements`,
+`GET /v1/break-glass/entitlements/{entitlement_id}` and
+`POST /v1/break-glass/entitlements/{entitlement_id}/revoke`, plus cache
+certificate issuance/renewal, atomic cache persistence and revocation/KRL
+integration (T134) through the existing `POST/GET /v1/certificates` endpoints.
+`BREAK_GLASS_ACTIVATION` audit ingestion, per-event timing validation and
+signed-batch WORM export are implemented (T135/T139/T140).
+
 ## Layout
 
 ```text
@@ -24,7 +33,7 @@ cmd/ca-admin          S6 management CLI: CA keys, bundles and KRL export
 cmd/ca-audit-verify   offline verifier for the S7 audit hash chain JSONL export
 internal/admin        S6 management planner and dry-run checks
 cmd/ca-audit-export   S7 audit WORM export/retry, retention purge and verification worker
-internal/api          contract-shaped HTTP routing; S2 device + S5 certificate/approval handlers
+internal/api          contract-shaped HTTP routing; S2/S5/S12 handlers
 internal/audit        audit event model + WORM/SIEM hook boundary
 internal/config       environment configuration
 internal/deviceca     internal X.509 device CA for mTLS client certificates
@@ -117,8 +126,9 @@ to the SHA-256 of the DER certificate.
 - A sweeper drops approval capability after 60 days without an approval or
   30 days without a heartbeat. `last_seen_at` / `last_approval_at` are updated by
   S5 via `AuthenticateDevice` / `RecordApprovalActivity`.
-- S2 only records KRL intent; S6 generates the OpenSSH KRL binary. S12 owns
-  populating `break_glass_cache`; S2 only clears it.
+- S2 only records KRL intent; S6 generates the OpenSSH KRL binary. S12/T134
+  populates `break_glass_cache` on real break-glass issuance; S2 clears it on
+  device revocation.
 
 Device-management audit events (`DEVICE_ENROLLED`, `DEVICE_REVOKED`,
 `APPROVAL_CAPABILITY_REVOKED`) are stored in `device_events`, not in the frozen
@@ -327,10 +337,16 @@ that the frozen `audit-event.schema.json` does not allow. The S7
 WORM/SIEM forwarder must call `audit.ProjectEvent(event)` for every row instead
 of exporting `payload` verbatim. The projection merges the envelope
 (`SchemaVersion`, `EventID`, `RequestID`, `EventType`, `EventTime`,
-`RecordedAt`) from the outbox row and keeps only the schema's property
-allowlist (`audit.ContractPayloadKeys()`); a drift test pins that list to the
-contract. The stored outbox format, state machine and emission timing are
-unchanged.
+`RecordedAt`) from the outbox row and keeps only the schema's versioned
+property allowlist; a drift test pins the current list
+(`audit.ContractPayloadKeys()`) to the contract. Projection versions are frozen
+for hash reproducibility: `1` is the v1.3.0 allowlist, `2` is the v1.4.0
+allowlist (six approval/LocalGrant fields, no v1.5.0 activation fields), and
+`3` (current) adds the nine v1.5.0 BreakGlass activation fields. Migration
+`0017_s12_audit_projection_v3.sql` widens the `projection_version` check to
+`IN (1,2,3)`; new rows persist `3`, historical rows keep their original version
+and record hash, and unknown versions fail closed. The stored outbox format,
+state machine and emission timing are unchanged.
 
 ### Audit hash chain (S7)
 
@@ -454,11 +470,26 @@ formats, pattern fields (`Routing_Denial_Reason`, `Certificate_Serial`,
 booleans, `Attestation`, `Principals` (1-16 unique SSH accounts, never a
 device UUID), `Policy_Reasons` and TTL bounds, timestamp formats and the
 conditional `allOf`/`not` clauses (SERVICE owner, transport hop fields,
-`UNAVAILABLE` app context, per-event-type required fields). The rules mirror
-the frozen schema; `TestAuditEventSchemaMirrorMatchesContract` in
-`internal/api` fails when the mirror drifts. Schema/parse failures are `400`
-and write neither events nor an `audit_batches` row; an over-500 batch or
-oversized body is `413`; signature, identity and semantic failures are `422`.
+`UNAVAILABLE` app context, per-event-type required fields and the v1.5.0
+`BREAK_GLASS_ACTIVATION` activation rules: required BreakGlass fields,
+`Certificate_Purpose=BREAK_GLASS_CACHE`, `Request_Origin=BREAK_GLASS`,
+`Activation_Mode=OFFLINE`, forbidden `Certificate_Serial`, fields/origin
+forbidden on non-activation events, `SUCCEEDED`/`FAILED` rules and
+`Reauth_Method` excluding `LOCAL_GRANT`). Activation `EventTime`/`RecordedAt`
+and the batch `sent_at` of a batch carrying an activation event follow the
+contract `Timestamp`/T59 rule: legal RFC 3339 wire inputs (including numeric
+timezone offsets such as `+05:00` and up to 9 fractional digits) are accepted
+and normalized to canonical UTC `RFC3339Nano` in the signed canonical bytes;
+strict UTC `RFC3339Nano` is the canonical output/comparison form, not a
+requirement to reject valid offset wire input. Malformed or missing timestamps
+and non-nanosecond fractional precision remain whole-batch `400
+VALIDATION_FAILED`; timing order is compared on parsed instants, so offsets
+are equivalent. The rules mirror the frozen schema;
+`TestAuditEventSchemaMirrorMatchesContract` and the v1.5.0 activation example
+parity test in `internal/api` fail when the mirror drifts. Schema/parse failures
+are `400` and write neither events nor an `audit_batches` row; an over-500 batch
+or oversized body is `413`; signature, identity and semantic failures are
+`422`.
 A `batch_id` that is already stored with the same canonical bytes is a replay:
 the stored receipt is returned with `202` and nothing is written. Canonical
 bytes, not the raw body, are compared, so a retry that only changes timestamp
@@ -487,6 +518,37 @@ T64 no longer accepts cross-batch event duplicates: a fresh receipt reports
 `duplicates: 0`, while a replayed batch returns its original stored receipt.
 A legacy accepted-only export file written before T64 does not satisfy batch
 membership and is reported as unverifiable (quarantined); it is not repaired.
+
+T135 adds per-event timing validation for `BREAK_GLASS_ACTIVATION` events
+without changing the receipt codes or adding per-event signatures. After
+device authentication, batch signature/hash verification, batch-idempotency
+replay and the whole-batch event_id duplicate/conflict classification, each
+activation event must satisfy `EventTime <= RecordedAt <= batch.sent_at`
+(historical `EventTime` is allowed). A violation rejects only that event:
+`receipt.rejected[]` carries `{event_id, code: "VALIDATION_FAILED", message}`
+with the offending `EventTime`/`RecordedAt`/`sent_at` field name(s), the event
+is excluded from `accepted`, `audit_events`, the hash chain and the WORM
+outbox, while the rest of the batch is still accepted, stored and
+hash-chained. An all-rejected batch still returns `202` and stores its receipt
+and `audit_batches` idempotency row. Replays return the same stored receipt without
+writing again. Duplicate or already-stored event ids keep their existing
+whole-batch `422 IDEMPOTENCY_CONFLICT` precedence. Successful and failed
+activation events project and export all v1.5.0 activation fields intact. For a
+mixed batch (accepted plus timing-rejected events), the accepted rows form the
+chain/export records while the signed batch header records exactly those
+rejected signed event IDs in `rejected_event_ids`. Before writing a header the
+exporter validates the stored receipt: `accepted` equals the claimed event
+count, every rejected entry has `code=VALIDATION_FAILED`, IDs are unique,
+present in the signed canonical batch, correspond to a
+`BREAK_GLASS_ACTIVATION` event that actually violates
+`EventTime <= RecordedAt <= sent_at` against the signed `sent_at`, are disjoint
+from exported records, and exported identities plus rejected members partition
+the full signed batch exactly. The offline verifier independently recomputes
+the same invariants from the signed canonical bytes instead of trusting the
+header: unknown, duplicate, non-activation, valid-event, overlapping or
+count/partition tampering (for example reclassifying a legal
+`CERTIFICATE_ISSUED` or valid activation as rejected) fails closed. Thus the
+batch still exports as one immutable file without weakening membership checks.
 
 Migration `0014_s7_audit_tombstones.sql` adds `audit_event_tombstones`
 (`event_id`, `batch_id`, `content_hash`, `device_uuid`, `purged_at`). Purging a
@@ -595,9 +657,10 @@ service refuses to start without them. Environment variables:
 | `SSHCA_GCP_KMS_KEY_NAME` | GCP KMS key resource |
 
 `/healthz` is liveness; `/readyz` checks Postgres. S2 device, S5
-certificate/approval, S6 trust/KRL and S7 audit ingestion/WORM routes are
-implemented; the audit endpoint returns `501` only when no audit service is
-wired (as in the routing skeleton tests).
+certificate/approval, S6 trust/KRL, S7 audit ingestion/WORM and S12 BreakGlass
+entitlement routes are implemented; unconfigured services (including the S12
+entitlement routes when no `BreakGlassOptions` service is wired) return the
+contract `501` stub.
 
 An `EXPIRED` request remains readable through `SSHCA_REQUEST_RETENTION_SECONDS`;
 after the cleanup worker purges it, polling returns `410 REQUEST_EXPIRED`.
@@ -673,10 +736,10 @@ Evaluation never signs a certificate. The S5 API layer applies the returned
 `PrimaryApproverRoute` (typed route + `allow_cross_subject` snapshot),
 `ApproverDeviceUUIDs`, `ApproverFallback`, `ApproverFallbackEnabled` and
 `SingleDeviceMode`. `BreakGlassAllowed` is returned as a policy-output field;
-break-glass eligibility itself is enforced by policy TTL/deny rules and S1
-entitlement/TTL checks, not by a second S5 gate. S5 then stores `PolicyID` / `PolicyReasons` on the request.
-The audit outbox writes `Policy_ID`, `Policy_Decision` and `Policy_Reasons`
-with `REQUEST_RECEIVED`.
+the built-in provider denies with `BREAK_GLASS_NOT_ALLOWED` when disabled, and
+S5 additionally fails closed if an ALLOW decision omits the flag. S5 then
+stores `PolicyID` / `PolicyReasons` on the request. The audit outbox writes
+`Policy_ID`, `Policy_Decision` and `Policy_Reasons` with `REQUEST_RECEIVED`.
 
 YAML fields (top level unless noted):
 
@@ -737,7 +800,11 @@ Fail-closed rules:
   merely GUI-capable; single-device mode requires exactly one approval and every
   request/audit record carries `SINGLE_DEVICE_EXCEPTION` in `Policy_Reasons`.
 - BreakGlass must be explicitly enabled by defaults or a matching target group;
-  cache TTL is capped at 7 days and standard certificates at 60 minutes.
+  cache TTL is capped at 7 days (policy default 24h) and standard certificates at
+  60 minutes. For `BREAK_GLASS_CACHE`, entitlement authorization replaces
+  per-issuance human approval: `required_approvals` 0/1/2 and LocalGrant do not
+  block or alter issuance, while the policy `break_glass_allowed` denial and
+  provider errors remain fail-closed.
 
 YAML test vectors live in `internal/policy/testdata/` and run in CI:
 
@@ -788,12 +855,12 @@ by being too permissive.
   request is rejected with `FORBIDDEN`. S5 then applies
   `Decision.EffectiveTTL`, `RequiredApprovals`, `SingleDeviceMode`,
   `ApproverFallback`, `ApproverFallbackEnabled`, `ApproverDeviceUUID` and
-  `ApproverDeviceUUIDs`. `Decision.BreakGlassAllowed` is exposed as a policy-output
-  field and is not persisted separately; break-glass refusal remains
-  policy/TTL-driven, not an S5 gate. The routed approver is re-checked against the S2 device
-  table for GUI + `approval_capable` + Subject ownership.
+  `ApproverDeviceUUIDs`. `Decision.BreakGlassAllowed` is not persisted
+  separately; `BREAK_GLASS_CACHE` bypasses approval routing and fails closed if
+  an ALLOW decision lacks it. The routed approver is re-checked against the S2
+  device table for GUI + `approval_capable` + Subject ownership.
   The CA never signs offline and never issues a zero-approval request without
-  verified auto-sign authorization.
+  verified auto-sign authorization or an active BreakGlass entitlement.
 - `GET /v1/certificates/{id}` returns the current status, supports
   `If-None-Match`/`ETag` 304 and `wait_seconds` long polling up to 25 seconds.
   A certificate is returned only for `ISSUED`.
@@ -910,6 +977,110 @@ ca-admin krl export --output revoked_keys
   served by `GET /v1/revocations/krl` and is parseable with
   `ssh-keygen -Q -l -f revoked_keys`.
 
+## BreakGlass entitlement management (S12 / T133)
+
+The CA CI contract pin is `contract-v1.5.0`. Migration
+`0016_s12_break_glass_entitlements.sql` adds
+`break_glass_entitlements.reason` / `revocation_reason` and
+`break_glass_cache.entitlement_id` with a partial uncleared index. Entitlement
+records are retained indefinitely and are never auto-deleted.
+
+- `POST /v1/break-glass/entitlements` requires mTLS + `adminToken` and a
+  mandatory `Idempotency-Key`; it validates the v1.5 schema (UUID subject and
+  1–5 unique targets, TTL 300–604800s, `not_before < not_after`, window
+  ≤1296000s, `approved_by` 1–256 / `reason` 1–1024 with no NUL/CR/LF) and
+  returns `201` with the bare entitlement. `entitlement_id` is a server-generated
+  UUID; `created_at` comes from the CA clock.
+- `GET /v1/break-glass/entitlements/{entitlement_id}` accepts either an admin
+  token (any entitlement) or a device token whose registered Subject matches
+  `subject_uuid` (targets are not checked). Unknown IDs, invalid IDs and
+  Subject mismatches all return `404 BREAK_GLASS_ENTITLEMENT_NOT_FOUND`.
+- `POST /v1/break-glass/entitlements/{entitlement_id}/revoke` requires mTLS +
+  `adminToken` and a mandatory `Idempotency-Key` with body `{reason}` (1–1024,
+  no NUL/CR/LF). In one transaction it loads the entitlement, atomically marks
+  `revoked_at=now` / `revocation_reason=reason`, queues every unexpired
+  uncleared cache certificate under the entitlement via
+  `CreatePendingRevocation` (and the existing `CERTIFICATE_REVOKED` audit path
+  when `request_id` is present), counts only newly inserted serials, and
+  soft-clears all uncleared cache rows for the entitlement (expired rows are
+  cleared but not queued; rows are never deleted). Any failure rolls back the
+  whole transaction. A new key on an already-revoked entitlement returns `409
+  BREAK_GLASS_ENTITLEMENT_ALREADY_REVOKED`.
+- `status` is derived on every read, create response and replay:
+  `revoked_at != nil => REVOKED`; else `now < not_before => SCHEDULED`;
+  `not_before <= now < not_after => ACTIVE`; else `EXPIRED`. `now ==
+  not_before` is ACTIVE and `now == not_after` is EXPIRED.
+- Create and revoke idempotency scopes are persistent (no 24h expiry):
+  `createBreakGlassEntitlement` and
+  `revokeBreakGlassEntitlement:<entitlement_id>`. Idempotency lookup/conflict
+  runs before field/window/revocation-reason validation and only the first
+  execution validates the input. Same key + same request body replays the
+  stored result (create `201`, revoke `200`, including after revocation) with
+  `status` recomputed; same key + different body — even when the new body is
+  itself invalid, such as a >15-day window or empty reason — is `409
+  IDEMPOTENCY_CONFLICT`.
+- Create/revoke do not add a contract `AuditEvent` type or write management
+  rows to `audit_events`. After a successful transaction the CA emits an
+  internal structured management audit record (`actor`, `entitlement_id`,
+  `action`, `approved_by`, `reason`, revocation fields, count and result) to
+  slog / the injectable management-audit hook.
+
+### BreakGlass cache issuance and renewal (S12 / T134)
+
+`BREAK_GLASS_CACHE` initial issuance and 6h renewal (a new request on the same
+`POST /v1/certificates` endpoint; no cache list/renewal endpoint or
+`replaces_request_id`) validate against the server clock:
+
+- Missing/empty `break_glass_entitlement_id` is `400 VALIDATION_FAILED`;
+  malformed/unknown ID or `SCHEDULED` entitlement is `422
+  BREAK_GLASS_ENTITLEMENT_INVALID`; revoked wins over expired (`422
+  BREAK_GLASS_ENTITLEMENT_REVOKED` / `BREAK_GLASS_ENTITLEMENT_EXPIRED`);
+  Subject mismatch is invalid; Target outside `target_uuids` is `422
+  BREAK_GLASS_TARGET_NOT_ALLOWED`. UUID comparisons are canonical
+  case-insensitive.
+- An ACTIVE entitlement plus policy `break_glass_allowed=true` sets
+  `RequiredApprovals=0` and internal `EntitlementApproved=true`, moving the
+  request directly `APPROVED` rev 1 (no approval row, LocalGrant or
+  APPROVAL_GRANTED/grant fields) and then `ISSUED` rev 2; only
+  `REQUEST_RECEIVED` and `CERTIFICATE_ISSUED` are emitted. Any presented
+  `local_grant` is ignored after JSON decoding.
+- `valid_after=now-30s`, `valid_before=now+effectiveTTL`, where effective TTL is
+  `min(requested, policy break_glass_ttl_cap_seconds, entitlement.ttl_seconds,
+  remaining window)`. Effective TTL/window below 300s or `valid_before >
+  entitlement.not_after` returns `422 BREAK_GLASS_ENTITLEMENT_INVALID`;
+  `now >= not_after` is EXPIRED. Requested `ttl_seconds` schema is unchanged.
+- `MarkIssued` inserts the `break_glass_cache` row
+  (`cache_id`, `entitlement_id`, authenticated initiator `device_uuid`,
+  `request_id`, `serial`, `ca_key_id`, `expires_at=valid_before`) in the same
+  transaction as the request transition and `CERTIFICATE_ISSUED` audit.
+  BreakGlass cache transactions share one lock order, `device_uuid` then
+  `entitlement_id` (Postgres transaction-scoped advisory locks; the memory
+  store's global transaction mutex): entitlement revoke locks the entitlement,
+  device revoke locks the device, and `MarkIssued` locks both before reloading
+  the request, entitlement and device. Inside that transaction `MarkIssued`
+  revalidates that the entitlement is still ACTIVE and matches
+  Subject/Target/TTL/window, the device is not revoked, and
+  `certificate.ValidBefore <= entitlement.NotAfter` (covering signer clock
+  second-boundary drift); only then does it write `ISSUED`, cache and
+  `CERTIFICATE_ISSUED`. A validation failure commits the terminal `FAILED`
+  state (revision+1) with contract `IssuanceFailure.code=INTERNAL_ERROR`,
+  `retryable=false`, a sanitized message and the existing `ISSUANCE_FAILED`
+  audit, without writing cache or certificate; infrastructure failures such as
+  a cache insert conflict still roll back so an APPROVED request can be
+  retried. Replay/failure never inserts a cache row. `IssuedCertificate`
+  carries `break_glass_entitlement_id` only for `BREAK_GLASS_CACHE`; legacy
+  stored cache certificates backfill it from the request row or fail closed
+  with `500 INTERNAL_ERROR`.
+- Certificate-create idempotency is checked before entitlement/body
+  revalidation: a same `Idempotency-Key`+body replay returns the stored result
+  even after the entitlement is revoked or expired, while a same key with a
+  different body (including an invalid one) is `409 IDEMPOTENCY_CONFLICT`.
+- Entitlement revocation queues every unexpired cache serial for the next KRL
+  and soft-clears rows (expired rows are not queued); expiry stops renewal
+  without evicting unexpired cache certs; device revocation clears cache rows
+  and queues unexpired serials through the existing `clear_break_glass_cache`
+  path.
+
 ## Security invariants
 
 - Device UUIDs never enter certificate Principals, KeyID or Comment. Principals
@@ -921,5 +1092,7 @@ ca-admin krl export --output revoked_keys
 - Device revocation invalidates both the device token (DB state check) and the
   mTLS certificate (TLS `VerifyConnection`), and queues unexpired certificate
   serials for the next KRL.
-- Offline issuance remains forbidden. `BREAK_GLASS_CACHE` requests still create
-  a normal request that needs an online approval and signing path.
+- Offline issuance remains forbidden. `BREAK_GLASS_CACHE` still requires the
+  online CA, an ACTIVE entitlement, policy `break_glass_allowed=true`, and the
+  entitlement Subject/Target/TTL/window constraints; entitlement approval
+  replaces per-issuance human approval but never bypasses those checks.

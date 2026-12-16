@@ -21,10 +21,15 @@ const SchemaVersion = "1.0"
 // use ProjectionVersionCurrent.
 const (
 	// ProjectionVersionLegacy is the frozen pre-T115 allowlist (contract
-	// v1.3.0): the six v1.4.0 approval/LocalGrant fields are excluded.
+	// v1.3.0): the six v1.4.0 approval/LocalGrant fields and the nine v1.5.0
+	// BreakGlass activation fields are excluded.
 	ProjectionVersionLegacy = 1
-	// ProjectionVersionCurrent is the v1.4.0 projection allowlist.
-	ProjectionVersionCurrent = 2
+	// ProjectionVersionV14 is the frozen v1.4.0 allowlist: it includes the six
+	// v1.4.0 approval/LocalGrant fields and excludes every v1.5.0 activation
+	// field.
+	ProjectionVersionV14 = 2
+	// ProjectionVersionCurrent is the v1.5.0 projection allowlist.
+	ProjectionVersionCurrent = 3
 )
 
 // EventType matches the contract's AuditEvent.EventType enum.
@@ -43,6 +48,7 @@ const (
 	EventTypeRequestExpired        EventType = "REQUEST_EXPIRED"
 	EventTypeRequestCancelled      EventType = "REQUEST_CANCELLED"
 	EventTypeCertificateRevoked    EventType = "CERTIFICATE_REVOKED"
+	EventTypeBreakGlassActivation  EventType = "BREAK_GLASS_ACTIVATION"
 )
 
 // Event is one immutable outbox record. Payload is the canonical JSON object
@@ -66,7 +72,7 @@ type Event struct {
 
 	// ProjectionVersion is the persisted audit_events.projection_version used
 	// to project Payload for RecordHash. Zero on an in-memory event defaults to
-	// ProjectionVersionCurrent; persisted rows carry an explicit 1 or 2, and
+	// ProjectionVersionCurrent; persisted rows carry an explicit 1, 2 or 3, and
 	// any unknown value fails closed.
 	ProjectionVersion int
 

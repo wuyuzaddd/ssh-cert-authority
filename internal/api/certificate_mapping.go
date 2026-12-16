@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -24,7 +25,7 @@ func requestFromContract(in contract.CertificateRequest) *domain.Request {
 	return &domain.Request{
 		RequestedTTLSeconds:        in.TTLSeconds,
 		CertificatePurpose:         purpose,
-		BreakGlassEntitlementID:    in.BreakGlassEntitlementID,
+		BreakGlassEntitlementID:    string(in.BreakGlassEntitlementID),
 		Principals:                 append([]string(nil), in.Principals...),
 		PublicKey:                  in.PublicKey,
 		PublicKeyFingerprintSHA256: in.PublicKeyFingerprintSHA256,
@@ -127,7 +128,7 @@ func issuedFromSigner(in *signer.IssuedCertificate) contract.IssuedCertificate {
 	return out
 }
 
-func statusFromDomain(req *domain.Request, pollAfter int) contract.CertificateStatusResponse {
+func statusFromDomain(req *domain.Request, pollAfter int) (contract.CertificateStatusResponse, error) {
 	out := contract.CertificateStatusResponse{
 		RequestID: contract.UUID(req.ID),
 		Status:    contract.RequestStatus(req.Status),
@@ -155,12 +156,55 @@ func statusFromDomain(req *domain.Request, pollAfter int) contract.CertificateSt
 		}
 	}
 	if len(req.Certificate) > 0 {
-		var cert contract.IssuedCertificate
-		if err := json.Unmarshal(req.Certificate, &cert); err == nil {
-			out.Certificate = &cert
+		cert, err := issuedCertificateFromStored(req)
+		if err != nil {
+			return contract.CertificateStatusResponse{}, err
 		}
+		out.Certificate = cert
 	}
-	return out
+	return out, nil
+}
+
+// issuedCertificateFromStored maps the stored IssuedCertificate JSON and
+// enforces the v1.5 conditional rules across both new and legacy rows:
+// BREAK_GLASS_CACHE requires break_glass_entitlement_id (backfilled from the
+// request row for legacy documents), STANDARD/absent forbids it, and a legacy
+// row with neither source fails closed instead of emitting an invalid response.
+func issuedCertificateFromStored(req *domain.Request) (*contract.IssuedCertificate, error) {
+	var cert contract.IssuedCertificate
+	if err := json.Unmarshal(req.Certificate, &cert); err != nil {
+		return nil, fmt.Errorf("decode stored certificate: %w", err)
+	}
+	reqPurpose := domain.NormalizePurpose(req.CertificatePurpose)
+	certPurpose := contract.CertificatePurpose("")
+	if cert.CertificatePurpose != "" {
+		certPurpose = cert.CertificatePurpose
+	}
+	if certPurpose != "" && certPurpose != contract.CertificatePurpose(reqPurpose) {
+		return nil, fmt.Errorf("stored certificate purpose %q does not match request purpose %q", certPurpose, reqPurpose)
+	}
+	if reqPurpose == domain.PurposeBreakGlassCache || certPurpose == contract.CertificatePurposeBreakGlassCache {
+		entitlementID := string(cert.BreakGlassEntitlementID)
+		if entitlementID == "" {
+			entitlementID = req.BreakGlassEntitlementID
+			if entitlementID == "" {
+				return nil, fmt.Errorf("stored break glass certificate for request %s is missing break_glass_entitlement_id", req.ID)
+			}
+			cert.BreakGlassEntitlementID = contract.EntitlementID(entitlementID)
+		} else if req.BreakGlassEntitlementID != "" &&
+			domain.NormalizeBreakGlassEntitlementID(entitlementID) != domain.NormalizeBreakGlassEntitlementID(req.BreakGlassEntitlementID) {
+			return nil, fmt.Errorf("stored break glass certificate entitlement id does not match request")
+		}
+		if !domain.ValidBreakGlassEntitlementID(string(cert.BreakGlassEntitlementID)) {
+			return nil, fmt.Errorf("stored break glass certificate has an invalid break_glass_entitlement_id")
+		}
+		if cert.CertificatePurpose == "" {
+			cert.CertificatePurpose = contract.CertificatePurposeBreakGlassCache
+		}
+	} else if cert.BreakGlassEntitlementID != "" {
+		return nil, fmt.Errorf("stored standard certificate must not carry break_glass_entitlement_id")
+	}
+	return &cert, nil
 }
 
 // pendingRiskAssessment computes the data-dictionary §3 risk flags and level

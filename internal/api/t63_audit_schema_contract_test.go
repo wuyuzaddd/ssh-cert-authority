@@ -2,7 +2,9 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -96,6 +98,11 @@ func t63CompareRule(t *testing.T, docs *contractDocs, name string, raw any, base
 	}
 
 	shape := t63SchemaShape(t, name, schema)
+	if rawNode, ok := raw.(map[string]any); ok {
+		if notNode, ok := rawNode["not"].(map[string]any); ok {
+			shape.notConst = t63String(notNode["const"])
+		}
+	}
 	kind := ""
 	if ref != "" {
 		kind = t63RefKind(t, name, ref, schema)
@@ -107,6 +114,9 @@ func t63CompareRule(t *testing.T, docs *contractDocs, name string, raw any, base
 	}
 	if shape.constValue != rule.ConstValue {
 		t.Fatalf("%s: mirrored const =%q, schema const =%q", name, rule.ConstValue, shape.constValue)
+	}
+	if shape.notConst != rule.NotConst {
+		t.Fatalf("%s: mirrored not const =%q, schema not const =%q", name, rule.NotConst, shape.notConst)
 	}
 	if !t63EqualSets(rule.Enum, shape.enum) {
 		t.Fatalf("%s: mirrored enum =%v, schema enum =%v", name, rule.Enum, shape.enum)
@@ -144,6 +154,7 @@ func t63CompareRule(t *testing.T, docs *contractDocs, name string, raw any, base
 
 type t63Shape struct {
 	constValue  string
+	notConst    string
 	enum        []string
 	pattern     string
 	minLen      int
@@ -334,6 +345,96 @@ func TestAuditEventsFullyPopulatedEventMatchesContract(t *testing.T) {
 	}
 	if len(h.store.Events()) != 1 {
 		t.Fatalf("fully populated event stored %d rows", len(h.store.Events()))
+	}
+}
+
+// T135: the runtime mirror must agree with the frozen v1.5.0 activation schema
+// examples. Valid activation events parse; every schema-invalid activation
+// example fails at ParseBatch with a batch-level 400 error, while timing-only
+// invalid examples stay parseable so IngestBatch can reject them per event.
+func TestT135AuditEventActivationExamplesMatchRuntimeMirror(t *testing.T) {
+	docs := loadContractDocs(t)
+	examples := filepath.Join(docs.root, "schemas", "examples")
+
+	parseExampleEvent := func(relative string) error {
+		rawEvent, err := os.ReadFile(filepath.Join(examples, relative))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var event map[string]any
+		if err := json.Unmarshal(rawEvent, &event); err != nil {
+			t.Fatal(err)
+		}
+		body, err := json.Marshal(map[string]any{
+			"batch_id":    "e2f3a4b5-c6d7-4e8f-9a0b-1c2d3e4f5a6b",
+			"device_uuid": "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b",
+			"sent_at":     "2026-12-15T06:31:00Z",
+			"events":      []any{event},
+			"signature": map[string]any{
+				"algorithm":  "ED25519",
+				"key_id":     "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b",
+				"signature":  "YWJjZGVmZ2hpamtsbW5vcA==",
+				"signed_at":  "2026-12-15T06:31:00Z",
+				"batch_hash": strings.Repeat("b", 64),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = audit.ParseBatch(body)
+		return err
+	}
+
+	for _, relative := range []string{
+		"audit-event.break-glass-activation-succeeded.json",
+		"audit-event.break-glass-activation-failed.json",
+		"invalid/audit-event.break-glass-event-time-after-recorded.json",
+	} {
+		if err := parseExampleEvent(relative); err != nil {
+			t.Fatalf("%s should be schema-valid for ParseBatch: %v", relative, err)
+		}
+	}
+	if err := parseExampleEvent("invalid/audit-event.break-glass-non-strict-timestamp.json"); err == nil {
+		t.Fatal("non-strict activation timestamp example was accepted by ParseBatch")
+	}
+	for _, relative := range []string{
+		"invalid/audit-event.break-glass-certificate-serial.json",
+		"invalid/audit-event.break-glass-failed-reauth-without-method.json",
+		"invalid/audit-event.break-glass-failed-without-failure-reason.json",
+		"invalid/audit-event.break-glass-field-outside-activation.json",
+		"invalid/audit-event.break-glass-local-grant-reauth.json",
+		"invalid/audit-event.break-glass-origin-outside-activation.json",
+		"invalid/audit-event.break-glass-succeeded-not-reauthenticated.json",
+		"invalid/audit-event.break-glass-succeeded-with-failure-reason.json",
+	} {
+		err := parseExampleEvent(relative)
+		if err == nil {
+			t.Fatalf("%s should be rejected by ParseBatch", relative)
+		}
+		var validation *audit.BatchValidationError
+		if !errors.As(err, &validation) {
+			t.Fatalf("%s error = %v, want BatchValidationError", relative, err)
+		}
+	}
+
+	// The batch example parses with all activation fields preserved in the
+	// canonical bytes the device signature covers.
+	rawBatch, err := os.ReadFile(filepath.Join(examples, "audit-batch.break-glass.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := audit.ParseBatch(rawBatch)
+	if err != nil {
+		t.Fatalf("audit-batch.break-glass.json: %v", err)
+	}
+	for _, key := range []string{
+		"Activation_Mode", "Activation_Reason", "Activation_Result",
+		"Break_Glass_Entitlement_ID", "Cached_Certificate_Serial",
+		"Explicit_Confirmed", "Reauth_Method", "Reauthenticated",
+	} {
+		if !strings.Contains(string(parsed.CanonicalBytes), `"`+key+`"`) {
+			t.Fatalf("canonical batch bytes dropped %s", key)
+		}
 	}
 }
 

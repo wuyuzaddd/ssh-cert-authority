@@ -23,6 +23,14 @@ type RequestService interface {
 	ListApprovals(ctx context.Context, requestID string) ([]domain.Approval, error)
 }
 
+// IdempotentRequestLookup is implemented by the domain service so the
+// certificate-create handler can return a stored idempotent result before
+// re-validating time-sensitive inputs (for example an entitlement later
+// revoked or expired). It stays optional for existing RequestService doubles.
+type IdempotentRequestLookup interface {
+	LookupCreateRequestIdempotency(ctx context.Context, idempotencyKey, requestHash string) (*domain.Request, bool, error)
+}
+
 // RoutedPendingApprovalLister is implemented by the domain service to include
 // the device's primary route and two-person secondary routes, not just the
 // request Subject. The optional interface keeps older test doubles working.
@@ -51,6 +59,12 @@ type RoutingDenialRecorder interface {
 // can use a fake signer without a KMS.
 type CertificateIssuer interface {
 	Issue(ctx context.Context, req signer.IssueRequest) (*signer.IssuedCertificate, error)
+}
+
+// BreakGlassEntitlementLookup is the S12 entitlement read boundary used to
+// authorize BREAK_GLASS_CACHE certificate issuance/renewal.
+type BreakGlassEntitlementLookup interface {
+	GetEntitlement(ctx context.Context, entitlementID string) (*domain.BreakGlassEntitlement, error)
 }
 
 // ApproverPrincipal is the authenticated human/device from an approver token.
@@ -82,10 +96,11 @@ func (systemClock) After(d time.Duration) <-chan time.Time { return time.After(d
 
 // CertificateOptions wires the S5 certificate/approval endpoints.
 type CertificateOptions struct {
-	Requests RequestService
-	Devices  DeviceService
-	Policy   policy.Provider
-	Issuer   CertificateIssuer
+	Requests   RequestService
+	Devices    DeviceService
+	Policy     policy.Provider
+	Issuer     CertificateIssuer
+	BreakGlass BreakGlassEntitlementLookup
 	// ApproverAuth verifies approverToken. It is required for approval routes.
 	ApproverAuth ApproverAuthenticator
 	// RequirePeerCert rejects certificate/approval calls without an mTLS peer

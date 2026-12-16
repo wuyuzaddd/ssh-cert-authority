@@ -47,7 +47,7 @@ func TestIntegrationT68ConcurrentBatchUUIDCaseNo500(t *testing.T) {
 	}
 	handler := api.NewHandlerWithAll(nil, slog.New(slog.NewTextHandler(io.Discard, nil)),
 		api.DeviceOptions{}, api.CertificateOptions{}, api.TrustOptions{},
-		api.AuditOptions{Service: domain.NewAuditService(store), Devices: t66Devices{device: device}})
+		api.AuditOptions{Service: domain.NewAuditService(store), Devices: t66Devices{device: device}}, api.BreakGlassOptions{})
 
 	type response struct {
 		code int

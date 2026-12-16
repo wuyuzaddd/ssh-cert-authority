@@ -70,6 +70,11 @@ type ExportHeader struct {
 	PrevRecordHash string          `json:"prev_record_hash"`
 	HeadHash       string          `json:"head_hash"`
 	EventCount     int             `json:"event_count"`
+	// RejectedEventIDs lists signed batch events the CA rejected per event
+	// (for example BREAK_GLASS_ACTIVATION timing violations). They are not
+	// chain/outbox events, but the full signed canonical batch still contains
+	// them; membership verification excludes exactly these signed IDs.
+	RejectedEventIDs []string `json:"rejected_event_ids,omitempty"`
 }
 
 // ExportRecord is one event line of an export file. Event is the projected
@@ -183,7 +188,8 @@ func VerifyExportHeaderWithKeys(header ExportHeader, lookup DeviceKeyLookup) err
 		if header.Source != ExportSourceCA {
 			return fmt.Errorf("anchor header source is %q, want %q", header.Source, ExportSourceCA)
 		}
-		if header.BatchID != "" || header.CanonicalBytes != "" || header.Signature != nil {
+		if header.BatchID != "" || header.CanonicalBytes != "" || header.Signature != nil ||
+			len(header.RejectedEventIDs) != 0 {
 			return fmt.Errorf("anchor header must not carry batch provenance")
 		}
 	default:
@@ -471,14 +477,8 @@ func verifyBatchMembership(file *ExportFile) error {
 				membership.DeviceUUID, file.Header.DeviceUUID),
 		}
 	}
-
-	signed := make(map[string]int, len(membership.Identities))
-	signedIDs := make(map[string]int, len(membership.EventIDs))
-	for index, identity := range membership.Identities {
-		signed[string(identity)]++
-		signedIDs[membership.EventIDs[index]]++
-	}
-	exported := make(map[string]int, len(file.Records))
+	exportedIDs := make([]string, 0, len(file.Records))
+	exportedIdentities := make([][]byte, 0, len(file.Records))
 	for index, record := range file.Records {
 		identity, eventID, err := ExportEventIdentity(record.Event)
 		if err != nil {
@@ -490,36 +490,19 @@ func verifyBatchMembership(file *ExportFile) error {
 				Reason:   fmt.Sprintf("cannot normalize exported event: %v", err),
 			}
 		}
-		key := string(identity)
-		if signed[key] == 0 {
-			reason := fmt.Sprintf("event %s is not part of signed batch %s", eventID, membership.BatchID)
-			if exported[key] > 0 {
-				reason = fmt.Sprintf("event %s appears more than once but was signed fewer times", eventID)
-			} else if signedIDs[eventID] > 0 {
-				reason = fmt.Sprintf("event %s does not match the signed batch event with the same EventID", eventID)
-			}
-			return &Issue{
-				Index:    index,
-				ChainSeq: record.ChainSeq,
-				EventID:  eventID,
-				Kind:     BreakEnvelope,
-				Reason:   reason,
-			}
+		if eventID == "" {
+			eventID = exportRecordEventID(record.Event)
 		}
-		signed[key]--
-		exported[key]++
+		exportedIDs = append(exportedIDs, eventID)
+		exportedIdentities = append(exportedIdentities, identity)
 	}
-	for index, identity := range membership.Identities {
-		if signed[string(identity)] == 0 {
-			continue
-		}
+	if err := membership.ValidateExportMembership(file.Header.RejectedEventIDs, exportedIDs, exportedIdentities); err != nil {
 		return &Issue{
-			Index:    len(file.Records),
-			ChainSeq: file.Header.EndSeq,
-			EventID:  membership.EventIDs[index],
+			Index:    0,
+			ChainSeq: file.Header.StartSeq,
+			EventID:  file.Header.BatchID,
 			Kind:     BreakEnvelope,
-			Reason: fmt.Sprintf("signed batch %s event %s is missing from the export file",
-				membership.BatchID, membership.EventIDs[index]),
+			Reason:   err.Error(),
 		}
 	}
 	return nil

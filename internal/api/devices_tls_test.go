@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,13 +36,44 @@ const (
 )
 
 type tlsHarness struct {
-	t        *testing.T
-	server   *httptest.Server
-	store    *memory.Store
-	service  *domain.DeviceService
-	tokens   *devicetoken.Manager
-	adminTok string
-	serverCA *x509.CertPool
+	t          *testing.T
+	server     *httptest.Server
+	store      *memory.Store
+	service    *domain.DeviceService
+	tokens     *devicetoken.Manager
+	adminTok   string
+	serverCA   *x509.CertPool
+	breakGlass *domain.BreakGlassService
+	testClock  *testClock
+}
+
+// testClock is a mutable UTC clock shared with the BreakGlass service in the
+// TLS harness so idempotent replays can be exercised past the 24h window.
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now.UTC()
+}
+
+func (c *testClock) Set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = t.UTC()
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+func (c *testClock) After(d time.Duration) <-chan time.Time {
+	return time.After(d)
 }
 
 func newTLSHarness(t *testing.T) *tlsHarness {
@@ -49,11 +81,21 @@ func newTLSHarness(t *testing.T) *tlsHarness {
 	return newTLSHarnessWithOptions(t, true)
 }
 
+type tlsCertificateDeps struct {
+	Policy policy.Provider
+	Issuer func(clock func() time.Time) api.CertificateIssuer
+}
+
 // newTLSHarnessWithOptions builds the real S2+S5 handler stack over TLS.
 // rejectRevokedAtHandshake mirrors cmd/ca-service's TLS-level revocation; tests
 // that exercise the API-level defense-in-depth guards disable it so a revoked
 // client certificate can still reach the handler.
 func newTLSHarnessWithOptions(t *testing.T, rejectRevokedAtHandshake bool) *tlsHarness {
+	t.Helper()
+	return newTLSHarnessWithDeps(t, rejectRevokedAtHandshake, tlsCertificateDeps{})
+}
+
+func newTLSHarnessWithDeps(t *testing.T, rejectRevokedAtHandshake bool, deps tlsCertificateDeps) *tlsHarness {
 	t.Helper()
 	ca, err := deviceca.NewEphemeral()
 	if err != nil {
@@ -64,23 +106,36 @@ func newTLSHarnessWithOptions(t *testing.T, rejectRevokedAtHandshake bool) *tlsH
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := domain.NewDeviceService(store, domain.DefaultDeviceConfig(), ca, tokens)
-	requests := domain.NewService(store, domain.DefaultConfig())
-	handler := api.NewHandlerWithServices(nil, slog.New(slog.NewTextHandler(io.Discard, nil)), api.DeviceOptions{
-		Service: service,
-		Admin: func(token string) (string, error) {
-			claims, err := tokens.VerifyAdminToken(token)
-			if err != nil {
-				return "", err
-			}
-			return claims.Subject, nil
-		},
+	clock := &testClock{now: time.Now().UTC()}
+	service := domain.NewDeviceService(store, domain.DefaultDeviceConfig(), ca, tokens).WithClock(clock.Now)
+	requests := domain.NewService(store, domain.DefaultConfig()).WithClock(clock.Now)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	breakGlass := domain.NewBreakGlassService(store, logger).WithClock(clock.Now)
+	adminAuth := func(token string) (string, error) {
+		claims, err := tokens.VerifyAdminToken(token)
+		if err != nil {
+			return "", err
+		}
+		return claims.Subject, nil
+	}
+	policyProvider := deps.Policy
+	if policyProvider == nil {
+		policyProvider = tlsAllowPolicy{}
+	}
+	var issuer api.CertificateIssuer = tlsUnusedIssuer{}
+	if deps.Issuer != nil {
+		issuer = deps.Issuer(clock.Now)
+	}
+	handler := api.NewHandlerWithAll(nil, logger, api.DeviceOptions{
+		Service:         service,
+		Admin:           adminAuth,
 		RequirePeerCert: true,
 	}, api.CertificateOptions{
-		Requests: requests,
-		Devices:  service,
-		Policy:   tlsAllowPolicy{},
-		Issuer:   tlsUnusedIssuer{},
+		Requests:   requests,
+		Devices:    service,
+		Policy:     policyProvider,
+		Issuer:     issuer,
+		BreakGlass: breakGlass,
 		ApproverAuth: func(token, fingerprint string) (api.ApproverPrincipal, error) {
 			claims, err := tokens.VerifyApproverToken(token, fingerprint)
 			if err != nil {
@@ -93,6 +148,13 @@ func newTLSHarnessWithOptions(t *testing.T, rejectRevokedAtHandshake bool) *tlsH
 			}, nil
 		},
 		RequirePeerCert: true,
+		Clock:           clock,
+	}, api.TrustOptions{}, api.AuditOptions{}, api.BreakGlassOptions{
+		Service:         breakGlass,
+		Devices:         service,
+		Admin:           adminAuth,
+		RequirePeerCert: true,
+		Clock:           clock,
 	})
 
 	server := httptest.NewUnstartedServer(handler)
@@ -125,12 +187,14 @@ func newTLSHarnessWithOptions(t *testing.T, rejectRevokedAtHandshake bool) *tlsH
 	serverCA.AddCert(server.Certificate())
 
 	h := &tlsHarness{
-		t:        t,
-		server:   server,
-		store:    store,
-		service:  service,
-		tokens:   tokens,
-		serverCA: serverCA,
+		t:          t,
+		server:     server,
+		store:      store,
+		service:    service,
+		tokens:     tokens,
+		serverCA:   serverCA,
+		breakGlass: breakGlass,
+		testClock:  clock,
 	}
 	h.adminTok, _, err = tokens.IssueAdminToken("admin@corp.example.com")
 	if err != nil {

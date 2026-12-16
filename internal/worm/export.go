@@ -334,13 +334,56 @@ func exportHeader(claim *domain.AuditExportClaim) (audit.ExportHeader, error) {
 			"audit batch %s signed canonical payload names batch %q device %q",
 			claim.Batch.BatchID, membership.BatchID, membership.DeviceUUID)
 	}
-	if header.EventCount != len(events) || len(membership.EventIDs) != header.EventCount {
+	var rejectedIDs []string
+	if len(claim.Batch.Receipt) > 0 {
+		var receipt domain.AuditBatchReceipt
+		if err := json.Unmarshal(claim.Batch.Receipt, &receipt); err != nil {
+			return audit.ExportHeader{}, fmt.Errorf(
+				"audit batch %s stored receipt is invalid: %w", claim.Batch.BatchID, err)
+		}
+		if receipt.Accepted != len(events) {
+			return audit.ExportHeader{}, fmt.Errorf(
+				"audit batch %s stored receipt accepted %d events, claim has %d; refusing to write a partial batch",
+				claim.Batch.BatchID, receipt.Accepted, len(events))
+		}
+		for _, rejection := range receipt.Rejected {
+			if rejection.Code != "VALIDATION_FAILED" {
+				return audit.ExportHeader{}, fmt.Errorf(
+					"audit batch %s receipt rejects event %s with code %q, want VALIDATION_FAILED",
+					claim.Batch.BatchID, rejection.EventID, rejection.Code)
+			}
+			rejectedIDs = append(rejectedIDs, rejection.EventID)
+		}
+	}
+	if header.EventCount != len(events) {
 		return audit.ExportHeader{}, fmt.Errorf(
-			"audit batch %s event_count is %d, claim has %d events and the signed canonical payload has %d; refusing to write a partial batch",
-			claim.Batch.BatchID, header.EventCount, len(events), len(membership.EventIDs))
+			"audit batch %s event_count is %d, claim has %d events; refusing to write a partial batch",
+			claim.Batch.BatchID, header.EventCount, len(events))
+	}
+	exportedIDs := make([]string, 0, len(events))
+	exportedIdentities := make([][]byte, 0, len(events))
+	for _, event := range events {
+		projected, err := audit.ProjectEvent(event)
+		if err != nil {
+			return audit.ExportHeader{}, fmt.Errorf("project audit event %s: %w", event.EventID, err)
+		}
+		identity, eventID, err := audit.ExportEventIdentity(projected)
+		if err != nil {
+			return audit.ExportHeader{}, fmt.Errorf("normalize audit event %s: %w", event.EventID, err)
+		}
+		if eventID == "" {
+			eventID = event.EventID
+		}
+		exportedIDs = append(exportedIDs, eventID)
+		exportedIdentities = append(exportedIdentities, identity)
+	}
+	if err := membership.ValidateExportMembership(rejectedIDs, exportedIDs, exportedIdentities); err != nil {
+		return audit.ExportHeader{}, fmt.Errorf(
+			"audit batch %s rejected/accepted membership is invalid: %w", claim.Batch.BatchID, err)
 	}
 	header.RecordType = audit.ExportRecordTypeBatchHeader
 	header.Source = audit.ExportSourceDevice
+	header.RejectedEventIDs = rejectedIDs
 	// The header names the batch identity exactly as the device signed it. The
 	// database reads uuid columns back lowercase, so taking the stored text here
 	// would make an uppercase signed batch look like a different UUID to a

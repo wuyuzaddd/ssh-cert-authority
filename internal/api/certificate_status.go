@@ -55,13 +55,21 @@ func handleGetCertificate(w http.ResponseWriter, r *http.Request, opts Certifica
 		req = next
 	}
 
+	status, err := statusFromDomain(req, opts.pollAfter())
+	if err != nil {
+		if opts.Logger != nil {
+			opts.Logger.Error("map certificate status", "request_id", req.ID, "error", err)
+		}
+		writeProblem(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "internal error")
+		return
+	}
 	if ifNoneMatch(r, etag(req.Revision)) {
 		w.Header().Set("ETag", etag(req.Revision))
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	w.Header().Set("ETag", etag(req.Revision))
-	writeJSON(w, http.StatusOK, statusFromDomain(req, opts.pollAfter()))
+	writeJSON(w, http.StatusOK, status)
 }
 
 func parseWaitSeconds(w http.ResponseWriter, r *http.Request) (int, bool) {

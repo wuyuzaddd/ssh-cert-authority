@@ -3,6 +3,7 @@ package audit
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -11,10 +12,14 @@ import (
 // the server-owned chain fields are removed and the two database timestamp
 // columns are normalized to the microsecond precision timestamptz can store.
 type BatchMembership struct {
-	BatchID    string
-	DeviceUUID string
-	EventIDs   []string
-	Identities [][]byte
+	BatchID     string
+	DeviceUUID  string
+	SentAt      time.Time
+	EventIDs    []string
+	Identities  [][]byte
+	EventTypes  []string
+	EventTimes  []time.Time
+	RecordedAts []time.Time
 }
 
 // ParseBatchMembership extracts the events covered by a batch signature from
@@ -39,6 +44,14 @@ func ParseBatchMembership(canonical []byte) (*BatchMembership, error) {
 	if !ok || deviceUUID == "" {
 		return nil, fmt.Errorf("batch canonical bytes are missing device_uuid")
 	}
+	sentAtText, ok := root["sent_at"].(string)
+	if !ok || sentAtText == "" {
+		return nil, fmt.Errorf("batch canonical bytes are missing sent_at")
+	}
+	sentAt, err := time.Parse(time.RFC3339Nano, sentAtText)
+	if err != nil {
+		return nil, fmt.Errorf("batch canonical sent_at is not RFC3339Nano: %w", err)
+	}
 	rawEvents, ok := root["events"].([]any)
 	if !ok {
 		return nil, fmt.Errorf("batch canonical bytes are missing the events array")
@@ -52,24 +65,165 @@ func ParseBatchMembership(canonical []byte) (*BatchMembership, error) {
 	}
 
 	membership := &BatchMembership{
-		BatchID:    batchID,
-		DeviceUUID: deviceUUID,
-		EventIDs:   make([]string, 0, len(rawEvents)),
-		Identities: make([][]byte, 0, len(rawEvents)),
+		BatchID:     batchID,
+		DeviceUUID:  deviceUUID,
+		SentAt:      sentAt.UTC(),
+		EventIDs:    make([]string, 0, len(rawEvents)),
+		Identities:  make([][]byte, 0, len(rawEvents)),
+		EventTypes:  make([]string, 0, len(rawEvents)),
+		EventTimes:  make([]time.Time, 0, len(rawEvents)),
+		RecordedAts: make([]time.Time, 0, len(rawEvents)),
 	}
 	for index, rawEvent := range rawEvents {
 		event, ok := rawEvent.(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("batch canonical event %d is not an object", index)
 		}
-		identity, eventID, err := eventMembershipIdentity(event, fmt.Sprintf("events[%d]", index))
+		prefix := fmt.Sprintf("events[%d]", index)
+		identity, eventID, err := eventMembershipIdentity(event, prefix)
+		if err != nil {
+			return nil, err
+		}
+		eventType, _ := event["EventType"].(string)
+		eventTime, err := membershipTimestamp(event, prefix, "EventTime")
+		if err != nil {
+			return nil, err
+		}
+		recordedAt, err := membershipTimestamp(event, prefix, "RecordedAt")
 		if err != nil {
 			return nil, err
 		}
 		membership.EventIDs = append(membership.EventIDs, eventID)
 		membership.Identities = append(membership.Identities, identity)
+		membership.EventTypes = append(membership.EventTypes, eventType)
+		membership.EventTimes = append(membership.EventTimes, eventTime)
+		membership.RecordedAts = append(membership.RecordedAts, recordedAt)
 	}
 	return membership, nil
+}
+
+func membershipTimestamp(event map[string]any, prefix, field string) (time.Time, error) {
+	text, ok := event[field].(string)
+	if !ok || text == "" {
+		return time.Time{}, fmt.Errorf("%s.%s is missing", prefix, field)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%s.%s is not RFC3339Nano: %w", prefix, field, err)
+	}
+	return parsed.UTC(), nil
+}
+
+// ValidateRejectedEventIDs checks that rejectedIDs are unique signed events
+// that are BREAK_GLASS_ACTIVATION events actually violating
+// EventTime <= RecordedAt <= signed sent_at. It returns the signed membership
+// indexes of the rejected events.
+func (m *BatchMembership) ValidateRejectedEventIDs(rejectedIDs []string) (map[int]struct{}, error) {
+	if m == nil {
+		return nil, fmt.Errorf("signed batch membership is missing")
+	}
+	byID := make(map[string][]int, len(m.EventIDs))
+	for index, id := range m.EventIDs {
+		key := UUIDValueKey(id)
+		byID[key] = append(byID[key], index)
+	}
+	rejectedIndexes := make(map[int]struct{}, len(rejectedIDs))
+	seen := make(map[string]struct{}, len(rejectedIDs))
+	for _, id := range rejectedIDs {
+		if strings.TrimSpace(id) == "" {
+			return nil, fmt.Errorf("rejected_event_ids contains an empty event_id")
+		}
+		key := UUIDValueKey(id)
+		if _, duplicate := seen[key]; duplicate {
+			return nil, fmt.Errorf("rejected_event_ids contains event %s more than once (duplicated)", id)
+		}
+		seen[key] = struct{}{}
+		indexes := byID[key]
+		if len(indexes) == 0 {
+			return nil, fmt.Errorf("rejected_event_ids contains event %s that is not part of signed batch %s", id, m.BatchID)
+		}
+		if len(indexes) > 1 {
+			return nil, fmt.Errorf("rejected_event_ids contains event %s that appears more than once in signed batch %s", id, m.BatchID)
+		}
+		index := indexes[0]
+		if m.EventTypes[index] != string(EventTypeBreakGlassActivation) {
+			return nil, fmt.Errorf("rejected_event_ids contains event %s that is not a BREAK_GLASS_ACTIVATION event", id)
+		}
+		if !(m.EventTimes[index].After(m.RecordedAts[index]) || m.RecordedAts[index].After(m.SentAt)) {
+			return nil, fmt.Errorf("rejected_event_ids contains event %s that is a valid activation and does not violate EventTime <= RecordedAt <= sent_at", id)
+		}
+		rejectedIndexes[index] = struct{}{}
+	}
+	return rejectedIndexes, nil
+}
+
+// ValidateExportMembership independently enforces the full exported/signed
+// partition: rejected IDs may only exclude signed BREAK_GLASS_ACTIVATION events
+// that actually violate EventTime <= RecordedAt <= sent_at, rejected IDs must
+// be unique, known and disjoint from exported events, and the exported
+// identities plus rejected signed members must cover every signed event
+// exactly once. exportedIDs must align index-for-index with
+// exportedIdentities.
+func (m *BatchMembership) ValidateExportMembership(rejectedIDs, exportedIDs []string, exportedIdentities [][]byte) error {
+	if len(exportedIDs) != len(exportedIdentities) {
+		return fmt.Errorf("exported event id/identity count mismatch")
+	}
+	rejectedIndexes, err := m.ValidateRejectedEventIDs(rejectedIDs)
+	if err != nil {
+		return err
+	}
+	rejectedKeys := make(map[string]struct{}, len(rejectedIDs))
+	for key := range rejectedIndexes {
+		rejectedKeys[UUIDValueKey(m.EventIDs[key])] = struct{}{}
+	}
+	for _, id := range exportedIDs {
+		if _, overlap := rejectedKeys[UUIDValueKey(id)]; overlap {
+			return fmt.Errorf("rejected_event_ids overlaps exported event %s", id)
+		}
+	}
+
+	expected := make(map[string]int, len(m.EventIDs))
+	expectedIDs := make(map[string]int, len(m.EventIDs))
+	for index, identity := range m.Identities {
+		if _, rejected := rejectedIndexes[index]; rejected {
+			continue
+		}
+		expected[string(identity)]++
+		expectedIDs[UUIDValueKey(m.EventIDs[index])]++
+	}
+	seen := make(map[string]int, len(exportedIdentities))
+	for index, identity := range exportedIdentities {
+		key := string(identity)
+		if expected[key] > 0 {
+			expected[key]--
+			seen[key]++
+			continue
+		}
+		eventID := ""
+		if index < len(exportedIDs) {
+			eventID = exportedIDs[index]
+		}
+		reason := fmt.Sprintf("event %s is not part of signed batch %s", eventID, m.BatchID)
+		if seen[key] > 0 {
+			reason = fmt.Sprintf("event %s appears more than once but was signed fewer times", eventID)
+		} else if expectedIDs[UUIDValueKey(eventID)] > 0 {
+			reason = fmt.Sprintf("event %s does not match the signed batch event with the same EventID", eventID)
+		}
+		return fmt.Errorf("%s", reason)
+	}
+	for index, identity := range m.Identities {
+		if _, rejected := rejectedIndexes[index]; rejected {
+			continue
+		}
+		if expected[string(identity)] > 0 {
+			return fmt.Errorf("signed batch %s event %s is missing from the export file", m.BatchID, m.EventIDs[index])
+		}
+	}
+	if len(exportedIdentities)+len(rejectedIDs) != len(m.EventIDs) {
+		return fmt.Errorf("signed batch %s events do not partition into %d exported + %d rejected signed events",
+			m.BatchID, len(exportedIdentities), len(rejectedIDs))
+	}
+	return nil
 }
 
 // ExportEventIdentity normalizes one event line from an export file for batch
