@@ -93,8 +93,10 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       soft-clear, and internal structured management audit (no new contract
       AuditEvent). (2026-12-16 T133)
 - [x] **S12 BreakGlass activation audit ingestion (T135)** — mirror the
-      contract-v1.5.0 `AuditEvent` activation fields/conditions, enforce
-      strict UTC activation timestamps at parse time, reject
+      contract-v1.5.0 `AuditEvent` activation fields/conditions, accept
+      RFC3339 offset wire timestamps at parse time and normalize them to UTC
+      RFC3339Nano for canonicalization/comparison (malformed timestamps still
+      fail the whole batch with `400`), reject
       `EventTime > RecordedAt` / `RecordedAt > batch.sent_at` per event with
       `202` receipt `VALIDATION_FAILED` (no new receipt code, no per-event
       signature, historical `EventTime` allowed), and version the audit
