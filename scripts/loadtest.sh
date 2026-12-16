@@ -144,6 +144,30 @@ copy_logs() {
   fi
 }
 
+# Remove a work directory that may contain files created by the root Postgres
+# daemon inside the postgres-data bind mount (non-root CI runners cannot remove
+# uid-999-owned files directly). Only invoked when the normal host rm fails.
+remove_workdir() {
+  if rm -rf "$WORK" 2>/dev/null; then
+    return 0
+  fi
+  log "host workdir removal failed; cleaning container-owned postgres-data via one-shot root container"
+  local helper_name="sshca-loadtest-cleanup-$$"
+  local helper_output=""
+  if ! helper_output="$(docker run --rm --name "$helper_name" --user 0:0 --entrypoint sh \
+      --mount "type=bind,source=$WORK,target=/work" postgres:16-alpine \
+      -c 'rm -rf /work/postgres-data' 2>&1)"; then
+    CLEANUP_ERRORS+=("failed to clean container-owned postgres-data in $WORK: ${helper_output:-docker run failed}")
+  fi
+  if docker inspect "$helper_name" >/dev/null 2>&1; then
+    docker rm -f "$helper_name" >/dev/null 2>&1 || true
+    if docker inspect "$helper_name" >/dev/null 2>&1; then
+      CLEANUP_ERRORS+=("cleanup helper container $helper_name still exists")
+    fi
+  fi
+  rm -rf "$WORK" 2>/dev/null
+}
+
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
@@ -204,7 +228,7 @@ cleanup() {
   if [ "$KEEP" = "1" ]; then
     log "SSHCA_LOADTEST_KEEP=1: keeping work directory $WORK"
   else
-    if rm -rf "$WORK"; then
+    if remove_workdir; then
       work_removed=true
     else
       CLEANUP_ERRORS+=("failed to remove work directory $WORK")
@@ -222,7 +246,6 @@ cleanup() {
     "$BIN_DIR/ca-loadtest" finalize "${finalize_args[@]}" || echo "loadtest: failed to finalize report" >&2
   fi
   rm -rf "$BIN_DIR"
-  if [ "$KEEP" != "1" ] && [ -d "$WORK" ]; then rm -rf "$WORK" 2>/dev/null || true; fi
   if [ "${#CLEANUP_ERRORS[@]}" -gt 0 ] && [ "$status" -eq 0 ]; then
     status=1
   fi
