@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +29,18 @@ commands:
   bundle generate [--output FILE]
   krl generate    [--output FILE]
   krl export      --output FILE
+  enrollment-token issue  provision a one-time enrollment token
+
+enrollment-token issue flags:
+  --device-uuid UUID       device UUID bound to the token (required)
+  --client-type TYPE       WINDOWS_GUI, LINUX_GUI, LINUX_HEADLESS, ANDROID_GUI
+  --subject-uuid UUID      Subject UUID bound to the token (required)
+  --subject-account NAME   Subject account bound to the token (required)
+  --subject-type TYPE      HUMAN (default) or SERVICE
+  --owner-subject-uuid UUID  required for SERVICE subjects, forbidden for HUMAN
+  --ttl DURATION           token lifetime (default SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS or 24h)
+  --actor NAME             operator recorded as created_by (default SSHCA_ADMIN_ACTOR, USER, LOGNAME)
+  Prints the plaintext token exactly once on stdout; only its SHA-256 hash is stored.
 
 global flags:
   --database-url DSN   Postgres DSN (default SSHCA_DATABASE_URL)
@@ -77,9 +90,10 @@ func runWithOpener(args []string, stdout, stderr io.Writer, opener repositoryOpe
 	}
 
 	var (
-		change *admin.Change
-		output string
-		err    error
+		change      *admin.Change
+		output      string
+		tokenResult *admin.EnrollmentTokenResult
+		err         error
 	)
 	switch rest[0] {
 	case "key":
@@ -88,6 +102,8 @@ func runWithOpener(args []string, stdout, stderr io.Writer, opener repositoryOpe
 		change, output, err = parseBundle(rest[1:], common)
 	case "krl":
 		change, output, err = parseKRL(rest[1:], common)
+	case "enrollment-token":
+		tokenResult, err = parseEnrollmentToken(rest[1:], common)
 	case "help", "-h", "--help":
 		root.Usage()
 		return 0
@@ -104,6 +120,10 @@ func runWithOpener(args []string, stdout, stderr io.Writer, opener repositoryOpe
 		return 1
 	}
 
+	if tokenResult != nil {
+		printEnrollmentToken(stdout, tokenResult)
+		return 0
+	}
 	if change == nil {
 		return 0
 	}
@@ -416,6 +436,98 @@ func parseKRL(args []string, common commonFlags) (*admin.Change, string, error) 
 	return change, *output, nil
 }
 
+func parseEnrollmentToken(args []string, common commonFlags) (*admin.EnrollmentTokenResult, error) {
+	if len(args) == 0 || args[0] != "issue" {
+		return nil, errors.New("enrollment-token requires the issue subcommand")
+	}
+	fs := flag.NewFlagSet("ca-admin enrollment-token issue", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	deviceUUID := fs.String("device-uuid", "", "device UUID bound to the token")
+	clientType := fs.String("client-type", "", "client type bound to the token")
+	subjectUUID := fs.String("subject-uuid", "", "subject UUID bound to the token")
+	subjectAccount := fs.String("subject-account", "", "subject account bound to the token")
+	subjectType := fs.String("subject-type", "HUMAN", "subject type: HUMAN or SERVICE")
+	ownerSubjectUUID := fs.String("owner-subject-uuid", "", "owner subject UUID for SERVICE subjects")
+	ttlRaw := fs.String("ttl", "", "token lifetime, for example 24h")
+	dsn, actor, dryRun := common.register(fs)
+	if err := fs.Parse(args[1:]); err != nil {
+		return nil, err
+	}
+	common = common.withFlags(dsn, actor, dryRun)
+	if fs.NArg() != 0 {
+		return nil, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	ttl, err := resolveEnrollmentTokenTTL(*ttlRaw)
+	if err != nil {
+		return nil, err
+	}
+	request := admin.IssueEnrollmentTokenRequest{
+		DeviceUUID:       *deviceUUID,
+		ClientType:       *clientType,
+		SubjectUUID:      *subjectUUID,
+		SubjectAccount:   *subjectAccount,
+		SubjectType:      *subjectType,
+		OwnerSubjectUUID: *ownerSubjectUUID,
+		TTL:              ttl,
+		Actor:            enrollmentTokenActor(common),
+		DryRun:           common.dryRun,
+	}
+	if err := admin.ValidateIssueEnrollmentTokenRequest(request); err != nil {
+		return nil, err
+	}
+	svc, closeStore, err := openAdmin(common)
+	if err != nil {
+		return nil, err
+	}
+	defer closeStore()
+	return svc.IssueEnrollmentToken(context.Background(), request)
+}
+
+func resolveEnrollmentTokenTTL(raw string) (time.Duration, error) {
+	if value := strings.TrimSpace(raw); value != "" {
+		ttl, err := time.ParseDuration(value)
+		if err != nil {
+			return 0, fmt.Errorf("--ttl must be a duration such as 24h: %w", err)
+		}
+		if ttl <= 0 {
+			return 0, errors.New("--ttl must be greater than zero")
+		}
+		return ttl, nil
+	}
+	if value := strings.TrimSpace(os.Getenv("SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS")); value != "" {
+		seconds, err := strconv.Atoi(value)
+		if err != nil || seconds < 1 {
+			return 0, errors.New("SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS must be a positive integer")
+		}
+		return time.Duration(seconds) * time.Second, nil
+	}
+	return domain.DefaultDeviceConfig().EnrollmentTokenTTL, nil
+}
+
+func printEnrollmentToken(w io.Writer, result *admin.EnrollmentTokenResult) {
+	if result.DryRun {
+		fmt.Fprintln(w, "dry-run: no database writes")
+	} else {
+		fmt.Fprintln(w, "applied: enrollment-token issue")
+	}
+	fmt.Fprintln(w, "action: enrollment-token issue")
+	fmt.Fprintf(w, "actor: %s\n", result.Actor)
+	fmt.Fprintf(w, "device_uuid: %s\n", result.DeviceUUID)
+	fmt.Fprintf(w, "client_type: %s\n", result.ClientType)
+	fmt.Fprintf(w, "subject_uuid: %s\n", result.SubjectUUID)
+	fmt.Fprintf(w, "subject_account: %s\n", result.SubjectAccount)
+	fmt.Fprintf(w, "subject_type: %s\n", result.SubjectType)
+	if result.OwnerSubjectUUID != "" {
+		fmt.Fprintf(w, "owner_subject_uuid: %s\n", result.OwnerSubjectUUID)
+	}
+	fmt.Fprintf(w, "created_at: %s\n", result.CreatedAt.UTC().Format(time.RFC3339))
+	fmt.Fprintf(w, "expires_at: %s\n", result.ExpiresAt.UTC().Format(time.RFC3339))
+	if !result.DryRun {
+		// Plaintext token is emitted exactly once and never logged.
+		fmt.Fprintf(w, "token: %s\n", result.Token)
+	}
+}
+
 func openAdmin(common commonFlags) (*admin.Service, func(), error) {
 	dsn := common.databaseURL
 	if dsn == "" {
@@ -443,6 +555,20 @@ func actorFor(common commonFlags) string {
 	}
 	for _, key := range []string{"SSHCA_ADMIN_ACTOR", "USER", "LOGNAME"} {
 		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+			return value
+		}
+	}
+	return "ca-admin"
+}
+
+// enrollmentTokenActor preserves the raw operator value so admin validation
+// can reject control characters before they are trimmed away.
+func enrollmentTokenActor(common commonFlags) string {
+	if common.actor != "" {
+		return common.actor
+	}
+	for _, key := range []string{"SSHCA_ADMIN_ACTOR", "USER", "LOGNAME"} {
+		if value := os.Getenv(key); value != "" {
 			return value
 		}
 	}

@@ -261,7 +261,12 @@ func run(logger *slog.Logger) error {
 		}
 		return claims.Subject, nil
 	}
-	handler := api.NewHandlerWithAll(store.Ping, logger, api.DeviceOptions{
+	handler := api.NewHandlerWithProbes(api.Probes{
+		Database: store.Ping,
+		Signer: func(ctx context.Context) error {
+			return signer.ProbeSigning(ctx, caSigner)
+		},
+	}, logger, api.DeviceOptions{
 		Service:         deviceSvc,
 		Admin:           adminAuth,
 		RequirePeerCert: cfg.TLSCertFile != "",
