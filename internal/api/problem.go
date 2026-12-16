@@ -23,6 +23,11 @@ const (
 // compatible with the existing per-flow behaviour.
 func writeDomainProblem(w http.ResponseWriter, r *http.Request, err error, ctx problemContext) {
 	switch {
+	case errors.Is(err, domain.ErrStorageUnavailable):
+		// Storage/database unavailability fails closed with a stable 503 and no
+		// internal driver/database detail.
+		writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "storage service unavailable")
+
 	case errors.Is(err, domain.ErrIdempotencyConflict):
 		writeProblem(w, r, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "Idempotency-Key was reused with a different request")
 
@@ -132,8 +137,11 @@ func writePolicyProblem(w http.ResponseWriter, r *http.Request, decision policy.
 		code = "SERVICE_UNAVAILABLE"
 	}
 	detail := reasonDetail(decision.Reasons)
-	if errors.Is(err, policy.ErrProviderError) && err != nil {
-		detail = "policy provider unavailable: " + err.Error()
+	if errors.Is(err, policy.ErrProviderError) {
+		// Provider errors may contain URLs/response bodies or credentials. Return
+		// only the stable availability text; the decision reasons remain the
+		// sanitized audit trail.
+		detail = "policy provider unavailable"
 	}
 	writeProblem(w, r, status, code, detail)
 }

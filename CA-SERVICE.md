@@ -742,6 +742,12 @@ go test ./internal/admin ./cmd/ca-admin -v
 # S13/T147: enrollment-token bootstrap CLI, readiness probes and signer probe.
 go test ./internal/signer ./internal/api ./internal/admin ./cmd/ca-admin -run 'ProbeSigning|Readyz|Healthz|EnrollmentToken' -v
 
+# S13/T152: security negative/fail-closed suite, redaction and exposure checks.
+go test ./internal/devicetoken ./internal/api ./internal/policy ./internal/signer ./cmd/ca-service ./deploy/compose -run 'T152' -v
+SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
+  go test ./internal/store/postgres -run 'T152|Integration' -v
+scripts/compose-smoke.sh
+
 # Postgres integration tests (migrations, concurrent revision, duplicate
 # approval, idempotency conflict, expiry outbox, request options, pending
 # inbox, device enrolment/revocation, stale-approval sweep, trust bundle/KRL)
@@ -1193,6 +1199,16 @@ records are retained indefinitely and are never auto-deleted.
 - Device revocation invalidates both the device token (DB state check) and the
   mTLS certificate (TLS `VerifyConnection`), and queues unexpired certificate
   serials for the next KRL.
+- Bearer JWT claims follow the T146 security baseline: device tokens carry
+  `role=cli`, approver tokens carry `auth_time` plus the device UUID/AMR, and
+  admin/device/approver roles/audiences/issuers are not interchangeable.
+  Admin management calls still require mTLS. Device/approver tokens are bound
+  to the registered device mTLS fingerprint, and non-self device queries return
+  the same 404 as a missing device.
+- Signer, policy-provider and storage failures fail closed with stable problem
+  messages; raw KMS/OPA/Postgres error text (which may contain internal URLs or
+  credentials) is not returned to clients or written to audit events. Postgres
+  connection loss maps to `503 SERVICE_UNAVAILABLE` and `/readyz` returns 503.
 - Offline issuance remains forbidden. `BREAK_GLASS_CACHE` still requires the
   online CA, an ACTIVE entitlement, policy `break_glass_allowed=true`, and the
   entitlement Subject/Target/TTL/window constraints; entitlement approval

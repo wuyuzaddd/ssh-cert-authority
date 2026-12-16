@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+	"github.com/cloudtools/ssh-cert-authority/internal/securecompare"
 )
 
 // requireBearerMTLS is the shared transport preamble for device and approver
@@ -62,6 +63,14 @@ func requireApprover(w http.ResponseWriter, r *http.Request, opts CertificateOpt
 	device, err := opts.Devices.AuthorizeApprover(r.Context(), principal.DeviceUUID)
 	if err != nil {
 		writeDomainProblem(w, r, err, problemDevice)
+		return nil, ApproverPrincipal{}, false
+	}
+	// The token fingerprint binds to the presented certificate, and the
+	// registered device's mTLS fingerprint must also match the same peer. This
+	// prevents a token for one GUI device from authenticating with another
+	// device's certificate even if both are live.
+	if device.MTLSFingerprintSHA256 != "" && !securecompare.FingerprintEqual(device.MTLSFingerprintSHA256, fingerprint) {
+		writeProblem(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "approver token mTLS binding does not match the registered device")
 		return nil, ApproverPrincipal{}, false
 	}
 	return device, principal, true

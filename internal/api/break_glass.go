@@ -213,6 +213,8 @@ func authorizeBreakGlassRead(w http.ResponseWriter, r *http.Request, opts BreakG
 
 func writeBreakGlassProblem(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, domain.ErrStorageUnavailable):
+		writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "storage service unavailable")
 	case errors.Is(err, domain.ErrBreakGlassEntitlementNotFound):
 		writeProblem(w, r, http.StatusNotFound, "BREAK_GLASS_ENTITLEMENT_NOT_FOUND", "break glass entitlement not found")
 	case errors.Is(err, domain.ErrBreakGlassEntitlementAlreadyRevoked):

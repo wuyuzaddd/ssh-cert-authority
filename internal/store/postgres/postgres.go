@@ -39,6 +39,78 @@ type baseRepo struct {
 	inTx bool
 }
 
+// storageUnavailableError marks a raw driver/connection error as a
+// fail-closed storage outage. It unwraps to the original error so existing
+// errors.Is/As checks (pgx.ErrNoRows, unique violations, context deadlines)
+// keep working, while handlers can map the sentinel to a stable 503 without
+// exposing driver details.
+type storageUnavailableError struct{ err error }
+
+func (e *storageUnavailableError) Error() string { return "storage unavailable" }
+func (e *storageUnavailableError) Unwrap() error { return e.err }
+func (e *storageUnavailableError) Is(target error) bool {
+	return target == domain.ErrStorageUnavailable
+}
+
+func wrapStorageError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, domain.ErrStorageUnavailable) {
+		return err
+	}
+	return &storageUnavailableError{err: err}
+}
+
+// unavailableQuerier wraps every pool/transaction query so connection,
+// timeout and pool-closed errors all surface as domain.ErrStorageUnavailable.
+type unavailableQuerier struct{ q querier }
+
+func (u unavailableQuerier) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	tag, err := u.q.Exec(ctx, sql, args...)
+	return tag, wrapStorageError(err)
+}
+
+func (u unavailableQuerier) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	rows, err := u.q.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, wrapStorageError(err)
+	}
+	if rows == nil {
+		return nil, nil
+	}
+	return unavailableRows{Rows: rows}, nil
+}
+
+func (u unavailableQuerier) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return unavailableRow{row: u.q.QueryRow(ctx, sql, args...)}
+}
+
+type unavailableRows struct{ pgx.Rows }
+
+func (r unavailableRows) Scan(dest ...any) error { return wrapStorageError(r.Rows.Scan(dest...)) }
+func (r unavailableRows) Err() error             { return wrapStorageError(r.Rows.Err()) }
+
+type unavailableRow struct{ row pgx.Row }
+
+func (r unavailableRow) Scan(dest ...any) error { return wrapStorageError(r.row.Scan(dest...)) }
+
+// unwrapPool returns the underlying pool when q is (or wraps) one. Methods
+// that need to begin their own transaction use it so the storage-error wrapper
+// stays transparent.
+func unwrapPool(q querier) (*pgxpool.Pool, bool) {
+	for {
+		switch value := q.(type) {
+		case *pgxpool.Pool:
+			return value, true
+		case unavailableQuerier:
+			q = value.q
+		default:
+			return nil, false
+		}
+	}
+}
+
 var _ domain.Repository = (*Store)(nil)
 
 // Open connects to Postgres and verifies connectivity.
@@ -55,7 +127,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
-	return &Store{pool: pool, baseRepo: &baseRepo{q: pool}}, nil
+	return &Store{pool: pool, baseRepo: &baseRepo{q: unavailableQuerier{q: pool}}}, nil
 }
 
 // Close releases all pooled connections.
@@ -75,15 +147,15 @@ func (s *Store) WithTx(ctx context.Context, fn func(domain.Repository) error) er
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin transaction: %w", err)
+		return wrapStorageError(err)
 	}
-	repo := &baseRepo{q: tx, inTx: true}
+	repo := &baseRepo{q: unavailableQuerier{q: tx}, inTx: true}
 	if err := fn(repo); err != nil {
 		_ = tx.Rollback(ctx)
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit transaction: %w", err)
+		return wrapStorageError(err)
 	}
 	return nil
 }

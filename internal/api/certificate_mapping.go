@@ -386,19 +386,22 @@ func publicKeyAlgorithm(raw string) string {
 }
 
 func failureFromSigner(err error) domain.Failure {
+	// Failure details are returned to the client and stored on the request.
+	// Never copy the backend error text: transport/KMS errors can contain
+	// internal URLs, response bodies or credential material.
 	code := signer.CodeOf(err)
-	contractCode := "INTERNAL_ERROR"
+	contractCode, message := "INTERNAL_ERROR", "signing failed"
 	switch code {
 	case signer.CodeKMSUnavailable:
-		contractCode = "KMS_UNAVAILABLE"
+		contractCode, message = "KMS_UNAVAILABLE", "signing service unavailable"
 	case signer.CodeKMSPolicyDenied:
-		contractCode = "KMS_POLICY_DENIED"
+		contractCode, message = "KMS_POLICY_DENIED", "signing policy denied the request"
 	case signer.CodeSigningTimeout:
-		contractCode = "SIGNING_TIMEOUT"
+		contractCode, message = "SIGNING_TIMEOUT", "signing timed out"
 	case signer.CodeInvalidKey, signer.CodePublicKeyInvalid:
-		contractCode = "INVALID_PUBLIC_KEY"
+		contractCode, message = "INVALID_PUBLIC_KEY", "invalid signing key"
 	}
-	return domain.Failure{Code: contractCode, Message: truncate(err.Error(), 512), Retryable: signer.IsRetryable(err)}
+	return domain.Failure{Code: contractCode, Message: message, Retryable: signer.IsRetryable(err)}
 }
 
 func truncate(s string, max int) string {

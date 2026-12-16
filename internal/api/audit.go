@@ -90,6 +90,8 @@ func requireAuditDevice(w http.ResponseWriter, r *http.Request, opts AuditOption
 	device, err := opts.Devices.AuthenticateDevice(r.Context(), token, fingerprint)
 	if err != nil {
 		switch {
+		case errors.Is(err, domain.ErrStorageUnavailable):
+			writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "storage service unavailable")
 		case errors.Is(err, domain.ErrDeviceRevoked), errors.Is(err, domain.ErrForbidden),
 			errors.Is(err, domain.ErrDeviceMismatch), errors.Is(err, domain.ErrDeviceNotApprovalCapable):
 			writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", "device is not allowed to upload audit events")
@@ -151,6 +153,8 @@ func writeAuditProblem(w http.ResponseWriter, r *http.Request, err error) {
 		writeProblem(w, r, http.StatusUnprocessableEntity, "VALIDATION_FAILED", err.Error())
 	case errors.Is(err, domain.ErrDeviceRevoked):
 		writeProblem(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "device token is invalid or revoked")
+	case errors.Is(err, domain.ErrStorageUnavailable):
+		writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "storage service unavailable")
 	case errors.Is(err, domain.ErrAuditExportFailed):
 		writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "audit storage is unavailable")
 	default:
