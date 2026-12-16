@@ -70,6 +70,11 @@ type ExportHeader struct {
 	PrevRecordHash string          `json:"prev_record_hash"`
 	HeadHash       string          `json:"head_hash"`
 	EventCount     int             `json:"event_count"`
+	// RejectedEventIDs lists signed batch events the CA rejected per event
+	// (for example BREAK_GLASS_ACTIVATION timing violations). They are not
+	// chain/outbox events, but the full signed canonical batch still contains
+	// them; membership verification excludes exactly these signed IDs.
+	RejectedEventIDs []string `json:"rejected_event_ids,omitempty"`
 }
 
 // ExportRecord is one event line of an export file. Event is the projected
@@ -183,7 +188,8 @@ func VerifyExportHeaderWithKeys(header ExportHeader, lookup DeviceKeyLookup) err
 		if header.Source != ExportSourceCA {
 			return fmt.Errorf("anchor header source is %q, want %q", header.Source, ExportSourceCA)
 		}
-		if header.BatchID != "" || header.CanonicalBytes != "" || header.Signature != nil {
+		if header.BatchID != "" || header.CanonicalBytes != "" || header.Signature != nil ||
+			len(header.RejectedEventIDs) != 0 {
 			return fmt.Errorf("anchor header must not carry batch provenance")
 		}
 	default:
@@ -472,11 +478,44 @@ func verifyBatchMembership(file *ExportFile) error {
 		}
 	}
 
+	rejectedIDs := make(map[string]int, len(file.Header.RejectedEventIDs))
+	for _, eventID := range file.Header.RejectedEventIDs {
+		if strings.TrimSpace(eventID) == "" {
+			return &Issue{
+				Index:    0,
+				ChainSeq: file.Header.StartSeq,
+				EventID:  file.Header.BatchID,
+				Kind:     BreakBatchCanonical,
+				Reason:   "rejected_event_ids contains an empty event_id",
+			}
+		}
+		rejectedIDs[UUIDValueKey(eventID)]++
+	}
+
 	signed := make(map[string]int, len(membership.Identities))
 	signedIDs := make(map[string]int, len(membership.EventIDs))
 	for index, identity := range membership.Identities {
+		eventID := membership.EventIDs[index]
+		eventKey := UUIDValueKey(eventID)
+		if rejectedIDs[eventKey] > 0 {
+			rejectedIDs[eventKey]--
+			continue
+		}
 		signed[string(identity)]++
-		signedIDs[membership.EventIDs[index]]++
+		signedIDs[eventID]++
+	}
+	for eventKey, remaining := range rejectedIDs {
+		if remaining > 0 {
+			return &Issue{
+				Index:    0,
+				ChainSeq: file.Header.StartSeq,
+				EventID:  eventKey,
+				Kind:     BreakEnvelope,
+				Reason: fmt.Sprintf(
+					"rejected_event_ids contains event %s that is not part of signed batch %s or is duplicated",
+					eventKey, membership.BatchID),
+			}
+		}
 	}
 	exported := make(map[string]int, len(file.Records))
 	for index, record := range file.Records {

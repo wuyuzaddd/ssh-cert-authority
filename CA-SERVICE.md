@@ -525,7 +525,13 @@ hash-chained. An all-rejected batch still returns `202` and stores its receipt
 and `audit_batches` idempotency row. Replays return the same stored receipt without
 writing again. Duplicate or already-stored event ids keep their existing
 whole-batch `422 IDEMPOTENCY_CONFLICT` precedence. Successful and failed
-activation events project and export all v1.5.0 activation fields intact.
+activation events project and export all v1.5.0 activation fields intact. For a
+mixed batch (accepted plus timing-rejected events), the accepted rows form the
+chain/export records while the signed batch header records the rejected signed
+event IDs in `rejected_event_ids`; offline batch-membership verification
+requires the exported records plus exactly those signed rejected IDs to cover
+the full signed canonical batch, so the batch still exports as one immutable
+file without weakening membership checks.
 
 Migration `0014_s7_audit_tombstones.sql` adds `audit_event_tombstones`
 (`event_id`, `batch_id`, `content_hash`, `device_uuid`, `purged_at`). Purging a

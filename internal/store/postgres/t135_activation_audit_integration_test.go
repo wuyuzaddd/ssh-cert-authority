@@ -277,6 +277,38 @@ func TestIntegrationT135ActivationAuditTimingRejectionsPerEvent(t *testing.T) {
 	if issue := audit.VerifyChain(events, audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("chain after mixed batch: %v", issue)
 	}
+
+	dir := t.TempDir()
+	exporter := worm.NewExporter(store, worm.Config{Directory: dir, Limit: 100}).
+		WithClock(func() time.Time { return time.Date(2026, 12, 15, 7, 0, 0, 0, time.UTC) })
+	exported, err := exporter.ExportPending(ctx)
+	if err != nil {
+		t.Fatalf("export mixed batch: %v", err)
+	}
+	if exported.Exported != 2 || exported.Failed != 0 || exported.Files != 1 {
+		t.Fatalf("mixed export result = %+v, want exported=2 files=1", exported)
+	}
+	files, err := worm.VerifyDirectory(dir, device.SigningPublicKeyPEM)
+	if err != nil {
+		t.Fatalf("VerifyDirectory mixed batch: %v", err)
+	}
+	if len(files) != 1 || len(files[0].Records) != 2 {
+		t.Fatalf("verified mixed files/records = %d/%d, want 1/2", len(files), len(files[0].Records))
+	}
+	if got := files[0].Header.RejectedEventIDs; len(got) != 2 ||
+		got[0] != first.EventID || got[1] != second.EventID {
+		t.Fatalf("exported rejected_event_ids = %v, want [%s %s]", got, first.EventID, second.EventID)
+	}
+	for _, record := range files[0].Records {
+		var exportedEvent map[string]any
+		if err := json.Unmarshal(record.Event, &exportedEvent); err != nil {
+			t.Fatal(err)
+		}
+		if exportedEvent["EventID"] == first.EventID || exportedEvent["EventID"] == second.EventID {
+			t.Fatalf("rejected event %v was exported", exportedEvent["EventID"])
+		}
+	}
+
 	storedBatch, err := store.GetAuditBatch(ctx, batch.BatchID)
 	if err != nil {
 		t.Fatalf("GetAuditBatch: %v", err)
