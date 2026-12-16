@@ -101,7 +101,11 @@ cleanup_stack() {
 dump_diagnostics() {
   echo "compose smoke: FAILED, collecting diagnostics for project $PROJECT" >&2
   compose ps -a >&2 || true
-  compose logs --no-color --tail=200 ca-init ca-bootstrap postgres mock-openbao mock-idp ca target-sshd >&2 || true
+  # If the redaction scan itself failed, do not dump logs that may contain the
+  # leaked secret material the scan just detected.
+  if [ "${SKIP_DIAGNOSTIC_LOGS:-0}" != "1" ]; then
+    compose logs --no-color --tail=200 ca-init ca-bootstrap postgres mock-openbao mock-idp ca target-sshd >&2 || true
+  fi
 }
 
 on_exit() {
@@ -164,7 +168,7 @@ assert "dev" in data.get("cmdb_groups", []), data
 
 # Use the T147 bootstrap CLI to issue a one-time enrollment token. The
 # plaintext token is written only to a 0600 file under the 0700 temp directory
-# (never printed/echoed) and removed once the enrollment request is prepared.
+# (never printed/echoed) and removed after the replay/log-scan checks complete.
 device_uuid="22222222-2222-4222-8222-222222222222"
 subject_uuid="11111111-1111-4111-8111-111111111111"
 subject_account="smoke@corp.example.com"
@@ -215,7 +219,6 @@ chmod 600 "$TMP/enroll.json"
 printf 'Authorization: Bearer ' > "$TMP/enroll-auth"
 cat "$TMP/enroll-token" >> "$TMP/enroll-auth"
 chmod 600 "$TMP/enroll-auth"
-rm -f "$TMP/enroll-token"
 
 enroll_status="$(curl -sS --max-time 15 \
   --cacert "$TMP/server-ca.pem" \
@@ -226,7 +229,6 @@ enroll_status="$(curl -sS --max-time 15 \
   -H "Idempotency-Key: compose-smoke-enroll-1" \
   -H "Content-Type: application/json" \
   --data-binary @"$TMP/enroll.json")" || fail "device enrollment request failed"
-rm -f "$TMP/enroll-auth" "$TMP/enroll.json"
 if [ "$enroll_status" != "201" ]; then
   sed -n '1,80p' "$TMP/enroll-response.json" >&2 || true
   fail "device enrollment returned HTTP $enroll_status, want 201"
@@ -311,6 +313,139 @@ krl_status="$(curl -sS --max-time 15 \
   fail "CA KRL request failed"
 [ "$krl_status" = "200" ] || fail "CA KRL returned HTTP $krl_status, want 200"
 [ "$(head -c 6 "$TMP/krl.bin")" = "SSHKRL" ] || fail "CA KRL does not start with the OpenSSH magic"
+
+# --- T152 security negative, fail-closed and redaction checks ---------------
+
+# Missing mTLS with a valid device token must reject (401).
+status="$(curl -sS --max-time 15 \
+  --cacert "$TMP/server-ca.pem" \
+  -o /dev/null -w '%{http_code}' \
+  -H @"$TMP/device-auth" \
+  "https://127.0.0.1:${SSHCA_COMPOSE_CA_PORT}/v1/ca/public-keys")" ||
+  fail "missing-mTLS negative request failed"
+[ "$status" = "401" ] || fail "CA accepted device token without mTLS (HTTP $status, want 401)"
+
+# Missing bearer token with a valid mTLS certificate must reject (401).
+status="$(curl -sS --max-time 15 \
+  --cacert "$TMP/server-ca.pem" \
+  --cert "$TMP/device-cert.pem" \
+  --key "$TMP/device-key.pem" \
+  -o /dev/null -w '%{http_code}' \
+  "https://127.0.0.1:${SSHCA_COMPOSE_CA_PORT}/v1/ca/public-keys")" ||
+  fail "missing-token negative request failed"
+[ "$status" = "401" ] || fail "CA accepted mTLS without bearer token (HTTP $status, want 401)"
+
+# Tampered device token must reject (401).
+tampered_auth="$(tr -d '\r\n' < "$TMP/device-auth")x"
+status="$(curl -sS --max-time 15 \
+  --cacert "$TMP/server-ca.pem" \
+  --cert "$TMP/device-cert.pem" \
+  --key "$TMP/device-key.pem" \
+  -o /dev/null -w '%{http_code}' \
+  -H "$tampered_auth" \
+  "https://127.0.0.1:${SSHCA_COMPOSE_CA_PORT}/v1/ca/public-keys")" ||
+  fail "tampered-token negative request failed"
+unset tampered_auth
+[ "$status" = "401" ] || fail "CA accepted tampered device token (HTTP $status, want 401)"
+
+# One-time enrollment token replay with a fresh Idempotency-Key must reject.
+status="$(curl -sS --max-time 15 \
+  --cacert "$TMP/server-ca.pem" \
+  -o /dev/null -w '%{http_code}' \
+  -X POST "https://127.0.0.1:${SSHCA_COMPOSE_CA_PORT}/v1/devices/enroll" \
+  -H @"$TMP/enroll-auth" \
+  -H "Idempotency-Key: compose-smoke-enroll-replay" \
+  -H "Content-Type: application/json" \
+  --data-binary @"$TMP/enroll.json")" ||
+  fail "enrollment-token replay request failed"
+[ "$status" = "401" ] || fail "enrollment token replay returned HTTP $status, want 401"
+
+# No public metrics endpoint is exposed by the client API contract.
+status="$(curl -sS --max-time 15 \
+  --cacert "$TMP/server-ca.pem" \
+  -o "$TMP/metrics-response" -w '%{http_code}' \
+  "https://127.0.0.1:${SSHCA_COMPOSE_CA_PORT}/metrics")" ||
+  fail "metrics exposure check request failed"
+[ "$status" = "404" ] || fail "unexpected /metrics exposure (HTTP $status, want 404)"
+if grep -q 'device_uuid\|subject_uuid' "$TMP/metrics-response"; then
+  fail "/metrics response exposed business data"
+fi
+
+# CA readiness is fail-closed on signer/KMS loss while liveness stays green.
+compose stop mock-openbao >/dev/null || fail "unable to stop mock-openbao for fail-closed check"
+deadline=$((SECONDS + 20))
+not_ready=0
+while [ "$SECONDS" -lt "$deadline" ]; do
+  code="$(curl -sS --max-time 5 \
+    --cacert "$TMP/server-ca.pem" \
+    -o "$TMP/readyz-down.json" -w '%{http_code}' \
+    "https://127.0.0.1:${SSHCA_COMPOSE_CA_PORT}/readyz" 2>/dev/null || true)"
+  if [ "$code" = "503" ]; then
+    not_ready=1
+    break
+  fi
+  sleep 1
+done
+[ "$not_ready" = "1" ] || fail "/readyz did not return 503 while signer/KMS was unavailable"
+grep -q '"code":"SERVICE_UNAVAILABLE"' "$TMP/readyz-down.json" ||
+  fail "/readyz 503 did not use the stable SERVICE_UNAVAILABLE problem"
+if grep -qi 'openbao\|token\|secret' "$TMP/readyz-down.json"; then
+  fail "/readyz 503 leaked dependency or secret detail"
+fi
+health_out="$(curl -fsS --max-time 5 --cacert "$TMP/server-ca.pem" \
+  "https://127.0.0.1:${SSHCA_COMPOSE_CA_PORT}/healthz")" ||
+  fail "/healthz failed while signer/KMS was unavailable"
+[ "$health_out" = "ok" ] || fail "/healthz during dependency outage returned '$health_out', want ok"
+compose start mock-openbao >/dev/null || fail "unable to restart mock-openbao"
+wait_ready /readyz ready || fail "CA /readyz did not recover after mock-openbao restart"
+
+# Compose logs must not contain private keys, Authorization headers or the
+# plaintext enrollment/device tokens used by this run. The scanner receives the
+# secret values via files/argv only inside this process and never prints them.
+compose logs --no-color --no-log-prefix > "$TMP/compose-logs.txt" 2>/dev/null ||
+  fail "unable to collect compose logs for redaction scan"
+set +e
+python3 - "$TMP/compose-logs.txt" "$TMP/enroll-token" "$TMP/device-auth" <<'SCANPY'
+import re
+import sys
+
+logs = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+if not logs.strip():
+    raise SystemExit("compose logs are empty; redaction scan would be vacuous")
+secrets = []
+enroll = open(sys.argv[2], encoding="utf-8", errors="replace").read().strip()
+if enroll:
+    secrets.append(enroll)
+for line in open(sys.argv[3], encoding="utf-8", errors="replace").read().splitlines():
+    if line.lower().startswith("authorization: bearer "):
+        value = line.split(" ", 2)[2].strip()
+        if value:
+            secrets.append(value)
+patterns = [
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"(?i)authorization:\s*bearer"),
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~-]{16,}"),
+]
+for pattern in patterns:
+    if pattern.search(logs):
+        raise SystemExit("compose logs contain private key or Authorization/Bearer material")
+for secret in secrets:
+    if len(secret) >= 16 and secret in logs:
+        raise SystemExit("compose logs contain an enrollment or device token")
+SCANPY
+scan_status=$?
+set -e
+if [ "$scan_status" -ne 0 ]; then
+  SKIP_DIAGNOSTIC_LOGS=1
+  fail "compose log redaction scan failed"
+fi
+
+# Sensitive temporary token files are removed immediately after the scan; the
+# EXIT trap removes the entire private temp directory (including the
+# client-generated 0600 device key) on success and failure.
+[ "$(stat -c '%a' "$TMP/device-key.pem")" = "600" ] ||
+  fail "device private key temp file is not mode 0600"
+rm -f "$TMP/enroll-token" "$TMP/enroll-auth" "$TMP/enroll.json" "$TMP/device-auth"
 
 # Target sshd must be reachable and trust the same CA public key as the bundle.
 deadline=$((SECONDS + 60))

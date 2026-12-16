@@ -1128,3 +1128,26 @@ func TestRevokeFailsClosedWhenRequestMissing(t *testing.T) {
 		t.Fatalf("device record changed after fail-closed revoke:\nbefore: %+v\nafter:  %+v", before, after)
 	}
 }
+
+func TestT152AuthenticateDeviceRejectsEmptyOrCorruptStoredFingerprint(t *testing.T) {
+	h := newDeviceHarness(t)
+	result := h.enroll(devGUI, string(domain.ClientTypeWindowsGUI), subjHuman, h.issueToken(humanSpec(devGUI, domain.ClientTypeWindowsGUI)))
+	fingerprint := sha256HexTest([]byte("-----BEGIN CERTIFICATE REQUEST-----\nfake\n-----END CERTIFICATE REQUEST-----"))
+
+	for _, corrupted := range []string{"", "corrupt-fingerprint"} {
+		device, err := h.store.GetDevice(context.Background(), devGUI)
+		if err != nil {
+			t.Fatal(err)
+		}
+		device.MTLSFingerprintSHA256 = corrupted
+		if err := h.store.UpdateDevice(context.Background(), device, device.Revision); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.dev.AuthenticateDevice(context.Background(), result.DeviceToken, fingerprint); !errors.Is(err, domain.ErrDeviceMismatch) {
+			t.Fatalf("stored fingerprint %q error = %v, want ErrDeviceMismatch", corrupted, err)
+		}
+	}
+	if err := domain.ValidateDeviceMTLSFingerprint(nil, fingerprint); !errors.Is(err, domain.ErrDeviceMismatch) {
+		t.Fatalf("nil device error = %v, want ErrDeviceMismatch", err)
+	}
+}
