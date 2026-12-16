@@ -16,6 +16,7 @@ import (
 type composeService struct {
 	Environment map[string]any `yaml:"environment"`
 	Volumes     []string       `yaml:"volumes"`
+	Ports       []string       `yaml:"ports"`
 }
 
 type composeDoc struct {
@@ -257,4 +258,38 @@ func shouldScanComposeAsset(rel string) bool {
 		}
 	}
 	return false
+}
+
+// T152: every published development port binds to loopback only and the CA
+// publishes no anonymous metrics or operations port. /healthz and /readyz are
+// internal container probes served on the same HTTPS listener and are absent
+// from the client OpenAPI contract (covered by the CA API security test).
+func TestT152ComposePublishedPortsAreInternalOnly(t *testing.T) {
+	doc, data := loadComposeDoc(t)
+	published := 0
+	for name, svc := range doc.Services {
+		for _, port := range svc.Ports {
+			published++
+			if !strings.HasPrefix(port, "127.0.0.1:") {
+				t.Errorf("%s publishes port %q without a 127.0.0.1 loopback binding", name, port)
+			}
+		}
+	}
+	if published == 0 {
+		t.Fatal("compose.yaml publishes no ports; exposure scan would be vacuous")
+	}
+	ca, ok := doc.Services["ca"]
+	if !ok {
+		t.Fatal("compose.yaml missing ca service")
+	}
+	if len(ca.Ports) != 1 {
+		t.Fatalf("ca publishes %d ports, want only the single HTTPS client port: %v", len(ca.Ports), ca.Ports)
+	}
+	if !strings.Contains(ca.Ports[0], ":8443") {
+		t.Fatalf("ca published port = %q, want 8443", ca.Ports[0])
+	}
+	lower := strings.ToLower(string(data))
+	if strings.Contains(lower, "metrics") {
+		t.Fatal("compose.yaml must not expose a metrics listener/port")
+	}
 }
