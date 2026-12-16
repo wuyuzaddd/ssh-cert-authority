@@ -226,6 +226,13 @@ func (s *Store) CreateBreakGlassCacheEntry(_ context.Context, entry *domain.Brea
 	if _, ok := s.state.breakGlassCache[entry.ID]; ok {
 		return domain.ErrInvalidRequest
 	}
+	// Mirror Postgres UNIQUE (ca_key_id, serial) so rollback/replay tests see
+	// the same constraint in memory.
+	for _, existing := range s.state.breakGlassCache {
+		if existing.CAKeyID == entry.CAKeyID && existing.Serial == entry.Serial {
+			return domain.ErrInvalidRequest
+		}
+	}
 	s.state.breakGlassCache[entry.ID] = clone(entry)
 	return nil
 }

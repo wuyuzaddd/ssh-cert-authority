@@ -53,6 +53,12 @@ type CertificateIssuer interface {
 	Issue(ctx context.Context, req signer.IssueRequest) (*signer.IssuedCertificate, error)
 }
 
+// BreakGlassEntitlementLookup is the S12 entitlement read boundary used to
+// authorize BREAK_GLASS_CACHE certificate issuance/renewal.
+type BreakGlassEntitlementLookup interface {
+	GetEntitlement(ctx context.Context, entitlementID string) (*domain.BreakGlassEntitlement, error)
+}
+
 // ApproverPrincipal is the authenticated human/device from an approver token.
 type ApproverPrincipal struct {
 	Account    string
@@ -82,10 +88,11 @@ func (systemClock) After(d time.Duration) <-chan time.Time { return time.After(d
 
 // CertificateOptions wires the S5 certificate/approval endpoints.
 type CertificateOptions struct {
-	Requests RequestService
-	Devices  DeviceService
-	Policy   policy.Provider
-	Issuer   CertificateIssuer
+	Requests   RequestService
+	Devices    DeviceService
+	Policy     policy.Provider
+	Issuer     CertificateIssuer
+	BreakGlass BreakGlassEntitlementLookup
 	// ApproverAuth verifies approverToken. It is required for approval routes.
 	ApproverAuth ApproverAuthenticator
 	// RequirePeerCert rejects certificate/approval calls without an mTLS peer

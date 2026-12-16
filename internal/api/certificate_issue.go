@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 
+	contract "sshca.local/contract"
+
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 )
 
@@ -21,6 +23,21 @@ func issueApproved(ctx context.Context, opts CertificateOptions, req *domain.Req
 		return req
 	}
 	dto := issuedFromSigner(signed)
+	if req.CertificatePurpose == domain.PurposeBreakGlassCache {
+		if !domain.ValidBreakGlassEntitlementID(req.BreakGlassEntitlementID) {
+			failure := domain.Failure{Code: "INTERNAL_ERROR", Message: "break glass entitlement is missing", Retryable: false}
+			_ = opts.Requests.MarkFailed(ctx, req.ID, req.Revision, failure)
+			latest, getErr := opts.Requests.GetRequest(ctx, req.ID)
+			if getErr == nil {
+				return latest
+			}
+			return req
+		}
+		dto.CertificatePurpose = contract.CertificatePurposeBreakGlassCache
+		dto.BreakGlassEntitlementID = contract.EntitlementID(req.BreakGlassEntitlementID)
+	} else {
+		dto.BreakGlassEntitlementID = ""
+	}
 	encoded, err := json.Marshal(dto)
 	if err != nil {
 		failure := domain.Failure{Code: "INTERNAL_ERROR", Message: "encode certificate", Retryable: false}

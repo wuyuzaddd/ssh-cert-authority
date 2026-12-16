@@ -100,6 +100,12 @@ func NewHandlerWithAll(ready func(context.Context) error, logger *slog.Logger, d
 	if devices.RequirePeerCert || certs.RequirePeerCert {
 		breakGlassOpts.RequirePeerCert = true
 	}
+	if certs.BreakGlass == nil && breakGlassOpts.Service != nil {
+		certs.BreakGlass = breakGlassOpts.Service
+	}
+	if certs.Clock == nil && breakGlassOpts.Clock != nil {
+		certs.Clock = breakGlassOpts.Clock
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")

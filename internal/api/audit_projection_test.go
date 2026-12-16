@@ -191,7 +191,7 @@ func emitCertificateRevokedEventFor(t *testing.T, fixture revokedEventFixture) a
 	if err != nil {
 		t.Fatalf("create request: %v", err)
 	}
-	certJSON, err := json.Marshal(map[string]any{
+	certFields := map[string]any{
 		"certificate":        "ssh-ed25519-cert-v01@openssh.com AAAA",
 		"ca_key_id":          "ca-t42-test",
 		"serial":             fixture.serial,
@@ -202,7 +202,12 @@ func emitCertificateRevokedEventFor(t *testing.T, fixture revokedEventFixture) a
 		"fingerprint_sha256": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
 		"certificate_type":   "user",
 		"issued_at":          now.Format(time.RFC3339),
-	})
+	}
+	if fixture.request.CertificatePurpose == domain.PurposeBreakGlassCache {
+		certFields["certificate_purpose"] = "BREAK_GLASS_CACHE"
+		certFields["break_glass_entitlement_id"] = fixture.request.BreakGlassEntitlementID
+	}
+	certJSON, err := json.Marshal(certFields)
 	if err != nil {
 		t.Fatal(err)
 	}

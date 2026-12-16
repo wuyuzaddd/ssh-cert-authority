@@ -66,7 +66,7 @@ func (g *GuardedProvider) Evaluate(ctx context.Context, input Input) (Decision, 
 			return Denied(guardDecision.PolicyID, reasons...), nil
 		}
 		var tightenErr error
-		decision, tightenErr = tighten(decision, guardDecision)
+		decision, tightenErr = tighten(decision, guardDecision, input)
 		if tightenErr != nil {
 			return decision, tightenErr
 		}
@@ -78,8 +78,9 @@ func (g *GuardedProvider) Evaluate(ctx context.Context, input Input) (Decision, 
 // are accepted: a guard may lower the TTL cap, raise the approval count, supply
 // the approver for the raised count, or disable auto-sign. A guard can never
 // raise the cap, lower approvals, or re-enable auto-sign.
-func tighten(primary, guard Decision) (Decision, error) {
+func tighten(primary, guard Decision, in Input) (Decision, error) {
 	merged := primary
+	breakGlass := in.CertificatePurpose == string(domain.PurposeBreakGlassCache)
 	for _, reason := range guard.Reasons {
 		merged.Reasons = appendReason(merged.Reasons, reason)
 	}
@@ -87,7 +88,7 @@ func tighten(primary, guard Decision) (Decision, error) {
 		merged.TTLCap = guard.TTLCap
 	}
 	if guard.RequiredApprovals > merged.RequiredApprovals {
-		if guard.RequiredApprovals > 0 && guard.ApproverDeviceUUID == "" {
+		if guard.RequiredApprovals > 0 && guard.ApproverDeviceUUID == "" && !breakGlass {
 			return Denied(primary.PolicyID, appendReason(merged.Reasons, ReasonApproverNotResolved)...),
 				fmt.Errorf("%w: guard raised approvals without an approver", ErrProviderError)
 		}
@@ -112,7 +113,7 @@ func tighten(primary, guard Decision) (Decision, error) {
 	if guard.SingleDeviceMode {
 		merged.SingleDeviceMode = true
 	}
-	if merged.SingleDeviceMode && merged.RequiredApprovals != 1 {
+	if !breakGlass && merged.SingleDeviceMode && merged.RequiredApprovals != 1 {
 		return Denied(primary.PolicyID, ReasonSingleDeviceRequiresOne), nil
 	}
 	return merged, nil

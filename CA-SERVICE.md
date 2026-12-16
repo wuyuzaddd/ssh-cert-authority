@@ -15,12 +15,13 @@ S5 is implemented: `POST /v1/certificates`, `GET /v1/certificates/{id}`,
 approver routing/fallback, optimistic-concurrency decisions, ETag/long-poll
 status, and online signing through the S4 issuer.
 
-S12 BreakGlass entitlement management (T133) is implemented against
-`contract-v1.5.0`: `POST /v1/break-glass/entitlements`,
+S12 BreakGlass is implemented against `contract-v1.5.0`: entitlement management
+(T133) via `POST /v1/break-glass/entitlements`,
 `GET /v1/break-glass/entitlements/{entitlement_id}` and
-`POST /v1/break-glass/entitlements/{entitlement_id}/revoke`. Cache-certificate
-issuance/renewal and `BREAK_GLASS_ACTIVATION` timing enforcement remain S12
-follow-ups.
+`POST /v1/break-glass/entitlements/{entitlement_id}/revoke`, plus cache
+certificate issuance/renewal, atomic cache persistence and revocation/KRL
+integration (T134) through the existing `POST/GET /v1/certificates` endpoints.
+`BREAK_GLASS_ACTIVATION` timing enforcement remains an S12 follow-up.
 
 ## Layout
 
@@ -124,8 +125,9 @@ to the SHA-256 of the DER certificate.
 - A sweeper drops approval capability after 60 days without an approval or
   30 days without a heartbeat. `last_seen_at` / `last_approval_at` are updated by
   S5 via `AuthenticateDevice` / `RecordApprovalActivity`.
-- S2 only records KRL intent; S6 generates the OpenSSH KRL binary. S12 owns
-  populating `break_glass_cache`; S2 only clears it.
+- S2 only records KRL intent; S6 generates the OpenSSH KRL binary. S12/T134
+  populates `break_glass_cache` on real break-glass issuance; S2 clears it on
+  device revocation.
 
 Device-management audit events (`DEVICE_ENROLLED`, `DEVICE_REVOKED`,
 `APPROVAL_CAPABILITY_REVOKED`) are stored in `device_events`, not in the frozen
@@ -681,10 +683,10 @@ Evaluation never signs a certificate. The S5 API layer applies the returned
 `PrimaryApproverRoute` (typed route + `allow_cross_subject` snapshot),
 `ApproverDeviceUUIDs`, `ApproverFallback`, `ApproverFallbackEnabled` and
 `SingleDeviceMode`. `BreakGlassAllowed` is returned as a policy-output field;
-break-glass eligibility itself is enforced by policy TTL/deny rules and S1
-entitlement/TTL checks, not by a second S5 gate. S5 then stores `PolicyID` / `PolicyReasons` on the request.
-The audit outbox writes `Policy_ID`, `Policy_Decision` and `Policy_Reasons`
-with `REQUEST_RECEIVED`.
+the built-in provider denies with `BREAK_GLASS_NOT_ALLOWED` when disabled, and
+S5 additionally fails closed if an ALLOW decision omits the flag. S5 then
+stores `PolicyID` / `PolicyReasons` on the request. The audit outbox writes
+`Policy_ID`, `Policy_Decision` and `Policy_Reasons` with `REQUEST_RECEIVED`.
 
 YAML fields (top level unless noted):
 
@@ -745,7 +747,11 @@ Fail-closed rules:
   merely GUI-capable; single-device mode requires exactly one approval and every
   request/audit record carries `SINGLE_DEVICE_EXCEPTION` in `Policy_Reasons`.
 - BreakGlass must be explicitly enabled by defaults or a matching target group;
-  cache TTL is capped at 7 days and standard certificates at 60 minutes.
+  cache TTL is capped at 7 days (policy default 24h) and standard certificates at
+  60 minutes. For `BREAK_GLASS_CACHE`, entitlement authorization replaces
+  per-issuance human approval: `required_approvals` 0/1/2 and LocalGrant do not
+  block or alter issuance, while the policy `break_glass_allowed` denial and
+  provider errors remain fail-closed.
 
 YAML test vectors live in `internal/policy/testdata/` and run in CI:
 
@@ -796,12 +802,12 @@ by being too permissive.
   request is rejected with `FORBIDDEN`. S5 then applies
   `Decision.EffectiveTTL`, `RequiredApprovals`, `SingleDeviceMode`,
   `ApproverFallback`, `ApproverFallbackEnabled`, `ApproverDeviceUUID` and
-  `ApproverDeviceUUIDs`. `Decision.BreakGlassAllowed` is exposed as a policy-output
-  field and is not persisted separately; break-glass refusal remains
-  policy/TTL-driven, not an S5 gate. The routed approver is re-checked against the S2 device
-  table for GUI + `approval_capable` + Subject ownership.
+  `ApproverDeviceUUIDs`. `Decision.BreakGlassAllowed` is not persisted
+  separately; `BREAK_GLASS_CACHE` bypasses approval routing and fails closed if
+  an ALLOW decision lacks it. The routed approver is re-checked against the S2
+  device table for GUI + `approval_capable` + Subject ownership.
   The CA never signs offline and never issues a zero-approval request without
-  verified auto-sign authorization.
+  verified auto-sign authorization or an active BreakGlass entitlement.
 - `GET /v1/certificates/{id}` returns the current status, supports
   `If-None-Match`/`ETag` 304 and `wait_seconds` long polling up to 25 seconds.
   A certificate is returned only for `ISSUED`.
@@ -963,6 +969,44 @@ records are retained indefinitely and are never auto-deleted.
   `action`, `approved_by`, `reason`, revocation fields, count and result) to
   slog / the injectable management-audit hook.
 
+### BreakGlass cache issuance and renewal (S12 / T134)
+
+`BREAK_GLASS_CACHE` initial issuance and 6h renewal (a new request on the same
+`POST /v1/certificates` endpoint; no cache list/renewal endpoint or
+`replaces_request_id`) validate against the server clock:
+
+- Missing/empty `break_glass_entitlement_id` is `400 VALIDATION_FAILED`;
+  malformed/unknown ID or `SCHEDULED` entitlement is `422
+  BREAK_GLASS_ENTITLEMENT_INVALID`; revoked wins over expired (`422
+  BREAK_GLASS_ENTITLEMENT_REVOKED` / `BREAK_GLASS_ENTITLEMENT_EXPIRED`);
+  Subject mismatch is invalid; Target outside `target_uuids` is `422
+  BREAK_GLASS_TARGET_NOT_ALLOWED`. UUID comparisons are canonical
+  case-insensitive.
+- An ACTIVE entitlement plus policy `break_glass_allowed=true` sets
+  `RequiredApprovals=0` and internal `EntitlementApproved=true`, moving the
+  request directly `APPROVED` rev 1 (no approval row, LocalGrant or
+  APPROVAL_GRANTED/grant fields) and then `ISSUED` rev 2; only
+  `REQUEST_RECEIVED` and `CERTIFICATE_ISSUED` are emitted. Any presented
+  `local_grant` is ignored after JSON decoding.
+- `valid_after=now-30s`, `valid_before=now+effectiveTTL`, where effective TTL is
+  `min(requested, policy break_glass_ttl_cap_seconds, entitlement.ttl_seconds,
+  remaining window)`. Effective TTL/window below 300s or `valid_before >
+  entitlement.not_after` returns `422 BREAK_GLASS_ENTITLEMENT_INVALID`;
+  `now >= not_after` is EXPIRED. Requested `ttl_seconds` schema is unchanged.
+- `MarkIssued` inserts the `break_glass_cache` row
+  (`cache_id`, `entitlement_id`, authenticated initiator `device_uuid`,
+  `request_id`, `serial`, `ca_key_id`, `expires_at=valid_before`) in the same
+  transaction as the request transition and `CERTIFICATE_ISSUED` audit; failure
+  rolls back, and replay/failure never inserts. `IssuedCertificate` carries
+  `break_glass_entitlement_id` only for `BREAK_GLASS_CACHE`; legacy stored
+  cache certificates backfill it from the request row or fail closed with
+  `500 INTERNAL_ERROR`.
+- Entitlement revocation queues every unexpired cache serial for the next KRL
+  and soft-clears rows (expired rows are not queued); expiry stops renewal
+  without evicting unexpired cache certs; device revocation clears cache rows
+  and queues unexpired serials through the existing `clear_break_glass_cache`
+  path.
+
 ## Security invariants
 
 - Device UUIDs never enter certificate Principals, KeyID or Comment. Principals
@@ -974,7 +1018,7 @@ records are retained indefinitely and are never auto-deleted.
 - Device revocation invalidates both the device token (DB state check) and the
   mTLS certificate (TLS `VerifyConnection`), and queues unexpired certificate
   serials for the next KRL.
-- Offline issuance remains forbidden. `BREAK_GLASS_CACHE` requests still create
-  a normal request that needs an online approval and signing path until the
-  S12 cache issuance/renewal ticket wires entitlement authorization into that
-  flow.
+- Offline issuance remains forbidden. `BREAK_GLASS_CACHE` still requires the
+  online CA, an ACTIVE entitlement, policy `break_glass_allowed=true`, and the
+  entitlement Subject/Target/TTL/window constraints; entitlement approval
+  replaces per-issuance human approval but never bypasses those checks.

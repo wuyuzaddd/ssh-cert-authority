@@ -50,6 +50,15 @@ func writeDomainProblem(w http.ResponseWriter, r *http.Request, err error, ctx p
 	case errors.Is(err, domain.ErrDeviceNotApprovalCapable), errors.Is(err, domain.ErrForbidden):
 		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", "device is not allowed to perform this action")
 
+	case errors.Is(err, domain.ErrBreakGlassEntitlementInvalid):
+		writeProblem(w, r, http.StatusUnprocessableEntity, "BREAK_GLASS_ENTITLEMENT_INVALID", err.Error())
+	case errors.Is(err, domain.ErrBreakGlassEntitlementExpired):
+		writeProblem(w, r, http.StatusUnprocessableEntity, "BREAK_GLASS_ENTITLEMENT_EXPIRED", err.Error())
+	case errors.Is(err, domain.ErrBreakGlassEntitlementRevoked):
+		writeProblem(w, r, http.StatusUnprocessableEntity, "BREAK_GLASS_ENTITLEMENT_REVOKED", err.Error())
+	case errors.Is(err, domain.ErrBreakGlassTargetNotAllowed):
+		writeProblem(w, r, http.StatusUnprocessableEntity, "BREAK_GLASS_TARGET_NOT_ALLOWED", err.Error())
+
 	case errors.Is(err, domain.ErrInvalidRequest):
 		writeProblem(w, r, http.StatusUnprocessableEntity, "VALIDATION_FAILED", err.Error())
 

@@ -127,7 +127,8 @@ func (p *OPAProvider) toDecision(in Input, result opaResult) (Decision, error) {
 	if approver != "" && !domain.IsUUID(approver) {
 		return p.fail(errors.New("OPA approver_device_uuid must be a canonical UUID"))
 	}
-	if *result.RequiredApprovals > 0 && approver == "" {
+	if *result.RequiredApprovals > 0 && approver == "" &&
+		in.CertificatePurpose != string(domain.PurposeBreakGlassCache) {
 		return p.fail(errors.New("OPA ALLOW result needs approver_device_uuid when approvals are required"))
 	}
 	autoSign := false

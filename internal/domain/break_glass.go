@@ -116,6 +116,78 @@ func ValidBreakGlassEntitlementID(id string) bool {
 	return id != "" && len(id) <= 128 && entitlementPattern.MatchString(id)
 }
 
+// NormalizeBreakGlassEntitlementID canonicalizes UUID-shaped entitlement IDs to
+// lowercase so comparisons and storage lookup are case-insensitive. Opaque
+// non-UUID IDs keep their exact spelling.
+func NormalizeBreakGlassEntitlementID(id string) string {
+	if IsUUID(id) {
+		return strings.ToLower(id)
+	}
+	return id
+}
+
+// ValidateBreakGlassCacheAuthorization applies the frozen request-reference
+// precedence: status first (REVOKED wins over EXPIRED, SCHEDULED is invalid),
+// then canonical Subject binding, then Target membership. Comparisons are
+// case-insensitive for canonical UUIDs.
+func ValidateBreakGlassCacheAuthorization(e *BreakGlassEntitlement, subjectUUID, targetUUID string, now time.Time) error {
+	if e == nil {
+		return ErrBreakGlassEntitlementInvalid
+	}
+	switch DeriveBreakGlassEntitlementStatus(*e, now) {
+	case BreakGlassStatusRevoked:
+		return ErrBreakGlassEntitlementRevoked
+	case BreakGlassStatusExpired:
+		return ErrBreakGlassEntitlementExpired
+	case BreakGlassStatusScheduled:
+		return ErrBreakGlassEntitlementInvalid
+	case BreakGlassStatusActive:
+	default:
+		return ErrBreakGlassEntitlementInvalid
+	}
+	if !IsUUID(e.SubjectUUID) || !IsUUID(subjectUUID) || !strings.EqualFold(e.SubjectUUID, subjectUUID) {
+		return ErrBreakGlassEntitlementInvalid
+	}
+	if !IsUUID(targetUUID) {
+		return ErrBreakGlassTargetNotAllowed
+	}
+	for _, target := range e.TargetUUIDs {
+		if IsUUID(target) && strings.EqualFold(target, targetUUID) {
+			return nil
+		}
+	}
+	return ErrBreakGlassTargetNotAllowed
+}
+
+// EffectiveBreakGlassCacheTTL computes
+// min(requested, policyCap, entitlementTTL, remainingWindow) clamped to the
+// contract hard maximum. A zero/negative cap is treated as invalid (0).
+func EffectiveBreakGlassCacheTTL(requested, policyCap, entitlementTTL int, remaining time.Duration) int {
+	if requested <= 0 {
+		return 0
+	}
+	effective := requested
+	if effective > BreakGlassEntitlementMaxTTL {
+		effective = BreakGlassEntitlementMaxTTL
+	}
+	for _, cap := range []int{policyCap, entitlementTTL} {
+		if cap <= 0 {
+			return 0
+		}
+		if cap < effective {
+			effective = cap
+		}
+	}
+	if remaining <= 0 {
+		return 0
+	}
+	remainingSeconds := int(remaining / time.Second)
+	if remainingSeconds < effective {
+		effective = remainingSeconds
+	}
+	return effective
+}
+
 // ValidateBreakGlassEntitlementInput validates and normalizes a create input.
 // Field/character/UTF-8 rules mirror break-glass-entitlement.schema.json.
 func ValidateBreakGlassEntitlementInput(in BreakGlassEntitlementInput) (BreakGlassEntitlementInput, error) {
@@ -300,6 +372,7 @@ func (s *BreakGlassService) Create(ctx context.Context, in BreakGlassEntitlement
 // GetEntitlement loads an entitlement and recomputes its status. Invalid or
 // unknown IDs map to ErrBreakGlassEntitlementNotFound.
 func (s *BreakGlassService) GetEntitlement(ctx context.Context, entitlementID string) (*BreakGlassEntitlement, error) {
+	entitlementID = NormalizeBreakGlassEntitlementID(entitlementID)
 	if !ValidBreakGlassEntitlementID(entitlementID) {
 		return nil, ErrBreakGlassEntitlementNotFound
 	}
@@ -320,6 +393,7 @@ func (s *BreakGlassService) GetEntitlement(ctx context.Context, entitlementID st
 // per (entitlement, Idempotency-Key) without expiry; a new key on an already
 // revoked entitlement returns ErrBreakGlassEntitlementAlreadyRevoked.
 func (s *BreakGlassService) Revoke(ctx context.Context, entitlementID, reason, actor, idempotencyKey, requestHash string) (*BreakGlassEntitlementRevocationResponse, bool, error) {
+	entitlementID = NormalizeBreakGlassEntitlementID(entitlementID)
 	if !ValidBreakGlassEntitlementID(entitlementID) {
 		return nil, false, ErrBreakGlassEntitlementNotFound
 	}

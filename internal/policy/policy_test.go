@@ -300,6 +300,113 @@ func TestEvaluateBreakGlass(t *testing.T) {
 	})
 }
 
+func TestEvaluateBreakGlassApprovalBypassAndLocalGrantIgnored(t *testing.T) {
+	provider := loadDefaultPolicy(t, nil)
+
+	t.Run("required approvals zero without LocalGrant is allowed for break glass", func(t *testing.T) {
+		doc := copyDocument(t, provider)
+		zero := 0
+		allowAutoSign := true
+		doc.RequiredApprovals = &zero
+		doc.AutoSignAllowed = &allowAutoSign
+		for i := range doc.TargetGroups {
+			doc.TargetGroups[i].RequiredApprovals = nil
+			doc.TargetGroups[i].AutoSignAllowed = nil
+		}
+		p, err := NewYAMLProvider(doc, nil)
+		if err != nil {
+			t.Fatalf("provider: %v", err)
+		}
+		in := baseInput()
+		in.CertificatePurpose = "BREAK_GLASS_CACHE"
+		in.RequestedTTL = 3600 * time.Second
+		decision, err := p.Evaluate(context.Background(), in)
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if !decision.Allowed() {
+			t.Fatalf("break glass zero approvals denied: %s reasons=%v", decision.Effect, decision.Reasons)
+		}
+		if !decision.BreakGlassAllowed || decision.PolicyID != "default-v1" || decision.TTLCap != 7*24*time.Hour {
+			t.Fatalf("policy output lost break-glass fields: %+v", decision)
+		}
+		if decision.AutoSignAllowed {
+			t.Fatal("break glass must not use LocalGrant auto-sign")
+		}
+		if !contains(decision.Reasons, "BREAK_GLASS_ALLOWED") {
+			t.Fatalf("reasons = %v, want BREAK_GLASS_ALLOWED", decision.Reasons)
+		}
+	})
+
+	t.Run("required approvals two without approver and invalid LocalGrant is allowed", func(t *testing.T) {
+		doc := copyDocument(t, provider)
+		noSelf := false
+		doc.ApproverRouting.DefaultSelf = &noSelf
+		doc.ApproverRouting.Designated = ""
+		doc.ApproverRouting.DesignatedDeviceUUID = ""
+		doc.ApproverRouting.SecondaryDeviceUUIDs = nil
+		doc.ApproverRouting.Rules = nil
+		p, err := NewYAMLProvider(doc, nil)
+		if err != nil {
+			t.Fatalf("provider: %v", err)
+		}
+		in := baseInput()
+		in.CertificatePurpose = "BREAK_GLASS_CACHE"
+		in.InitiatorPlatform = "LINUX"
+		in.InitiatorClientType = "LINUX_HEADLESS"
+		in.InitiatorApprovalCapable = false
+		in.RequestedTTL = 3600 * time.Second
+		in.LocalGrantPresented = true
+		in.LocalGrantValid = false
+		decision, err := p.Evaluate(context.Background(), in)
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if !decision.Allowed() {
+			t.Fatalf("break glass two-person request denied: %s reasons=%v", decision.Effect, decision.Reasons)
+		}
+		if decision.RequiredApprovals != 2 || !decision.BreakGlassAllowed || decision.ApproverDeviceUUID != "" {
+			t.Fatalf("unexpected break-glass policy output: %+v", decision)
+		}
+		if contains(decision.Reasons, ReasonLocalGrantInvalid) || contains(decision.Reasons, ReasonApproverNotResolved) {
+			t.Fatalf("break-glass reasons leaked approval/grant gates: %v", decision.Reasons)
+		}
+	})
+
+	t.Run("break_glass_allowed false still fails closed", func(t *testing.T) {
+		in := baseInput()
+		in.TargetUUID = noBreakGlass
+		in.CertificatePurpose = "BREAK_GLASS_CACHE"
+		in.RequestedTTL = 3600 * time.Second
+		decision, err := provider.Evaluate(context.Background(), in)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertDenied(t, decision, ReasonBreakGlassNotAllowed)
+	})
+
+	t.Run("standard zero approval still requires LocalGrant", func(t *testing.T) {
+		doc := copyDocument(t, provider)
+		zero := 0
+		doc.RequiredApprovals = &zero
+		for i := range doc.TargetGroups {
+			doc.TargetGroups[i].RequiredApprovals = nil
+		}
+		p, err := NewYAMLProvider(doc, nil)
+		if err != nil {
+			t.Fatalf("provider: %v", err)
+		}
+		in := baseInput()
+		in.TargetUUID = devTarget
+		in.CMDBGroups = []string{"dev"}
+		decision, err := p.Evaluate(context.Background(), in)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertDenied(t, decision, ReasonLocalGrantRequired)
+	})
+}
+
 func TestEvaluateReportsBreakGlassAllowed(t *testing.T) {
 	provider := loadDefaultPolicy(t, nil)
 

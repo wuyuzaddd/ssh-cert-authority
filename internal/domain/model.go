@@ -233,6 +233,11 @@ type Request struct {
 	// verified a LocalGrant assertion. It is the sole gate that lets a
 	// RequiredApprovals==0 request move to APPROVED without human approval.
 	AutoSignAuthorized bool
+	// EntitlementApproved is the internal S12 BreakGlass mark. When true the
+	// request is already authorized by an ACTIVE entitlement and policy, so it
+	// moves directly to APPROVED without an approval row, LocalGrant or
+	// AutoSignAuthorized. It never emits APPROVAL_GRANTED/grant audit fields.
+	EntitlementApproved bool
 	// LocalGrantID is the verified (or rejected) grant identifier. It is audit
 	// metadata, never an authorization input on its own. LocalGrantVerified and
 	// LocalGrantFailure record the verifier outcome so the audit outbox can

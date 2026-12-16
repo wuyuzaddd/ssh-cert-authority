@@ -59,6 +59,11 @@ var (
 	ErrBreakGlassValidation                = errors.New("invalid break glass entitlement request")
 	ErrBreakGlassEntitlementNotFound       = errors.New("break glass entitlement not found")
 	ErrBreakGlassEntitlementAlreadyRevoked = errors.New("break glass entitlement is already revoked")
+	// S12 BreakGlass cache issuance authorization errors (HTTP 422 mapping).
+	ErrBreakGlassEntitlementInvalid = errors.New("break glass entitlement is invalid")
+	ErrBreakGlassEntitlementExpired = errors.New("break glass entitlement is expired")
+	ErrBreakGlassEntitlementRevoked = errors.New("break glass entitlement is revoked")
+	ErrBreakGlassTargetNotAllowed   = errors.New("target is not allowed by break glass entitlement")
 
 	// S7 audit ingestion and WORM export.
 	ErrAuditBatchTooLarge         = errors.New("audit batch exceeds 500 events")
