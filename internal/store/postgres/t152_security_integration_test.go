@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -89,9 +90,38 @@ func TestIntegrationT152ReadyzAndPostgresFailureFailClosed(t *testing.T) {
 	// Startup connectivity failure also fails closed without falling back.
 	badCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	badDSN := strings.Replace(dsn, "127.0.0.1", "127.0.0.1:1", 1)
+	badDSN, err := unreachablePostgresDSN(dsn)
+	if err != nil {
+		t.Fatalf("construct unreachable DSN: %v", err)
+	}
 	if _, err := postgres.Open(badCtx, badDSN); err == nil {
 		t.Fatal("postgres.Open succeeded against an unreachable address")
+	}
+}
+
+func unreachablePostgresDSN(dsn string) (string, error) {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme == "" || u.Host == "" {
+		return "", errors.New("postgres DSN must be a URL with scheme and host")
+	}
+	u.Host = "127.0.0.1:1"
+	return u.String(), nil
+}
+
+func TestT152UnreachablePostgresDSNReplacesHost(t *testing.T) {
+	got, err := unreachablePostgresDSN("postgres://test:test@postgres:5432/sshca?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "postgres://test:test@127.0.0.1:1/sshca?sslmode=disable"
+	if got != want {
+		t.Fatalf("unreachable DSN = %q, want %q", got, want)
+	}
+	if _, err := unreachablePostgresDSN("host=postgres port=5432 dbname=sshca"); err == nil {
+		t.Fatal("keyword DSN accepted, want URL parsing error")
 	}
 }
 
