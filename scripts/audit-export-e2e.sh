@@ -488,11 +488,22 @@ if [ "$create_status" != "202" ]; then
 fi
 
 # 4. Export the chain to a local temporary WORM directory and record the real
-# persisted DB chain head as the independent expected head.
+# persisted DB chain head as the independent expected head. The one-shot export
+# runs as the invoking host UID/GID so the 0600 WORM files it creates in the bind
+# mount stay host-owned and readable by the host-side Python verifier (CI runs
+# as a non-root host user). ca-entrypoint.sh runs without the root-only runtime
+# secrets because the DB DSN is passed explicitly instead.
+postgres_password="$(compose exec -T postgres sh -c 'cat /run/sshca-postgres/postgres-password')" ||
+  fail "unable to read Postgres password for ca-audit-export"
+export SSHCA_DATABASE_URL="postgres://sshca:${postgres_password}@postgres:5432/sshca?sslmode=disable"
+unset postgres_password
 compose run --rm --no-deps -T \
+  --user "$(id -u):$(id -g)" \
+  -e SSHCA_DATABASE_URL \
   --volume "$TMP/export:/export" \
   ca ca-audit-export -action export -dir /export -limit 100 >"$TMP/export-result.txt" ||
   fail "ca-audit-export failed"
+unset SSHCA_DATABASE_URL
 cat "$TMP/export-result.txt"
 grep -Eq 'exported=5 failed=0' "$TMP/export-result.txt" ||
   fail "export did not report exported=5 failed=0"

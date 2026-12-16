@@ -146,7 +146,9 @@ through `POST /v1/certificates`, uploads signed device audit batches containing
 BreakGlass activation success/failure and timing-invalid per-event rejections,
 replays the batch idempotently, and exports the chain with `ca-audit-export`
 (baked into the compose CA image together with `ca-audit-verify`) to a private
-0700 local temporary directory mounted into the one-shot container. A
+0700 local temporary directory mounted into the one-shot container. The export
+process runs with the invoking host UID/GID, so the 0600 export files remain
+host-owned and readable by the non-root CI host user. A
 host-side Python check independently verifies manifest ordering, SHA-256
 sidecars, file headers/anchor/head, canonical bytes and batch_hash/signature
 metadata fields, record-hash chain recomputation, accepted event ID order and
