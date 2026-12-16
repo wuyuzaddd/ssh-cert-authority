@@ -15,6 +15,13 @@ S5 is implemented: `POST /v1/certificates`, `GET /v1/certificates/{id}`,
 approver routing/fallback, optimistic-concurrency decisions, ETag/long-poll
 status, and online signing through the S4 issuer.
 
+S12 BreakGlass entitlement management (T133) is implemented against
+`contract-v1.5.0`: `POST /v1/break-glass/entitlements`,
+`GET /v1/break-glass/entitlements/{entitlement_id}` and
+`POST /v1/break-glass/entitlements/{entitlement_id}/revoke`. Cache-certificate
+issuance/renewal and `BREAK_GLASS_ACTIVATION` timing enforcement remain S12
+follow-ups.
+
 ## Layout
 
 ```text
@@ -24,7 +31,7 @@ cmd/ca-admin          S6 management CLI: CA keys, bundles and KRL export
 cmd/ca-audit-verify   offline verifier for the S7 audit hash chain JSONL export
 internal/admin        S6 management planner and dry-run checks
 cmd/ca-audit-export   S7 audit WORM export/retry, retention purge and verification worker
-internal/api          contract-shaped HTTP routing; S2 device + S5 certificate/approval handlers
+internal/api          contract-shaped HTTP routing; S2/S5/S12 handlers
 internal/audit        audit event model + WORM/SIEM hook boundary
 internal/config       environment configuration
 internal/deviceca     internal X.509 device CA for mTLS client certificates
@@ -595,9 +602,10 @@ service refuses to start without them. Environment variables:
 | `SSHCA_GCP_KMS_KEY_NAME` | GCP KMS key resource |
 
 `/healthz` is liveness; `/readyz` checks Postgres. S2 device, S5
-certificate/approval, S6 trust/KRL and S7 audit ingestion/WORM routes are
-implemented; the audit endpoint returns `501` only when no audit service is
-wired (as in the routing skeleton tests).
+certificate/approval, S6 trust/KRL, S7 audit ingestion/WORM and S12 BreakGlass
+entitlement routes are implemented; unconfigured services (including the S12
+entitlement routes when no `BreakGlassOptions` service is wired) return the
+contract `501` stub.
 
 An `EXPIRED` request remains readable through `SSHCA_REQUEST_RETENTION_SECONDS`;
 after the cleanup worker purges it, polling returns `410 REQUEST_EXPIRED`.
@@ -910,6 +918,51 @@ ca-admin krl export --output revoked_keys
   served by `GET /v1/revocations/krl` and is parseable with
   `ssh-keygen -Q -l -f revoked_keys`.
 
+## BreakGlass entitlement management (S12 / T133)
+
+The CA CI contract pin is `contract-v1.5.0`. Migration
+`0016_s12_break_glass_entitlements.sql` adds
+`break_glass_entitlements.reason` / `revocation_reason` and
+`break_glass_cache.entitlement_id` with a partial uncleared index. Entitlement
+records are retained indefinitely and are never auto-deleted.
+
+- `POST /v1/break-glass/entitlements` requires mTLS + `adminToken` and a
+  mandatory `Idempotency-Key`; it validates the v1.5 schema (UUID subject and
+  1–5 unique targets, TTL 300–604800s, `not_before < not_after`, window
+  ≤1296000s, `approved_by` 1–256 / `reason` 1–1024 with no NUL/CR/LF) and
+  returns `201` with the bare entitlement. `entitlement_id` is a server-generated
+  UUID; `created_at` comes from the CA clock.
+- `GET /v1/break-glass/entitlements/{entitlement_id}` accepts either an admin
+  token (any entitlement) or a device token whose registered Subject matches
+  `subject_uuid` (targets are not checked). Unknown IDs, invalid IDs and
+  Subject mismatches all return `404 BREAK_GLASS_ENTITLEMENT_NOT_FOUND`.
+- `POST /v1/break-glass/entitlements/{entitlement_id}/revoke` requires mTLS +
+  `adminToken` and a mandatory `Idempotency-Key` with body `{reason}` (1–1024,
+  no NUL/CR/LF). In one transaction it loads the entitlement, atomically marks
+  `revoked_at=now` / `revocation_reason=reason`, queues every unexpired
+  uncleared cache certificate under the entitlement via
+  `CreatePendingRevocation` (and the existing `CERTIFICATE_REVOKED` audit path
+  when `request_id` is present), counts only newly inserted serials, and
+  soft-clears all uncleared cache rows for the entitlement (expired rows are
+  cleared but not queued; rows are never deleted). Any failure rolls back the
+  whole transaction. A new key on an already-revoked entitlement returns `409
+  BREAK_GLASS_ENTITLEMENT_ALREADY_REVOKED`.
+- `status` is derived on every read, create response and replay:
+  `revoked_at != nil => REVOKED`; else `now < not_before => SCHEDULED`;
+  `not_before <= now < not_after => ACTIVE`; else `EXPIRED`. `now ==
+  not_before` is ACTIVE and `now == not_after` is EXPIRED.
+- Create and revoke idempotency scopes are persistent (no 24h expiry):
+  `createBreakGlassEntitlement` and
+  `revokeBreakGlassEntitlement:<entitlement_id>`. Same key + same request body
+  replays the stored result (create `201`, revoke `200`, including after
+  revocation) with `status` recomputed; same key + different body is `409
+  IDEMPOTENCY_CONFLICT`.
+- Create/revoke do not add a contract `AuditEvent` type or write management
+  rows to `audit_events`. After a successful transaction the CA emits an
+  internal structured management audit record (`actor`, `entitlement_id`,
+  `action`, `approved_by`, `reason`, revocation fields, count and result) to
+  slog / the injectable management-audit hook.
+
 ## Security invariants
 
 - Device UUIDs never enter certificate Principals, KeyID or Comment. Principals
@@ -922,4 +975,6 @@ ca-admin krl export --output revoked_keys
   mTLS certificate (TLS `VerifyConnection`), and queues unexpired certificate
   serials for the next KRL.
 - Offline issuance remains forbidden. `BREAK_GLASS_CACHE` requests still create
-  a normal request that needs an online approval and signing path.
+  a normal request that needs an online approval and signing path until the
+  S12 cache issuance/renewal ticket wires entitlement authorization into that
+  flow.

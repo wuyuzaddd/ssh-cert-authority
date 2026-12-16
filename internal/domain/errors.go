@@ -55,6 +55,11 @@ var (
 	ErrTooManyCAKeys           = errors.New("bundle supports at most 16 CA keys")
 	ErrKRLInvalidRevocation    = errors.New("KRL revocation references an unknown CA key or invalid serial")
 
+	// S12 BreakGlass entitlement management.
+	ErrBreakGlassValidation                = errors.New("invalid break glass entitlement request")
+	ErrBreakGlassEntitlementNotFound       = errors.New("break glass entitlement not found")
+	ErrBreakGlassEntitlementAlreadyRevoked = errors.New("break glass entitlement is already revoked")
+
 	// S7 audit ingestion and WORM export.
 	ErrAuditBatchTooLarge         = errors.New("audit batch exceeds 500 events")
 	ErrAuditBatchInvalid          = errors.New("audit batch is invalid")

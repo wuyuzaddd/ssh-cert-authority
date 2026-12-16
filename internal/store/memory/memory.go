@@ -25,12 +25,13 @@ type state struct {
 	chainLastSeq  int64
 	chainLastHash string
 
-	subjects           map[string]*domain.Subject
-	devices            map[string]*domain.Device
-	enrollmentTokens   map[string]*domain.EnrollmentToken
-	deviceEvents       []domain.DeviceEvent
-	pendingRevocations map[string]*domain.PendingRevocation
-	breakGlassCache    map[string]*domain.BreakGlassCacheEntry
+	subjects               map[string]*domain.Subject
+	devices                map[string]*domain.Device
+	enrollmentTokens       map[string]*domain.EnrollmentToken
+	deviceEvents           []domain.DeviceEvent
+	pendingRevocations     map[string]*domain.PendingRevocation
+	breakGlassCache        map[string]*domain.BreakGlassCacheEntry
+	breakGlassEntitlements map[string]*domain.BreakGlassEntitlement
 
 	caKeys            map[string]*domain.CAKey
 	bundles           []*domain.Bundle
@@ -56,18 +57,19 @@ func New() *Store {
 	return &Store{
 		mu: &sync.Mutex{},
 		state: &state{
-			requests:           make(map[string]*domain.Request),
-			approvals:          make(map[string][]domain.Approval),
-			idem:               make(map[string]domain.IdempotencyRecord),
-			chainLastHash:      audit.GenesisHash,
-			subjects:           make(map[string]*domain.Subject),
-			devices:            make(map[string]*domain.Device),
-			enrollmentTokens:   make(map[string]*domain.EnrollmentToken),
-			pendingRevocations: make(map[string]*domain.PendingRevocation),
-			breakGlassCache:    make(map[string]*domain.BreakGlassCacheEntry),
-			caKeys:             make(map[string]*domain.CAKey),
-			auditBatches:       make(map[string]*domain.AuditBatch),
-			auditTombstones:    make(map[string]*domain.AuditEventTombstone),
+			requests:               make(map[string]*domain.Request),
+			approvals:              make(map[string][]domain.Approval),
+			idem:                   make(map[string]domain.IdempotencyRecord),
+			chainLastHash:          audit.GenesisHash,
+			subjects:               make(map[string]*domain.Subject),
+			devices:                make(map[string]*domain.Device),
+			enrollmentTokens:       make(map[string]*domain.EnrollmentToken),
+			pendingRevocations:     make(map[string]*domain.PendingRevocation),
+			breakGlassCache:        make(map[string]*domain.BreakGlassCacheEntry),
+			breakGlassEntitlements: make(map[string]*domain.BreakGlassEntitlement),
+			caKeys:                 make(map[string]*domain.CAKey),
+			auditBatches:           make(map[string]*domain.AuditBatch),
+			auditTombstones:        make(map[string]*domain.AuditEventTombstone),
 		},
 	}
 }
@@ -91,26 +93,27 @@ func (s *Store) WithTx(ctx context.Context, fn func(domain.Repository) error) er
 
 func cloneState(in *state) *state {
 	out := &state{
-		requests:           make(map[string]*domain.Request, len(in.requests)),
-		approvals:          make(map[string][]domain.Approval, len(in.approvals)),
-		idem:               make(map[string]domain.IdempotencyRecord, len(in.idem)),
-		events:             append([]audit.Event(nil), in.events...),
-		chainLastSeq:       in.chainLastSeq,
-		chainLastHash:      in.chainLastHash,
-		subjects:           make(map[string]*domain.Subject, len(in.subjects)),
-		devices:            make(map[string]*domain.Device, len(in.devices)),
-		enrollmentTokens:   make(map[string]*domain.EnrollmentToken, len(in.enrollmentTokens)),
-		deviceEvents:       append([]domain.DeviceEvent(nil), in.deviceEvents...),
-		pendingRevocations: make(map[string]*domain.PendingRevocation, len(in.pendingRevocations)),
-		breakGlassCache:    make(map[string]*domain.BreakGlassCacheEntry, len(in.breakGlassCache)),
-		caKeys:             make(map[string]*domain.CAKey, len(in.caKeys)),
-		bundles:            cloneBundles(in.bundles),
-		krlVersions:        cloneKRLVersions(in.krlVersions),
-		trustEvents:        cloneTrustEvents(in.trustEvents),
-		auditBatches:       make(map[string]*domain.AuditBatch, len(in.auditBatches)),
-		auditTombstones:    make(map[string]*domain.AuditEventTombstone, len(in.auditTombstones)),
-		nextBundleVersion:  in.nextBundleVersion,
-		nextKRLVersion:     in.nextKRLVersion,
+		requests:               make(map[string]*domain.Request, len(in.requests)),
+		approvals:              make(map[string][]domain.Approval, len(in.approvals)),
+		idem:                   make(map[string]domain.IdempotencyRecord, len(in.idem)),
+		events:                 append([]audit.Event(nil), in.events...),
+		chainLastSeq:           in.chainLastSeq,
+		chainLastHash:          in.chainLastHash,
+		subjects:               make(map[string]*domain.Subject, len(in.subjects)),
+		devices:                make(map[string]*domain.Device, len(in.devices)),
+		enrollmentTokens:       make(map[string]*domain.EnrollmentToken, len(in.enrollmentTokens)),
+		deviceEvents:           append([]domain.DeviceEvent(nil), in.deviceEvents...),
+		pendingRevocations:     make(map[string]*domain.PendingRevocation, len(in.pendingRevocations)),
+		breakGlassCache:        make(map[string]*domain.BreakGlassCacheEntry, len(in.breakGlassCache)),
+		breakGlassEntitlements: make(map[string]*domain.BreakGlassEntitlement, len(in.breakGlassEntitlements)),
+		caKeys:                 make(map[string]*domain.CAKey, len(in.caKeys)),
+		bundles:                cloneBundles(in.bundles),
+		krlVersions:            cloneKRLVersions(in.krlVersions),
+		trustEvents:            cloneTrustEvents(in.trustEvents),
+		auditBatches:           make(map[string]*domain.AuditBatch, len(in.auditBatches)),
+		auditTombstones:        make(map[string]*domain.AuditEventTombstone, len(in.auditTombstones)),
+		nextBundleVersion:      in.nextBundleVersion,
+		nextKRLVersion:         in.nextKRLVersion,
 	}
 	for k, v := range in.auditBatches {
 		out.auditBatches[k] = cloneAuditBatch(v)
@@ -142,6 +145,9 @@ func cloneState(in *state) *state {
 	}
 	for k, v := range in.breakGlassCache {
 		out.breakGlassCache[k] = clone(v)
+	}
+	for k, v := range in.breakGlassEntitlements {
+		out.breakGlassEntitlements[k] = clone(v)
 	}
 	for k, v := range in.caKeys {
 		out.caKeys[k] = clone(v)

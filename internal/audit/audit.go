@@ -43,6 +43,7 @@ const (
 	EventTypeRequestExpired        EventType = "REQUEST_EXPIRED"
 	EventTypeRequestCancelled      EventType = "REQUEST_CANCELLED"
 	EventTypeCertificateRevoked    EventType = "CERTIFICATE_REVOKED"
+	EventTypeBreakGlassActivation  EventType = "BREAK_GLASS_ACTIVATION"
 )
 
 // Event is one immutable outbox record. Payload is the canonical JSON object
