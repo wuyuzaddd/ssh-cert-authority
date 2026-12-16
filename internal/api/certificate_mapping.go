@@ -404,14 +404,6 @@ func failureFromSigner(err error) domain.Failure {
 	return domain.Failure{Code: contractCode, Message: message, Retryable: signer.IsRetryable(err)}
 }
 
-func truncate(s string, max int) string {
-	runes := []rune(s)
-	if len(runes) <= max {
-		return s
-	}
-	return string(runes[:max])
-}
-
 // localGrantFromContract maps the frozen wire object to the verifier's input.
 // The signature stays opaque; only the LocalGrant verifier interprets it.
 func localGrantFromContract(in contract.LocalGrant) localgrant.Grant {

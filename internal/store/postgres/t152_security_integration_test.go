@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -50,6 +51,13 @@ func TestIntegrationT152ReadyzAndPostgresFailureFailClosed(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("ready with unavailable Postgres = %d, want 503: %s", rec.Code, rec.Body.String())
 	}
+	var readyProblem api.Problem
+	if err := json.Unmarshal(rec.Body.Bytes(), &readyProblem); err != nil {
+		t.Fatalf("decode readyz problem: %v (%s)", err, rec.Body.String())
+	}
+	if readyProblem.Code != "SERVICE_UNAVAILABLE" || readyProblem.Detail != "service not ready" {
+		t.Fatalf("readyz problem = %+v, want stable SERVICE_UNAVAILABLE", readyProblem)
+	}
 	if strings.Contains(rec.Body.String(), "password") || strings.Contains(rec.Body.String(), "pool") {
 		t.Fatalf("readyz 503 leaked storage detail: %s", rec.Body.String())
 	}
@@ -84,6 +92,39 @@ func TestIntegrationT152ReadyzAndPostgresFailureFailClosed(t *testing.T) {
 	badDSN := strings.Replace(dsn, "127.0.0.1", "127.0.0.1:1", 1)
 	if _, err := postgres.Open(badCtx, badDSN); err == nil {
 		t.Fatal("postgres.Open succeeded against an unreachable address")
+	}
+}
+
+func TestIntegrationT152StorageCancellationDistinctFromOutage(t *testing.T) {
+	store, _ := integrationStore(t)
+	ctx := context.Background()
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := store.GetRequest(canceled, "e1520000-0000-4000-8000-000000000101"); !errors.Is(err, context.Canceled) || errors.Is(err, domain.ErrStorageUnavailable) {
+		t.Fatalf("canceled query error = %v, want context.Canceled distinct from ErrStorageUnavailable", err)
+	}
+	if err := store.WithTx(canceled, func(domain.Repository) error {
+		t.Fatal("transaction callback ran with a canceled context")
+		return nil
+	}); !errors.Is(err, context.Canceled) || errors.Is(err, domain.ErrStorageUnavailable) {
+		t.Fatalf("canceled transaction error = %v, want context.Canceled distinct from ErrStorageUnavailable", err)
+	}
+
+	deadline, stop := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer stop()
+	if _, err := store.GetRequest(deadline, "e1520000-0000-4000-8000-000000000102"); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, domain.ErrStorageUnavailable) {
+		t.Fatalf("expired deadline query error = %v, want context.DeadlineExceeded distinct from ErrStorageUnavailable", err)
+	}
+
+	// A genuinely unavailable store still returns the storage sentinel.
+	broken, err := postgres.Open(ctx, os.Getenv("SSHCA_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken.Close()
+	if _, err := broken.GetRequest(ctx, "e1520000-0000-4000-8000-000000000103"); err == nil || !errors.Is(err, domain.ErrStorageUnavailable) {
+		t.Fatalf("closed store error = %v, want ErrStorageUnavailable", err)
 	}
 }
 

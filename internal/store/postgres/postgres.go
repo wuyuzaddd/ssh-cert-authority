@@ -59,11 +59,22 @@ func wrapStorageError(err error) error {
 	if errors.Is(err, domain.ErrStorageUnavailable) {
 		return err
 	}
+	// Cancellation and request deadlines are caller lifecycle outcomes, not a
+	// storage outage. Propagate them unchanged so callers map them explicitly
+	// instead of misreporting a client cancellation as a 503 database failure.
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	// A missing row is a normal repository outcome, not a storage outage.
+	if errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
 	return &storageUnavailableError{err: err}
 }
 
 // unavailableQuerier wraps every pool/transaction query so connection,
 // timeout and pool-closed errors all surface as domain.ErrStorageUnavailable.
+// Context cancellation/deadline errors and pgx.ErrNoRows are preserved as-is.
 type unavailableQuerier struct{ q querier }
 
 func (u unavailableQuerier) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {

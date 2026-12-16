@@ -198,6 +198,9 @@ func authorizeBreakGlassRead(w http.ResponseWriter, r *http.Request, opts BreakG
 	}
 	device, err := opts.Devices.AuthenticateDevice(r.Context(), token, fingerprint)
 	if err != nil {
+		if writeCancellationProblem(w, r, err) {
+			return "", false, false
+		}
 		switch {
 		case errors.Is(err, domain.ErrDeviceTokenInvalid), errors.Is(err, domain.ErrDeviceNotFound):
 			writeProblem(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "device token is invalid or revoked")
@@ -212,6 +215,9 @@ func authorizeBreakGlassRead(w http.ResponseWriter, r *http.Request, opts BreakG
 }
 
 func writeBreakGlassProblem(w http.ResponseWriter, r *http.Request, err error) {
+	if writeCancellationProblem(w, r, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrStorageUnavailable):
 		writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "storage service unavailable")

@@ -1203,12 +1203,15 @@ records are retained indefinitely and are never auto-deleted.
   `role=cli`, approver tokens carry `auth_time` plus the device UUID/AMR, and
   admin/device/approver roles/audiences/issuers are not interchangeable.
   Admin management calls still require mTLS. Device/approver tokens are bound
-  to the registered device mTLS fingerprint, and non-self device queries return
-  the same 404 as a missing device.
+  to the registered device mTLS fingerprint (empty or corrupt stored
+  fingerprints fail closed), and non-self device queries return the same 404 as
+  a missing device.
 - Signer, policy-provider and storage failures fail closed with stable problem
   messages; raw KMS/OPA/Postgres error text (which may contain internal URLs or
   credentials) is not returned to clients or written to audit events. Postgres
-  connection loss maps to `503 SERVICE_UNAVAILABLE` and `/readyz` returns 503.
+  connection loss maps to `503 SERVICE_UNAVAILABLE` and `/readyz` returns 503;
+  caller cancellation/request deadlines are propagated and mapped explicitly
+  (408/504) instead of being reported as a storage outage.
 - Offline issuance remains forbidden. `BREAK_GLASS_CACHE` still requires the
   online CA, an ACTIVE entitlement, policy `break_glass_allowed=true`, and the
   entitlement Subject/Target/TTL/window constraints; entitlement approval

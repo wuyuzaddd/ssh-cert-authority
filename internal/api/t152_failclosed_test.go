@@ -370,3 +370,78 @@ func TestT152AuditAndLogsRedactionScan(t *testing.T) {
 		}
 	}
 }
+
+// t152RoundTripFunc lets a test exercise the real OPAProvider transport error
+// path with an emulated provider error that embeds a secret URL and token.
+type t152RoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f t152RoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestT152RealOPAProviderErrorRedactsHTTPAndAuditPolicyReasons(t *testing.T) {
+	secretURL := "http://user:super-secret-password@opa.internal:8181/v1/data/sshca/decision"
+	provider, err := policy.NewOPAProvider(policy.OPAConfig{
+		URL: secretURL,
+		Client: &http.Client{Transport: t152RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("Post %q: dial tcp opa.internal:8181: Authorization: Bearer provider-token", secretURL)
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newS5HarnessWithOptions(t, 1, func(opts *CertificateOptions) {
+		opts.Policy = provider
+	})
+
+	resp, payload := h.request(http.MethodPost, "/v1/certificates", "dev:"+s5Initiator,
+		createBody(s5Approver1), map[string]string{"Idempotency-Key": "t152-real-opa-error-0001"})
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503: %s", resp.StatusCode, payload)
+	}
+	problem := requireProblemCode(t, resp, payload, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE")
+	if problem.Detail != "policy provider unavailable" {
+		t.Fatalf("detail = %q, want sanitized policy provider unavailable", problem.Detail)
+	}
+	for _, secret := range []string{"super-secret-password", "provider-token", "Bearer", "opa.internal:8181"} {
+		if strings.Contains(string(payload), secret) {
+			t.Fatalf("policy error response leaked %q: %s", secret, payload)
+		}
+	}
+
+	var requestID string
+	sawPolicyReasons := 0
+	for _, event := range h.store.Events() {
+		if event.EventType == audit.EventTypeRequestReceived {
+			requestID = event.RequestID
+		}
+		body := string(event.Payload)
+		for _, secret := range []string{"super-secret-password", "provider-token", "opa.internal:8181"} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("audit event %s leaked %q: %s", event.EventType, secret, body)
+			}
+		}
+		var eventPayload map[string]any
+		if err := json.Unmarshal(event.Payload, &eventPayload); err != nil {
+			t.Fatal(err)
+		}
+		if reasons, ok := eventPayload["Policy_Reasons"]; ok {
+			sawPolicyReasons++
+			list, ok := reasons.([]any)
+			if !ok || len(list) != 1 || list[0] != policy.ReasonProviderUnavailable {
+				t.Fatalf("audit event %s Policy_Reasons = %#v, want [%s]", event.EventType, reasons, policy.ReasonProviderUnavailable)
+			}
+		}
+	}
+	if requestID == "" || sawPolicyReasons == 0 {
+		t.Fatalf("audit events did not persist Policy_Reasons (requestID=%q saw=%d)", requestID, sawPolicyReasons)
+	}
+	req, err := h.store.GetRequest(context.Background(), requestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(req.PolicyReasons) != 1 || req.PolicyReasons[0] != policy.ReasonProviderUnavailable {
+		t.Fatalf("persisted PolicyReasons = %v, want [%s]", req.PolicyReasons, policy.ReasonProviderUnavailable)
+	}
+	if req.Status != domain.StatusDenied {
+		t.Fatalf("request status = %s, want DENIED", req.Status)
+	}
+}

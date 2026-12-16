@@ -52,6 +52,34 @@ func t152DeviceClaims(deviceUUID, fp string) map[string]any {
 	}
 }
 
+func t152TamperSignature(t *testing.T, token string) string {
+	t.Helper()
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	idx := strings.IndexByte(alphabet, token[len(token)-1])
+	if idx < 0 {
+		t.Fatalf("token has invalid base64url final character: %q", token[len(token)-1])
+	}
+	return token[:len(token)-1] + string(alphabet[(idx+4)%len(alphabet)])
+}
+
+func t152AdminClaims() map[string]any {
+	now := time.Now().UTC()
+	return map[string]any{
+		"sub": "admin@corp.example.com", "aud": "sshca-admin", "role": "admin",
+		"iss": "sshca", "iat": now.Unix(), "exp": now.Add(time.Minute).Unix(), "jti": "t152-admin-jti",
+	}
+}
+
+func t152ApproverClaims(deviceUUID, fp string) map[string]any {
+	now := time.Now().UTC()
+	return map[string]any{
+		"sub": "CORP\\alice", "aud": "sshca-approver", "role": "approver",
+		"device_uuid": deviceUUID, "amr": "WINDOWS_HELLO",
+		"auth_time": now.Unix(), "mtls_fingerprint_sha256": fp, "iss": "sshca",
+		"iat": now.Unix(), "exp": now.Add(time.Minute).Unix(), "jti": "t152-approver-jti",
+	}
+}
+
 func t152Problem(t *testing.T, raw []byte) api.Problem {
 	t.Helper()
 	var problem api.Problem
@@ -205,6 +233,121 @@ func TestT152TLSBoundaryAndTokenNegatives(t *testing.T) {
 		requireProblemCode(t, raw, "UNAUTHENTICATED")
 	})
 
+	t.Run("admin and approver HTTP token negative matrices", func(t *testing.T) {
+		now := time.Now().UTC()
+		baseHeader := map[string]any{"alg": "HS256", "typ": "JWT"}
+		adminPath := "/v1/devices/" + deviceA + "/revoke"
+		revokeBody := []byte(`{"reason":"stolen"}`)
+		approverPath := "/v1/approvals/pending"
+
+		adminCases := []struct {
+			name  string
+			token string
+		}{
+			{"expired", t152JWT(t, baseHeader, func() map[string]any {
+				c := t152AdminClaims()
+				c["exp"] = now.Add(-time.Second).Unix()
+				return c
+			}())},
+			{"tampered", t152TamperSignature(t, t152JWT(t, baseHeader, t152AdminClaims()))},
+			{"wrong issuer", t152JWT(t, baseHeader, func() map[string]any {
+				c := t152AdminClaims()
+				c["iss"] = "evil"
+				return c
+			}())},
+			{"wrong audience", t152JWT(t, baseHeader, func() map[string]any {
+				c := t152AdminClaims()
+				c["aud"] = "sshca-approver"
+				return c
+			}())},
+			{"wrong role", t152JWT(t, baseHeader, func() map[string]any {
+				c := t152AdminClaims()
+				c["role"] = "approver"
+				return c
+			}())},
+			{"device token as admin", enrolledA.DeviceToken},
+			{"approver token as admin", func() string {
+				tok, _, err := h.tokens.IssueApproverToken("CORP\\alice", deviceA, "WINDOWS_HELLO", fpA)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return tok
+			}()},
+		}
+		for i, tc := range adminCases {
+			t.Run("admin "+tc.name, func(t *testing.T) {
+				code, raw := h.do(clientA, http.MethodPost, adminPath, tc.token, revokeBody, "t152-admin-neg-"+string(rune('a'+i))+"001")
+				if code != http.StatusUnauthorized {
+					t.Fatalf("status = %d, want 401: %s", code, raw)
+				}
+				requireProblemCode(t, raw, "UNAUTHENTICATED")
+				device, err := h.store.GetDevice(context.Background(), deviceA)
+				if err != nil || device.Revoked() {
+					t.Fatalf("rejected admin token revoked device: %+v err=%v", device, err)
+				}
+			})
+		}
+
+		approverCases := []struct {
+			name  string
+			token string
+		}{
+			{"expired", t152JWT(t, baseHeader, func() map[string]any {
+				c := t152ApproverClaims(deviceA, fpA)
+				c["exp"] = now.Add(-time.Second).Unix()
+				return c
+			}())},
+			{"tampered", t152TamperSignature(t, t152JWT(t, baseHeader, t152ApproverClaims(deviceA, fpA)))},
+			{"wrong issuer", t152JWT(t, baseHeader, func() map[string]any {
+				c := t152ApproverClaims(deviceA, fpA)
+				c["iss"] = "evil"
+				return c
+			}())},
+			{"wrong audience", t152JWT(t, baseHeader, func() map[string]any {
+				c := t152ApproverClaims(deviceA, fpA)
+				c["aud"] = "sshca-admin"
+				return c
+			}())},
+			{"wrong role", t152JWT(t, baseHeader, func() map[string]any {
+				c := t152ApproverClaims(deviceA, fpA)
+				c["role"] = "admin"
+				return c
+			}())},
+			{"future auth_time", t152JWT(t, baseHeader, func() map[string]any {
+				c := t152ApproverClaims(deviceA, fpA)
+				c["auth_time"] = now.Add(2 * time.Minute).Unix()
+				return c
+			}())},
+			{"missing auth_time", t152JWT(t, baseHeader, func() map[string]any {
+				c := t152ApproverClaims(deviceA, fpA)
+				delete(c, "auth_time")
+				return c
+			}())},
+			{"device token as approver", enrolledA.DeviceToken},
+			{"admin token as approver", h.adminTok},
+		}
+		for _, tc := range approverCases {
+			t.Run("approver "+tc.name, func(t *testing.T) {
+				code, raw := h.do(clientA, http.MethodGet, approverPath, tc.token, nil, "")
+				if code != http.StatusUnauthorized {
+					t.Fatalf("status = %d, want 401: %s", code, raw)
+				}
+				requireProblemCode(t, raw, "UNAUTHENTICATED")
+			})
+		}
+
+		// Approver token is not accepted by the device-status verifier.
+		approverToken, _, err := h.tokens.IssueApproverToken("CORP\\alice", deviceA, "WINDOWS_HELLO", fpA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, raw := h.do(clientA, http.MethodGet, statusPathA, approverToken, nil, "")
+		if code != http.StatusUnauthorized {
+			t.Fatalf("approver token on device status status = %d, want 401: %s", code, raw)
+		}
+		requireProblemCode(t, raw, "UNAUTHENTICATED")
+	})
+
 	t.Run("replay semantics are bound to mTLS and device state", func(t *testing.T) {
 		for i := 0; i < 2; i++ {
 			code, raw := h.do(clientA, http.MethodGet, statusPathA, enrolledA.DeviceToken, nil, "")
@@ -325,6 +468,37 @@ func TestT152TLSBoundaryAndTokenNegatives(t *testing.T) {
 		code, raw = h.do(clientA, http.MethodGet, "/v1/approvals/pending", mismatched, nil, "")
 		if code != http.StatusUnauthorized {
 			t.Fatalf("approver token stored-binding mismatch status = %d, want 401: %s", code, raw)
+		}
+
+		// Empty or corrupt stored device fingerprints must fail closed for
+		// both approver and device mTLS authentication.
+		hCorrupt := newTLSHarness(t)
+		corruptID := "d1520000-0000-4000-8000-0000000000d4"
+		enrolledC, keyC, fpC := t152EnrollGUI(t, hCorrupt, corruptID, "t152-enroll-c-0001")
+		clientC := hCorrupt.clientWithCert(enrolledC.MTLSCertificatePEM, keyC)
+		approverC, _, err := hCorrupt.tokens.IssueApproverToken("CORP\\alice", corruptID, "WINDOWS_HELLO", fpC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, corrupted := range []string{"", "corrupt-fingerprint"} {
+			deviceC, err := hCorrupt.store.GetDevice(context.Background(), corruptID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			deviceC.MTLSFingerprintSHA256 = corrupted
+			if err := hCorrupt.store.UpdateDevice(context.Background(), deviceC, deviceC.Revision); err != nil {
+				t.Fatal(err)
+			}
+			code, raw := hCorrupt.do(clientC, http.MethodGet, "/v1/approvals/pending", approverC, nil, "")
+			if code != http.StatusUnauthorized {
+				t.Fatalf("corrupt stored fingerprint %q approver status = %d, want 401: %s", corrupted, code, raw)
+			}
+			requireProblemCode(t, raw, "UNAUTHENTICATED")
+			code, raw = hCorrupt.do(clientC, http.MethodGet, "/v1/devices/"+corruptID, enrolledC.DeviceToken, nil, "")
+			if code != http.StatusForbidden {
+				t.Fatalf("corrupt stored fingerprint %q device status = %d, want 403: %s", corrupted, code, raw)
+			}
+			requireProblemCode(t, raw, "DEVICE_MISMATCH")
 		}
 
 		// Headless devices are never approval capable even with a valid token.

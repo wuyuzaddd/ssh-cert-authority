@@ -32,6 +32,19 @@ func t152DecodeParts(t *testing.T, token string) (map[string]any, map[string]any
 	return decode(parts[0]), decode(parts[1])
 }
 
+// t152TamperSignature changes a significant (non-padding) bit of the final
+// base64url character so the token is deterministically different regardless
+// of the random signature's last character.
+func t152TamperSignature(t *testing.T, token string) string {
+	t.Helper()
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	idx := strings.IndexByte(alphabet, token[len(token)-1])
+	if idx < 0 {
+		t.Fatalf("token has invalid base64url final character: %q", token[len(token)-1])
+	}
+	return token[:len(token)-1] + string(alphabet[(idx+4)%len(alphabet)])
+}
+
 func t152RawToken(t *testing.T, secret []byte, header map[string]any, claims map[string]any) string {
 	t.Helper()
 	encode := func(value any) string {
@@ -141,329 +154,274 @@ func TestT152IssuedTokenClaimsMatchSecurityBaseline(t *testing.T) {
 	})
 }
 
+// TestT152TokenNegativeMatrix covers the complete negative matrix for device,
+// admin and approver tokens: expiry, tampering, issuer, audience, role,
+// missing claims, fingerprint binding, future auth_time for approvers, and
+// cross-role replay across every verifier.
 func TestT152TokenNegativeMatrix(t *testing.T) {
 	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
 	secret := []byte("0123456789abcdef0123456789abcdef")
+	wrongSecret := []byte("ffffffffffffffffffffffffffffffff")
 	m, err := NewManager(secret, TTLs{Device: time.Minute, Admin: time.Minute, Approver: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
 	m = m.WithClock(func() time.Time { return now })
-	const device = "d0000000-0000-4000-8000-000000000001"
 
-	validClaims := func() map[string]any {
+	const device = "d0000000-0000-4000-8000-000000000001"
+	header := map[string]any{"alg": "HS256", "typ": "JWT"}
+
+	deviceClaims := func() map[string]any {
 		return map[string]any{
 			"sub": device, "aud": audienceDevice, "role": "cli",
 			"mtls_fingerprint_sha256": fp, "iss": "sshca",
-			"iat": now.Unix(), "exp": now.Add(time.Minute).Unix(), "jti": "jti-1",
+			"iat": now.Unix(), "exp": now.Add(time.Minute).Unix(), "jti": "jti-device",
 		}
 	}
-	header := map[string]any{"alg": "HS256", "typ": "JWT"}
-
-	// Control: the raw helper must produce a token the manager accepts.
-	controls := map[string]func(string, string) error{
-		"device":   func(tok, f string) error { _, err := m.VerifyDeviceToken(tok, f); return err },
-		"admin":    func(tok, _ string) error { _, err := m.VerifyAdminToken(tok); return err },
-		"approver": func(tok, f string) error { _, err := m.VerifyApproverToken(tok, f); return err },
+	adminClaims := func() map[string]any {
+		return map[string]any{
+			"sub": "admin@corp.example.com", "aud": audienceAdmin, "role": "admin",
+			"iss": "sshca", "iat": now.Unix(), "exp": now.Add(time.Minute).Unix(), "jti": "jti-admin",
+		}
 	}
-	base := t152RawToken(t, secret, header, validClaims())
-	if err := controls["device"](base, fp); err != nil {
-		t.Fatalf("raw control device token rejected: %v", err)
+	approverClaims := func() map[string]any {
+		return map[string]any{
+			"sub": "CORP\\alice", "aud": audienceApprover, "role": "approver",
+			"device_uuid": device, "amr": "WINDOWS_HELLO",
+			"auth_time": now.Unix(), "mtls_fingerprint_sha256": fp, "iss": "sshca",
+			"iat": now.Unix(), "exp": now.Add(time.Minute).Unix(), "jti": "jti-approver",
+		}
 	}
 
-	cases := []struct {
-		name   string
-		token  string
-		verify func() error
+	roleCases := []struct {
+		name       string
+		claims     func() map[string]any
+		verify     func(token string) error
+		otherAud   string
+		otherRole  string
+		futureTime string
 	}{
 		{
-			name:  "tampered signature",
-			token: base[:len(base)-1] + "x",
-			verify: func() error {
-				_, err := m.VerifyDeviceToken(base[:len(base)-1]+"x", fp)
+			name:   "device",
+			claims: deviceClaims,
+			verify: func(token string) error {
+				_, err := m.VerifyDeviceToken(token, fp)
 				return err
 			},
+			otherAud:  audienceAdmin,
+			otherRole: "admin",
 		},
 		{
-			name: "alg none",
-			token: func() string {
-				h := map[string]any{"alg": "none", "typ": "JWT"}
-				parts := strings.Split(base, ".")
-				// Header/payload of a valid token but alg=none header and empty signature.
-				hb, _ := json.Marshal(h)
-				return base64.RawURLEncoding.EncodeToString(hb) + "." + parts[1] + "."
-			}(),
-			verify: func() error {
-				parts := strings.Split(base, ".")
-				hb, _ := json.Marshal(map[string]any{"alg": "none", "typ": "JWT"})
-				_, err := m.VerifyDeviceToken(base64.RawURLEncoding.EncodeToString(hb)+"."+parts[1]+".", fp)
+			name:   "admin",
+			claims: adminClaims,
+			verify: func(token string) error {
+				_, err := m.VerifyAdminToken(token)
 				return err
 			},
+			otherAud:  audienceApprover,
+			otherRole: "approver",
 		},
 		{
-			name:  "unknown alg",
-			token: t152RawToken(t, secret, map[string]any{"alg": "RS256", "typ": "JWT"}, validClaims()),
-			verify: func() error {
-				_, err := m.VerifyDeviceToken(t152RawToken(t, secret, map[string]any{"alg": "RS256", "typ": "JWT"}, validClaims()), fp)
+			name:   "approver",
+			claims: approverClaims,
+			verify: func(token string) error {
+				_, err := m.VerifyApproverToken(token, fp)
 				return err
 			},
-		},
-		{
-			name: "wrong issuer",
-			token: func() string {
-				c := validClaims()
-				c["iss"] = "evil"
-				return t152RawToken(t, secret, header, c)
-			}(),
-			verify: func() error {
-				c := validClaims()
-				c["iss"] = "evil"
-				_, err := m.VerifyDeviceToken(t152RawToken(t, secret, header, c), fp)
-				return err
-			},
-		},
-		{
-			name: "wrong audience",
-			token: func() string {
-				c := validClaims()
-				c["aud"] = audienceAdmin
-				return t152RawToken(t, secret, header, c)
-			}(),
-			verify: func() error {
-				c := validClaims()
-				c["aud"] = audienceAdmin
-				_, err := m.VerifyDeviceToken(t152RawToken(t, secret, header, c), fp)
-				return err
-			},
-		},
-		{
-			name: "wrong role",
-			token: func() string {
-				c := validClaims()
-				c["role"] = "admin"
-				return t152RawToken(t, secret, header, c)
-			}(),
-			verify: func() error {
-				c := validClaims()
-				c["role"] = "admin"
-				_, err := m.VerifyDeviceToken(t152RawToken(t, secret, header, c), fp)
-				return err
-			},
-		},
-		{
-			name: "wrong secret",
-			token: func() string {
-				return t152RawToken(t, []byte("ffffffffffffffffffffffffffffffff"), header, validClaims())
-			}(),
-			verify: func() error {
-				_, err := m.VerifyDeviceToken(t152RawToken(t, []byte("ffffffffffffffffffffffffffffffff"), header, validClaims()), fp)
-				return err
-			},
-		},
-		{
-			name: "expired at exact exp boundary",
-			token: func() string {
-				c := validClaims()
-				c["exp"] = now.Unix()
-				return t152RawToken(t, secret, header, c)
-			}(),
-			verify: func() error {
-				c := validClaims()
-				c["exp"] = now.Unix()
-				_, err := m.VerifyDeviceToken(t152RawToken(t, secret, header, c), fp)
-				return err
-			},
-		},
-		{
-			name: "missing exp",
-			token: func() string {
-				c := validClaims()
-				delete(c, "exp")
-				return t152RawToken(t, secret, header, c)
-			}(),
-			verify: func() error {
-				c := validClaims()
-				delete(c, "exp")
-				_, err := m.VerifyDeviceToken(t152RawToken(t, secret, header, c), fp)
-				return err
-			},
-		},
-		{
-			name: "empty sub",
-			token: func() string {
-				c := validClaims()
-				c["sub"] = ""
-				return t152RawToken(t, secret, header, c)
-			}(),
-			verify: func() error {
-				c := validClaims()
-				c["sub"] = ""
-				_, err := m.VerifyDeviceToken(t152RawToken(t, secret, header, c), fp)
-				return err
-			},
-		},
-		{
-			name: "missing fingerprint",
-			token: func() string {
-				c := validClaims()
-				delete(c, "mtls_fingerprint_sha256")
-				return t152RawToken(t, secret, header, c)
-			}(),
-			verify: func() error {
-				c := validClaims()
-				delete(c, "mtls_fingerprint_sha256")
-				_, err := m.VerifyDeviceToken(t152RawToken(t, secret, header, c), fp)
-				return err
-			},
-		},
-		{
-			name:  "wrong mTLS fingerprint",
-			token: base,
-			verify: func() error {
-				_, err := m.VerifyDeviceToken(base, strings.Repeat("0", 64))
-				return err
-			},
-		},
-		{
-			name: "future iat beyond skew",
-			token: func() string {
-				c := validClaims()
-				c["iat"] = now.Add(31 * time.Second).Unix()
-				return t152RawToken(t, secret, header, c)
-			}(),
-			verify: func() error {
-				c := validClaims()
-				c["iat"] = now.Add(31 * time.Second).Unix()
-				_, err := m.VerifyDeviceToken(t152RawToken(t, secret, header, c), fp)
-				return err
-			},
-		},
-		{
-			name: "admin missing sub",
-			token: func() string {
-				c := validClaims()
-				c["sub"] = ""
-				c["aud"] = audienceAdmin
-				c["role"] = "admin"
-				return t152RawToken(t, secret, header, c)
-			}(),
-			verify: func() error {
-				c := validClaims()
-				c["sub"] = ""
-				c["aud"] = audienceAdmin
-				c["role"] = "admin"
-				_, err := m.VerifyAdminToken(t152RawToken(t, secret, header, c))
-				return err
-			},
-		},
-		{
-			name: "approver missing auth_time",
-			token: func() string {
-				c := validClaims()
-				c["sub"] = "CORP\\alice"
-				c["aud"] = audienceApprover
-				c["role"] = "approver"
-				c["device_uuid"] = device
-				c["amr"] = "WINDOWS_HELLO"
-				return t152RawToken(t, secret, header, c)
-			}(),
-			verify: func() error {
-				c := validClaims()
-				c["sub"] = "CORP\\alice"
-				c["aud"] = audienceApprover
-				c["role"] = "approver"
-				c["device_uuid"] = device
-				c["amr"] = "WINDOWS_HELLO"
-				_, err := m.VerifyApproverToken(t152RawToken(t, secret, header, c), fp)
-				return err
-			},
-		},
-		{
-			name: "approver missing device_uuid",
-			token: func() string {
-				c := validClaims()
-				c["sub"] = "CORP\\alice"
-				c["aud"] = audienceApprover
-				c["role"] = "approver"
-				c["amr"] = "WINDOWS_HELLO"
-				c["auth_time"] = now.Unix()
-				return t152RawToken(t, secret, header, c)
-			}(),
-			verify: func() error {
-				c := validClaims()
-				c["sub"] = "CORP\\alice"
-				c["aud"] = audienceApprover
-				c["role"] = "approver"
-				c["amr"] = "WINDOWS_HELLO"
-				c["auth_time"] = now.Unix()
-				_, err := m.VerifyApproverToken(t152RawToken(t, secret, header, c), fp)
-				return err
-			},
-		},
-		{
-			name: "approver missing amr",
-			token: func() string {
-				c := validClaims()
-				c["sub"] = "CORP\\alice"
-				c["aud"] = audienceApprover
-				c["role"] = "approver"
-				c["device_uuid"] = device
-				c["auth_time"] = now.Unix()
-				return t152RawToken(t, secret, header, c)
-			}(),
-			verify: func() error {
-				c := validClaims()
-				c["sub"] = "CORP\\alice"
-				c["aud"] = audienceApprover
-				c["role"] = "approver"
-				c["device_uuid"] = device
-				c["auth_time"] = now.Unix()
-				_, err := m.VerifyApproverToken(t152RawToken(t, secret, header, c), fp)
-				return err
-			},
-		},
-		{
-			name: "role swaps rejected across all verifiers",
-			token: func() string {
-				c := validClaims()
-				c["aud"] = audienceAdmin
-				c["role"] = "admin"
-				return t152RawToken(t, secret, header, c)
-			}(),
-			verify: func() error {
-				c := validClaims()
-				c["aud"] = audienceAdmin
-				c["role"] = "admin"
-				adminTok := t152RawToken(t, secret, header, c)
-				_, err := m.VerifyDeviceToken(adminTok, fp)
-				return err
-			},
+			otherAud:  audienceAdmin,
+			otherRole: "cli",
 		},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := tc.verify(); err == nil {
-				t.Fatalf("token %q was accepted; want rejection", tc.token)
+
+	for _, role := range roleCases {
+		t.Run(role.name+" token matrix", func(t *testing.T) {
+			baseClaims := role.claims()
+			base := t152RawToken(t, secret, header, baseClaims)
+			if err := role.verify(base); err != nil {
+				t.Fatalf("%s control token rejected: %v", role.name, err)
+			}
+
+			tampered := t152TamperSignature(t, base)
+			algNoneHeader, _ := json.Marshal(map[string]any{"alg": "none", "typ": "JWT"})
+			algNoneParts := strings.Split(base, ".")
+			algNone := base64.RawURLEncoding.EncodeToString(algNoneHeader) + "." + algNoneParts[1] + "."
+
+			cases := []struct {
+				name  string
+				token string
+			}{
+				{name: "expired now >= exp", token: t152RawToken(t, secret, header, func() map[string]any {
+					c := role.claims()
+					c["exp"] = now.Unix()
+					return c
+				}())},
+				{name: "tampered signature", token: tampered},
+				{name: "alg none", token: algNone},
+				{name: "unknown alg", token: t152RawToken(t, secret, map[string]any{"alg": "RS256", "typ": "JWT"}, role.claims())},
+				{name: "wrong secret", token: t152RawToken(t, wrongSecret, header, role.claims())},
+				{name: "wrong issuer", token: t152RawToken(t, secret, header, func() map[string]any {
+					c := role.claims()
+					c["iss"] = "evil"
+					return c
+				}())},
+				{name: "wrong audience", token: t152RawToken(t, secret, header, func() map[string]any {
+					c := role.claims()
+					c["aud"] = role.otherAud
+					return c
+				}())},
+				{name: "wrong role", token: t152RawToken(t, secret, header, func() map[string]any {
+					c := role.claims()
+					c["role"] = role.otherRole
+					return c
+				}())},
+				{name: "missing exp", token: t152RawToken(t, secret, header, func() map[string]any {
+					c := role.claims()
+					delete(c, "exp")
+					return c
+				}())},
+				{name: "missing sub", token: t152RawToken(t, secret, header, func() map[string]any {
+					c := role.claims()
+					delete(c, "sub")
+					return c
+				}())},
+				{name: "future iat beyond skew", token: t152RawToken(t, secret, header, func() map[string]any {
+					c := role.claims()
+					c["iat"] = now.Add(31 * time.Second).Unix()
+					return c
+				}())},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					if err := role.verify(tc.token); err == nil {
+						t.Fatalf("%s token accepted; want rejection", tc.name)
+					}
+				})
 			}
 		})
 	}
 
+	t.Run("role-specific missing and binding claims", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			token string
+		}{
+			{name: "device missing fingerprint", token: t152RawToken(t, secret, header, func() map[string]any {
+				c := deviceClaims()
+				delete(c, "mtls_fingerprint_sha256")
+				return c
+			}())},
+			{name: "approver missing auth_time", token: t152RawToken(t, secret, header, func() map[string]any {
+				c := approverClaims()
+				delete(c, "auth_time")
+				return c
+			}())},
+			{name: "approver missing device_uuid", token: t152RawToken(t, secret, header, func() map[string]any {
+				c := approverClaims()
+				delete(c, "device_uuid")
+				return c
+			}())},
+			{name: "approver missing amr", token: t152RawToken(t, secret, header, func() map[string]any {
+				c := approverClaims()
+				delete(c, "amr")
+				return c
+			}())},
+			{name: "approver missing fingerprint", token: t152RawToken(t, secret, header, func() map[string]any {
+				c := approverClaims()
+				delete(c, "mtls_fingerprint_sha256")
+				return c
+			}())},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var err error
+				switch tc.name {
+				case "device missing fingerprint":
+					_, err = m.VerifyDeviceToken(tc.token, fp)
+				default:
+					_, err = m.VerifyApproverToken(tc.token, fp)
+				}
+				if err == nil {
+					t.Fatalf("%s accepted; want rejection", tc.name)
+				}
+			})
+		}
+
+		if _, err := m.VerifyDeviceToken(t152RawToken(t, secret, header, deviceClaims()), strings.Repeat("0", 64)); err == nil {
+			t.Fatal("device token accepted with a different mTLS fingerprint")
+		}
+		if _, err := m.VerifyApproverToken(t152RawToken(t, secret, header, approverClaims()), strings.Repeat("0", 64)); err == nil {
+			t.Fatal("approver token accepted with a different mTLS fingerprint")
+		}
+	})
+
+	t.Run("approver future auth_time rejected", func(t *testing.T) {
+		c := approverClaims()
+		c["auth_time"] = now.Add(31 * time.Second).Unix()
+		token := t152RawToken(t, secret, header, c)
+		if _, err := m.VerifyApproverToken(token, fp); err == nil {
+			t.Fatal("approver token with future auth_time beyond skew was accepted")
+		}
+		// A future auth_time within the allowed 30s skew remains acceptable.
+		c = approverClaims()
+		c["auth_time"] = now.Add(30 * time.Second).Unix()
+		if _, err := m.VerifyApproverToken(t152RawToken(t, secret, header, c), fp); err != nil {
+			t.Fatalf("approver token within auth_time skew rejected: %v", err)
+		}
+	})
+
+	t.Run("cross-role swaps rejected across all verifiers", func(t *testing.T) {
+		deviceToken, _, err := m.IssueDeviceToken(device, fp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		adminToken, _, err := m.IssueAdminToken("admin@corp.example.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		approverToken, _, err := m.IssueApproverToken("CORP\\alice", device, "WINDOWS_HELLO", fp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		swaps := []struct {
+			name   string
+			token  string
+			verify func() error
+		}{
+			{"device as admin", deviceToken, func() error { _, err := m.VerifyAdminToken(deviceToken); return err }},
+			{"device as approver", deviceToken, func() error { _, err := m.VerifyApproverToken(deviceToken, fp); return err }},
+			{"admin as device", adminToken, func() error { _, err := m.VerifyDeviceToken(adminToken, fp); return err }},
+			{"admin as approver", adminToken, func() error { _, err := m.VerifyApproverToken(adminToken, fp); return err }},
+			{"approver as device", approverToken, func() error { _, err := m.VerifyDeviceToken(approverToken, fp); return err }},
+			{"approver as admin", approverToken, func() error { _, err := m.VerifyAdminToken(approverToken); return err }},
+		}
+		for _, tc := range swaps {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := tc.verify(); err == nil {
+					t.Fatalf("%s was accepted; want rejection", tc.name)
+				}
+			})
+		}
+	})
+
 	// Exact boundary and skew controls: now == exp rejects, now == exp-1 accepts,
 	// and a 30s future iat is tolerated (but does not extend exp).
 	t.Run("expiry and skew boundaries", func(t *testing.T) {
-		c := validClaims()
-		c["exp"] = now.Unix() + 1
-		c["iat"] = now.Add(30 * time.Second).Unix()
-		tok := t152RawToken(t, secret, header, c)
-		if _, err := m.VerifyDeviceToken(tok, fp); err != nil {
-			t.Fatalf("token within skew/expiry rejected: %v", err)
+		for _, role := range roleCases {
+			t.Run(role.name, func(t *testing.T) {
+				m.WithClock(func() time.Time { return now })
+				c := role.claims()
+				c["exp"] = now.Unix() + 1
+				c["iat"] = now.Add(30 * time.Second).Unix()
+				tok := t152RawToken(t, secret, header, c)
+				if err := role.verify(tok); err != nil {
+					t.Fatalf("%s token within skew/expiry rejected: %v", role.name, err)
+				}
+				m.WithClock(func() time.Time { return now.Add(time.Second) })
+				if err := role.verify(tok); err == nil {
+					t.Fatalf("%s token accepted at now == exp", role.name)
+				}
+				m.WithClock(func() time.Time { return now })
+			})
 		}
-		atExp := m.WithClock(func() time.Time { return now.Add(time.Second) })
-		if _, err := atExp.VerifyDeviceToken(tok, fp); err == nil {
-			t.Fatal("token accepted at now == exp")
-		}
-		// Stateless JWT replay with the bound mTLS fingerprint is allowed while
-		// valid; replay without the matching certificate is rejected.
 	})
-	_ = controls
 }

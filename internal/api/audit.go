@@ -89,6 +89,9 @@ func requireAuditDevice(w http.ResponseWriter, r *http.Request, opts AuditOption
 	}
 	device, err := opts.Devices.AuthenticateDevice(r.Context(), token, fingerprint)
 	if err != nil {
+		if writeCancellationProblem(w, r, err) {
+			return nil, false
+		}
 		switch {
 		case errors.Is(err, domain.ErrStorageUnavailable):
 			writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "storage service unavailable")
@@ -127,6 +130,9 @@ func readAuditBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 }
 
 func writeAuditProblem(w http.ResponseWriter, r *http.Request, err error) {
+	if writeCancellationProblem(w, r, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrAuditBatchConflict):
 		// OpenAPI /v1/audit/events documents 400/401/403/413/422/429/503 and
