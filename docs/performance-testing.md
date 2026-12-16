@@ -80,13 +80,14 @@ throughput statistics, so a slow drain cannot pass by keeping the configured
 denominator. `wall_seconds` records the total time including post-window drain,
 and post-window unexpected 5xx responses still fail the round.
 
-Assertions implement §4 of the baseline: zero unexpected 5xx, legal success
-rate ≥99.9%, interactive p95/p99 ≤250/500 ms and audit-batch p95/p99
-≤500/1,000 ms (full/ci; smoke skips the latency gates and the controlled-ETag-
-change gate as specified in §2.3 but still exercises the change and reports
-it), throughput ≥99% of the configured request/audit target, audit zero
-loss/duplicate/rejected with export/chain/batch-signature verification,
-100% ETag/304 correctness, component CPU/RSS and storage budgets, and cleanup. Any failure
+Assertions implement §4 of the baseline for `ci`/`full`: zero unexpected 5xx,
+legal success rate ≥99.9%, interactive p95/p99 ≤250/500 ms and audit-batch
+p95/p99 ≤500/1,000 ms, throughput ≥99% of the configured request/audit target,
+audit zero loss/duplicate/rejected with export/chain/batch-signature
+verification, 100% ETag/304 correctness, component CPU/RSS and storage
+budgets, and cleanup. PR `smoke` executes only the §2.3 assertions (no §4
+p95/p99 or throughput gates; it skips the controlled-ETag-change gate too) but
+still exercises and reports those values so a slow drain is visible. Any failure
 leaves a non-zero exit status, a report with `findings` and bounded
 `failure_samples`, and logs in the evidence directory.
 

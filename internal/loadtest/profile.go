@@ -133,8 +133,10 @@ func ProfileSpec(name string) (BenchmarkProfile, error) {
 	switch name {
 	case "smoke":
 		thresholds := baseThresholds
-		thresholds.MinHTTPRate = 50 * 0.99
-		thresholds.MinAuditEventRate = 100 * 0.99
+		// Baseline §2.3 / §4: PR smoke executes only the §2.3 assertions (no
+		// §4 p95/p99 latency or throughput gates), while still reporting rates.
+		thresholds.MinHTTPRate = 0
+		thresholds.MinAuditEventRate = 0
 		thresholds.EnforceLatency = false
 		thresholds.RequireETagChange = false
 		b := componentBudgets

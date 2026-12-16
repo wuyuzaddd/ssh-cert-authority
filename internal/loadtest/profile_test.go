@@ -115,6 +115,10 @@ func TestThresholdsAndBudgetsFollowBaseline(t *testing.T) {
 	if smoke.Thresholds.EnforceLatency {
 		t.Error("smoke profile must not enforce p95/p99 latency thresholds")
 	}
+	if smoke.Thresholds.MinHTTPRate != 0 || smoke.Thresholds.MinAuditEventRate != 0 {
+		t.Errorf("smoke profile must execute only §2.3 assertions, got throughput gates %v/%v",
+			smoke.Thresholds.MinHTTPRate, smoke.Thresholds.MinAuditEventRate)
+	}
 	if smoke.Budgets.LocalPeakBytes != 512<<20 {
 		t.Errorf("smoke local peak budget = %d, want 512 MiB", smoke.Budgets.LocalPeakBytes)
 	}
