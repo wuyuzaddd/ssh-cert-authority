@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TAG_RE = re.compile(r"\|\s*契约 tag\s*\|\s*`?(contract-v[0-9]+\.[0-9]+\.[0-9]+)`?\s*\|")
+TAG_RE = re.compile(r"\|\s*契约 tag(?:（文档发布）)?\s*\|\s*`?(contract-v[0-9]+\.[0-9]+\.[0-9]+)`?[^|\n]*\|")
 REF_RE = re.compile(
     r"repository:\s*wuyuzaddd/ssh-ca-center\b[\s\S]{0,220}?\bref:\s*([A-Za-z0-9._:-]+)"
 )

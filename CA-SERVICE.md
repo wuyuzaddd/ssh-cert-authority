@@ -979,7 +979,8 @@ ca-admin krl export --output revoked_keys
 
 ## BreakGlass entitlement management (S12 / T133)
 
-The CA CI contract pin is `contract-v1.5.0`. Migration
+The CA CI contract pin is `contract-v1.5.1` (docs-only tag; the wire contract
+baseline remains `contract-v1.5.0`, OpenAPI/Schema/Go models unchanged). Migration
 `0016_s12_break_glass_entitlements.sql` adds
 `break_glass_entitlements.reason` / `revocation_reason` and
 `break_glass_cache.entitlement_id` with a partial uncleared index. Entitlement
