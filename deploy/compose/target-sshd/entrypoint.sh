@@ -18,4 +18,11 @@ if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
   ssh-keygen -A
 fi
 
+# Start with a valid empty KRL when no revocation list has been synced yet;
+# sshd fails closed if RevokedKeys names a missing file.
+if [ ! -f /etc/ssh/revoked_keys ]; then
+  ssh-keygen -q -k -f /etc/ssh/revoked_keys
+  chmod 644 /etc/ssh/revoked_keys
+fi
+
 exec /usr/sbin/sshd -D -e -f /etc/ssh/sshd_config

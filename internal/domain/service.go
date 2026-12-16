@@ -395,12 +395,62 @@ func (s *Service) LookupCreateRequestIdempotency(ctx context.Context, idempotenc
 func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevision int64, certificateJSON []byte) error {
 	now := s.clock().UTC()
 	authorizationFailed := false
+	authorizationFailure := ""
 	err := s.repo.WithTx(ctx, func(repo Repository) error {
 		req, err := repo.GetRequest(ctx, requestID)
 		if err != nil {
 			return err
 		}
 		if req.CertificatePurpose != PurposeBreakGlassCache {
+			// Serialize standard issuance with device revocation using the same
+			// per-device authority lock as the revocation-to-KRL queueing path.
+			// If revocation commits first this transaction sees the revoked
+			// device and fails closed; if issuance commits first the revocation
+			// transaction runs afterwards and queues the new serial for the KRL.
+			deviceUUID := strings.ToLower(req.Audit.InitiatorUUID)
+			if deviceUUID != "" {
+				if err := repo.LockBreakGlassDevice(ctx, deviceUUID); err != nil {
+					return err
+				}
+			}
+			// Reload after taking the lock so a concurrent revoke or revision
+			// change is visible to the authorization and state checks.
+			req, err = repo.GetRequest(ctx, requestID)
+			if err != nil {
+				return err
+			}
+			if req.Status != StatusApproved {
+				return ErrRequestNotPending
+			}
+			if req.Revision != expectedRevision {
+				return ErrRevisionConflict
+			}
+			device, deviceErr := repo.GetDevice(ctx, req.Audit.InitiatorUUID)
+			if deviceErr != nil && !errors.Is(deviceErr, ErrDeviceNotFound) && !errors.Is(deviceErr, ErrNotFound) {
+				return deviceErr
+			}
+			if deviceErr != nil || device == nil || device.Revoked() ||
+				!strings.EqualFold(device.UUID, req.Audit.InitiatorUUID) {
+				failure := Failure{
+					Code:      "INTERNAL_ERROR",
+					Message:   ErrIssuanceDeviceRevoked.Error(),
+					Retryable: false,
+				}
+				if err := req.MarkFailed(now, expectedRevision, failure); err != nil {
+					return err
+				}
+				if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
+					return err
+				}
+				if err := s.emit(ctx, repo, req, audit.EventTypeIssuanceFailed, now, Actor{}, map[string]any{
+					"failure_code": failure.Code,
+				}); err != nil {
+					return err
+				}
+				authorizationFailed = true
+				authorizationFailure = "device"
+				return nil
+			}
 			if err := req.MarkIssued(now, expectedRevision, certificateJSON); err != nil {
 				return err
 			}
@@ -461,6 +511,7 @@ func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevi
 				return err
 			}
 			authorizationFailed = true
+			authorizationFailure = "break_glass"
 			return nil
 		}
 		if err := req.MarkIssued(now, expectedRevision, certificateJSON); err != nil {
@@ -483,7 +534,10 @@ func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevi
 		return err
 	}
 	if authorizationFailed {
-		return ErrBreakGlassAuthorizationChanged
+		if authorizationFailure == "break_glass" {
+			return ErrBreakGlassAuthorizationChanged
+		}
+		return ErrIssuanceDeviceRevoked
 	}
 	return nil
 }

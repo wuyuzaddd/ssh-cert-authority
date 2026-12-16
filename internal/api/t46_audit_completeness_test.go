@@ -80,6 +80,19 @@ func TestCertificateIssuedAuditFallsBackToRequestPurpose(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC)
 	store := memory.New()
+	if err := store.CreateDevice(context.Background(), &domain.Device{
+		UUID:            initiatorUUIDT46,
+		Hostname:        "win-alice-01",
+		Platform:        domain.PlatformWindows,
+		ClientType:      domain.ClientTypeWindowsGUI,
+		ApprovalCapable: true,
+		SubjectUUID:     subjectUUIDT46,
+		Revision:        1,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	svc := domain.NewService(store, domain.DefaultConfig()).WithClock(func() time.Time { return now })
 
 	req := &domain.Request{

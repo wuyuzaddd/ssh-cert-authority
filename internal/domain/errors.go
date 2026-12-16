@@ -70,6 +70,12 @@ var (
 	// longer holds at commit time (revocation, device revocation, expired
 	// window or a certificate crossing entitlement.NotAfter).
 	ErrBreakGlassAuthorizationChanged = errors.New("break-glass authorization changed before commit")
+	// ErrIssuanceDeviceRevoked is returned after MarkIssued commits the
+	// terminal FAILED state because the initiating device was revoked before
+	// the certificate could be committed. It is serialized with device
+	// revocation on the same device authority lock as the revocation-to-KRL
+	// queueing path.
+	ErrIssuanceDeviceRevoked = errors.New("device revoked before certificate issuance commit")
 
 	// S7 audit ingestion and WORM export.
 	ErrAuditBatchTooLarge         = errors.New("audit batch exceeds 500 events")

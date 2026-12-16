@@ -166,6 +166,16 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       failing closed with `503 SERVICE_UNAVAILABLE` Problem without leaking
       errors or secrets. Both remain internal ops endpoints outside the client
       OpenAPI contract; no `/metrics` listener was added. (2026-12-16 T147)
+- [x] **Compose trust-lifecycle E2E (S13/T151)** — `scripts/trust-lifecycle-e2e.sh`
+      covers device revocation linkage/concurrency (mTLS/token invalidation,
+      pending-request fail-closed issuance, BreakGlass cache clearance, KRL
+      queueing, device events/audit), KRL ETag/304/`X-KRL-*`/`ssh-keygen -Q` and
+      real Target sshd revoked-certificate rejection, and the four-phase CA
+      public-key rotation/rollback drill via `ca-admin` + HTTP bundle/KRL with
+      grace/convergence gates and Target trust contraction. Standard
+      `MarkIssued` now serializes with device revocation on the per-device lock
+      and fails closed with `ISSUANCE_FAILED`/no certificate when revoked first.
+      (2026-12-16 T151)
 - [x] **Compose integration stack and zero-to-deploy smoke (S13/T148)** —
       root `compose.yaml` + `deploy/compose/` start Postgres, the real CA
       service, mock OpenBao Transit KMS, mock IdP/CMDB attributes and a Linux
@@ -226,6 +236,14 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
 - [ ] **OpenBao key refresh** — the OpenBao signer caches the latest key version
       at startup. Define restart or hot-refresh behaviour before CA key rotation
       automation (S6) is enabled.
+- [ ] **Production signer-key swap during CA key rotation** — T151's compose
+      drill covers the trust-metadata lifecycle (ACTIVE/DEPRECATED/REVOKED,
+      monotonic bundle versions, grace/TTL floor, convergence gate, rollback and
+      Target trust contraction) through `ca-admin` and HTTP bundle/KRL, using
+      the single mock OpenBao development signing key. Automatically swapping
+      the live KMS/HSM signer key (and multi-key signing overlap) is a
+      production KMS/HSM operations follow-up outside the frozen wire contract
+      and T151 scope.
 - [ ] **BreakGlass entitlement enforcement** — the issuer enforces TTL, single
       principal and no-forwarding, but entitlement validity/approval belongs to
       S5/S12 and is not checked in S4.

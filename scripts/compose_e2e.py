@@ -337,6 +337,7 @@ class Harness:
                 token: str | None = None, device: Device | None = None,
                 cert: Path | None = None, key: Path | None = None,
                 idempotency_key: str | None = None,
+                headers: dict[str, str] | None = None,
                 ca_file: Path | None = None,
                 timeout: int = 20) -> tuple[int, dict[str, str], bytes]:
         cert_file = cert if cert is not None else (device.cert_path if device else None)
@@ -354,6 +355,8 @@ class Harness:
             hdrs["Authorization"] = "Bearer " + token
         if idempotency_key is not None:
             hdrs["Idempotency-Key"] = idempotency_key
+        if headers:
+            hdrs.update(headers)
         try:
             conn.request(method, path, body=payload, headers=hdrs)
             resp = conn.getresponse()

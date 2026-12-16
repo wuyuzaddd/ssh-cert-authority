@@ -17,7 +17,7 @@ its own credentials (details below).
 | `mock-idp` | `cmd/ca-mock-idp` | Mock IdP/CMDB attribute endpoint `POST /v1/attributes` returning `idp_groups`, `cmdb_groups`, `values` for the CA policy adapter | Development-only mock IdP; fixed groups, never returns an authorization decision and never replaces policy; mounts only `idp-token` |
 | `ca-bootstrap` | `compose target ca` | Waits for the mock OpenBao public key, publishes it to `ca-trust`, runs `ca-migrate`, imports the public key with `ca-admin key add` (exit code `3` means the key id is already registered, making restarts on the same volumes idempotent; conflicting key material fails the smoke) | One-shot bootstrap; mounts only `postgres-secret` and public `ca-trust`; no CA private material |
 | `ca` | real `cmd/ca-service` from this repo | Real CA process over HTTPS/TLS 1.3, real device mTLS issuance path, real `openbao-transit` signer HTTP path and real policy evaluation | Dev signer boundary is the mock OpenBao service; no production KMS claim |
-| `target-sshd` | Alpine OpenSSH (`target-sshd.Dockerfile`) | Linux Target sshd that trusts the CA public key via `TrustedUserCAKeys /trust/ca.pub`, user `smoke` unlocked for certificate-only login, no authorized_keys | Development target; no user passwords/keys are configured |
+| `target-sshd` | Alpine OpenSSH (`target-sshd.Dockerfile`) | Linux Target sshd that trusts the CA public key via `TrustedUserCAKeys /trust/ca.pub`, checks `RevokedKeys /etc/ssh/revoked_keys` (initialized to a valid empty KRL; the T151 E2E syncs the CA KRL into it), user `smoke` unlocked for certificate-only login, no authorized_keys | Development target; no user passwords/keys are configured |
 | `hop-sshd` (profile `e2e`) | Same Alpine OpenSSH image with `image: sshca-compose-hop-sshd:local` | TCP-only ProxyJump TransportHop sshd trusting the CA public key; used only by the core E2E `e2e` profile; holds no Target certificate | Development hop; started only with `--profile e2e` |
 
 The CA service is reached on `127.0.0.1:${SSHCA_COMPOSE_CA_PORT:-8443}` with the
@@ -161,6 +161,49 @@ twice by CI with fixed ports (`SSHCA_COMPOSE_HOP_SSH_PORT` included). See
 platform coverage matrix (Linux client CI, Windows x64/arm64 bwssh CI,
 deferred macOS, and separate manual target-host/BreakGlass gates).
 
+### Trust lifecycle E2E (revocation, KRL and CA key rotation/rollback)
+
+```bash
+scripts/trust-lifecycle-e2e.sh
+```
+
+The T151 script starts a fresh isolated compose project with
+`SSHCA_COMPOSE_POLICY_FILE=/etc/sshca/policy-trust-lifecycle.yaml` (same
+topology; enables `break_glass_allowed` for a real cache certificate) and runs
+an explicit trust-lifecycle drill:
+
+- **Device revocation:** issue a standard certificate and a BreakGlass cache
+  certificate for a GUI device, leave one pending request and race four pending
+  request approvals against `POST /v1/devices/{uuid}/revoke`; then assert the
+  revoked device's mTLS/token are rejected, pending issuance fails closed
+  (`FAILED`, no certificate), the BreakGlass cache is cleared (entitlement
+  revoke reports zero newly revoked cache certs), every committed serial is
+  queued/revoked exactly once in audit, `DEVICE_REVOKED` appears in the device
+  event stream, and same-key replay/new-key repeat are no-ops.
+- **KRL:** check `ETag`/`X-KRL-Version`/`X-KRL-Generated-At`, conditional `304`,
+  wrong-ETag `200`, changed KRL after revocation, `ssh-keygen -Q` parsing and
+  real Target sshd rejection of the revoked certificate after the KRL is
+  installed at `/etc/ssh/revoked_keys` and sshd reloads (the certificate still
+  works before sync; a valid observer certificate still works after sync).
+- **CA public-key rotation/rollback:** through the external `ca-admin` CLI and
+  HTTP bundle/KRL endpoints, execute aborted-candidate rollback, phase 1
+  parallel trust, short-grace rejection, phase 2 cutover at the exact
+  `max_ttl + skew` floor, phase 3 grace/convergence gates, phase 4 contraction,
+  last-ACTIVE/state-transition/rollback refusals, ETag/`bundle_version`
+  monotonicity, KRL stability and Target trust-set contraction. The drill uses
+  explicit deterministic deprecation/grace timestamps to exercise the boundary
+  and post-grace gates without waiting an hour; actual KMS signer-key swapping
+  is a production KMS/HSM operation outside this mock-signer compose stack.
+
+Target sshd now configures `RevokedKeys /etc/ssh/revoked_keys` and its
+entrypoint initializes a valid empty KRL before any sync, so initial logins
+work and a synced KRL immediately fences revoked serials. Like the other
+scripts it cleans up its isolated project/volumes and temporary keys on
+success/failure/interrupt, fails closed on missing host tools/contract pin, and
+is run twice by CI with fixed isolated ports. See
+[`E2E-COVERAGE.md`](E2E-COVERAGE.md) for the assertion matrix and client/CI
+boundaries.
+
 ### Audit hash-chain, WORM export and offline verifier E2E
 
 ```bash
@@ -208,6 +251,9 @@ zero-to-deploy smoke.
 - `policy-single-device.yaml`: explicit `single_device_mode: true` policy used
   by the E2E script via `SSHCA_COMPOSE_POLICY_FILE` to verify the audited
   `SINGLE_DEVICE_EXCEPTION` with `required_approvals=1`.
+- `policy-trust-lifecycle.yaml`: T151 acceptance policy (same target groups,
+  `break_glass_allowed: true`) used by `scripts/trust-lifecycle-e2e.sh` to
+  exercise real BreakGlass cache issuance and device-revocation clearance.
 - Runtime-only generated files live in separate least-privilege local Docker
   volumes (never committed, never in the repository):
   - `ca-secrets` (mounted read-only at `/run/sshca` only by `ca`):

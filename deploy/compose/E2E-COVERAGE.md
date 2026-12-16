@@ -51,6 +51,35 @@ environment, a 0700 temporary directory (removed on exit), and removes the
 compose project and volumes on success, failure and interrupt. `CI` runs the
 script twice with fixed isolated ports to exercise repeatability.
 
+## T151 trust lifecycle E2E (`scripts/trust-lifecycle-e2e.sh`)
+
+`scripts/trust-lifecycle-e2e.sh` runs against the same real compose stack with
+`deploy/compose/policy-trust-lifecycle.yaml` (same CA/Postgres/mock
+OpenBao/IdP/Target sshd topology; `break_glass_allowed=true` enables a real
+BreakGlass cache issuance). It reuses the T150 harness helpers for real
+TLS/mTLS, `ca-admin` enrollment, approval assertions, audit export and
+redaction, and runs the following externally observable checks:
+
+| Scenario | Compose E2E evidence (`scripts/trust-lifecycle-e2e.sh`) | Contract/audit assertions |
+|---|---|---|
+| **Device revocation cascade** | Real `POST /v1/devices/{uuid}/revoke` with `adminToken`+mTLS while a standard cert, a BreakGlass cache cert, a pending request and four concurrent approval/issuance workers are in flight; same-key replay + new-key repeat are no-ops; admin `GET /v1/devices/{uuid}` and `/events` | Response `202` with `approval_capable=false`, `certificates_revoked` covering every committed cert, `krl_version_pending=true`; device status has `revoked_at`/`approval_revoked_at`/`reason`; exactly one `DEVICE_REVOKED` event with actor/reason/details; revoked mTLS fails the TLS handshake, old token and a token bound to the revoked device UUID fail `401 UNAUTHENTICATED`; pending post-revoke request ends `FAILED INTERNAL_ERROR` with no certificate; BreakGlass entitlement revoke reports `revoked_cache_certificates=0` (cache already cleared); race requests are either `ISSUED` with serial queued or `FAILED` with no cert; exported audit has exactly one `CERTIFICATE_REVOKED` per serial (STANDARD and BREAK_GLASS_CACHE) and `ISSUANCE_FAILED` for failed requests |
+| **KRL ETag/304 and sshd rejection** | Baseline `GET /v1/revocations/krl`; conditional `If-None-Match` 304; wrong ETag 200 unchanged; after revocation 200 with a new ETag/version/bytes; conditional 304 on the new ETag; `ssh-keygen -Q -l -f` and `ssh-keygen -Q -f KRL cert` parse/flag every revoked serial; install the KRL into Target sshd (`RevokedKeys /etc/ssh/revoked_keys`), restart/reload, then real `ssh` login with the revoked cert fails while a valid observer cert succeeds | `Content-Type: application/octet-stream`, `ETag="krl-<version>"`, `X-KRL-Version` monotonic, `X-KRL-Generated-At` RFC3339, OpenSSH `SSHKRL\n\x00` magic; revoked cert still works before Target KRL sync (proving sync is what revokes it) and fails after sync with `target-sshd` logging the revoked-key refusal; no token/key material in exported audit or compose logs |
+| **CA public-key four-phase rotation and rollback drill** | External `ca-admin key add/deprecate/revoke` processes plus HTTP bundle/KRL reads; aborted-candidate rollback before cutover (add ACTIVE, revoke candidate, old stays ACTIVE); phase 1 add new ACTIVE (two ACTIVE, convergence watermark); phase 2 deprecate old with exact floor `deprecated_at + max_ttl + skew` (short grace rejected, bundle unchanged); phase 3 grace elapsed/watermarks + client convergence gate; phase 4 revoke old (REVOKED + new ACTIVE); negative last-ACTIVE deprecate/revoke, invalid `REVOKED -> DEPRECATED`, duplicate/repeated revoke, wrong ETags; sync bundle-derived trust set into Target sshd and verify old-CA-signed cert is rejected | Every bundle has `bundle_version`/`ETag="bundle-<version>"` monotonic and at least one `ACTIVE` key with contract-required fields on `DEPRECATED` (`deprecated_at`, `grace_period_ends_at`, `replaced_by_key_id`) and `REVOKED` (`revoked_at`, `revocation_reason`); grace floor ≥ max certificate TTL (3600s from `ca.env`) + clock skew (30s), exact boundary accepted and 1s short rejected; contraction gate refuses stale client bundle watermarks and unelapsed grace without mutating CA state; rollback refusal after deprecation keeps old `DEPRECATED` and new `ACTIVE` and leaves bundle ETag unchanged; KRL remains stable parseable across rotation with ETag/304 and still carries old-key revocations |
+
+The rotation drill uses explicit deterministic `--deprecated-at` /
+`--grace-period-ends-at` timestamps so the exact grace-floor boundary and the
+post-grace stage gates execute without a wall-clock wait. The compose mock
+OpenBao holds one development signing key, so the drill exercises the
+production trust-metadata lifecycle (`ca_keys`, immutable bundles, KRL and
+Target trust convergence/contraction) through the real CA process/`ca-admin`;
+swapping the actual KMS signer key is a production KMS/HSM operation (explicitly
+out of T151 scope) and remains recorded in `TODO.md`. T151 also adds a standard
+issuance check: `MarkIssued` locks the initiating device on the same authority
+lock used by revocation and commits terminal `FAILED`/`ISSUANCE_FAILED` with no
+certificate when the device is revoked first; if issuance commits first,
+revocation queues its serial. Real-Postgres race coverage is in
+`TestIntegrationT151StandardIssuanceAndDeviceRevokeRace` (run under `-race`).
+
 ## Platform/client coverage boundaries
 
 Linux compose runs the server-side protocol, real CA/mTLS/Postgres/signer
@@ -64,7 +93,8 @@ for T150):
 | Linux headless CLI/daemon + trust sync/real `sshd` paths | Server-side DIRECT enrollment/request/approval/issuance, real `ssh` client cert login, real Target sshd verification | `wuyuzaddd/ssh-ca-linux` Go tests: `internal/e2e` exercises the CLI/daemon/trust-helper flows against a mock CA and fake `ssh`/`sshd`/`systemctl` binaries (not a real CA or login), while the enforced real component test is `internal/daemon` `TestS113RealSSHAgentAndCertificateFilePaths` (run explicitly as root with `SSH_CA_REQUIRE_REAL_SSHD=1` and a no-skip guard in CI), alongside `internal/daemon`, `internal/trust`, `internal/sshcert`, `internal/sshagent`, `internal/pamauth`; CI run on 2026-12-16 (`CI` on `integration/s13`, commit `8e989ca60db2462510ee07055e2513bea8e462f5`): https://github.com/wuyuzaddd/ssh-ca-linux/actions/runs/49794430381 |
 | Windows GUI initiator, approval inbox/decision UI, TransportHop declaration, degraded App Context, two-person/second-approver UI | Server-side HTTPS/mTLS/approver JWT/assertion verification, ProxyJump boundary and audit/risk metadata for the same flows | `wuyuzaddd/bwssh` `.NET` tests: `CaS10EndToEndTests` (real loopback HTTPS/mTLS + pinned TLS + mock approver-token IdP), `CaMockEndToEndTests`, `CaTlsTests`, `CaApprovalTests`, `CaAppIntegrationTests.cs` (`CaAgentIntegrationTests`/`CaRuntimeTests`), `CaDeviceLifecycleTests`; Windows x64/arm64 CI jobs on 2026-12-16 (`CI` on `integration/s13`, commit `ec033da1ca2d7e0d1f515e1b4d0682b28d4330f9`): https://github.com/wuyuzaddd/bwssh/actions/runs/49794277452 |
 | Windows GUI installers/UI copy/system tray | Not executable in Linux compose; UI/installer behavior is outside T150 | Same bwssh CI run covers Windows x64/arm64 build/test gates; macOS is deferred/manual and is **not** claimed green |
-| Manual real target-host sshd acceptance and real CA + client BreakGlass offline activation | Not claimed by T150 compose mock stack | Separate manual acceptance gates recorded in S13 handoff; T150 does not report them as executed |
+| Linux/Windows client trust-sync daemons (CA bundle/KRL file sync, privilege helper, timer) in T151 | T151 verifies server bundle/KRL HTTP/ETag/304, real Target sshd `RevokedKeys` rejection and deployment-level trust-file convergence/contraction; it does not run client daemon binaries in Linux compose | Client sync/helper implementations remain covered by their own repository CI (`wuyuzaddd/ssh-ca-linux` trust/daemon tests and `wuyuzaddd/bwssh` .NET mTLS/Core tests); no client source changes are required by T151 and no cross-repo CI claim is made here |
+| Manual real target-host sshd acceptance and real CA + client BreakGlass offline activation | Not claimed by T150/T151 compose mock stack | Separate manual acceptance gates recorded in S13 handoff; T150/T151 do not report them as executed |
 
 Mock OpenBao Transit and mock IdP remain development/acceptance-only
 boundaries (see `deploy/compose/README.md`). No production KMS/IdP, GUI feature

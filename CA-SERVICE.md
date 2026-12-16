@@ -137,6 +137,15 @@ through the same out-of-band operator path.
 - S2 only records KRL intent; S6 generates the OpenSSH KRL binary. S12/T134
   populates `break_glass_cache` on real break-glass issuance; S2 clears it on
   device revocation.
+- Standard issuance revalidates the initiating device inside the `MarkIssued`
+  transaction under the same per-device advisory lock used by revocation. If
+  revocation commits first, an approved/pending request becomes terminal
+  `FAILED` with the contract `INTERNAL_ERROR` failure (`retryable=false`) and an
+  `ISSUANCE_FAILED` audit event, writing no certificate and no KRL queue row.
+  If issuance commits first, the revocation transaction runs afterwards and
+  queues the new serial for the KRL. This closes the concurrent
+  issuance/renewal-vs-revocation gap; BreakGlass cache issuance already had the
+  same lock/revalidation ordering (T134).
 
 Device-management audit events (`DEVICE_ENROLLED`, `DEVICE_REVOKED`,
 `APPROVAL_CAPABILITY_REVOKED`) are stored in `device_events`, not in the frozen
@@ -802,7 +811,15 @@ mock components and generated dev credentials are explicitly development-only
 and not production security boundaries. See `deploy/compose/README.md` for
 start/config/cleanup/mock boundaries/troubleshooting and the minimal
 upgrade/rollback path; production release upgrade/rollback documentation is
-owned by S13/T155.
+owned by S13/T155. T151 adds `scripts/trust-lifecycle-e2e.sh` and
+`deploy/compose/policy-trust-lifecycle.yaml` for device-revocation cascade/race,
+KRL ETag/304 + `ssh-keygen -Q` + real Target sshd revocation rejection, and the
+four-phase CA public-key rotation/rollback drill through `ca-admin` and the
+HTTP bundle/KRL endpoints; Target sshd checks `RevokedKeys` against a synced
+KRL and initializes a valid empty KRL before first sync. The compose mock
+signer keeps one development key, so the rotation drill validates trust
+metadata/bundle/KRL/Target-convergence behavior; swapping the production KMS
+signing key remains an external KMS/HSM operation (see `TODO.md`).
 
 ## Tests
 
@@ -838,6 +855,13 @@ SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disa
 # S13/T153: compose stack audit hash-chain/WORM/offline verifier E2E
 # (uses local temp directories; requires Docker and the pinned contract checkout).
 SSHCA_CONTRACT_DIR=../sshCA-center scripts/audit-export-e2e.sh
+
+# S13/T151: device revocation/issuance race (domain + real Postgres) and
+# compose trust-lifecycle E2E (revocation, KRL/sshd, rotation/rollback).
+go test ./internal/domain -run 'T151' -count=1 -v
+SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
+  go test -race ./internal/domain ./internal/store/postgres -run 'T151' -count=3 -v
+SSHCA_CONTRACT_DIR=../sshCA-center scripts/trust-lifecycle-e2e.sh
 
 # S13/T152: security negative/fail-closed suite, redaction and exposure checks.
 go test ./internal/devicetoken ./internal/api ./internal/policy ./internal/signer ./cmd/ca-service ./deploy/compose -run 'T152' -v

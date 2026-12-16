@@ -308,6 +308,7 @@ func TestT134BreakGlassMarkIssuedCacheAndAtomicRollback(t *testing.T) {
 	t.Run("standard certificate forbids break_glass_entitlement_id", func(t *testing.T) {
 		h := newHarness(t)
 		h.now = now
+		seedStandardInitiatorDevice(t, h)
 		req := baseRequest()
 		req.RequestedTTLSeconds = 300
 		created, _, err := h.svc.CreateRequest(context.Background(), req, "t134-dom-std-0001", "hash-std")
