@@ -169,13 +169,22 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
 - [x] **Compose trust-lifecycle E2E (S13/T151)** — `scripts/trust-lifecycle-e2e.sh`
       covers device revocation linkage/concurrency (mTLS/token invalidation,
       pending-request fail-closed issuance, BreakGlass cache clearance, KRL
-      queueing, device events/audit), KRL ETag/304/`X-KRL-*`/`ssh-keygen -Q` and
-      real Target sshd revoked-certificate rejection, and the four-phase CA
-      public-key rotation/rollback drill via `ca-admin` + HTTP bundle/KRL with
-      grace/convergence gates and Target trust contraction. Standard
-      `MarkIssued` now serializes with device revocation on the per-device lock
-      and fails closed with `ISSUANCE_FAILED`/no certificate when revoked first.
-      (2026-12-16 T151)
+      queueing, device/audit events, real POST renewal and BreakGlass renewal
+      workers; real-Postgres renewal/expiry-retention-purge race in T151
+      integration tests), KRL ETag/304/`X-KRL-*`/`ssh-keygen -Q` and real Target
+      sshd revoked-certificate rejection with mandatory revoked-key log
+      assertion, and the four-phase CA public-key rotation/rollback drill via
+      `ca-admin` + HTTP bundle/KRL with the production premature-contraction
+      refusal (`ErrCAKeyGraceActive`), deterministic post-grace fixture
+      (applied only after the refusal is proved), operator Target-trust
+      convergence/contraction check, KRL safety, and a real two-key mock
+      OpenBao signer switch proving old DEPRECATED/REVOKED signer fail-closed
+      readiness/issuance and new ACTIVE signer issuance with CA key-id/
+      fingerprint verification. Standard `MarkIssued` now locks/revalidates the
+      initiating device on the per-device authority lock and fails closed
+      terminally (`FAILED INTERNAL_ERROR`/`ISSUANCE_FAILED`, no certificate)
+      when the device is missing/revoked first. No wire contract change.
+      (2026-12-16/17 T151)
 - [x] **Compose integration stack and zero-to-deploy smoke (S13/T148)** —
       root `compose.yaml` + `deploy/compose/` start Postgres, the real CA
       service, mock OpenBao Transit KMS, mock IdP/CMDB attributes and a Linux
@@ -299,12 +308,16 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       automation (S6) is enabled.
 - [ ] **Production signer-key swap during CA key rotation** — T151's compose
       drill covers the trust-metadata lifecycle (ACTIVE/DEPRECATED/REVOKED,
-      monotonic bundle versions, grace/TTL floor, convergence gate, rollback and
-      Target trust contraction) through `ca-admin` and HTTP bundle/KRL, using
-      the single mock OpenBao development signing key. Automatically swapping
-      the live KMS/HSM signer key (and multi-key signing overlap) is a
-      production KMS/HSM operations follow-up outside the frozen wire contract
-      and T151 scope.
+      monotonic bundle versions, grace/TTL floor, rollback, KRL safety and
+      Target trust contraction) through `ca-admin` and HTTP bundle/KRL, plus a
+      manual/operator two-key mock OpenBao signer switch (CA recreated with
+      `SSHCA_COMPOSE_SIGNER_KEY_ID`/`SSHCA_COMPOSE_OPENBAO_KEY_NAME`, old
+      DEPRECATED/REVOKED signer fail-closed, new ACTIVE signer issuance). It
+      does not automate production KMS/HSM key creation/rotation or live
+      multi-key signing overlap; that remains a KMS/HSM operations follow-up
+      outside the frozen wire contract and T151 scope. Client bundle-watermark
+      convergence stays an operator Target-trust check because the frozen
+      contract has no client-report API.
 - [ ] **BreakGlass entitlement enforcement** — the issuer enforces TTL, single
       principal and no-forwarding, but entitlement validity/approval belongs to
       S5/S12 and is not checked in S4.

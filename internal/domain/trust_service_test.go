@@ -37,12 +37,15 @@ type trustHarness struct {
 func newTrustHarness(t *testing.T) *trustHarness {
 	t.Helper()
 	store := memory.New()
-	now := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
-	svc := domain.NewTrustService(store, domain.TrustConfig{
+	h := &trustHarness{
+		store: store,
+		now:   time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC),
+	}
+	h.svc = domain.NewTrustService(store, domain.TrustConfig{
 		MaxTTL:    trustMaxTTL,
 		ClockSkew: trustClockSkew,
-	}).WithClock(func() time.Time { return now })
-	return &trustHarness{store: store, svc: svc, now: now}
+	}).WithClock(func() time.Time { return h.now })
+	return h
 }
 
 func (h *trustHarness) advance(d time.Duration) { h.now = h.now.Add(d) }
@@ -221,6 +224,108 @@ func TestTrustServiceDeprecateAndRevokeInvariants(t *testing.T) {
 	}
 	if found == nil || found.Status != contract.CAKeyStatusRevoked || found.RevokedAt == nil || found.RevocationReason != "compromise" {
 		t.Fatalf("revoked key missing from bundle: %+v", decoded.Keys)
+	}
+}
+
+func TestTrustServiceDeprecatedRevocationGraceGate(t *testing.T) {
+	h := newTrustHarness(t)
+	h.addKey(t, "ca-2026-01", "ca-2026-01")
+	h.addKey(t, "ca-2026-02", "ca-2026-02")
+	grace := h.now.Add(trustMaxTTL + trustClockSkew)
+	if _, err := h.svc.DeprecateCAKey(t.Context(), domain.DeprecateCAKeyInput{
+		KeyID:             "ca-2026-01",
+		ReplacedByKeyID:   "ca-2026-02",
+		DeprecatedAt:      h.now,
+		GracePeriodEndsAt: grace,
+		Actor:             "test-admin",
+		Reason:            "rotation",
+	}); err != nil {
+		t.Fatalf("deprecate: %v", err)
+	}
+	bundleBefore, err := h.svc.GetBundle(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One nanosecond before the grace end still fails closed with no state or
+	// bundle mutation.
+	h.now = grace.Add(-time.Nanosecond)
+	_, err = h.svc.RevokeCAKey(t.Context(), domain.RevokeCAKeyInput{
+		KeyID: "ca-2026-01", Reason: "too early", Actor: "test-admin",
+	})
+	if !errors.Is(err, domain.ErrCAKeyGraceActive) {
+		t.Fatalf("premature revoke error = %v, want ErrCAKeyGraceActive", err)
+	}
+	key, err := h.store.GetCAKey(t.Context(), "ca-2026-01")
+	if err != nil || key.Status != domain.CAKeyDeprecated || key.RevokedAt != nil {
+		t.Fatalf("premature revoke mutated key: %+v %v", key, err)
+	}
+	bundleAfter, err := h.svc.GetBundle(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bundleAfter.Version != bundleBefore.Version || bundleAfter.ETag != bundleBefore.ETag {
+		t.Fatalf("premature revoke changed bundle: %d/%s -> %d/%s",
+			bundleBefore.Version, bundleBefore.ETag, bundleAfter.Version, bundleAfter.ETag)
+	}
+	events, err := h.svc.ListTrustEvents(t.Context(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Kind == domain.TrustEventCAKeyRevoked {
+			t.Fatalf("premature revoke wrote CA_KEY_REVOKED event: %+v", event)
+		}
+	}
+
+	// At the exact grace boundary the contraction succeeds.
+	h.now = grace
+	revoked, err := h.svc.RevokeCAKey(t.Context(), domain.RevokeCAKeyInput{
+		KeyID: "ca-2026-01", Reason: "grace elapsed", Actor: "test-admin",
+	})
+	if err != nil {
+		t.Fatalf("revoke at grace boundary: %v", err)
+	}
+	if revoked.Status != domain.CAKeyRevoked || revoked.RevokedAt == nil {
+		t.Fatalf("revoked key = %+v", revoked)
+	}
+}
+
+func TestTrustServiceEmergencyRevocationOverridesGraceGate(t *testing.T) {
+	h := newTrustHarness(t)
+	h.addKey(t, "ca-2026-01", "ca-2026-01")
+	h.addKey(t, "ca-2026-02", "ca-2026-02")
+	grace := h.now.Add(trustMaxTTL + trustClockSkew)
+	if _, err := h.svc.DeprecateCAKey(t.Context(), domain.DeprecateCAKeyInput{
+		KeyID:             "ca-2026-01",
+		ReplacedByKeyID:   "ca-2026-02",
+		DeprecatedAt:      h.now,
+		GracePeriodEndsAt: grace,
+		Actor:             "test-admin",
+		Reason:            "rotation",
+	}); err != nil {
+		t.Fatalf("deprecate: %v", err)
+	}
+	revoked, err := h.svc.RevokeCAKey(t.Context(), domain.RevokeCAKeyInput{
+		KeyID: "ca-2026-01", Reason: "key compromise", Actor: "test-admin", Emergency: true,
+	})
+	if err != nil {
+		t.Fatalf("emergency revoke before grace: %v", err)
+	}
+	if revoked.Status != domain.CAKeyRevoked {
+		t.Fatalf("status = %s, want REVOKED", revoked.Status)
+	}
+	events, err := h.svc.ListTrustEvents(t.Context(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revokedEvent *domain.TrustEvent
+	for i := range events {
+		if events[i].Kind == domain.TrustEventCAKeyRevoked {
+			revokedEvent = &events[i]
+		}
+	}
+	if revokedEvent == nil || revokedEvent.Details["emergency"] != true {
+		t.Fatalf("emergency revocation trust event = %+v", revokedEvent)
 	}
 }
 

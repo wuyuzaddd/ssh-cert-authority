@@ -852,11 +852,11 @@ type t134LockRecordingChild struct {
 	parent *t134LockRecordingRepo
 }
 
-func (r *t134LockRecordingChild) LockBreakGlassDevice(ctx context.Context, deviceUUID string) error {
+func (r *t134LockRecordingChild) LockDeviceAuthority(ctx context.Context, deviceUUID string) error {
 	r.parent.mu.Lock()
 	r.parent.locks = append(r.parent.locks, "device:"+strings.ToLower(deviceUUID))
 	r.parent.mu.Unlock()
-	return r.Repository.LockBreakGlassDevice(ctx, deviceUUID)
+	return r.Repository.LockDeviceAuthority(ctx, deviceUUID)
 }
 
 func (r *t134LockRecordingChild) LockBreakGlassEntitlement(ctx context.Context, entitlementID string) error {
@@ -866,11 +866,11 @@ func (r *t134LockRecordingChild) LockBreakGlassEntitlement(ctx context.Context, 
 	return r.Repository.LockBreakGlassEntitlement(ctx, entitlementID)
 }
 
-func (r *t134LockRecordingRepo) LockBreakGlassDevice(ctx context.Context, deviceUUID string) error {
+func (r *t134LockRecordingRepo) LockDeviceAuthority(ctx context.Context, deviceUUID string) error {
 	r.mu.Lock()
 	r.locks = append(r.locks, "device:"+strings.ToLower(deviceUUID))
 	r.mu.Unlock()
-	return r.Repository.LockBreakGlassDevice(ctx, deviceUUID)
+	return r.Repository.LockDeviceAuthority(ctx, deviceUUID)
 }
 
 func (r *t134LockRecordingRepo) LockBreakGlassEntitlement(ctx context.Context, entitlementID string) error {

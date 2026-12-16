@@ -25,7 +25,8 @@ const usageText = `usage: ca-admin [global flags] <command> [subcommand] [flags]
 commands:
   key add        import an OpenSSH CA public key (never a private key; exit 3 if key_id already exists)
   key deprecate  move an ACTIVE CA key to DEPRECATED with a grace period
-  key revoke     move a CA key to REVOKED; a reason is required
+  key revoke     move a CA key to REVOKED; a reason is required and a DEPRECATED key
+                 cannot be revoked before grace_period_ends_at without --emergency
   bundle generate [--output FILE]
   krl generate    [--output FILE]
   krl export      --output FILE
@@ -297,6 +298,7 @@ func parseKeyRevoke(args []string, common commonFlags) (*admin.Change, string, e
 	keyID := fs.String("key-id", "", "CA key identifier")
 	revokedAt := fs.String("revoked-at", "", "revocation time (RFC3339)")
 	reason := fs.String("reason", "", "revocation reason (required)")
+	emergency := fs.Bool("emergency", false, "explicit emergency override to revoke a DEPRECATED key before grace_period_ends_at")
 	dsn, actor, dryRun := common.register(fs)
 	if err := fs.Parse(args); err != nil {
 		return nil, "", err
@@ -326,6 +328,7 @@ func parseKeyRevoke(args []string, common commonFlags) (*admin.Change, string, e
 		Reason:    *reason,
 		Actor:     actorFor(common),
 		DryRun:    common.dryRun,
+		Emergency: *emergency,
 	})
 	return change, "", err
 }

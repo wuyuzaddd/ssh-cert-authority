@@ -6,14 +6,41 @@ Linux Target sshd). It reuses the T150 harness helpers for real TLS/mTLS,
 enrollment, approval assertions, audit export and redaction, and adds:
 
 * device revocation with approval-capability/token/mTLS invalidation, pending
-  request fail-closed issuance, BreakGlass cache clearance, KRL queueing and
-  concurrent issuance/renewal race assertions;
+  request fail-closed issuance, BreakGlass cache clearance, KRL queueing and a
+  concurrent issuance race: pre-approved standard requests plus workers issuing
+  real POST /v1/certificates standard renewals and BREAK_GLASS_CACHE renewals
+  race the revocation. The frozen v1.5 contract has no device restore/un-revoke
+  endpoint, so there is no recovery-bypass path to exercise here; the suite
+  proves revocation cannot be bypassed through the issuance/renewal/approval
+  paths that do exist. A cleanup/retention/purge race restarts the CA with
+  short worker intervals and races a second revoked device against background
+  expiry/tombstoning of an aged pending request (410 REQUEST_EXPIRED); the
+  real-Postgres renewal/BreakGlass/expiry/purge transaction race is also
+  covered by internal/store/postgres T151 tests;
 * KRL ETag/304/X-KRL-* headers, ssh-keygen -Q parsing and real Target sshd
-  rejection of a revoked certificate after KRL sync;
+  connection rejection of a revoked certificate after KRL sync (with a
+  mandatory sshd revoked-key refusal log assertion);
 * a four-phase CA public-key lifecycle drill through the external ca-admin CLI
-  and HTTP bundle/KRL endpoints, including bundle_version watermarks, the
-  at-least-one-ACTIVE invariant, grace floor boundaries, client convergence
-  before contraction, fail-closed rollback paths and KRL safety.
+  and HTTP bundle/KRL endpoints, including bundle_version monotonicity, the
+  at-least-one-ACTIVE invariant, grace floor validation, the production
+  premature-contraction refusal (ErrCAKeyGraceActive unless an explicit
+  --emergency override is requested, covered in unit/CLI tests), fail-closed
+  rollback paths and KRL safety;
+* real two-key signer switching through the mock OpenBao dev key endpoint: the
+  new ACTIVE key is imported from the mock OpenBao public key. When the old key
+  becomes DEPRECATED the still-configured old signer fails /readyz and issuance
+  closed; the CA is recreated with the new ACTIVE signer key and signs a real
+  certificate verified by ca_key_id and the OpenSSH Signing CA fingerprint.
+  After the old key is REVOKED the old signer again fails closed. Production
+  KMS/HSM automatic key swap remains an ops follow-up.
+
+The CA contract has no client bundle-watermark report endpoint, so convergence
+before contraction is an operator check on the real Target sshd trust/KRL
+artifacts derived from the HTTP bundle, not a server-enforced client-report
+gate. After the E2E proves the production premature-refusal path, it advances
+only the local fixture's grace_period_ends_at in Postgres to simulate elapsed
+wall time deterministically; unit tests cover the exact injected-clock
+boundary and emergency override.
 
 Generated keys, tokens and state stay in a 0700 temporary directory or in
 memory; nothing is written into the repository and no token/key material is
@@ -23,7 +50,9 @@ failure and interrupt (SSHCA_COMPOSE_KEEP=1 keeps them for inspection).
 
 from __future__ import annotations
 
+import base64
 import datetime
+import hashlib
 import http.client
 import json
 import os
@@ -77,9 +106,12 @@ def log(message: str):
 
 REVOKED_DEVICE = "40000000-0000-4000-8000-000000000001"
 OBSERVER_DEVICE = "40000000-0000-4000-8000-000000000002"
+CLEANUP_DEVICE = "40000000-0000-4000-8000-000000000003"
 OLD_CA_KEY_ID = "compose-dev-ca"
+OLD_OPENBAO_KEY_NAME = "ca"
 ABORTED_CA_KEY_ID = "ca-t151-aborted"
 ROTATION_CA_KEY_ID = "ca-t151-rotation"
+ROTATION_OPENBAO_KEY_NAME = "ca-t151-rotation"
 
 
 class TrustLifecycleHarness(Harness):
@@ -193,6 +225,167 @@ class TrustLifecycleHarness(Harness):
         except ValueError:
             fail(f"ca.env {name} is not an integer")
 
+    def openbao_create_dev_key(self, name: str) -> str:
+        """Create/load a named dev key in the mock OpenBao via its dev endpoint."""
+        port = int(os.environ["SSHCA_COMPOSE_OPENBAO_PORT"])
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+        try:
+            conn.request("POST", f"/dev/keys/{name}")
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            conn.close()
+        if resp.status != 200:
+            fail(f"mock OpenBao dev key {name}: HTTP {resp.status}: "
+                 f"{raw[:300].decode('utf-8', 'replace')}")
+        fields = raw.decode("utf-8").strip().split()
+        if len(fields) < 2:
+            fail(f"mock OpenBao dev key {name} returned an invalid public key")
+        return fields[0] + " " + fields[1]
+
+    @staticmethod
+    def key_fingerprint(public_key_line: str) -> str:
+        fields = public_key_line.strip().split()
+        if len(fields) < 2:
+            fail("invalid OpenSSH public key line for fingerprint")
+        try:
+            blob = base64.b64decode(fields[1], validate=True)
+        except Exception as exc:
+            fail(f"invalid OpenSSH public key base64: {exc}")
+        digest = hashlib.sha256(blob).digest()
+        return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
+
+    def postgres_sql(self, sql: str) -> str:
+        """Run one local-fixture SQL statement in the compose Postgres."""
+        proc = self.runner.run(
+            "exec", "-T", "postgres", "sh", "-c",
+            'PGPASSWORD="$(cat /run/sshca-postgres/postgres-password)" '
+            'exec psql -h 127.0.0.1 -U sshca -d sshca -v ON_ERROR_STOP=1 -tAc "$1"',
+            "sh", sql,
+        )
+        return (proc.stdout or "").strip()
+
+    def recreate_ca(self, signer_key_id: str | None = None,
+                    openbao_key_name: str | None = None,
+                    extra_env: dict[str, str] | None = None):
+        env_extra: dict[str, str] = {
+            "SSHCA_COMPOSE_POLICY_FILE": "/etc/sshca/policy-trust-lifecycle.yaml",
+        }
+        env_extra.update(extra_env or {})
+        if signer_key_id is not None:
+            env_extra["SSHCA_COMPOSE_SIGNER_KEY_ID"] = signer_key_id
+        if openbao_key_name is not None:
+            env_extra["SSHCA_COMPOSE_OPENBAO_KEY_NAME"] = openbao_key_name
+        self.runner.run(
+            "up", "-d", "--no-deps", "--no-build", "--force-recreate", "ca",
+            env_extra=env_extra,
+        )
+
+    def wait_ca_healthz(self, timeout: float = 90):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                status, _, raw = self.request("GET", "/healthz", timeout=3)
+                if status == 200 and raw.decode("utf-8").strip() == "ok":
+                    return
+            except Exception:
+                pass
+            time.sleep(0.5)
+        fail("recreated CA /healthz did not become ready")
+
+    def wait_ca_ready_state(self, want_ready: bool, timeout: float = 90):
+        self.wait_ca_healthz(timeout)
+        deadline = time.monotonic() + timeout
+        last = ""
+        while time.monotonic() < deadline:
+            try:
+                status, _, raw = self.request("GET", "/readyz", timeout=3)
+                body = raw.decode("utf-8", "replace").strip()
+                last = f"HTTP {status} {body!r}"
+                if want_ready and status == 200 and body == "ready":
+                    return
+                if not want_ready and status == 503 and "SERVICE_UNAVAILABLE" in body:
+                    return
+            except Exception as exc:
+                last = f"error {exc}"
+            time.sleep(0.5)
+        want = "ready" if want_ready else "not ready (503 SERVICE_UNAVAILABLE)"
+        fail(f"CA /readyz did not become {want}: {last}")
+
+    def restart_ca_signer(self, signer_key_id: str, openbao_key_name: str):
+        """Recreate the CA container with a different configured signing key."""
+        self.recreate_ca(signer_key_id, openbao_key_name)
+        self.wait_ca_ready_state(True)
+
+    def restart_ca_signer_expect_not_ready(self, signer_key_id: str,
+                                           openbao_key_name: str, what: str):
+        self.recreate_ca(signer_key_id, openbao_key_name)
+        self.wait_ca_ready_state(False)
+        log(f"CA fail-closed readiness with {what} signer passed (/readyz 503)")
+
+    def readyz_status(self) -> int:
+        status, _, _ = self.request("GET", "/readyz")
+        return status
+
+    def poll_terminal_status(self, request_id: str, reader: Device,
+                             timeout: float = 30) -> dict:
+        deadline = time.monotonic() + timeout
+        last: dict = {}
+        while time.monotonic() < deadline:
+            last = self.get_status(request_id, reader)
+            if last.get("status") in {"ISSUED", "DENIED", "EXPIRED", "CANCELLED", "FAILED"}:
+                return last
+            time.sleep(0.2)
+        fail(f"request {request_id} did not reach a terminal status: {last}")
+
+    def certificate_signing_ca_fingerprint(self, cert_path: Path) -> str:
+        proc = subprocess.run(
+            ["ssh-keygen", "-L", "-f", str(cert_path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if proc.returncode != 0:
+            fail(f"ssh-keygen -L rejected certificate {cert_path.name}: {proc.stderr[-300:]}")
+        for line in proc.stdout.splitlines():
+            if line.strip().startswith("Signing CA:"):
+                match = re.search(r"(SHA256:[A-Za-z0-9+/=]+)", line)
+                if match:
+                    return match.group(1)
+        fail(f"ssh-keygen -L output missing Signing CA fingerprint: {proc.stdout[-400:]}")
+
+    def assert_certificate_signed_by(self, req: IssuedRequest, certificate: dict,
+                                     key_id: str, fingerprint: str, what: str):
+        if certificate.get("ca_key_id") != key_id:
+            fail(f"{what}: certificate ca_key_id = {certificate.get('ca_key_id')!r}, want {key_id!r}")
+        actual = self.certificate_signing_ca_fingerprint(req.cert_path)
+        if actual != fingerprint:
+            fail(f"{what}: certificate Signing CA fingerprint {actual} != {fingerprint}")
+
+    def assert_target_trust_matches_bundle(self, bundle: dict, what: str):
+        expected_lines = [
+            key["public_key"] for key in bundle["keys"] if key.get("status") != "REVOKED"
+        ]
+        if not expected_lines:
+            fail(f"{what}: derived target trust set is empty")
+        proc = self.runner.run(
+            "exec", "-T", "target-sshd", "cat", "/etc/ssh/trusted_user_ca_keys",
+        )
+        actual = {
+            tuple(line.split()[:2]) for line in (proc.stdout or "").splitlines() if line.strip()
+        }
+        expected = {tuple(line.split()[:2]) for line in expected_lines}
+        if actual != expected:
+            fail(f"{what}: Target sshd trust set does not match the HTTP bundle "
+                 f"(actual={len(actual)} keys, expected={len(expected)} keys)")
+
+    def assert_target_revoked_log(self, what: str):
+        logs_proc = self.runner.run("logs", "--no-color", "--tail=200", "target-sshd")
+        log_text = (logs_proc.stdout or "") + (logs_proc.stderr or "")
+        revoked_lines = [line for line in log_text.splitlines() if "revoked" in line.lower()]
+        if not revoked_lines:
+            fail(f"{what}: Target sshd logs did not record a revoked-key refusal: "
+                 f"{log_text[-500:]}")
+        log(f"Target sshd revoked-key refusal evidence: {revoked_lines[-1].strip()}")
+
     # ---------------------------------------------------------------- HTTP ----
     def fetch_bundle(self, device: Device, *, if_none_match: str | None = None,
                      expect_status: int = 200) -> tuple[int, dict[str, str], dict | None]:
@@ -296,8 +489,13 @@ class TrustLifecycleHarness(Harness):
             "observer_device", OBSERVER_DEVICE, "win-observer-01", "WINDOWS",
             "WINDOWS_GUI", SUBJECT_ALICE, SUBJECT_ALICE_ACCOUNT, True,
         )
-        for device in (self.revoked_device, self.observer_device):
+        self.cleanup_device = self.new_device(
+            "cleanup_device", CLEANUP_DEVICE, "win-cleanup-01", "WINDOWS",
+            "WINDOWS_GUI", SUBJECT_ALICE, SUBJECT_ALICE_ACCOUNT, True,
+        )
+        for device in (self.revoked_device, self.observer_device, self.cleanup_device):
             self.enroll(device)
+        self.register_secret(self.cleanup_device.device_token)
 
     # ------------------------------------------------------------ issuance ----
     def new_standard_request(self, label: str, device: Device, approver: Device,
@@ -321,6 +519,23 @@ class TrustLifecycleHarness(Harness):
         self.verify_and_store_certificate(req, certificate)
         return certificate
 
+    def decide_and_expect_failed_issuance(self, req: IssuedRequest, approver: Device,
+                                          what: str, *, reader: Device | None = None) -> dict:
+        status, parsed, raw = self.decide(req.request_id, approver, 0)
+        if status != 200:
+            fail(f"{what}: decision HTTP {status}: {raw[:400].decode('utf-8', 'replace')}")
+        if parsed.get("certificate_ready") is True:
+            fail(f"{what}: request unexpectedly reported certificate_ready: {parsed}")
+        final = self.get_status(req.request_id, reader or req.device)
+        if final.get("status") != "FAILED" or final.get("certificate") is not None:
+            fail(f"{what}: request status={final.get('status')} certificate={final.get('certificate')}, "
+                 "want FAILED with no certificate")
+        failure = final.get("failure") or {}
+        if failure.get("code") != "INTERNAL_ERROR" or failure.get("retryable") is not False:
+            fail(f"{what}: failure={failure}, want non-retryable INTERNAL_ERROR")
+        self.failed_request_ids.append(req.request_id)
+        return final
+
     def verify_and_store_certificate(self, req: IssuedRequest, certificate: dict):
         self.verify_certificate(req, certificate)
         req.certificate = certificate
@@ -341,8 +556,8 @@ class TrustLifecycleHarness(Harness):
             time.sleep(0.2)
         fail(f"request {request_id} did not reach {sorted(wanted)}: {last}")
 
-    def issue_break_glass(self, device: Device, approver: Device, entitlement_id: str,
-                          label: str) -> IssuedRequest:
+    def new_break_glass_request(self, device: Device, approver: Device,
+                                entitlement_id: str, label: str) -> IssuedRequest:
         key_path = self.new_ssh_key(label)
         body = self.make_cert_body(
             device, key_path, TARGET_DEVICE, TARGET_HOSTNAME, TARGET_IP,
@@ -350,7 +565,11 @@ class TrustLifecycleHarness(Harness):
         )
         body["certificate_purpose"] = "BREAK_GLASS_CACHE"
         body["break_glass_entitlement_id"] = entitlement_id
-        req = self.create_request_with_key(label, device, body, key_path)
+        return self.create_request_with_key(label, device, body, key_path)
+
+    def issue_break_glass(self, device: Device, approver: Device, entitlement_id: str,
+                          label: str) -> IssuedRequest:
+        req = self.new_break_glass_request(device, approver, entitlement_id, label)
         status = self.wait_for_status(req.request_id, device, {"ISSUED"})
         certificate = status.get("certificate")
         if not isinstance(certificate, dict):
@@ -441,10 +660,16 @@ class TrustLifecycleHarness(Harness):
             req.label + "-must-fail", key_path=req.key_path,
             cert_path=req.cert_path, target_alias=alias,
         )
-        try:
-            self.ssh_login_must_fail(config, alias)
-        except E2EError as exc:
-            fail(f"{what}: {exc}")
+        proc = subprocess.run(
+            ["ssh", "-F", str(config), alias, "echo SHOULD_NOT_LOGIN"],
+            capture_output=True, text=True, timeout=30,
+        )
+        if proc.returncode == 0 or "SHOULD_NOT_LOGIN" in proc.stdout:
+            fail(f"{what}: ssh login unexpectedly succeeded")
+        output = proc.stdout + proc.stderr
+        if "Permission denied" not in output:
+            fail(f"{what}: ssh failed without a publickey permission denial "
+                 f"(exit {proc.returncode}): {output[-400:]}")
 
     # ---------------------------------------------------------- scenarios -----
     def scenario_revocation_krl(self):
@@ -493,10 +718,18 @@ class TrustLifecycleHarness(Harness):
         pending_req = self.new_standard_request("t151_pending_after_revoke", revoked, observer)
         self.failed_request_ids.append(pending_req.request_id)
 
-        # Concurrent issuance/renewal race against device revocation.
+        # Concurrent issuance/renewal race against device revocation:
+        # pre-approved standard requests plus real POST /v1/certificates
+        # standard renewal and BREAK_GLASS_CACHE renewal workers. A renewal is
+        # a new request on POST /v1/certificates for the same initiating device.
         race_requests = [
             self.new_standard_request(f"t151_race_{i}", revoked, observer)
             for i in range(4)
+        ]
+        renewal_specs = [
+            ("t151_renew_std_0", "standard"),
+            ("t151_renew_std_1", "standard"),
+            ("t151_renew_bg_0", "break_glass"),
         ]
 
         # Baseline KRL before any revocation: headers, ETag/304 and wrong ETag.
@@ -542,8 +775,51 @@ class TrustLifecycleHarness(Harness):
             except BaseException as exc:  # pragma: no cover - surfaced below
                 errors.append(exc)
 
+        renewal_results: dict[str, dict] = {}
+
+        def renewal_worker(label: str, kind: str):
+            try:
+                start.wait(timeout=10)
+                try:
+                    if kind == "break_glass":
+                        req = self.new_break_glass_request(
+                            revoked, observer, entitlement_id, label,
+                        )
+                    else:
+                        req = self.new_standard_request(label, revoked, observer)
+                except E2EError as exc:
+                    message = REDACTOR.redact(str(exc))
+                    if "HTTP 401" not in message and "HTTP 403" not in message:
+                        raise
+                    renewal_results[label] = {
+                        "kind": kind, "created": False, "rejected": message,
+                    }
+                    return
+                except (ssl.SSLError, OSError, http.client.HTTPException) as exc:
+                    renewal_results[label] = {
+                        "kind": kind, "created": False,
+                        "rejected": REDACTOR.redact(f"{type(exc).__name__}: {exc}"),
+                    }
+                    return
+                record = {"kind": kind, "created": True, "req": req}
+                if kind == "standard":
+                    status, parsed, raw = self.decide(req.request_id, observer, 0)
+                    record["decide_status"] = status
+                    record["decide_parsed"] = parsed
+                    record["decide_raw"] = raw
+                    if status != 200:
+                        fail(f"{label}: renewal decision HTTP {status}: "
+                             f"{raw[:400].decode('utf-8', 'replace')}")
+                renewal_results[label] = record
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
         threads = [threading.Thread(target=revoke_worker)]
         threads.extend(threading.Thread(target=approve_worker, args=(req,)) for req in race_requests)
+        threads.extend(
+            threading.Thread(target=renewal_worker, args=(label, kind))
+            for label, kind in renewal_specs
+        )
         for thread in threads:
             thread.start()
         start.set()
@@ -601,8 +877,53 @@ class TrustLifecycleHarness(Harness):
                 self.failed_request_ids.append(req.request_id)
             else:
                 fail(f"race request {req.label} unexpected final status {state}: {final_status}")
+        renewal_rejected = 0
+        for label, kind in renewal_specs:
+            outcome = renewal_results.get(label)
+            if outcome is None:
+                fail(f"renewal worker {label} did not return")
+            if not outcome["created"]:
+                renewal_rejected += 1
+                log(f"{kind} renewal POST rejected by concurrent revocation: "
+                    f"{outcome['rejected'][:160]}")
+                continue
+            req = outcome["req"]
+            final_status = self.poll_terminal_status(req.request_id, observer)
+            state = final_status.get("status")
+            if state == "ISSUED":
+                certificate = final_status.get("certificate")
+                if not isinstance(certificate, dict):
+                    fail(f"{label} renewal ISSUED without certificate")
+                expected_purpose = (
+                    "BREAK_GLASS_CACHE" if kind == "break_glass" else "STANDARD"
+                )
+                if certificate.get("certificate_purpose", "STANDARD") != expected_purpose:
+                    fail(f"{label} renewal certificate_purpose = "
+                         f"{certificate.get('certificate_purpose')!r}, want {expected_purpose}")
+                self.verify_and_store_certificate(req, certificate)
+                serial = str(certificate["serial"])
+                race_issued_serials.append(serial)
+                race_issued_ids.append(req.request_id)
+                self.issued_serials[serial] = {
+                    "request_id": req.request_id,
+                    "purpose": expected_purpose,
+                    "cert_path": req.cert_path,
+                    "label": req.label,
+                }
+                self.issued_request_ids.append(req.request_id)
+            elif state == "FAILED":
+                if final_status.get("certificate") is not None:
+                    fail(f"{label} failed renewal stored a certificate")
+                failure = final_status.get("failure") or {}
+                if failure.get("code") != "INTERNAL_ERROR" or failure.get("retryable") is not False:
+                    fail(f"{label} failed renewal has unexpected failure: {failure}")
+                race_failed_ids.append(req.request_id)
+                self.failed_request_ids.append(req.request_id)
+            else:
+                fail(f"{label} renewal unexpected final status {state}: {final_status}")
         log(f"revocation/issuance race passed (issued={len(race_issued_serials)}, "
-            f"fail-closed={len(race_failed_ids)})")
+            f"fail-closed={len(race_failed_ids)}, "
+            f"renewal-posts-rejected-after-revoke={renewal_rejected})")
 
         # The original revocation counted every certificate it saw as issued;
         # no in-flight issuance can appear after it without being queued.
@@ -743,58 +1064,119 @@ class TrustLifecycleHarness(Harness):
         self.ssh_cert_login_must_fail(initial_req, "target-direct",
                                       "Target sshd accepted a revoked certificate after KRL sync")
         self.certificate_login(valid_req, "target-direct", "POST_SYNC_VALID_LOGIN_OK")
-        try:
-            target_logs = self.runner.run("logs", "--no-color", "--tail=100", "target-sshd")
-            log_text = (target_logs.stdout or "") + (target_logs.stderr or "")
-            if "revoked" in log_text.lower():
-                log("Target sshd refused the revoked certificate (revoked key evidence logged)")
-        except Exception:
-            pass
+        self.assert_target_revoked_log("revoked certificate login after KRL sync")
         log("KRL ETag/304, ssh-keygen -Q and real Target sshd revoked-certificate rejection passed")
 
         self.initial_req = initial_req
         self.valid_req = valid_req
         self.bg_req = bg_req
+        self.scenario_cleanup_retention_purge_race()
 
-    def contraction_gate(self, *, observed_versions: dict[str, int],
-                         phase1_watermark: int | None = None,
-                         grace_ends_at: float | None = None,
-                         grace_floor: float | None = None,
-                         now_epoch: float | None = None):
-        """External rotation drill gate: refuse contraction unless every node
-        has applied the phase-1 bundle and the deprecation grace floor elapsed.
+    def scenario_cleanup_retention_purge_race(self):
+        """Race request expiry/retention purge against device revocation.
+
+        Restarts the CA with 1s expiry/cleanup intervals and zero retention so
+        the real background workers can expire and tombstone a pending request
+        whose expires_at/updated_at fixture was aged in Postgres. The request
+        belongs to a separate device (observer stays valid) that is revoked
+        concurrently; the revoked device must never get a certificate and the
+        request must become a 410 REQUEST_EXPIRED tombstone.
         """
-        problems: list[str] = []
-        if phase1_watermark is not None:
-            stale = sorted(name for name, version in observed_versions.items()
-                           if version < phase1_watermark)
-            if stale:
-                problems.append(
-                    f"clients not converged on bundle >= {phase1_watermark}: "
-                    + ", ".join(f"{name}={observed_versions[name]}" for name in stale)
-                )
-        if grace_ends_at is not None:
-            if grace_floor is not None and grace_ends_at < grace_floor:
-                problems.append(
-                    f"grace_period_ends_at {self.iso_epoch(grace_ends_at)} is before floor "
-                    f"{self.iso_epoch(grace_floor)}"
-                )
-            if now_epoch is not None and now_epoch < grace_ends_at:
-                problems.append(
-                    f"grace period still active until {self.iso_epoch(grace_ends_at)}"
-                )
-        if problems:
-            raise E2EError("contraction gate refused: " + "; ".join(problems))
+        observer = self.observer_device
+        cleanup_device = self.cleanup_device
+        self.recreate_ca(extra_env={
+            "SSHCA_COMPOSE_EXPIRY_INTERVAL_SECONDS": "1",
+            "SSHCA_COMPOSE_CLEANUP_INTERVAL_SECONDS": "1",
+            "SSHCA_COMPOSE_REQUEST_RETENTION_SECONDS": "0",
+        })
+        self.wait_ca_ready_state(True)
+        cleanup_req = self.new_standard_request(
+            "t151_cleanup_purge", cleanup_device, observer,
+        )
+        self.cleanup_request_id = cleanup_req.request_id
+        aged = self.postgres_sql(
+            "WITH aged AS ("
+            "UPDATE certificate_requests SET "
+            "expires_at = now() - interval '5 seconds', "
+            "updated_at = now() - interval '5 seconds' "
+            f"WHERE request_id = '{cleanup_req.request_id}' RETURNING request_id"
+            ") SELECT request_id FROM aged"
+        )
+        if aged.strip() != cleanup_req.request_id:
+            fail(f"cleanup fixture age returned {aged!r}, want {cleanup_req.request_id!r}")
 
-    def expect_contraction_refused(self, what: str, **kwargs) -> str:
-        try:
-            self.contraction_gate(**kwargs)
-        except E2EError as exc:
-            message = str(exc)
-            if "contraction gate refused" not in message:
-                fail(f"{what}: unexpected contraction gate error: {message}")
-            return message
-        fail(f"{what}: contraction gate unexpectedly allowed the transition")
+        admin_token = self.admin_token()
+        revoke_key = self.idem("t151-cleanup-revoke")
+        start = threading.Event()
+        results: dict[str, dict] = {}
+        errors: list[BaseException] = []
+
+        def revoke_cleanup_worker():
+            try:
+                start.wait(timeout=10)
+                # Let the 1s background expiry/purge tickers overlap the revoke
+                # transaction instead of finishing strictly before them.
+                time.sleep(0.35)
+                status, parsed, raw = self.revoke_device_request(
+                    cleanup_device.uuid, observer, admin_token, revoke_key,
+                    "cleanup/retention/purge race device revoke",
+                )
+                results["revoke"] = {"status": status, "parsed": parsed, "raw": raw}
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        def poll_purged_worker():
+            try:
+                start.wait(timeout=10)
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    status, parsed, raw = self.json_request(
+                        "GET", f"/v1/certificates/{cleanup_req.request_id}",
+                        device=observer,
+                    )
+                    if status == 410:
+                        results["purged"] = {
+                            "status": status, "parsed": parsed, "raw": raw,
+                        }
+                        return
+                    if status == 200 and parsed.get("status") in {"PENDING", "EXPIRED"}:
+                        time.sleep(0.1)
+                        continue
+                    fail(f"cleanup race request unexpected status HTTP {status}: "
+                         f"{raw[:300].decode('utf-8', 'replace')}")
+                fail("cleanup race request did not become a 410 tombstone")
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=revoke_cleanup_worker),
+            threading.Thread(target=poll_purged_worker),
+        ]
+        for thread in threads:
+            thread.start()
+        start.set()
+        for thread in threads:
+            thread.join(timeout=30)
+        if errors:
+            fail(f"cleanup/retention/purge race worker failed: {errors[0]}")
+        revoke_result = results.get("revoke")
+        if revoke_result is None or revoke_result["status"] != 202:
+            fail(f"cleanup race device revoke failed: {revoke_result}")
+        revoke_body = revoke_result["parsed"]
+        if (revoke_body.get("device_uuid") != CLEANUP_DEVICE or
+                revoke_body.get("certificates_revoked") != 0 or
+                revoke_body.get("krl_version_pending") is not False):
+            fail(f"cleanup race revoke response wrong: {revoke_body}")
+        purged = results.get("purged")
+        if purged is None or (purged.get("parsed") or {}).get("code") != "REQUEST_EXPIRED":
+            fail(f"cleanup race purge problem wrong: {purged}")
+        status, parsed, raw = self.json_request(
+            "GET", f"/v1/devices/{CLEANUP_DEVICE}", device=observer, token=admin_token,
+        )
+        if status != 200 or parsed.get("approval_capable") is not False or not parsed.get("revoked_at"):
+            fail(f"cleanup race device status wrong: HTTP {status} {parsed}")
+        log("cleanup/retention/purge race with device revocation passed "
+            "(410 REQUEST_EXPIRED tombstone, no certificate)")
 
     def bundle_key(self, bundle: dict, key_id: str) -> dict:
         for key in bundle.get("keys", []):
@@ -825,7 +1207,6 @@ class TrustLifecycleHarness(Harness):
         max_ttl = self.compose_env_int("SSHCA_MAX_TTL_SECONDS", 3600)
         skew = self.compose_env_int("SSHCA_CLOCK_SKEW_SECONDS", 30)
         grace_span = max_ttl + skew
-        client_versions: dict[str, int] = {}
 
         # Baseline bundle and conditional/wrong-ETag checks.
         status, headers, bundle = self.fetch_bundle(observer, expect_status=200)
@@ -834,7 +1215,6 @@ class TrustLifecycleHarness(Harness):
         old_key = self.bundle_key(bundle, OLD_CA_KEY_ID)
         if old_key.get("status") != "ACTIVE":
             fail(f"baseline CA key {OLD_CA_KEY_ID} is not ACTIVE: {old_key}")
-        client_versions = {"target-a": base_version, "target-b": base_version}
         self.fetch_bundle(observer, if_none_match=base_etag, expect_status=304)
         status, wrong_headers, _ = self.fetch_bundle(
             observer, if_none_match='"bundle-wrong"', expect_status=200,
@@ -861,7 +1241,6 @@ class TrustLifecycleHarness(Harness):
             fail(f"phase-1 candidate bundle statuses wrong: {bundle['keys']}")
         candidate_version = bundle["bundle_version"]
         candidate_etag = headers["etag"]
-        client_versions = {"target-a": candidate_version, "target-b": candidate_version}
         proc = self.ca_admin(
             "key", "revoke", "--key-id", ABORTED_CA_KEY_ID,
             "--reason", "rotation aborted before cutover", "--actor", "t151-drill",
@@ -902,8 +1281,11 @@ class TrustLifecycleHarness(Harness):
                  f"{proc.stderr}{proc.stdout}")
         self.assert_bundle_unchanged(observer, current_etag, "after rejected state transition")
 
-        # Phase 1: parallel trust — old ACTIVE + new ACTIVE.
-        rotation_pub = self.ca_public_key("t151-rotation-ca")
+        # Phase 1: parallel trust — old ACTIVE + new ACTIVE. The new key is a
+        # real second mock OpenBao development signing key so the CA can later
+        # be reconfigured to sign with it.
+        rotation_pub = self.openbao_create_dev_key(ROTATION_OPENBAO_KEY_NAME)
+        rotation_fingerprint = self.key_fingerprint(rotation_pub)
         proc = self.ca_admin(
             "key", "add", "--key-id", ROTATION_CA_KEY_ID,
             "--public-key", rotation_pub, "--reason", "t151 rotation new key",
@@ -919,23 +1301,12 @@ class TrustLifecycleHarness(Harness):
         if (self.bundle_key(bundle, OLD_CA_KEY_ID).get("status") != "ACTIVE" or
                 self.bundle_key(bundle, ROTATION_CA_KEY_ID).get("status") != "ACTIVE"):
             fail(f"phase 1 statuses wrong: {bundle['keys']}")
+        rotation_bundle_key = self.bundle_key(bundle, ROTATION_CA_KEY_ID)
+        if rotation_bundle_key.get("fingerprint_sha256") != rotation_fingerprint:
+            fail(f"imported rotation key fingerprint {rotation_bundle_key.get('fingerprint_sha256')!r} "
+                 f"!= mock OpenBao key fingerprint {rotation_fingerprint!r}")
         phase1_version = bundle["bundle_version"]
-        phase1_watermark = phase1_version
         log(f"phase 1 parallel trust passed (bundle v{phase1_version}, two ACTIVE keys)")
-
-        # Convergence before contraction: one node lagging must refuse contraction
-        # and leave CA state untouched.
-        observed = {"target-a": phase1_version, "target-b": client_versions["target-b"]}
-        refusal = self.expect_contraction_refused(
-            "stale client", observed_versions=observed, phase1_watermark=phase1_watermark,
-        )
-        if "target-b" not in refusal:
-            fail(f"contraction refusal did not identify stale client: {refusal}")
-        self.assert_bundle_unchanged(observer, current_etag, "after refused stale-client contraction")
-        # Simulate target-b fetching the phase-1 bundle watermark.
-        observed["target-b"] = self.fetch_bundle(observer)[2]["bundle_version"]
-        client_versions = observed
-        self.contraction_gate(observed_versions=observed, phase1_watermark=phase1_watermark)
 
         # Grace/TTL boundary: grace below deprecated_at + max TTL + skew fails
         # closed with no bundle change.
@@ -955,12 +1326,11 @@ class TrustLifecycleHarness(Harness):
                  f"{proc.stderr}{proc.stdout}")
         self.assert_bundle_unchanged(observer, current_etag, "after rejected short grace")
 
-        # Phase 2: switch signing — old DEPRECATED, new ACTIVE. The drill uses
-        # explicit deterministic timestamps: deprecated_at is far enough in the
-        # past that an exact floor grace period has already elapsed, avoiding a
-        # wall-clock wait while still exercising the floor and stage gates.
-        grace_epoch = now_epoch - 60
-        deprecated_epoch = grace_epoch - grace_span
+        # Phase 2: switch trust — old DEPRECATED, new ACTIVE, with an unelapsed
+        # future grace period (now + max TTL + skew). The real production grace
+        # gate is proved below before any fixture changes elapsed time.
+        deprecated_epoch = now_epoch
+        grace_epoch = now_epoch + grace_span
         proc = self.ca_admin(
             "key", "deprecate", "--key-id", OLD_CA_KEY_ID,
             "--replaced-by-key-id", ROTATION_CA_KEY_ID,
@@ -994,6 +1364,19 @@ class TrustLifecycleHarness(Harness):
         log(f"phase 2 cutover passed (bundle v{bundle['bundle_version']}, old DEPRECATED, "
             f"grace={int((grace_dt - deprecated_dt).total_seconds())}s >= {grace_span}s)")
 
+        # The CA is still configured with the old signer key, which is now
+        # DEPRECATED: readiness and new issuance must fail closed without a
+        # restart because the signer-key guard re-reads ca_keys on every call.
+        self.wait_ca_ready_state(False)
+        log("CA /readyz fail-closed with still-configured DEPRECATED old signer passed (503)")
+        deprecated_fail_req = self.new_standard_request(
+            "t151_signer_fail_deprecated", observer, observer, ttl_seconds=300,
+        )
+        self.decide_and_expect_failed_issuance(
+            deprecated_fail_req, observer, "issuance with DEPRECATED configured signer",
+        )
+        log("issuance with DEPRECATED configured signer failed closed (FAILED, no certificate)")
+
         # Rollback after deprecation fails closed: revoking/deprecating the only
         # ACTIVE key must not leave the bundle without an ACTIVE key.
         proc = self.ca_admin(
@@ -1015,24 +1398,82 @@ class TrustLifecycleHarness(Harness):
                  f"{proc.stderr}{proc.stdout}")
         self.assert_bundle_unchanged(observer, current_etag, "after post-deprecation deprecate refusal")
 
-        # Phase 3: natural expiry — grace floor elapsed. The gate rejects an
-        # unelapsed grace and a stale client; current state passes both.
-        now_epoch = int(self.clock.now_epoch())
-        grace_epoch = int(grace_dt.timestamp())
-        deprecated_epoch = int(deprecated_dt.timestamp())
-        grace_floor = deprecated_epoch + grace_span
-        self.expect_contraction_refused(
-            "grace not elapsed",
-            observed_versions=client_versions, phase1_watermark=phase1_watermark,
-            grace_ends_at=now_epoch + 3600, grace_floor=grace_floor, now_epoch=now_epoch,
+        # Production premature-contraction refusal: old DEPRECATED key cannot
+        # be revoked before grace_period_ends_at. An explicit --emergency plan
+        # is accepted by dry-run without mutating state; unit/CLI tests cover
+        # the actual emergency revocation.
+        proc = self.ca_admin(
+            "key", "revoke", "--key-id", OLD_CA_KEY_ID,
+            "--reason", "premature contraction must fail",
+            "--actor", "t151-drill", "--dry-run", "--emergency",
         )
-        self.contraction_gate(
-            observed_versions=client_versions, phase1_watermark=phase1_watermark,
-            grace_ends_at=grace_epoch, grace_floor=grace_floor, now_epoch=now_epoch,
+        if "explicit emergency override" not in proc.stdout:
+            fail(f"emergency dry-run did not report explicit override: {proc.stdout}")
+        self.assert_bundle_unchanged(observer, current_etag, "after emergency dry-run")
+        proc = self.ca_admin(
+            "key", "revoke", "--key-id", OLD_CA_KEY_ID,
+            "--reason", "premature contraction must fail", "--actor", "t151-drill",
+            expect_success=False,
         )
-        if now_epoch < grace_epoch:
-            fail(f"phase 3 natural expiry not reached: now={now_epoch} grace={grace_epoch}")
-        log("phase 3 natural expiry passed (grace floor elapsed, clients converged)")
+        combined = proc.stderr + proc.stdout
+        if proc.returncode == 0 or "cannot be revoked before grace_period_ends_at" not in combined:
+            fail(f"premature revoke unexpectedly succeeded or wrong error: rc={proc.returncode} "
+                 f"{combined}")
+        self.assert_bundle_unchanged(observer, current_etag, "after refused premature contraction")
+        if self.bundle_key(bundle, OLD_CA_KEY_ID).get("status") != "DEPRECATED":
+            fail("premature contraction refusal mutated old key status")
+        log("production premature-contraction refusal passed (ErrCAKeyGraceActive, no state change)")
+
+        # Real two-key signer switch: recreate the CA configured with the new
+        # ACTIVE CA key id + mock OpenBao named key, then verify a real issued
+        # certificate is signed by the new key.
+        self.restart_ca_signer(ROTATION_CA_KEY_ID, ROTATION_OPENBAO_KEY_NAME)
+        rotation_req = self.new_standard_request(
+            "t151_rotation_new_key", observer, observer, ttl_seconds=900,
+        )
+        rotation_cert = self.approve_and_issue(rotation_req, observer)
+        self.assert_certificate_signed_by(
+            rotation_req, rotation_cert, ROTATION_CA_KEY_ID, rotation_fingerprint,
+            "new ACTIVE signer certificate",
+        )
+        self.issued_request_ids.append(rotation_req.request_id)
+        self.rotation_req = rotation_req
+        log(f"CA restarted on new ACTIVE signer {ROTATION_CA_KEY_ID}; issued certificate "
+            f"verified ca_key_id + Signing CA fingerprint {rotation_fingerprint}")
+
+        # Operator convergence check (no client bundle-watermark report API in
+        # the frozen v1.5 contract): derive the Target sshd trust set from the
+        # phase-2 HTTP bundle (ACTIVE + DEPRECATED, REVOKED removed), sync it to
+        # the real Target sshd, and verify old-key and new-key certificates both
+        # authenticate during the overlap window.
+        overlap_trust = [
+            key["public_key"] for key in bundle["keys"] if key.get("status") != "REVOKED"
+        ]
+        if len(overlap_trust) != 2:
+            fail(f"phase 2 overlap trust set should contain old+new keys: {len(overlap_trust)}")
+        self.install_target_trust_set(overlap_trust)
+        self.assert_target_trust_matches_bundle(
+            bundle, "operator convergence check: Target sshd trust vs phase-2 HTTP bundle",
+        )
+        self.certificate_login(self.valid_req, "target-direct",
+                               "ROTATION_OVERLAP_OLD_KEY_LOGIN_OK")
+        self.certificate_login(rotation_req, "target-direct",
+                               "ROTATION_OVERLAP_NEW_KEY_LOGIN_OK")
+        log("operator trust convergence check passed on real Target sshd (old+new keys overlap)")
+
+        # Phase 3: deterministic post-grace fixture, only AFTER the production
+        # premature refusal was proved above. Unit tests cover the exact
+        # injected-clock boundary; this local compose fixture ages only the
+        # stored grace_period_ends_at in Postgres to avoid a wall-clock wait.
+        updated = self.postgres_sql(
+            "WITH aged AS ("
+            "UPDATE ca_keys SET grace_period_ends_at = now() - interval '1 second' "
+            f"WHERE key_id = '{OLD_CA_KEY_ID}' RETURNING key_id"
+            ") SELECT key_id FROM aged"
+        )
+        if updated.strip() != OLD_CA_KEY_ID:
+            fail(f"post-grace fixture update returned {updated!r}, want {OLD_CA_KEY_ID!r}")
+        log("phase 3 post-grace fixture applied after production refusal was proved")
 
         # Phase 4: contract trust — old REVOKED, new ACTIVE. KRL remains stable.
         proc = self.ca_admin(
@@ -1075,18 +1516,41 @@ class TrustLifecycleHarness(Harness):
                  f"{proc.stderr}{proc.stdout}")
         self.assert_bundle_unchanged(observer, current_etag, "after phase 4 last-ACTIVE refusal")
 
-        # Trust contraction at the real Target sshd: derive the trust set from
-        # the final HTTP bundle (ACTIVE/DEPRECATED only; REVOKED removed) and
-        # confirm a certificate signed by the revoked old CA key is rejected.
+        # The old signer key is now REVOKED: configuring it again must fail
+        # readiness and issuance closed; then restore the new ACTIVE signer.
+        self.restart_ca_signer_expect_not_ready(
+            OLD_CA_KEY_ID, OLD_OPENBAO_KEY_NAME, "REVOKED old",
+        )
+        revoked_fail_req = self.new_standard_request(
+            "t151_signer_fail_revoked", observer, observer, ttl_seconds=300,
+        )
+        self.decide_and_expect_failed_issuance(
+            revoked_fail_req, observer, "issuance with REVOKED configured signer",
+        )
+        self.restart_ca_signer(ROTATION_CA_KEY_ID, ROTATION_OPENBAO_KEY_NAME)
+        log("issuance with REVOKED configured signer failed closed; new ACTIVE signer restored")
+
+        # Trust contraction at the real Target sshd (operator check on the
+        # HTTP-bundle-derived trust set): REVOKED old CA key is removed, the
+        # old-key certificate is rejected and the new-key certificate still
+        # authenticates.
         trust_lines = [
             key["public_key"] for key in bundle["keys"] if key.get("status") != "REVOKED"
         ]
-        if not trust_lines:
-            fail("derived target trust set is empty")
+        if len(trust_lines) != 1:
+            fail(f"contracted trust set should contain only the new ACTIVE key: {len(trust_lines)}")
         self.install_target_trust_set(trust_lines)
-        self.ssh_cert_login_must_fail(self.valid_req, "target-direct",
-                                      "Target sshd still trusted a REVOKED CA key after contraction")
-        log("real Target sshd contraction passed (REVOKED CA key removed from trust set)")
+        self.assert_target_trust_matches_bundle(
+            bundle, "operator contraction check: Target sshd trust vs final HTTP bundle",
+        )
+        self.ssh_cert_login_must_fail(
+            self.valid_req, "target-direct",
+            "Target sshd still trusted a REVOKED CA key after contraction",
+        )
+        self.certificate_login(rotation_req, "target-direct",
+                               "ROTATION_FINAL_NEW_KEY_LOGIN_OK")
+        log("real Target sshd contraction passed (REVOKED CA key removed, old cert rejected, "
+            "new-key cert accepted)")
 
     # ----------------------------------------------------------- audit ---------
     def assert_audit_evidence(self):

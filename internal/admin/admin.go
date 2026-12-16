@@ -74,13 +74,15 @@ type DeprecateKeyRequest struct {
 	DryRun            bool
 }
 
-// RevokeKeyRequest removes a CA key from the trust bundle.
+// RevokeKeyRequest removes a CA key from the trust bundle. Emergency is the
+// explicit override for contracting a DEPRECATED key before its grace end.
 type RevokeKeyRequest struct {
 	KeyID     string
 	RevokedAt time.Time
 	Reason    string
 	Actor     string
 	DryRun    bool
+	Emergency bool
 }
 
 // GenerateBundleRequest forces a new immutable bundle version.
@@ -360,6 +362,7 @@ func (s *Service) RevokeKey(ctx context.Context, req RevokeKeyRequest) (*Change,
 		RevokedAt: revokedAt,
 		Reason:    req.Reason,
 		Actor:     req.Actor,
+		Emergency: req.Emergency,
 	})
 	if err != nil {
 		return nil, err
@@ -401,6 +404,15 @@ func (s *Service) previewRevoke(ctx context.Context, req RevokeKeyRequest, now t
 			return nil, "", nil, 0, fmt.Errorf("%w: cannot revoke the last ACTIVE key", domain.ErrCAKeyLastActive)
 		}
 	}
+	if key.Status == domain.CAKeyDeprecated && !req.Emergency {
+		if key.GracePeriodEndsAt == nil {
+			return nil, "", nil, 0, fmt.Errorf("%w: DEPRECATED key has no grace_period_ends_at", domain.ErrCAKeyGraceActive)
+		}
+		if now.Before(*key.GracePeriodEndsAt) {
+			return nil, "", nil, 0, fmt.Errorf("%w: grace_period_ends_at %s", domain.ErrCAKeyGraceActive,
+				key.GracePeriodEndsAt.UTC().Format(time.RFC3339))
+		}
+	}
 	planned := *key
 	planned.Status = domain.CAKeyRevoked
 	planned.RevokedAt = &revokedAt
@@ -409,11 +421,20 @@ func (s *Service) previewRevoke(ctx context.Context, req RevokeKeyRequest, now t
 	if err != nil {
 		return nil, "", nil, 0, err
 	}
+	graceCheck := Check{Name: "grace period elapsed", Detail: "not applicable to an ACTIVE key"}
+	if key.Status == domain.CAKeyDeprecated {
+		if req.Emergency {
+			graceCheck.Detail = "explicit emergency override"
+		} else {
+			graceCheck.Detail = fmt.Sprintf("now >= %s", key.GracePeriodEndsAt.UTC().Format(time.RFC3339))
+		}
+	}
 	checks := []Check{
 		{Name: "key exists", Detail: key.KeyID},
 		{Name: "state transition", Detail: fmt.Sprintf("%s -> REVOKED", key.Status)},
 		{Name: "revocation reason present", Detail: req.Reason},
 		{Name: "at least one ACTIVE key", Detail: fmt.Sprintf("%d ACTIVE after revoke", activeAfter)},
+		graceCheck,
 	}
 	return &planned, fromStatus, checks, bundleVersion, nil
 }

@@ -1,10 +1,12 @@
 // Command ca-mock-openbao is a development-only mock of the minimal OpenBao
 // Transit API used by the CA signer backend (and the dev-only compose stack).
 //
-// It is NOT a production KMS: it keeps a development Ed25519 key in a local
-// container volume and exposes the public key for the compose bootstrap and
-// Target sshd. The real CA signing boundary (openbao-transit HTTP, token auth,
-// signature encoding and /readyz signing probe) is exercised unchanged.
+// It is NOT a production KMS: it keeps development Ed25519 keys in a local
+// container volume and exposes the public key(s) for the compose bootstrap and
+// Target sshd. Named dev keys are created through POST /dev/keys/{name} so the
+// trust-lifecycle rotation drill can sign with a real second development key.
+// The real CA signing boundary (openbao-transit HTTP, token auth, signature
+// encoding and /readyz signing probe) is exercised unchanged.
 package main
 
 import (
@@ -22,7 +24,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -31,6 +35,8 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/devhttp"
 )
 
+var devKeyNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
 type config struct {
 	listenAddr string
 	token      string
@@ -38,11 +44,18 @@ type config struct {
 	dataDir    string
 }
 
-type mockOpenBao struct {
-	token      string
-	keyName    string
+type mockKey struct {
 	privateKey ed25519.PrivateKey
 	publicKey  ed25519.PublicKey
+}
+
+type mockOpenBao struct {
+	token   string
+	keyName string
+	dataDir string
+
+	mu   sync.RWMutex
+	keys map[string]*mockKey
 }
 
 func main() {
@@ -89,16 +102,88 @@ func loadConfig() (config, error) {
 }
 
 func newMockOpenBao(cfg config) (*mockOpenBao, error) {
-	key, err := loadOrCreateKey(filepath.Join(cfg.dataDir, "ed25519.key"))
-	if err != nil {
+	if !devKeyNamePattern.MatchString(cfg.keyName) {
+		return nil, fmt.Errorf("invalid MOCK_OPENBAO_KEY_NAME %q", cfg.keyName)
+	}
+	s := &mockOpenBao{
+		token:   cfg.token,
+		keyName: cfg.keyName,
+		dataDir: cfg.dataDir,
+		keys:    make(map[string]*mockKey),
+	}
+	if _, _, err := s.ensureKey(cfg.keyName); err != nil {
 		return nil, err
 	}
-	return &mockOpenBao{
-		token:      cfg.token,
-		keyName:    cfg.keyName,
-		privateKey: key,
-		publicKey:  key.Public().(ed25519.PublicKey),
-	}, nil
+	return s, nil
+}
+
+func keySeedPath(dataDir, name string) string {
+	if name == "ca" {
+		return filepath.Join(dataDir, "ed25519.key")
+	}
+	return filepath.Join(dataDir, "keys", name+".seed")
+}
+
+// ensureKey loads an existing named dev key or creates and persists a new
+// Ed25519 seed. The created bool is false when the key already existed.
+func (s *mockOpenBao) ensureKey(name string) (*mockKey, bool, error) {
+	if !devKeyNamePattern.MatchString(name) {
+		return nil, false, fmt.Errorf("invalid key name %q", name)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if key, ok := s.keys[name]; ok {
+		return key, false, nil
+	}
+	path := keySeedPath(s.dataDir, name)
+	privateKey, err := loadOrCreateKey(path)
+	if err != nil {
+		return nil, false, err
+	}
+	key := &mockKey{
+		privateKey: privateKey,
+		publicKey:  privateKey.Public().(ed25519.PublicKey),
+	}
+	s.keys[name] = key
+	return key, true, nil
+}
+
+// lookupKey finds a named key in memory or on disk without creating one.
+func (s *mockOpenBao) lookupKey(name string) (*mockKey, bool) {
+	if !devKeyNamePattern.MatchString(name) {
+		return nil, false
+	}
+	s.mu.RLock()
+	key, ok := s.keys[name]
+	s.mu.RUnlock()
+	if ok {
+		return key, true
+	}
+	// A named key created before a container restart is persisted in its own
+	// seed file; load it lazily (without creating new material).
+	path := keySeedPath(s.dataDir, name)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	if len(data) != ed25519.SeedSize {
+		return nil, false
+	}
+	loaded := &mockKey{privateKey: ed25519.NewKeyFromSeed(data)}
+	loaded.publicKey = loaded.privateKey.Public().(ed25519.PublicKey)
+	s.mu.Lock()
+	if existing, ok := s.keys[name]; ok {
+		s.mu.Unlock()
+		return existing, true
+	}
+	s.keys[name] = loaded
+	s.mu.Unlock()
+	return loaded, true
+}
+
+func (s *mockOpenBao) defaultKey() *mockKey {
+	key, _ := s.lookupKey(s.keyName)
+	return key
 }
 
 // loadOrCreateKey persists a 32-byte Ed25519 seed in the mock's local volume so
@@ -136,7 +221,24 @@ func (s *mockOpenBao) handler(logger *log.Logger) http.Handler {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = io.WriteString(w, "ok\n")
 	})
-	mux.HandleFunc("GET /dev/ca.pub", s.handleSSHPublicKey)
+	mux.HandleFunc("GET /dev/ca.pub", s.handleSSHPublicKey(s.keyName))
+	mux.HandleFunc("GET /dev/keys/{name}", func(w http.ResponseWriter, r *http.Request) {
+		s.handleNamedSSHPublicKey(w, r.PathValue("name"))
+	})
+	mux.HandleFunc("POST /dev/keys/{name}", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		if !devKeyNamePattern.MatchString(name) {
+			devhttp.WriteJSON(w, http.StatusBadRequest, map[string]any{"errors": []string{"invalid dev key name"}})
+			return
+		}
+		key, created, err := s.ensureKey(name)
+		if err != nil {
+			devhttp.WriteJSON(w, http.StatusInternalServerError, map[string]any{"errors": []string{"dev key unavailable"}})
+			return
+		}
+		logger.Printf("dev key %q ready (created=%t; development only)", name, created)
+		writeSSHPublicKey(w, key.publicKey, name+"-dev-ca")
+	})
 	mux.HandleFunc("GET /v1/transit/keys/{name}", s.requireToken(s.handleKey))
 	mux.HandleFunc("POST /v1/transit/sign/{name}", s.requireToken(s.handleSign))
 	return devhttp.LogRequests(mux, logger)
@@ -154,11 +256,12 @@ func (s *mockOpenBao) requireToken(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *mockOpenBao) handleKey(w http.ResponseWriter, r *http.Request) {
-	if r.PathValue("name") != s.keyName {
+	key, ok := s.lookupKey(r.PathValue("name"))
+	if !ok {
 		devhttp.WriteJSON(w, http.StatusNotFound, map[string]any{"errors": []string{"key not found"}})
 		return
 	}
-	publicKey := base64.StdEncoding.EncodeToString(s.publicKey)
+	publicKey := base64.StdEncoding.EncodeToString(key.publicKey)
 	devhttp.WriteJSON(w, http.StatusOK, map[string]any{
 		"data": map[string]any{
 			"type":           "ed25519",
@@ -178,7 +281,8 @@ type signRequest struct {
 }
 
 func (s *mockOpenBao) handleSign(w http.ResponseWriter, r *http.Request) {
-	if r.PathValue("name") != s.keyName {
+	key, ok := s.lookupKey(r.PathValue("name"))
+	if !ok {
 		devhttp.WriteJSON(w, http.StatusNotFound, map[string]any{"errors": []string{"key not found"}})
 		return
 	}
@@ -203,7 +307,7 @@ func (s *mockOpenBao) handleSign(w http.ResponseWriter, r *http.Request) {
 		devhttp.WriteJSON(w, http.StatusBadRequest, map[string]any{"errors": []string{"input is not base64"}})
 		return
 	}
-	signature := ed25519.Sign(s.privateKey, input)
+	signature := ed25519.Sign(key.privateKey, input)
 	devhttp.WriteJSON(w, http.StatusOK, map[string]any{
 		"data": map[string]any{
 			"signature": "vault:v1:" + base64.StdEncoding.EncodeToString(signature),
@@ -211,12 +315,27 @@ func (s *mockOpenBao) handleSign(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *mockOpenBao) handleSSHPublicKey(w http.ResponseWriter, _ *http.Request) {
-	publicKey, err := ssh.NewPublicKey(s.publicKey)
+func (s *mockOpenBao) handleSSHPublicKey(defaultName string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.handleNamedSSHPublicKey(w, defaultName)
+	}
+}
+
+func (s *mockOpenBao) handleNamedSSHPublicKey(w http.ResponseWriter, name string) {
+	key, ok := s.lookupKey(name)
+	if !ok {
+		devhttp.WriteJSON(w, http.StatusNotFound, map[string]any{"errors": []string{"key not found"}})
+		return
+	}
+	writeSSHPublicKey(w, key.publicKey, "mock-openbao-dev-ca")
+}
+
+func writeSSHPublicKey(w http.ResponseWriter, publicKey ed25519.PublicKey, comment string) {
+	sshKey, err := ssh.NewPublicKey(publicKey)
 	if err != nil {
 		devhttp.WriteJSON(w, http.StatusInternalServerError, map[string]any{"errors": []string{"public key unavailable"}})
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = fmt.Fprintf(w, "%s mock-openbao-dev-ca\n", strings.TrimSpace(string(ssh.MarshalAuthorizedKey(publicKey))))
+	_, _ = fmt.Fprintf(w, "%s %s\n", strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshKey))), comment)
 }

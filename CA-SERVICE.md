@@ -137,15 +137,23 @@ through the same out-of-band operator path.
 - S2 only records KRL intent; S6 generates the OpenSSH KRL binary. S12/T134
   populates `break_glass_cache` on real break-glass issuance; S2 clears it on
   device revocation.
-- Standard issuance revalidates the initiating device inside the `MarkIssued`
-  transaction under the same per-device advisory lock used by revocation. If
-  revocation commits first, an approved/pending request becomes terminal
-  `FAILED` with the contract `INTERNAL_ERROR` failure (`retryable=false`) and an
+- Standard issuance (initial and renewal requests alike) acquires the same
+  per-device authority lock as revocation inside the `MarkIssued` transaction,
+  reloads the request and revalidates the initiating device. If the initiating
+  device is missing or revoked (or revocation commits first), an approved
+  request (including one approved after revocation) becomes terminal `FAILED`
+  with the contract `INTERNAL_ERROR` failure (`retryable=false`) and an
   `ISSUANCE_FAILED` audit event, writing no certificate and no KRL queue row.
-  If issuance commits first, the revocation transaction runs afterwards and
-  queues the new serial for the KRL. This closes the concurrent
-  issuance/renewal-vs-revocation gap; BreakGlass cache issuance already had the
-  same lock/revalidation ordering (T134).
+  If issuance commits
+  first, the revocation transaction runs afterwards and queues the new serial
+  for the KRL. This closes the concurrent issuance/renewal-vs-revocation gap;
+  BreakGlass cache issuance already had the same lock/revalidation ordering
+  (T134). There is no wire/error-code change; the semantic change affects only
+  the internal `MarkIssued` commit path (including an added advisory lock and
+  reload/device lookup on the issuance hot path on real Postgres). The
+  performance deviation is recorded in `docs/performance-testing.md` against
+  `contract-v1.5.1` `docs/performance-baseline.md` and requires the baseline
+  rerun before a performance claim.
 
 Device-management audit events (`DEVICE_ENROLLED`, `DEVICE_REVOKED`,
 `APPROVAL_CAPABILITY_REVOKED`) are stored in `device_events`, not in the frozen
@@ -812,14 +820,23 @@ and not production security boundaries. See `deploy/compose/README.md` for
 start/config/cleanup/mock boundaries/troubleshooting and the minimal
 upgrade/rollback path; production release upgrade/rollback documentation is
 owned by S13/T155. T151 adds `scripts/trust-lifecycle-e2e.sh` and
-`deploy/compose/policy-trust-lifecycle.yaml` for device-revocation cascade/race,
-KRL ETag/304 + `ssh-keygen -Q` + real Target sshd revocation rejection, and the
-four-phase CA public-key rotation/rollback drill through `ca-admin` and the
-HTTP bundle/KRL endpoints; Target sshd checks `RevokedKeys` against a synced
-KRL and initializes a valid empty KRL before first sync. The compose mock
-signer keeps one development key, so the rotation drill validates trust
-metadata/bundle/KRL/Target-convergence behavior; swapping the production KMS
-signing key remains an external KMS/HSM operation (see `TODO.md`).
+`deploy/compose/policy-trust-lifecycle.yaml` for device-revocation cascade/race
+(including real POST renewal/BreakGlass renewal workers), KRL ETag/304 +
+`ssh-keygen -Q` + real Target sshd connection rejection with a mandatory
+revoked-key log assertion, and the four-phase CA public-key rotation/rollback
+drill through `ca-admin` and the HTTP bundle/KRL endpoints; Target sshd checks
+`RevokedKeys` against a synced KRL and initializes a valid empty KRL before
+first sync. The drill proves the production premature-contraction refusal
+(`ErrCAKeyGraceActive`; explicit `--emergency` is covered by unit/CLI tests),
+then ages only the local fixture `grace_period_ends_at` for deterministic
+post-grace contraction. The mock OpenBao holds two development keys so the CA
+is actually switched between signer keys via compose overrides: the configured
+old DEPRECATED/REVOKED signer fails `/readyz` and issuance closed, and the new
+ACTIVE signer signs a certificate verified by `ca_key_id` and OpenSSH
+`Signing CA:` fingerprint. Target trust convergence/contraction is an operator
+check on bundle-derived artifacts (no client bundle-watermark report API
+exists in the frozen contract); production KMS/HSM automatic key swap remains
+an external operator follow-up (see `TODO.md`).
 
 ## Tests
 

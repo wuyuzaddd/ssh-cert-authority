@@ -173,36 +173,51 @@ topology; enables `break_glass_allowed` for a real cache certificate) and runs
 an explicit trust-lifecycle drill:
 
 - **Device revocation:** issue a standard certificate and a BreakGlass cache
-  certificate for a GUI device, leave one pending request and race four pending
-  request approvals against `POST /v1/devices/{uuid}/revoke`; then assert the
-  revoked device's mTLS/token are rejected, pending issuance fails closed
-  (`FAILED`, no certificate), the BreakGlass cache is cleared (entitlement
-  revoke reports zero newly revoked cache certs), every committed serial is
-  queued/revoked exactly once in audit, `DEVICE_REVOKED` appears in the device
-  event stream, and same-key replay/new-key repeat are no-ops.
+  certificate for a GUI device, leave pending requests, and race four
+  pre-approved requests plus real `POST /v1/certificates` standard-renewal and
+  `BREAK_GLASS_CACHE` renewal workers against `POST /v1/devices/{uuid}/revoke`;
+  then assert the revoked device's mTLS/token are rejected, pending issuance
+  fails closed (`FAILED`, no certificate), the BreakGlass cache is cleared
+  (entitlement revoke reports zero newly revoked cache certs), every committed
+  serial is queued/revoked exactly once in audit, `DEVICE_REVOKED` appears in
+  the device event stream, and same-key replay/new-key repeat are no-ops. A
+  cleanup/retention/purge race restarts the CA with short worker intervals and
+  races a second revoked device against background expiry/tombstoning of an
+  aged pending request (polled as `410 REQUEST_EXPIRED`); the real-Postgres
+  renewal/BreakGlass/expiry-retention-purge transaction race is covered by the
+  T151 integration tests.
 - **KRL:** check `ETag`/`X-KRL-Version`/`X-KRL-Generated-At`, conditional `304`,
   wrong-ETag `200`, changed KRL after revocation, `ssh-keygen -Q` parsing and
-  real Target sshd rejection of the revoked certificate after the KRL is
-  installed at `/etc/ssh/revoked_keys` and sshd reloads (the certificate still
-  works before sync; a valid observer certificate still works after sync).
+  real Target sshd connection rejection of the revoked certificate after the
+  KRL is installed at `/etc/ssh/revoked_keys` and sshd reloads (the certificate
+  still works before sync; sshd must log the revoked-key refusal and a valid
+  observer certificate still works after sync).
 - **CA public-key rotation/rollback:** through the external `ca-admin` CLI and
   HTTP bundle/KRL endpoints, execute aborted-candidate rollback, phase 1
-  parallel trust, short-grace rejection, phase 2 cutover at the exact
-  `max_ttl + skew` floor, phase 3 grace/convergence gates, phase 4 contraction,
-  last-ACTIVE/state-transition/rollback refusals, ETag/`bundle_version`
-  monotonicity, KRL stability and Target trust-set contraction. The drill uses
-  explicit deterministic deprecation/grace timestamps to exercise the boundary
-  and post-grace gates without waiting an hour; actual KMS signer-key swapping
-  is a production KMS/HSM operation outside this mock-signer compose stack.
+  parallel trust with a real second mock OpenBao development key, short-grace
+  rejection, phase 2 deprecation with an unelapsed `max_ttl + skew` grace,
+  production premature-contraction refusal (`ErrCAKeyGraceActive`;
+  `--emergency --dry-run` plan accepted, actual emergency covered by unit/CLI
+  tests), then a local Postgres fixture ages only `grace_period_ends_at` for
+  deterministic phase 3/4 contraction; last-ACTIVE/state-transition/rollback
+  refusals, ETag/`bundle_version` monotonicity, KRL stability and Target
+  trust-set overlap/contraction are asserted. The CA is then recreated with the
+  new ACTIVE signer via `SSHCA_COMPOSE_SIGNER_KEY_ID`/`SSHCA_COMPOSE_OPENBAO_KEY_NAME`
+  (both are compose overrides on the `ca` service); the old DEPRECATED and then
+  REVOKED signer configurations fail `/readyz` and issuance closed, while the
+  new ACTIVE signer issues a certificate verified by `ca_key_id` and OpenSSH
+  `Signing CA:` fingerprint. Target sshd trust convergence/contraction is an
+  operator check on artifacts derived from the HTTP bundle because the frozen
+  v1.5 contract has no client bundle-watermark report API; production KMS/HSM
+  automatic key swap remains an operator follow-up in `TODO.md`.
 
-Target sshd now configures `RevokedKeys /etc/ssh/revoked_keys` and its
-entrypoint initializes a valid empty KRL before any sync, so initial logins
-work and a synced KRL immediately fences revoked serials. Like the other
-scripts it cleans up its isolated project/volumes and temporary keys on
-success/failure/interrupt, fails closed on missing host tools/contract pin, and
-is run twice by CI with fixed isolated ports. See
-[`E2E-COVERAGE.md`](E2E-COVERAGE.md) for the assertion matrix and client/CI
-boundaries.
+Target sshd configures `RevokedKeys /etc/ssh/revoked_keys` and its entrypoint
+initializes a valid empty KRL before any sync, so initial logins work and a
+synced KRL immediately fences revoked serials. Like the other scripts it cleans
+up its isolated project/volumes and temporary keys on success/failure/interrupt,
+fails closed on missing host tools/contract pin, and is run twice by CI with
+fixed isolated ports. See [`E2E-COVERAGE.md`](E2E-COVERAGE.md) for the assertion
+matrix and client/CI boundaries.
 
 ### Audit hash-chain, WORM export and offline verifier E2E
 
@@ -254,6 +269,15 @@ zero-to-deploy smoke.
 - `policy-trust-lifecycle.yaml`: T151 acceptance policy (same target groups,
   `break_glass_allowed: true`) used by `scripts/trust-lifecycle-e2e.sh` to
   exercise real BreakGlass cache issuance and device-revocation clearance.
+- Compose CA service environment overrides for E2E:
+  `SSHCA_COMPOSE_SIGNER_KEY_ID` / `SSHCA_COMPOSE_OPENBAO_KEY_NAME` select the
+  configured signer key id and mock OpenBao named key when the E2E recreates
+  the CA container on the new ACTIVE key (defaults: `compose-dev-ca` / `ca`);
+  `SSHCA_COMPOSE_EXPIRY_INTERVAL_SECONDS` /
+  `SSHCA_COMPOSE_CLEANUP_INTERVAL_SECONDS` /
+  `SSHCA_COMPOSE_REQUEST_RETENTION_SECONDS` speed up the background
+  expiry/retention workers for the cleanup race (defaults match the CA service
+  defaults: 15s / 3600s / 86400s).
 - Runtime-only generated files live in separate least-privilege local Docker
   volumes (never committed, never in the repository):
   - `ca-secrets` (mounted read-only at `/run/sshca` only by `ca`):

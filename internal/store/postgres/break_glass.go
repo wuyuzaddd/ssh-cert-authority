@@ -13,7 +13,9 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 )
 
-func (b *baseRepo) LockBreakGlassDevice(ctx context.Context, deviceUUID string) error {
+// LockDeviceAuthority serializes device revocation with standard/BreakGlass
+// issuance and other device-authority mutations for the same device UUID.
+func (b *baseRepo) LockDeviceAuthority(ctx context.Context, deviceUUID string) error {
 	return b.lockAdvisory(ctx, "break_glass_device", strings.ToLower(deviceUUID))
 }
 

@@ -130,13 +130,16 @@ type Repository interface {
 	ClearBreakGlassCacheForDevice(ctx context.Context, deviceUUID string, at time.Time, reason string) (int, error)
 	ClearBreakGlassCacheForEntitlement(ctx context.Context, entitlementID string, at time.Time, reason string) (int, error)
 
-	// LockBreakGlassDevice and LockBreakGlassEntitlement serialize every
-	// transaction that can observe or mutate BreakGlass cache authorization.
-	// Callers must always acquire the device lock before the entitlement lock
-	// when both are needed (device revoke locks only the device, entitlement
-	// revoke locks only the entitlement, MarkIssued locks device then
-	// entitlement) so concurrent issuance/revocation cannot deadlock.
-	LockBreakGlassDevice(ctx context.Context, deviceUUID string) error
+	// LockDeviceAuthority and LockBreakGlassEntitlement serialize every
+	// transaction that can observe or mutate device authority or BreakGlass
+	// cache authorization. LockDeviceAuthority is the general per-device
+	// authority lock shared by standard/BreakGlass issuance and device
+	// revocation. Callers must always acquire the device lock before the
+	// entitlement lock when both are needed (device revoke locks only the
+	// device, entitlement revoke locks only the entitlement, MarkIssued locks
+	// device then entitlement) so concurrent issuance/revocation cannot
+	// deadlock.
+	LockDeviceAuthority(ctx context.Context, deviceUUID string) error
 	LockBreakGlassEntitlement(ctx context.Context, entitlementID string) error
 
 	// ---------------------------------------------------- S12 breakglass ---

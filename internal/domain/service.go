@@ -383,15 +383,17 @@ func (s *Service) LookupCreateRequestIdempotency(ctx context.Context, idempotenc
 	return &stored, true, nil
 }
 
-// MarkIssued records a successful signing result. For BREAK_GLASS_CACHE it
-// locks device then entitlement, reloads the request/entitlement/device and
-// revalidates authorization and certificate timing before inserting the
-// break_glass_cache row in the same transaction as the request transition and
-// CERTIFICATE_ISSUED audit event. A validation failure commits the terminal
-// FAILED state (INTERNAL_ERROR, retryable=false, ISSUANCE_FAILED) with no
-// cache row, certificate or CERTIFICATE_ISSUED event; infrastructure failures
-// such as a cache insert conflict still roll back so an APPROVED request can
-// be retried. STANDARD issuance keeps its existing path.
+// MarkIssued records a successful signing result. Every purpose acquires the
+// per-device authority lock, reloads the request and revalidates the initiator
+// device before committing. For BREAK_GLASS_CACHE it also locks the
+// entitlement, reloads the entitlement and revalidates authorization and
+// certificate timing before inserting the break_glass_cache row in the same
+// transaction as the request transition and CERTIFICATE_ISSUED audit event. A
+// validation failure (including a missing/revoked initiating device or changed
+// BreakGlass authorization) commits the terminal FAILED state
+// (INTERNAL_ERROR, retryable=false, ISSUANCE_FAILED) with no certificate,
+// cache row or CERTIFICATE_ISSUED event; infrastructure failures such as a
+// cache insert conflict still roll back so an APPROVED request can be retried.
 func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevision int64, certificateJSON []byte) error {
 	now := s.clock().UTC()
 	authorizationFailed := false
@@ -409,7 +411,7 @@ func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevi
 			// transaction runs afterwards and queues the new serial for the KRL.
 			deviceUUID := strings.ToLower(req.Audit.InitiatorUUID)
 			if deviceUUID != "" {
-				if err := repo.LockBreakGlassDevice(ctx, deviceUUID); err != nil {
+				if err := repo.LockDeviceAuthority(ctx, deviceUUID); err != nil {
 					return err
 				}
 			}
@@ -473,7 +475,7 @@ func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevi
 		deviceUUID := strings.ToLower(req.Audit.InitiatorUUID)
 		entitlementID := NormalizeBreakGlassEntitlementID(req.BreakGlassEntitlementID)
 		if deviceUUID != "" {
-			if err := repo.LockBreakGlassDevice(ctx, deviceUUID); err != nil {
+			if err := repo.LockDeviceAuthority(ctx, deviceUUID); err != nil {
 				return err
 			}
 		}

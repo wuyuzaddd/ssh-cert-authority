@@ -44,13 +44,17 @@ var (
 	ErrForbidden                = errors.New("forbidden")
 
 	// S6 trust bundle / CA key lifecycle / KRL.
-	ErrCAKeyNotFound           = errors.New("CA key not found")
-	ErrCAKeyExists             = errors.New("CA key already exists")
-	ErrCAKeyFingerprintExists  = errors.New("CA key fingerprint already exists")
-	ErrCAKeyInvalid            = errors.New("invalid CA key")
-	ErrCAKeyLastActive         = errors.New("last ACTIVE CA key cannot be removed")
-	ErrCAKeyStateTransition    = errors.New("invalid CA key state transition")
-	ErrCAKeyGraceTooShort      = errors.New("CA key grace period is too short")
+	ErrCAKeyNotFound          = errors.New("CA key not found")
+	ErrCAKeyExists            = errors.New("CA key already exists")
+	ErrCAKeyFingerprintExists = errors.New("CA key fingerprint already exists")
+	ErrCAKeyInvalid           = errors.New("invalid CA key")
+	ErrCAKeyLastActive        = errors.New("last ACTIVE CA key cannot be removed")
+	ErrCAKeyStateTransition   = errors.New("invalid CA key state transition")
+	ErrCAKeyGraceTooShort     = errors.New("CA key grace period is too short")
+	// ErrCAKeyGraceActive fails closed when an operator tries to contract a
+	// DEPRECATED CA key before its grace_period_ends_at unless an explicit
+	// emergency revocation is requested.
+	ErrCAKeyGraceActive        = errors.New("DEPRECATED CA key cannot be revoked before grace_period_ends_at")
 	ErrCAKeyReplacementInvalid = errors.New("invalid CA key replacement")
 	ErrNoActiveCAKey           = errors.New("bundle requires at least one ACTIVE CA key")
 	ErrTooManyCAKeys           = errors.New("bundle supports at most 16 CA keys")

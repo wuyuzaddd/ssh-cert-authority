@@ -208,12 +208,15 @@ type DeprecateCAKeyInput struct {
 	Reason            string
 }
 
-// RevokeCAKeyInput removes a key from the trust bundle immediately.
+// RevokeCAKeyInput removes a key from the trust bundle immediately. Emergency
+// is the explicit contract override that allows revoking a DEPRECATED key
+// before its grace_period_ends_at; otherwise premature contraction fails closed.
 type RevokeCAKeyInput struct {
 	KeyID     string
 	RevokedAt time.Time
 	Reason    string
 	Actor     string
+	Emergency bool
 }
 
 const trustEventDetailsMaxBytes = 8 << 10
@@ -398,7 +401,9 @@ func (s *TrustService) DeprecateCAKey(ctx context.Context, in DeprecateCAKeyInpu
 }
 
 // RevokeCAKey removes an ACTIVE or DEPRECATED key from trust. It refuses to
-// revoke the last ACTIVE key so a bundle can never end up with no usable key.
+// revoke the last ACTIVE key so a bundle can never end up with no usable key,
+// and refuses to contract a DEPRECATED key before grace_period_ends_at unless
+// the caller explicitly requests an emergency revocation.
 func (s *TrustService) RevokeCAKey(ctx context.Context, in RevokeCAKeyInput) (*CAKey, error) {
 	if strings.TrimSpace(in.Reason) == "" {
 		return nil, fmt.Errorf("%w: revocation reason is required", ErrCAKeyInvalid)
@@ -427,6 +432,15 @@ func (s *TrustService) RevokeCAKey(ctx context.Context, in RevokeCAKeyInput) (*C
 		if key.Status == CAKeyActive && countActive(keys) <= 1 {
 			return fmt.Errorf("%w: cannot revoke the last ACTIVE key", ErrCAKeyLastActive)
 		}
+		if key.Status == CAKeyDeprecated && !in.Emergency {
+			if key.GracePeriodEndsAt == nil {
+				return fmt.Errorf("%w: DEPRECATED key has no grace_period_ends_at", ErrCAKeyGraceActive)
+			}
+			if now.Before(*key.GracePeriodEndsAt) {
+				return fmt.Errorf("%w: grace_period_ends_at %s", ErrCAKeyGraceActive,
+					key.GracePeriodEndsAt.UTC().Format(time.RFC3339))
+			}
+		}
 		key.Status = CAKeyRevoked
 		key.RevokedAt = &revokedAt
 		key.RevocationReason = in.Reason
@@ -437,7 +451,9 @@ func (s *TrustService) RevokeCAKey(ctx context.Context, in RevokeCAKeyInput) (*C
 		if err != nil {
 			return err
 		}
-		if err := s.appendTrustEvent(ctx, repo, TrustEventCAKeyRevoked, bundle.Version, key.KeyID, in.Actor, in.Reason, nil); err != nil {
+		if err := s.appendTrustEvent(ctx, repo, TrustEventCAKeyRevoked, bundle.Version, key.KeyID, in.Actor, in.Reason, map[string]any{
+			"emergency": in.Emergency,
+		}); err != nil {
 			return err
 		}
 		updated = key

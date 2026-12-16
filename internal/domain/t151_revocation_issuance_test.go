@@ -3,6 +3,7 @@ package domain_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -184,6 +185,110 @@ func TestT151StandardIssuanceAndDeviceRevokeRaceNeverLeavesUnrevokedCertificate(
 			}
 		default:
 			t.Fatalf("iteration %d unexpected status %s (markErr=%v)", iteration, stored.Status, markErr)
+		}
+	}
+}
+
+// A missing initiating device (for example a dangling/legacy request) is
+// treated like a revoked device: standard issuance fails closed terminally.
+func TestT151StandardIssuanceMissingDeviceFailsClosed(t *testing.T) {
+	now := time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC)
+	store := memory.New()
+	clock := func() time.Time { return now }
+	requests := domain.NewService(store, domain.DefaultConfig()).WithClock(clock)
+	approved := t151ApprovedStandardRequest(t, requests, now, initiatorUUID, "missing-device")
+
+	err := requests.MarkIssued(context.Background(), approved.ID, approved.Revision,
+		t151StandardCertificate(approved.ID, "15102", now.Add(5*time.Minute)))
+	if !errors.Is(err, domain.ErrIssuanceDeviceRevoked) {
+		t.Fatalf("MarkIssued missing device error = %v, want ErrIssuanceDeviceRevoked", err)
+	}
+	stored, getErr := requests.GetRequest(context.Background(), approved.ID)
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	if stored.Status != domain.StatusFailed || stored.Revision != approved.Revision+1 ||
+		len(stored.Certificate) != 0 || stored.Failure == nil ||
+		stored.Failure.Code != "INTERNAL_ERROR" || stored.Failure.Retryable {
+		t.Fatalf("missing-device request = %+v", stored)
+	}
+	if pending := store.PendingRevocations(); len(pending) != 0 {
+		t.Fatalf("missing-device failed issuance queued revocations: %+v", pending)
+	}
+}
+
+// Renewal is a new request on POST /v1/certificates (same initiator device);
+// racing the renewal's MarkIssued against device revocation must preserve the
+// same ordering invariant as initial issuance: a committed renewal serial is
+// queued by revocation; a revocation-first renewal fails closed.
+func TestT151RenewalIssuanceAndDeviceRevokeRaceNeverLeavesUnrevokedCertificate(t *testing.T) {
+	now := time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC)
+	for iteration := 0; iteration < 20; iteration++ {
+		store := memory.New()
+		clock := func() time.Time { return now }
+		requests := domain.NewService(store, domain.DefaultConfig()).WithClock(clock)
+		devices := domain.NewDeviceService(store, domain.DefaultDeviceConfig(), nil, nil).WithClock(clock)
+		deviceUUID := fmt.Sprintf("d1520000-0000-4000-8000-%012d", iteration+1)
+		t151SeedDevice(t, store, deviceUUID, now)
+
+		initial := t151ApprovedStandardRequest(t, requests, now, deviceUUID, fmt.Sprintf("renew-initial-%02d", iteration))
+		initialSerial := fmt.Sprintf("%d", 15300+iteration*2)
+		if err := requests.MarkIssued(context.Background(), initial.ID, initial.Revision,
+			t151StandardCertificate(initial.ID, initialSerial, now.Add(5*time.Minute))); err != nil {
+			t.Fatalf("iteration %d initial issuance: %v", iteration, err)
+		}
+		renewal := t151ApprovedStandardRequest(t, requests, now, deviceUUID, fmt.Sprintf("renew-next-%02d", iteration))
+		renewalSerial := fmt.Sprintf("%d", 15301+iteration*2)
+
+		start := make(chan struct{})
+		markErrCh := make(chan error, 1)
+		go func() {
+			<-start
+			markErrCh <- requests.MarkIssued(context.Background(), renewal.ID, renewal.Revision,
+				t151StandardCertificate(renewal.ID, renewalSerial, now.Add(5*time.Minute)))
+		}()
+		revokeErrCh := make(chan error, 1)
+		go func() {
+			<-start
+			_, _, err := devices.Revoke(context.Background(), deviceUUID, domain.RevokeInput{
+				Reason: "device stolen", Actor: "admin@corp.example.com",
+			}, fmt.Sprintf("t151-renew-race-%02d", iteration), "t151-renew-hash")
+			revokeErrCh <- err
+		}()
+		close(start)
+		markErr := <-markErrCh
+		if revokeErr := <-revokeErrCh; revokeErr != nil {
+			t.Fatalf("iteration %d revoke error: %v", iteration, revokeErr)
+		}
+		stored, err := requests.GetRequest(context.Background(), renewal.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pending := store.PendingRevocations()
+		pendingSerials := map[string]bool{}
+		for _, rev := range pending {
+			pendingSerials[rev.Serial] = true
+		}
+		if !pendingSerials[initialSerial] {
+			t.Fatalf("iteration %d initial serial %s not queued by revocation: %+v", iteration, initialSerial, pending)
+		}
+		switch stored.Status {
+		case domain.StatusIssued:
+			if markErr != nil {
+				t.Fatalf("iteration %d issued with error %v", iteration, markErr)
+			}
+			if !pendingSerials[renewalSerial] {
+				t.Fatalf("iteration %d issued renewal serial %s not queued: %+v", iteration, renewalSerial, pending)
+			}
+		case domain.StatusFailed:
+			if !errors.Is(markErr, domain.ErrIssuanceDeviceRevoked) {
+				t.Fatalf("iteration %d failed with error %v, want ErrIssuanceDeviceRevoked", iteration, markErr)
+			}
+			if len(stored.Certificate) != 0 || pendingSerials[renewalSerial] {
+				t.Fatalf("iteration %d failed renewal cert=%s queued=%v", iteration, stored.Certificate, pendingSerials[renewalSerial])
+			}
+		default:
+			t.Fatalf("iteration %d unexpected renewal status %s (markErr=%v)", iteration, stored.Status, markErr)
 		}
 	}
 }

@@ -165,6 +165,22 @@ leaves a non-zero exit status, a report with `findings` and bounded
   per-round hashed archiving plus transient-state/staging cleanup, with shared
   runtime logs/keys retained only for the duration of the run and removed at
   final cleanup — not per-round deletion of shared runtime keys or logs.
+- **T151 `MarkIssued` issuance hot-path deviation (production semantic
+  change):** `MarkIssued` now acquires the per-device authority advisory lock
+  (`LockDeviceAuthority`) on every standard/BreakGlass issuance, reloads the
+  request under the lock, and for standard issuance revalidates the initiating
+  device (additional `GetDevice` query/reload) before committing terminal
+  `FAILED`/`ISSUANCE_FAILED` when the device is missing or revoked. This is a
+  deliberate correctness/fail-closed change with no wire/error-code change,
+  but it adds transaction lock/query work to the `POST /v1/certificates`
+  signing/issue path measured by `docs/performance-baseline.md` §2.1 (30%
+  issuance weight) and is a performance-sensitive change under §5. The
+  historical T154 smoke/CI-scale reports below and any not-yet-rerun full
+  profile predate this T151 change; they must not be cited as evidence for the
+  T151 code. A fresh CI-scale run and the required release full-profile run
+  must be executed on the merged code (T156/reference environment) before any
+  capacity claim; the baseline is still NOT met and no T151-only performance
+  pass is claimed here.
 
 ## Commands
 

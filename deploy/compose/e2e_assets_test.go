@@ -160,6 +160,38 @@ func TestComposeT151TrustLifecycleAssets(t *testing.T) {
 	if !strings.Contains(string(dockerfile), "policy-trust-lifecycle.yaml /etc/sshca/policy-trust-lifecycle.yaml") {
 		t.Fatal("compose CA image must include policy-trust-lifecycle.yaml")
 	}
+	composeRaw, err := os.ReadFile("../../compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"SSHCA_SIGNER_KEY_ID: ${SSHCA_COMPOSE_SIGNER_KEY_ID:-compose-dev-ca}",
+		"SSHCA_OPENBAO_KEY_NAME: ${SSHCA_COMPOSE_OPENBAO_KEY_NAME:-ca}",
+		"SSHCA_EXPIRY_INTERVAL_SECONDS: ${SSHCA_COMPOSE_EXPIRY_INTERVAL_SECONDS:-15}",
+		"SSHCA_CLEANUP_INTERVAL_SECONDS: ${SSHCA_COMPOSE_CLEANUP_INTERVAL_SECONDS:-3600}",
+		"SSHCA_REQUEST_RETENTION_SECONDS: ${SSHCA_COMPOSE_REQUEST_RETENTION_SECONDS:-86400}",
+	} {
+		if !strings.Contains(string(composeRaw), want) {
+			t.Fatalf("compose.yaml CA service must allow signer-switch override %q", want)
+		}
+	}
+	script, err := os.ReadFile(filepath.Join("..", "..", "scripts", "trust_lifecycle_e2e.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"SSHCA_COMPOSE_SIGNER_KEY_ID",
+		"SSHCA_COMPOSE_OPENBAO_KEY_NAME",
+		"assert_target_revoked_log",
+		"grace_period_ends_at",
+		"--emergency",
+		"scenario_cleanup_retention_purge_race",
+		"REQUEST_EXPIRED",
+	} {
+		if !strings.Contains(string(script), want) {
+			t.Fatalf("trust_lifecycle_e2e.py missing %q", want)
+		}
+	}
 }
 
 func TestComposeTargetSshdUnlocksSmokeForCertificateLogin(t *testing.T) {

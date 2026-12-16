@@ -156,6 +156,47 @@ func TestCLIRejectsPrivateKeyAndLastActiveRotation(t *testing.T) {
 	}
 }
 
+func TestCLIDeprecatedRevokeGraceGateAndEmergencyFlag(t *testing.T) {
+	store, opener := cliHarness(t)
+	_, line1 := cliKey(t)
+	_, line2 := cliKey(t)
+	path1 := filepath.Join(t.TempDir(), "ca1.pub")
+	path2 := filepath.Join(t.TempDir(), "ca2.pub")
+	if err := os.WriteFile(path1, []byte(line1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path2, []byte(line2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for keyID, path := range map[string]string{"ca-2026-01": path1, "ca-2026-02": path2} {
+		if code, _, stderr := cliRun(t, opener, "key", "add", "--key-id", keyID, "--public-key-file", path); code != 0 {
+			t.Fatalf("add %s exit=%d stderr=%s", keyID, code, stderr)
+		}
+	}
+	if code, _, stderr := cliRun(t, opener, "key", "deprecate",
+		"--key-id", "ca-2026-01", "--replaced-by-key-id", "ca-2026-02",
+		"--reason", "rotation"); code != 0 {
+		t.Fatalf("deprecate exit=%d stderr=%s", code, stderr)
+	}
+	bundlesBefore := len(store.Bundles())
+	code, _, stderr := cliRun(t, opener, "key", "revoke",
+		"--key-id", "ca-2026-01", "--reason", "too early")
+	if code != 1 || !strings.Contains(stderr, "cannot be revoked before grace_period_ends_at") {
+		t.Fatalf("premature revoke exit=%d stderr=%q", code, stderr)
+	}
+	if key, err := store.GetCAKey(t.Context(), "ca-2026-01"); err != nil || key.Status != domain.CAKeyDeprecated || key.RevokedAt != nil {
+		t.Fatalf("premature revoke changed key: %+v %v", key, err)
+	}
+	if len(store.Bundles()) != bundlesBefore {
+		t.Fatalf("premature revoke wrote bundles: %d -> %d", bundlesBefore, len(store.Bundles()))
+	}
+	code, stdout, stderr := cliRun(t, opener, "key", "revoke",
+		"--key-id", "ca-2026-01", "--reason", "key compromise", "--emergency")
+	if code != 0 || !strings.Contains(stdout, "REVOKED") {
+		t.Fatalf("emergency revoke exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
 func TestCLIExportsBundleAndKRLParsableBySSHKeygen(t *testing.T) {
 	store, opener := cliHarness(t)
 	signer, line := cliKey(t)
