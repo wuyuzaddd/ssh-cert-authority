@@ -10,7 +10,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -750,9 +749,6 @@ func (e *roundEngine) runWorkload(ctx context.Context) (float64, float64, error)
 
 	recordWithPhase := func(obs Observation) {
 		obs.Phase = ClassifyCompletion(obs.Phase, obs.CompletedAt, e.windowEnd)
-		if obs.Phase == PhaseDrain && obs.CompletedAt.IsZero() {
-			obs.CompletedAt = time.Now().UTC()
-		}
 		e.collector.Record(obs)
 	}
 	recordAuditWithPhase := func(obs AuditObservation, completedAt time.Time) {
@@ -869,5 +865,3 @@ func maxInt(a, b int) int {
 	}
 	return b
 }
-
-var _ = strings.TrimSpace

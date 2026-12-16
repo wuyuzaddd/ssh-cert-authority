@@ -29,8 +29,8 @@ those values, and it does not change the frozen wire contract.
   the T148-compatible dev services (`ca-dev-init` runtime secrets/certs,
   `ca-mock-openbao`, `ca-mock-idp`, `deploy/compose/policy.yaml`), migrates and
   imports the mock CA public key with `ca-admin`, starts the real `ca-service`
-  process over TLS, runs the harness with `--admin-bin`/per-round log paths,
-  archives per-round evidence, and cleans up containers/processes/local state
+  process over TLS, runs the harness with `--admin-bin` and per-round log
+  archiving, archives per-round evidence, and cleans up containers/processes/local state
   on success, failure and interrupt. It reuses the T147
   `ca-admin` bootstrap/CLI path, the T148 `ca-dev-init`/mock service binaries
   and `deploy/compose/policy.yaml`; it runs the CA/mocks as local binaries
@@ -138,6 +138,27 @@ leaves a non-zero exit status, a report with `findings` and bounded
   12C/8GiB/no-swap reference (`hardware_deviations`, per-axis deviation flags,
   unchanged-threshold policy). CI hardware differences are therefore visible in
   the machine-readable report and summary, not only workflow logs.
+- Per-round cleanup and shared-runtime exception (contract baseline §1.3
+  docs-only erratum, no wire change, `contract-v1.5.1` tag not moved):
+  `scripts/loadtest.sh` generates the shared runtime keys/TLS certificates
+  once per invocation under the private local `$WORK/runtime` and mock secret
+  directories (mode `0600`, never in the repo/evidence). CA, mocks and
+  Postgres reuse those shared keys across all rounds, so there are no
+  per-round key files to delete after an individual round; they are removed
+  when the run exits and `$WORK` is deleted (verified as `workdir_removed` in
+  `runner_cleanup`; `SSHCA_LOADTEST_KEEP=1` is an explicit debug opt-out).
+  Live CA/mock logs in `$WORK/logs` are likewise append-only per-run files.
+  At each round end the harness records per-file offsets, copies that round's
+  appended byte range to `round-N/logs/<name>` with byte counts and SHA-256 in
+  the round report and `archive.json`, truncates/cleans transient DB rows plus
+  `VACUUM`/checkpoint, removes per-round local staging (`local_stage_removed`)
+  and checks disk headroom; it does not truncate the live log files mid-run.
+  The runbook copies the full live `$WORK/logs` (including Postgres/migration/
+  bootstrap logs) to the evidence `logs/` directory and removes `$WORK` at
+  exit. The accepted per-round implementation is therefore log slicing and
+  per-round hashed archiving plus transient-state/staging cleanup, with shared
+  runtime logs/keys retained only for the duration of the run and removed at
+  final cleanup — not per-round deletion of shared runtime keys or logs.
 
 ## Commands
 
@@ -183,12 +204,17 @@ mock, migration and Postgres logs. Each round is archived independently under
 - `round-N/archive.json` — deterministic manifest with report/WORM/log hashes,
   WORM file count/bytes, local-stage-removal and transient-row-cleanup fields.
 
-Between rounds the harness truncates transient DB tables, vacuums/checkpoints,
-removes per-round local staging (temporary controlled-bundle outputs), and
-verifies local disk headroom; evidence is only written under the evidence
-directory (NAS or CI artifact for release/CI runs). `ca-loadtest finalize`
-merges the runner's container/workdir cleanup status into `report.json` after
-the script stops services and removes local state.
+Between rounds the harness archives that round's per-file log slice (byte
+counts + SHA-256 in `round-N/report.json` and `round-N/archive.json`), truncates
+transient DB tables, vacuums/checkpoints, removes per-round local staging
+(temporary controlled-bundle outputs), and verifies local disk headroom.
+Live CA/mock logs and the shared runtime TLS/token/mock keys are per-run
+resources under `$WORK` shared across rounds; they are not deleted per round
+because no per-round key files exist, and are removed at final run exit after
+the full logs are copied to evidence. Evidence is only written under the
+evidence directory (NAS or CI artifact for release/CI runs). `ca-loadtest
+finalize` merges the runner's container/workdir cleanup status into
+`report.json` after the script stops services and removes local state.
 
 Sample post-run checks:
 
@@ -232,16 +258,55 @@ required before changing the baseline.
 
 ### Current evidence status (honest, not a release baseline claim)
 
-- Implementation branch smoke at `5c92cfa`: PASS (pre-review artifact
-  `/mnt/sshca-nas/tmp/sshca-s13/T154-smoke/report.json`).
-- CI-scale (`ci`) at `5c92cfa`: **FAIL** (`T154-ci/report.json` under
-  contention: legal success 13.4%, throughput 33.4 req/s, harness peak CPU
-  2.67 cores over the 2-core budget; audit export incomplete because of failed
-  requests). This is a failure, not a baseline pass.
-- Full profile: **not yet run**; pending T156 / the reference 12C/8G idle
-  environment. Do not claim the capacity baseline is met until a reviewed full
-  profile passes. Post-review reruns are recorded in the ticket/TODO with their
-  exact evidence paths and hashes.
+**The performance baseline is NOT met:** the CI-scale profile failed its
+thresholds and the release full profile has not been run. All paths below are
+under `/mnt/sshca-nas/tmp/sshca-s13/`; hashes are SHA-256 of each `report.json`
+(unless stated otherwise).
+
+Historical pre-review artifacts (superseded by the reviewed runs below; kept
+for traceability):
+
+- Pre-review smoke at `5c92cfa5b9ff5830e8d81ad6f6f9b55720dff917`:
+  `T154-smoke/report.json` (SHA-256
+  `66baf908ed7e325b4e63cbfa598b6d7540f3a341b03e60010dc564f093d85ffd`)
+  reported PASS under the then-current smoke assertions (p95 1,237.7 ms was
+  reported but smoke does not enforce §4 latency gates).
+- Historical CI-scale at `5a558276e9e634b533bdf862f1ecc76df91993dc`:
+  `T154-ci/report.json` (SHA-256
+  `a2ef0cb27d08c59481df4464ce7cd4185c16229acd3a7d9ee5ba4fb2bcedbf41`)
+  **FAIL** — legal success 0.1337 (4,010/30,001), HTTP throughput 33.42 req/s
+  (target ≥247.50), audit 56.25 events/s (target ≥1,237.50), interactive p95
+  5,026.6 ms, harness peak CPU 2.671 cores over the 2.0-core budget, audit
+  accepted 16,250/66,500 events (missing 49,750, export incomplete). These are
+  the observed threshold-failure deviations recorded in the report; the report
+  does not evidence host contention (earlier notes that attributed this report
+  to `5c92cfa` and asserted contention are corrected).
+
+Post-review reviewed evidence on NAS:
+
+- `T154-smoke-review-20261216T145346Z/report.json` — commit
+  `f35f60b4dba093ec47f6b37e03e11e364ab3be83`, smoke PASS, SHA-256
+  `7df0d0e385c3caf00925328c54a90d0e1cc20eff4ae35c9ccf04cbc4fff9dcd8`.
+- `T154-smoke-ci-review-20261216T145444Z/report.json` — commit
+  `f35f60b4dba093ec47f6b37e03e11e364ab3be83`, smoke PASS, SHA-256
+  `eae604c8e0bd8a3598eed9b02b80ba814278ed528090aed2314b301b4bdec35d`.
+- `T154-smoke-review-postmerge-20261216T150754Z/report.json` — merge HEAD
+  `008347b43c2f756c0d89ffb7966d16a392b42bf0`, smoke PASS, SHA-256
+  `3fa6c8fd0ca1ed697148c83d60824adff943929ff0e840a334520a82732b1808`;
+  `round-1/archive.json` SHA-256
+  `fa52141f361836898cd3e97b936a30f9b00fdc3c445f5c534a871b2ab8bf251b`.
+- `T154-ci-review-20261216T145552Z/report.json` — commit
+  `f35f60b4dba093ec47f6b37e03e11e364ab3be83`, CI-scale **FAIL**, SHA-256
+  `b2ff8a0b6375ff30af6ad43190c7e83cc4e0a7b0924307e7dbcbbc1caef46fd2`:
+  legal success 0.1658 (4,827/29,117), HTTP throughput 40.23 req/s (target
+  ≥247.50), audit 125.00 events/s (target ≥1,237.50), interactive p95
+  5,005.1 ms, audit accepted 29,750/68,750 events (missing 37,750, export
+  incomplete), harness peak CPU 2.354 cores over the 2.0-core budget, cleanup
+  PASS. This is a threshold failure (the report records reference hardware
+  with no hardware deviations); it is not a baseline pass.
+- Release full profile: **not run**; pending T156 and the idle reference
+  12C/8 GiB/no-swap environment (3 measured rounds). Do not claim the capacity
+  baseline is met until a reviewed full profile passes and is archived.
 
 ## Performance-sensitive rerun rule
 

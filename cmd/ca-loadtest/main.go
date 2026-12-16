@@ -11,7 +11,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -190,5 +189,3 @@ func runFinalize(args []string) int {
 	}
 	return 0
 }
-
-var _ = errors.New
