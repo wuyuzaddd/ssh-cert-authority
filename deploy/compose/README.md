@@ -15,7 +15,7 @@ its own credentials (details below).
 | `postgres` | `postgres:16-alpine` | Real CA state store with embedded migrations applied by `ca-bootstrap` / `ca-service` | Data and WAL live in the local `postgres-data` Docker volume, never on NAS/SMB; mounts only `postgres-secret` |
 | `mock-openbao` | `cmd/ca-mock-openbao` | Mock of the minimal OpenBao Transit API (`GET /v1/transit/keys/{name}`, `POST /v1/transit/sign/{name}`, `X-Vault-Token`, plus `/dev/ca.pub`) | Development-only mock KMS; holds a local Ed25519 dev key in `openbao-data` and mounts only `openbao-token` |
 | `mock-idp` | `cmd/ca-mock-idp` | Mock IdP/CMDB attribute endpoint `POST /v1/attributes` returning `idp_groups`, `cmdb_groups`, `values` for the CA policy adapter | Development-only mock IdP; fixed groups, never returns an authorization decision and never replaces policy; mounts only `idp-token` |
-| `ca-bootstrap` | `compose target ca` | Waits for the mock OpenBao public key, publishes it to `ca-trust`, runs `ca-migrate`, imports the public key with `ca-admin key add` (exit code `3` means the key id is already registered, making restarts idempotent) | One-shot bootstrap; mounts only `postgres-secret` and public `ca-trust`; no CA private material |
+| `ca-bootstrap` | `compose target ca` | Waits for the mock OpenBao public key, publishes it to `ca-trust`, runs `ca-migrate`, imports the public key with `ca-admin key add` (exit code `3` means the key id is already registered, making restarts on the same volumes idempotent; conflicting key material fails the smoke) | One-shot bootstrap; mounts only `postgres-secret` and public `ca-trust`; no CA private material |
 | `ca` | real `cmd/ca-service` from this repo | Real CA process over HTTPS/TLS 1.3, real device mTLS issuance path, real `openbao-transit` signer HTTP path and real policy evaluation | Dev signer boundary is the mock OpenBao service; no production KMS claim |
 | `target-sshd` | Alpine OpenSSH (`target-sshd.Dockerfile`) | Linux Target sshd that trusts the CA public key via `TrustedUserCAKeys /trust/ca.pub`, user `smoke`, certificate-only login | Development target; no user passwords/keys are configured |
 
@@ -224,11 +224,20 @@ and WAL are intentionally kept on local disk.
   when Postgres is unreachable or when the live signer signing probe fails
   (for example mock OpenBao stopped or token mismatch from a partially deleted
   volume). A clean `down -v` removes all generated volumes and resets both.
-- **`ca-bootstrap` exits non-zero**: logs include `ca-bootstrap: ...`. `ca-admin
-  key add` exit code `3` (already registered) is treated as idempotent success;
-  other common causes are a stale partial volume with a conflicting key id or
-  mock OpenBao not reachable. Remove volumes with `down -v` and restart from
-  zero; do not edit `ca_keys` manually.
+- **`ca-bootstrap` exits non-zero**: logs include `ca-bootstrap: ...`.
+  `ca-admin key add` exit code `1` usually means mock OpenBao is not reachable
+  or the fetched public key could not be imported. Remove volumes with
+  `down -v` and restart from zero; do not edit `ca_keys` manually.
+- **Conflicting `key_id` with different key material (stale mixed volumes)**:
+  `ca-admin key add` exits `3` whenever the `key_id` is already present, even
+  if the stored public key differs—it never replaces the existing key—and
+  `ca-bootstrap` treats exit `3` as already registered for idempotent restarts.
+  If `postgres-data` is reused while `openbao-data` is removed/recreated (or
+  volumes are mixed across runs, compose projects or checkouts), the CA trust
+  bundle keeps the old key while `/trust/ca.pub` gets the new key for the same
+  `key_id`. That mismatch is rejected by `scripts/compose-smoke.sh` (it fails
+  the Target trust-key check and is not a success). Reset all volumes with
+  `down -v` and restart from zero; partial volume resets are not supported.
 - **`ca-init` exits non-zero**: `ca-dev-init` rejects symlinks, directories,
   wrong file modes and empty/partial/malformed runtime files in an existing
   volume. Remove volumes with `down -v` and restart from zero.

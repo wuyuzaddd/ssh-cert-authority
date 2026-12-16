@@ -708,7 +708,11 @@ contain no secrets or private keys. The T147
 `ca-admin enrollment-token issue` CLI bootstraps one-time tokens over the same
 operator path, and `scripts/compose-smoke.sh` runs the zero-to-deploy smoke
 (readiness, token issuance, enrollment, mTLS bundle/KRL, Target sshd trust)
-with fail-fast diagnostics and full container/volume cleanup. Postgres data
+with fail-fast diagnostics and full container/volume cleanup. Reusing a
+`key_id` with different key material from stale/mixed volumes is rejected and
+fails the smoke (the trust bundle and Target key mismatch) rather than
+succeeding; reset all volumes with `down -v` and see
+`deploy/compose/README.md` troubleshooting for conflict causes. Postgres data
 and WAL stay in the local `postgres-data` Docker volume, never on NAS/SMB. The
 mock components and generated dev credentials are explicitly development-only
 and not production security boundaries. See `deploy/compose/README.md` for
