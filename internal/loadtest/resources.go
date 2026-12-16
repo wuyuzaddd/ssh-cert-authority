@@ -336,9 +336,15 @@ func (s *ResourceSampler) sampleMonitor(monitor *componentMonitor, now time.Time
 		monitor.restarted = true
 	}
 	if !monitor.lastAt.IsZero() && now.After(monitor.lastAt) && cpuValue >= monitor.lastCPU && mode == monitor.lastMode {
-		delta := float64(cpuValue-monitor.lastCPU) / (now.Sub(monitor.lastAt).Seconds() * cpuUnitsPerSecond(mode))
-		if delta > monitor.peakCPU {
-			monitor.peakCPU = delta
+		elapsed := now.Sub(monitor.lastAt)
+		// Ignore tiny final/start intervals: one 10 ms tick over a 1 ms
+		// sample would otherwise look like 10 cores and falsely exceed the
+		// component CPU budget.
+		if elapsed >= 100*time.Millisecond {
+			delta := float64(cpuValue-monitor.lastCPU) / (elapsed.Seconds() * cpuUnitsPerSecond(mode))
+			if delta > monitor.peakCPU {
+				monitor.peakCPU = delta
+			}
 		}
 	}
 	if mode == "proc" || mode == "cgroup" {
