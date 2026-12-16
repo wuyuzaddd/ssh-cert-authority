@@ -133,15 +133,16 @@ type PendingRevocation struct {
 // BreakGlassCacheEntry is a pre-issued offline cache certificate tracked for
 // revocation. S12 populates the cache; S2 clears it when a device is revoked.
 type BreakGlassCacheEntry struct {
-	ID          string
-	DeviceUUID  string
-	RequestID   string
-	Serial      string
-	CAKeyID     string
-	ExpiresAt   time.Time
-	CreatedAt   time.Time
-	ClearedAt   *time.Time
-	ClearReason string
+	ID            string
+	EntitlementID string
+	DeviceUUID    string
+	RequestID     string
+	Serial        string
+	CAKeyID       string
+	ExpiresAt     time.Time
+	CreatedAt     time.Time
+	ClearedAt     *time.Time
+	ClearReason   string
 }
 
 // DeviceEventType is an internal device-management audit category. It is not

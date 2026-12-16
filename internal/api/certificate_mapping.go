@@ -24,7 +24,7 @@ func requestFromContract(in contract.CertificateRequest) *domain.Request {
 	return &domain.Request{
 		RequestedTTLSeconds:        in.TTLSeconds,
 		CertificatePurpose:         purpose,
-		BreakGlassEntitlementID:    in.BreakGlassEntitlementID,
+		BreakGlassEntitlementID:    string(in.BreakGlassEntitlementID),
 		Principals:                 append([]string(nil), in.Principals...),
 		PublicKey:                  in.PublicKey,
 		PublicKeyFingerprintSHA256: in.PublicKeyFingerprintSHA256,

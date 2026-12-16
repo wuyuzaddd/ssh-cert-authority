@@ -378,6 +378,68 @@ func validateEventConditionals(prefix string, raw map[string]any) error {
 			return invalid(prefix+".Auto_Sign", "must not be true for a rejected grant")
 		}
 	}
+
+	// v1.5.0 BreakGlass activation conditionals. Activation events must carry
+	// the BreakGlass-only fields and Request_Origin=BREAK_GLASS; every other
+	// event type must not carry them.
+	activationFields := []string{
+		"Break_Glass_Entitlement_ID", "Cached_Certificate_Serial", "Activation_Result",
+		"Activation_Mode", "Activation_Reason", "Failure_Reason", "Reauthenticated",
+		"Explicit_Confirmed", "Reauth_Method",
+	}
+	if raw["EventType"] == "BREAK_GLASS_ACTIVATION" {
+		if err := require("Certificate_Purpose", "Request_Origin", "Activation_Mode",
+			"Break_Glass_Entitlement_ID", "Cached_Certificate_Serial", "PublicKey_Fingerprint_SHA256",
+			"Activation_Result", "Activation_Reason", "Reauthenticated", "Explicit_Confirmed"); err != nil {
+			return err
+		}
+		if raw["Certificate_Purpose"] != "BREAK_GLASS_CACHE" {
+			return invalid(prefix+".Certificate_Purpose", "must be BREAK_GLASS_CACHE")
+		}
+		if raw["Request_Origin"] != "BREAK_GLASS" {
+			return invalid(prefix+".Request_Origin", "must be BREAK_GLASS")
+		}
+		if raw["Activation_Mode"] != "OFFLINE" {
+			return invalid(prefix+".Activation_Mode", "must be OFFLINE")
+		}
+		if err := forbid("Certificate_Serial"); err != nil {
+			return err
+		}
+	} else {
+		if err := forbid(activationFields...); err != nil {
+			return err
+		}
+		if raw["Request_Origin"] == "BREAK_GLASS" {
+			return invalid(prefix+".Request_Origin", "must be absent for this event")
+		}
+	}
+	if raw["Activation_Result"] == "SUCCEEDED" {
+		if err := require("Reauthenticated", "Explicit_Confirmed", "Reauth_Method"); err != nil {
+			return err
+		}
+		if reauth, _ := raw["Reauthenticated"].(bool); !reauth {
+			return invalid(prefix+".Reauthenticated", "must be true for SUCCEEDED activations")
+		}
+		if confirmed, _ := raw["Explicit_Confirmed"].(bool); !confirmed {
+			return invalid(prefix+".Explicit_Confirmed", "must be true for SUCCEEDED activations")
+		}
+		if err := forbid("Failure_Reason"); err != nil {
+			return err
+		}
+	}
+	if raw["Activation_Result"] == "FAILED" {
+		if err := require("Failure_Reason"); err != nil {
+			return err
+		}
+		if reauth, _ := raw["Reauthenticated"].(bool); reauth {
+			if err := require("Reauth_Method"); err != nil {
+				return err
+			}
+		}
+	}
+	if raw["Reauth_Method"] == "LOCAL_GRANT" {
+		return invalid(prefix+".Reauth_Method", "must not be LOCAL_GRANT")
+	}
 	return nil
 }
 

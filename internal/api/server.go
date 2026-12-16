@@ -74,15 +74,31 @@ func NewHandlerWithServices(ready func(context.Context) error, logger *slog.Logg
 
 // NewHandlerWithAll returns the routed handler with S2 device, S5
 // certificate/approval and S6 trust endpoints wired when their services are
-// configured. The optional S7 AuditOptions wires POST /v1/audit/events; without
-// it the route stays a contract stub.
-func NewHandlerWithAll(ready func(context.Context) error, logger *slog.Logger, devices DeviceOptions, certs CertificateOptions, trust TrustOptions, auditOptions ...AuditOptions) http.Handler {
+// configured. Optional options wire S7 AuditOptions (POST /v1/audit/events) and
+// S12 BreakGlassOptions (entitlement management); without them those routes
+// stay contract stubs.
+func NewHandlerWithAll(ready func(context.Context) error, logger *slog.Logger, devices DeviceOptions, certs CertificateOptions, trust TrustOptions, options ...any) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	var auditOpts AuditOptions
-	if len(auditOptions) > 0 {
-		auditOpts = auditOptions[0]
+	var breakGlassOpts BreakGlassOptions
+	for _, option := range options {
+		switch value := option.(type) {
+		case AuditOptions:
+			auditOpts = value
+		case BreakGlassOptions:
+			breakGlassOpts = value
+		}
+	}
+	if breakGlassOpts.Devices == nil {
+		breakGlassOpts.Devices = devices.Service
+	}
+	if breakGlassOpts.Admin == nil {
+		breakGlassOpts.Admin = devices.Admin
+	}
+	if devices.RequirePeerCert || certs.RequirePeerCert {
+		breakGlassOpts.RequirePeerCert = true
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -109,6 +125,7 @@ func NewHandlerWithAll(ready func(context.Context) error, logger *slog.Logger, d
 	registerCertificateRoutes(mux, certs)
 	registerTrustRoutes(mux, trust)
 	registerAuditRoutes(mux, auditOpts, logger)
+	registerBreakGlassRoutes(mux, breakGlassOpts, logger)
 
 	return requestIDMiddleware(mux)
 }

@@ -85,9 +85,20 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       has no production caller today. Wiring it into startup, export or purge
       needs an independently persisted expected head; defer the decision and
       integration to S8 rather than adding a test-only helper call.
-- [ ] **S12 BreakGlass** — `break_glass_entitlements` and the
-      `BREAK_GLASS_CACHE` domain validation exist; offline activation and
-      entitlement issuance are S12.
+- [x] **S12 BreakGlass entitlement management (T133)** — contract-v1.5.0 pin,
+      migration `0016_s12_break_glass_entitlements.sql`, Postgres/memory
+      entitlement persistence and status derivation, and the three management
+      endpoints (`POST/GET/revoke /v1/break-glass/entitlements`) with mTLS/token
+      auth, persistent idempotency, transactional revocation-to-KRL/cache
+      soft-clear, and internal structured management audit (no new contract
+      AuditEvent). (2026-12-16 T133)
+- [ ] **S12 BreakGlass cache lifecycle and activation** — populate
+      `break_glass_cache` from `BREAK_GLASS_CACHE` issuance/renewal with
+      `entitlement_id`, enforce entitlement Subject/Target/TTL/window and
+      policy `break_glass_allowed` on issuance, stop renewal on entitlement
+      expiry, and ingest/validate `BREAK_GLASS_ACTIVATION` events including
+      `EventTime <= RecordedAt <= batch.sent_at`. Offline activation and
+      entitlement issuance remain S12 follow-ups.
 - [ ] **Idempotency cleanup** — records carry `expires_at` but S1 has no delete
       job. Add a periodic cleanup task with a safe grace period.
 - [x] **CI Postgres** — `policy-ci.yml` runs a `postgres:16-alpine` service with
@@ -138,7 +149,8 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       emits a cumulative unsigned KRL containing all rows `krl_version <= N`.
       Historical rows are never dropped from later KRLs. (T55)
 - [ ] **S12 populate `break_glass_cache`** — S2 clears entries and queues their
-      serials. S12 owns pre-issuance, renewal and cache storage.
+      serials; T133 added `entitlement_id` linkage and entitlement-revocation
+      clearing. S12 still owns pre-issuance, renewal and cache row population.
 - [ ] **Device CA key management** — `internal/deviceca.Load` reads a PEM key
       from disk. Move the device CA key to an HSM/KMS and add rotation/CRL or
       OCSP strategy; the current revocation check is a database lookup during

@@ -361,10 +361,10 @@ func (b *baseRepo) ListIssuedCertificatesForDevice(ctx context.Context, deviceUU
 
 func (b *baseRepo) CreateBreakGlassCacheEntry(ctx context.Context, e *domain.BreakGlassCacheEntry) error {
 	_, err := b.q.Exec(ctx, `
-		INSERT INTO break_glass_cache (cache_id, device_uuid, request_id, serial, ca_key_id,
+		INSERT INTO break_glass_cache (cache_id, entitlement_id, device_uuid, request_id, serial, ca_key_id,
 		                               expires_at, created_at, cleared_at, clear_reason)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-		e.ID, e.DeviceUUID, nullableText(e.RequestID), e.Serial, e.CAKeyID,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+		e.ID, e.EntitlementID, e.DeviceUUID, nullableText(e.RequestID), e.Serial, e.CAKeyID,
 		e.ExpiresAt, e.CreatedAt, e.ClearedAt, e.ClearReason)
 	if err != nil {
 		return fmt.Errorf("insert break glass cache entry: %w", err)
@@ -374,7 +374,7 @@ func (b *baseRepo) CreateBreakGlassCacheEntry(ctx context.Context, e *domain.Bre
 
 func (b *baseRepo) ListBreakGlassCacheForDevice(ctx context.Context, deviceUUID string, now time.Time) ([]domain.BreakGlassCacheEntry, error) {
 	rows, err := b.q.Query(ctx, `
-		SELECT cache_id, device_uuid, request_id, serial, ca_key_id, expires_at, created_at, cleared_at, clear_reason
+		SELECT cache_id, entitlement_id, device_uuid, request_id, serial, ca_key_id, expires_at, created_at, cleared_at, clear_reason
 		FROM break_glass_cache
 		WHERE device_uuid = $1 AND cleared_at IS NULL AND expires_at > $2
 		ORDER BY expires_at`, deviceUUID, now)
@@ -382,14 +382,30 @@ func (b *baseRepo) ListBreakGlassCacheForDevice(ctx context.Context, deviceUUID 
 		return nil, err
 	}
 	defer rows.Close()
+	return scanBreakGlassCacheEntries(rows)
+}
 
+func (b *baseRepo) ListBreakGlassCacheForEntitlement(ctx context.Context, entitlementID string, now time.Time) ([]domain.BreakGlassCacheEntry, error) {
+	rows, err := b.q.Query(ctx, `
+		SELECT cache_id, entitlement_id, device_uuid, request_id, serial, ca_key_id, expires_at, created_at, cleared_at, clear_reason
+		FROM break_glass_cache
+		WHERE entitlement_id = $1 AND cleared_at IS NULL AND expires_at > $2
+		ORDER BY expires_at, cache_id`, entitlementID, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanBreakGlassCacheEntries(rows)
+}
+
+func scanBreakGlassCacheEntries(rows pgx.Rows) ([]domain.BreakGlassCacheEntry, error) {
 	var out []domain.BreakGlassCacheEntry
 	for rows.Next() {
 		var (
 			e         domain.BreakGlassCacheEntry
 			requestID *string
 		)
-		if err := rows.Scan(&e.ID, &e.DeviceUUID, &requestID, &e.Serial, &e.CAKeyID,
+		if err := rows.Scan(&e.ID, &e.EntitlementID, &e.DeviceUUID, &requestID, &e.Serial, &e.CAKeyID,
 			&e.ExpiresAt, &e.CreatedAt, &e.ClearedAt, &e.ClearReason); err != nil {
 			return nil, err
 		}
@@ -406,6 +422,17 @@ func (b *baseRepo) ClearBreakGlassCacheForDevice(ctx context.Context, deviceUUID
 		UPDATE break_glass_cache
 		SET cleared_at = $2, clear_reason = $3
 		WHERE device_uuid = $1 AND cleared_at IS NULL`, deviceUUID, at, reason)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+func (b *baseRepo) ClearBreakGlassCacheForEntitlement(ctx context.Context, entitlementID string, at time.Time, reason string) (int, error) {
+	tag, err := b.q.Exec(ctx, `
+		UPDATE break_glass_cache
+		SET cleared_at = $2, clear_reason = $3
+		WHERE entitlement_id = $1 AND cleared_at IS NULL`, entitlementID, at, reason)
 	if err != nil {
 		return 0, err
 	}

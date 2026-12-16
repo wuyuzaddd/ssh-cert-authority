@@ -204,7 +204,11 @@ func (s *DeviceService) Revoke(ctx context.Context, deviceUUID string, in Revoke
 }
 
 func (s *DeviceService) enqueueRevocation(ctx context.Context, repo Repository, ref IssuedCertificateRef, deviceUUID, reason string, now time.Time) (bool, error) {
-	id, err := s.newID()
+	return enqueueCertificateRevocation(ctx, repo, s.newID, s.clock, ref, deviceUUID, reason, now)
+}
+
+func enqueueCertificateRevocation(ctx context.Context, repo Repository, newID func() (string, error), clock func() time.Time, ref IssuedCertificateRef, deviceUUID, reason string, now time.Time) (bool, error) {
+	id, err := newID()
 	if err != nil {
 		return false, err
 	}
@@ -221,7 +225,7 @@ func (s *DeviceService) enqueueRevocation(ctx context.Context, repo Repository, 
 		return false, err
 	}
 	if inserted && ref.RequestID != "" {
-		if err := s.emitCertificateRevoked(ctx, repo, ref, deviceUUID, reason, now); err != nil {
+		if err := emitCertificateRevokedEvent(ctx, repo, newID, clock, ref, deviceUUID, reason, now); err != nil {
 			return false, err
 		}
 	}
@@ -229,6 +233,10 @@ func (s *DeviceService) enqueueRevocation(ctx context.Context, repo Repository, 
 }
 
 func (s *DeviceService) emitCertificateRevoked(ctx context.Context, repo Repository, ref IssuedCertificateRef, deviceUUID, reason string, now time.Time) error {
+	return emitCertificateRevokedEvent(ctx, repo, s.newID, s.clock, ref, deviceUUID, reason, now)
+}
+
+func emitCertificateRevokedEvent(ctx context.Context, repo Repository, newID func() (string, error), clock func() time.Time, ref IssuedCertificateRef, deviceUUID, reason string, now time.Time) error {
 	// The contract AuditEvent requires the request's subject, initiator, target
 	// and connection context for every event type. Load the aggregate so the
 	// revoked event is forwardable by S7 without inventing fields.
@@ -236,7 +244,7 @@ func (s *DeviceService) emitCertificateRevoked(ctx context.Context, repo Reposit
 	if err != nil {
 		return fmt.Errorf("load request %s for certificate revocation audit: %w", ref.RequestID, err)
 	}
-	eventID, err := s.newID()
+	eventID, err := newID()
 	if err != nil {
 		return err
 	}
@@ -318,7 +326,7 @@ func (s *DeviceService) emitCertificateRevoked(ctx context.Context, repo Reposit
 		RequestID:     ref.RequestID,
 		EventType:     audit.EventTypeCertificateRevoked,
 		EventTime:     now,
-		RecordedAt:    s.clock().UTC(),
+		RecordedAt:    clock().UTC(),
 		Payload:       encoded,
 	})
 }

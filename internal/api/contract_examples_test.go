@@ -30,10 +30,26 @@ var contractExampleCases = []struct {
 	{"audit-batch.schema.json", "audit-batch.json"},
 	{"local-grant.schema.json", "local-grant.json"},
 	{"certificate-request.schema.json", "certificate-request.local-grant.json"},
+	{"certificate-request.schema.json", "certificate-request.break-glass-cache.json"},
+	{"certificate-status.schema.json", "certificate-status.break-glass.json"},
+	{"audit-batch.schema.json", "audit-batch.break-glass.json"},
+	{"audit-event.schema.json", "audit-event.break-glass-activation-succeeded.json"},
+	{"audit-event.schema.json", "audit-event.break-glass-activation-failed.json"},
+	{"break-glass-entitlement.schema.json", "break-glass-entitlement.create.json"},
+	{"break-glass-entitlement.schema.json#/$defs/BreakGlassEntitlement", "break-glass-entitlement.json"},
+	{"break-glass-entitlement.schema.json#/$defs/BreakGlassEntitlementRevokeRequest", "break-glass-entitlement.revoke.json"},
+	{"break-glass-entitlement.schema.json#/$defs/BreakGlassEntitlementRevocationResponse", "break-glass-entitlement.revocation-response.json"},
 	// Schema-valid examples that the CA rejects semantically (expiry ordering,
-	// target binding). They still must satisfy the frozen schema.
+	// target binding, entitlement window, activation timing). They still must
+	// satisfy the frozen schema.
 	{"local-grant.schema.json", "invalid/local-grant.expired.json"},
 	{"certificate-request.schema.json", "invalid/certificate-request.local-grant-wrong-target.json"},
+	{"break-glass-entitlement.schema.json", "invalid/break-glass-entitlement.window-too-long.json"},
+	{"break-glass-entitlement.schema.json", "invalid/break-glass-entitlement.window-inverted.json"},
+	{"break-glass-entitlement.schema.json", "invalid/break-glass-entitlement.window-non-strict-timestamp.json"},
+	{"audit-event.schema.json", "invalid/audit-event.break-glass-event-time-after-recorded.json"},
+	{"audit-event.schema.json", "invalid/audit-event.break-glass-non-strict-timestamp.json"},
+	{"audit-batch.schema.json", "invalid/audit-batch.break-glass-recorded-after-sent.json"},
 }
 
 var contractInvalidExampleCases = []struct {
@@ -47,6 +63,19 @@ var contractInvalidExampleCases = []struct {
 	{"audit-event.schema.json", "invalid/audit-event.auto-sign-without-grant.json"},
 	{"audit-event.schema.json", "invalid/audit-event.rejected-grant-approved.json"},
 	{"audit-event.schema.json", "invalid/audit-event.rejected-grant-missing-grant-id.json"},
+	{"break-glass-entitlement.schema.json", "invalid/break-glass-entitlement.too-many-targets.json"},
+	{"break-glass-entitlement.schema.json#/$defs/BreakGlassEntitlementRevocationResponse", "invalid/break-glass-entitlement.revoked-missing-reason.json"},
+	{"break-glass-entitlement.schema.json#/$defs/BreakGlassEntitlementRevocationResponse", "invalid/break-glass-entitlement.revoked-missing-revocation-reason.json"},
+	{"audit-event.schema.json", "invalid/audit-event.break-glass-certificate-serial.json"},
+	{"audit-event.schema.json", "invalid/audit-event.break-glass-failed-reauth-without-method.json"},
+	{"audit-event.schema.json", "invalid/audit-event.break-glass-failed-without-failure-reason.json"},
+	{"audit-event.schema.json", "invalid/audit-event.break-glass-field-outside-activation.json"},
+	{"audit-event.schema.json", "invalid/audit-event.break-glass-local-grant-reauth.json"},
+	{"audit-event.schema.json", "invalid/audit-event.break-glass-origin-outside-activation.json"},
+	{"audit-event.schema.json", "invalid/audit-event.break-glass-succeeded-not-reauthenticated.json"},
+	{"audit-event.schema.json", "invalid/audit-event.break-glass-succeeded-with-failure-reason.json"},
+	{"certificate-status.schema.json", "invalid/certificate-status.break-glass-missing-entitlement-id.json"},
+	{"certificate-status.schema.json", "invalid/certificate-status.standard-with-entitlement-id.json"},
 }
 
 // TestContractSchemasLoadAndValidateExamples proves the contract test can load

@@ -230,6 +230,39 @@ func (s *Store) CreateBreakGlassCacheEntry(_ context.Context, entry *domain.Brea
 	return nil
 }
 
+func (s *Store) ListBreakGlassCacheForEntitlement(_ context.Context, entitlementID string, now time.Time) ([]domain.BreakGlassCacheEntry, error) {
+	defer s.lock()()
+	var out []domain.BreakGlassCacheEntry
+	for _, entry := range s.state.breakGlassCache {
+		if entry.EntitlementID != entitlementID || entry.ClearedAt != nil || !entry.ExpiresAt.After(now) {
+			continue
+		}
+		out = append(out, *clone(entry))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ExpiresAt.Equal(out[j].ExpiresAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].ExpiresAt.Before(out[j].ExpiresAt)
+	})
+	return out, nil
+}
+
+func (s *Store) ClearBreakGlassCacheForEntitlement(_ context.Context, entitlementID string, at time.Time, reason string) (int, error) {
+	defer s.lock()()
+	count := 0
+	for _, entry := range s.state.breakGlassCache {
+		if entry.EntitlementID != entitlementID || entry.ClearedAt != nil {
+			continue
+		}
+		clearedAt := at
+		entry.ClearedAt = &clearedAt
+		entry.ClearReason = reason
+		count++
+	}
+	return count, nil
+}
+
 func (s *Store) ListBreakGlassCacheForDevice(_ context.Context, deviceUUID string, now time.Time) ([]domain.BreakGlassCacheEntry, error) {
 	defer s.lock()()
 	var out []domain.BreakGlassCacheEntry
@@ -261,6 +294,17 @@ func (s *Store) DeviceEvents() []domain.DeviceEvent {
 	defer s.lock()()
 	out := make([]domain.DeviceEvent, len(s.state.deviceEvents))
 	copy(out, s.state.deviceEvents)
+	return out
+}
+
+// BreakGlassCacheEntries returns a copy of every BreakGlass cache row
+// (including cleared and expired rows) for assertions.
+func (s *Store) BreakGlassCacheEntries() []domain.BreakGlassCacheEntry {
+	defer s.lock()()
+	out := make([]domain.BreakGlassCacheEntry, 0, len(s.state.breakGlassCache))
+	for _, entry := range s.state.breakGlassCache {
+		out = append(out, *clone(entry))
+	}
 	return out
 }
 
