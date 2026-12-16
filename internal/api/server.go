@@ -69,27 +69,17 @@ func NewHandlerWithDevices(ready func(context.Context) error, logger *slog.Logge
 // certificate/approval endpoints wired in when their services are configured.
 // S6 trust routes stay stubs; use NewHandlerWithAll to wire them.
 func NewHandlerWithServices(ready func(context.Context) error, logger *slog.Logger, devices DeviceOptions, certs CertificateOptions) http.Handler {
-	return NewHandlerWithAll(ready, logger, devices, certs, TrustOptions{})
+	return NewHandlerWithAll(ready, logger, devices, certs, TrustOptions{}, AuditOptions{}, BreakGlassOptions{})
 }
 
 // NewHandlerWithAll returns the routed handler with S2 device, S5
-// certificate/approval and S6 trust endpoints wired when their services are
-// configured. Optional options wire S7 AuditOptions (POST /v1/audit/events) and
-// S12 BreakGlassOptions (entitlement management); without them those routes
-// stay contract stubs.
-func NewHandlerWithAll(ready func(context.Context) error, logger *slog.Logger, devices DeviceOptions, certs CertificateOptions, trust TrustOptions, options ...any) http.Handler {
+// certificate/approval, S6 trust, S7 audit (POST /v1/audit/events) and S12
+// BreakGlass entitlement routes wired when their typed options carry services;
+// unconfigured routes stay contract stubs. Options are explicit typed values so
+// an unknown or misspelled option is a compile-time error.
+func NewHandlerWithAll(ready func(context.Context) error, logger *slog.Logger, devices DeviceOptions, certs CertificateOptions, trust TrustOptions, auditOpts AuditOptions, breakGlassOpts BreakGlassOptions) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
-	}
-	var auditOpts AuditOptions
-	var breakGlassOpts BreakGlassOptions
-	for _, option := range options {
-		switch value := option.(type) {
-		case AuditOptions:
-			auditOpts = value
-		case BreakGlassOptions:
-			breakGlassOpts = value
-		}
 	}
 	if breakGlassOpts.Devices == nil {
 		breakGlassOpts.Devices = devices.Service

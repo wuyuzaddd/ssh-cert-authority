@@ -433,7 +433,7 @@ func TestImplementedResponsesMatchContract(t *testing.T) {
 		bgService := domain.NewBreakGlassService(store, slog.New(slog.NewTextHandler(io.Discard, nil))).
 			WithClock(func() time.Time { return bgClock })
 		admin := func(string) (string, error) { return "admin@corp.example.com", nil }
-		handler := NewHandlerWithAll(nil, nil, DeviceOptions{Admin: admin}, CertificateOptions{}, TrustOptions{}, BreakGlassOptions{
+		handler := NewHandlerWithAll(nil, nil, DeviceOptions{Admin: admin}, CertificateOptions{}, TrustOptions{}, AuditOptions{}, BreakGlassOptions{
 			Service: bgService,
 			Admin:   admin,
 		})
@@ -552,8 +552,8 @@ func TestOpenAPIOperationsAreOwned(t *testing.T) {
 	auditHandler := NewHandlerWithAll(nil, nil, DeviceOptions{}, CertificateOptions{}, TrustOptions{}, AuditOptions{
 		Service: contractAuditService{},
 		Devices: &fakeDevices{byUUID: map[string]*domain.Device{}},
-	})
-	breakGlassHandler := NewHandlerWithAll(nil, nil, DeviceOptions{}, CertificateOptions{}, TrustOptions{}, BreakGlassOptions{
+	}, BreakGlassOptions{})
+	breakGlassHandler := NewHandlerWithAll(nil, nil, DeviceOptions{}, CertificateOptions{}, TrustOptions{}, AuditOptions{}, BreakGlassOptions{
 		Service: contractBreakGlassService{},
 		Admin:   func(string) (string, error) { return "admin", nil },
 	})

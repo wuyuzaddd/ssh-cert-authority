@@ -131,7 +131,7 @@ func TestRouteOwnersRegisterImplementedRoutes(t *testing.T) {
 	trustHandler := NewHandlerWithAll(nil, nil, DeviceOptions{}, CertificateOptions{}, TrustOptions{
 		Service: &fakeTrustService{},
 		Devices: &fakeDevices{},
-	})
+	}, AuditOptions{}, BreakGlassOptions{})
 	rec = httptest.NewRecorder()
 	trustHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/ca/public-keys", nil))
 	if rec.Code == http.StatusNotImplemented {
@@ -145,7 +145,7 @@ func TestRouteOwnersRegisterImplementedRoutes(t *testing.T) {
 	auditHandler := NewHandlerWithAll(nil, nil, DeviceOptions{}, CertificateOptions{}, TrustOptions{}, AuditOptions{
 		Service: contractAuditService{},
 		Devices: &fakeDevices{byUUID: map[string]*domain.Device{}},
-	})
+	}, BreakGlassOptions{})
 	rec = httptest.NewRecorder()
 	auditHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/audit/events", nil))
 	if rec.Code == http.StatusNotImplemented {

@@ -40,9 +40,14 @@ func t61BatchKey(t *testing.T) (ed25519.PrivateKey, string) {
 // inflates it, which is what the 500-event size test needs.
 func t61BatchCanonical(t *testing.T, batchID string, padding, eventCount int) []byte {
 	t.Helper()
+	return t61BatchCanonicalFrom(t, batchID, padding, eventCount, 0)
+}
+
+func t61BatchCanonicalFrom(t *testing.T, batchID string, padding, eventCount, startIndex int) []byte {
+	t.Helper()
 	events := make([]any, 0, eventCount)
 	for i := 0; i < eventCount; i++ {
-		projected, err := audit.ProjectEvent(t61Event(i, batchID, 0))
+		projected, err := audit.ProjectEvent(t61Event(startIndex+i, batchID, 0))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -71,7 +76,12 @@ func t61BatchCanonical(t *testing.T, batchID string, padding, eventCount int) []
 // t61Batch builds a stored audit_batches row signed by private.
 func t61Batch(t *testing.T, private ed25519.PrivateKey, batchID string, padding, eventCount int) *domain.AuditBatch {
 	t.Helper()
-	canonical := t61BatchCanonical(t, batchID, padding, eventCount)
+	return t61BatchFrom(t, private, batchID, padding, eventCount, 0)
+}
+
+func t61BatchFrom(t *testing.T, private ed25519.PrivateKey, batchID string, padding, eventCount, startIndex int) *domain.AuditBatch {
+	t.Helper()
+	canonical := t61BatchCanonicalFrom(t, batchID, padding, eventCount, startIndex)
 	signature, err := json.Marshal(audit.BatchSignature{
 		Algorithm: "ED25519",
 		KeyID:     t61DeviceUUID,
@@ -82,13 +92,21 @@ func t61Batch(t *testing.T, private ed25519.PrivateKey, batchID string, padding,
 	if err != nil {
 		t.Fatal(err)
 	}
+	receipt, err := json.Marshal(domain.AuditBatchReceipt{
+		BatchID:  batchID,
+		Accepted: eventCount,
+		Rejected: []domain.AuditRejection{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	return &domain.AuditBatch{
 		BatchID:        batchID,
 		DeviceUUID:     t61DeviceUUID,
 		BatchHash:      audit.SHA256Hex(canonical),
 		CanonicalBytes: canonical,
 		Signature:      signature,
-		Receipt:        []byte(`{}`),
+		Receipt:        receipt,
 		ReceivedAt:     time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC),
 	}
 }
@@ -283,7 +301,7 @@ func TestExportNeverSplitsBatchByLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	second := t61Batch(t, private, "b0000000-0000-4000-8000-000000000002", 0, 2)
+	second := t61BatchFrom(t, private, "b0000000-0000-4000-8000-000000000002", 0, 2, 2)
 	if err := store.CreateAuditBatch(ctx, second); err != nil {
 		t.Fatal(err)
 	}

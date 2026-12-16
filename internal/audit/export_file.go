@@ -477,47 +477,8 @@ func verifyBatchMembership(file *ExportFile) error {
 				membership.DeviceUUID, file.Header.DeviceUUID),
 		}
 	}
-
-	rejectedIDs := make(map[string]int, len(file.Header.RejectedEventIDs))
-	for _, eventID := range file.Header.RejectedEventIDs {
-		if strings.TrimSpace(eventID) == "" {
-			return &Issue{
-				Index:    0,
-				ChainSeq: file.Header.StartSeq,
-				EventID:  file.Header.BatchID,
-				Kind:     BreakBatchCanonical,
-				Reason:   "rejected_event_ids contains an empty event_id",
-			}
-		}
-		rejectedIDs[UUIDValueKey(eventID)]++
-	}
-
-	signed := make(map[string]int, len(membership.Identities))
-	signedIDs := make(map[string]int, len(membership.EventIDs))
-	for index, identity := range membership.Identities {
-		eventID := membership.EventIDs[index]
-		eventKey := UUIDValueKey(eventID)
-		if rejectedIDs[eventKey] > 0 {
-			rejectedIDs[eventKey]--
-			continue
-		}
-		signed[string(identity)]++
-		signedIDs[eventID]++
-	}
-	for eventKey, remaining := range rejectedIDs {
-		if remaining > 0 {
-			return &Issue{
-				Index:    0,
-				ChainSeq: file.Header.StartSeq,
-				EventID:  eventKey,
-				Kind:     BreakEnvelope,
-				Reason: fmt.Sprintf(
-					"rejected_event_ids contains event %s that is not part of signed batch %s or is duplicated",
-					eventKey, membership.BatchID),
-			}
-		}
-	}
-	exported := make(map[string]int, len(file.Records))
+	exportedIDs := make([]string, 0, len(file.Records))
+	exportedIdentities := make([][]byte, 0, len(file.Records))
 	for index, record := range file.Records {
 		identity, eventID, err := ExportEventIdentity(record.Event)
 		if err != nil {
@@ -529,36 +490,19 @@ func verifyBatchMembership(file *ExportFile) error {
 				Reason:   fmt.Sprintf("cannot normalize exported event: %v", err),
 			}
 		}
-		key := string(identity)
-		if signed[key] == 0 {
-			reason := fmt.Sprintf("event %s is not part of signed batch %s", eventID, membership.BatchID)
-			if exported[key] > 0 {
-				reason = fmt.Sprintf("event %s appears more than once but was signed fewer times", eventID)
-			} else if signedIDs[eventID] > 0 {
-				reason = fmt.Sprintf("event %s does not match the signed batch event with the same EventID", eventID)
-			}
-			return &Issue{
-				Index:    index,
-				ChainSeq: record.ChainSeq,
-				EventID:  eventID,
-				Kind:     BreakEnvelope,
-				Reason:   reason,
-			}
+		if eventID == "" {
+			eventID = exportRecordEventID(record.Event)
 		}
-		signed[key]--
-		exported[key]++
+		exportedIDs = append(exportedIDs, eventID)
+		exportedIdentities = append(exportedIdentities, identity)
 	}
-	for index, identity := range membership.Identities {
-		if signed[string(identity)] == 0 {
-			continue
-		}
+	if err := membership.ValidateExportMembership(file.Header.RejectedEventIDs, exportedIDs, exportedIdentities); err != nil {
 		return &Issue{
-			Index:    len(file.Records),
-			ChainSeq: file.Header.EndSeq,
-			EventID:  membership.EventIDs[index],
+			Index:    0,
+			ChainSeq: file.Header.StartSeq,
+			EventID:  file.Header.BatchID,
 			Kind:     BreakEnvelope,
-			Reason: fmt.Sprintf("signed batch %s event %s is missing from the export file",
-				membership.BatchID, membership.EventIDs[index]),
+			Reason:   err.Error(),
 		}
 	}
 	return nil

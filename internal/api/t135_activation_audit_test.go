@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
@@ -40,16 +41,38 @@ func t135ActivationEvent(index int, result, eventTime, recordedAt string) map[st
 	return event
 }
 
+func t135CanonicalTimestamp(t *testing.T, value any) any {
+	t.Helper()
+	text, ok := value.(string)
+	if !ok {
+		return value
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		return value
+	}
+	return parsed.UTC().Format(time.RFC3339Nano)
+}
+
 func t135SignedBatch(t *testing.T, signer t58Signer, batchID, sentAt string, events []map[string]any) []byte {
 	t.Helper()
 	eventValues := make([]any, len(events))
 	for i, event := range events {
-		eventValues[i] = event
+		normalized := make(map[string]any, len(event))
+		for key, value := range event {
+			normalized[key] = value
+		}
+		for _, key := range []string{"EventTime", "RecordedAt"} {
+			if value, ok := normalized[key]; ok {
+				normalized[key] = t135CanonicalTimestamp(t, value)
+			}
+		}
+		eventValues[i] = normalized
 	}
 	canonical, err := audit.CanonicalizeValue(map[string]any{
 		"batch_id":    batchID,
 		"device_uuid": signer.deviceUUID,
-		"sent_at":     sentAt,
+		"sent_at":     t135CanonicalTimestamp(t, sentAt),
 		"events":      eventValues,
 	})
 	if err != nil {
@@ -352,6 +375,48 @@ func TestT135AuditActivationDuplicateConflictPrecedesTimeRejection(t *testing.T)
 	}
 }
 
+func TestT135AuditActivationOffsetTimestampsAcceptedAndNormalized(t *testing.T) {
+	signer := newT58Signer(t, t58Device1)
+	h := newT58Harness(t, signer)
+	// sent_at 06:31Z written with a +05:00 offset; EventTime 06:30Z with +05:00;
+	// RecordedAt 06:30:05Z. Ordering is evaluated on parsed instants, not text.
+	sentAt := "2026-12-15T11:31:00+05:00"
+	accepted := t135ActivationEvent(0, "SUCCEEDED", "2026-12-15T11:30:00+05:00", "2026-12-15T06:30:05Z")
+	// 11:31+05:00 is 06:31Z, after RecordedAt 06:30:05Z: per-event timing rejection.
+	rejected := t135ActivationEvent(1, "FAILED", "2026-12-15T11:31:00+05:00", "2026-12-15T06:30:05Z")
+	body := t135SignedBatch(t, signer, t58Batch1, sentAt, []map[string]any{accepted, rejected})
+	rec := h.post(t, signer, body, "t135-activation-offset-0001")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202: %s", rec.Code, rec.Body.String())
+	}
+	var receipt auditReceiptBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	if receipt.Accepted != 1 || len(receipt.Rejected) != 1 ||
+		receipt.Rejected[0].EventID != rejected["EventID"] {
+		t.Fatalf("receipt = %+v, want accepted=1 rejected=offset timing violation", receipt)
+	}
+	stored := h.store.Events()
+	if len(stored) != 1 {
+		t.Fatalf("stored events = %d, want 1", len(stored))
+	}
+	wantEventTime := time.Date(2026, 12, 15, 6, 30, 0, 0, time.UTC)
+	wantRecorded := time.Date(2026, 12, 15, 6, 30, 5, 0, time.UTC)
+	if !stored[0].EventTime.UTC().Equal(wantEventTime) || !stored[0].RecordedAt.UTC().Equal(wantRecorded) {
+		t.Fatalf("stored instants = %s / %s", stored[0].EventTime, stored[0].RecordedAt)
+	}
+	batch, err := h.store.GetAuditBatch(context.Background(), t58Batch1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(batch.CanonicalBytes), `"sent_at":"2026-12-15T06:31:00Z"`) ||
+		!strings.Contains(string(batch.CanonicalBytes), `"EventTime":"2026-12-15T06:30:00Z"`) ||
+		strings.Contains(string(batch.CanonicalBytes), "+05:00") {
+		t.Fatalf("canonical bytes did not normalize offsets to UTC RFC3339Nano: %s", batch.CanonicalBytes)
+	}
+}
+
 func TestT135AuditActivationSchemaAndMalformedTimestampAreBatch400(t *testing.T) {
 	signer := newT58Signer(t, t58Device1)
 	h := newT58Harness(t, signer)
@@ -380,9 +445,9 @@ func TestT135AuditActivationSchemaAndMalformedTimestampAreBatch400(t *testing.T)
 			},
 		},
 		{
-			name: "non-strict EventTime offset",
+			name: "EventTime too many fractional digits",
 			mutate: func(event map[string]any) {
-				event["EventTime"] = "2026-12-15T06:30:00+00:00"
+				event["EventTime"] = "2026-12-15T06:30:00.1234567890Z"
 			},
 		},
 	}

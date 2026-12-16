@@ -149,7 +149,7 @@ func newTLSHarnessWithDeps(t *testing.T, rejectRevokedAtHandshake bool, deps tls
 		},
 		RequirePeerCert: true,
 		Clock:           clock,
-	}, api.TrustOptions{}, api.BreakGlassOptions{
+	}, api.TrustOptions{}, api.AuditOptions{}, api.BreakGlassOptions{
 		Service:         breakGlass,
 		Devices:         service,
 		Admin:           adminAuth,

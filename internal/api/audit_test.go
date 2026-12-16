@@ -146,7 +146,7 @@ func newT58Harness(t *testing.T, signers ...t58Signer) *t58Harness {
 	handler := NewHandlerWithAll(nil, nil, DeviceOptions{}, CertificateOptions{}, TrustOptions{}, AuditOptions{
 		Service: auditSvc,
 		Devices: devices,
-	})
+	}, BreakGlassOptions{})
 	return &t58Harness{handler: handler, store: store, signers: byUUID, devices: devices, auditSvc: auditSvc}
 }
 

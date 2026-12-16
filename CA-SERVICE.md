@@ -21,7 +21,8 @@ S12 BreakGlass is implemented against `contract-v1.5.0`: entitlement management
 `POST /v1/break-glass/entitlements/{entitlement_id}/revoke`, plus cache
 certificate issuance/renewal, atomic cache persistence and revocation/KRL
 integration (T134) through the existing `POST/GET /v1/certificates` endpoints.
-`BREAK_GLASS_ACTIVATION` timing enforcement remains an S12 follow-up.
+`BREAK_GLASS_ACTIVATION` audit ingestion, per-event timing validation and
+signed-batch WORM export are implemented (T135/T139/T140).
 
 ## Layout
 
@@ -475,13 +476,20 @@ conditional `allOf`/`not` clauses (SERVICE owner, transport hop fields,
 `Activation_Mode=OFFLINE`, forbidden `Certificate_Serial`, fields/origin
 forbidden on non-activation events, `SUCCEEDED`/`FAILED` rules and
 `Reauth_Method` excluding `LOCAL_GRANT`). Activation `EventTime`/`RecordedAt`
-and the batch `sent_at` of a batch carrying an activation event must parse as
-strict UTC `RFC3339Nano` (Z suffix, at most 9 fractional digits). The rules
-mirror the frozen schema; `TestAuditEventSchemaMirrorMatchesContract` and the
-v1.5.0 activation example parity test in `internal/api` fail when the mirror
-drifts. Schema/parse failures are `400` and write neither events nor an
-`audit_batches` row; an over-500 batch or oversized body is `413`; signature,
-identity and semantic failures are `422`.
+and the batch `sent_at` of a batch carrying an activation event follow the
+contract `Timestamp`/T59 rule: legal RFC 3339 wire inputs (including numeric
+timezone offsets such as `+05:00` and up to 9 fractional digits) are accepted
+and normalized to canonical UTC `RFC3339Nano` in the signed canonical bytes;
+strict UTC `RFC3339Nano` is the canonical output/comparison form, not a
+requirement to reject valid offset wire input. Malformed or missing timestamps
+and non-nanosecond fractional precision remain whole-batch `400
+VALIDATION_FAILED`; timing order is compared on parsed instants, so offsets
+are equivalent. The rules mirror the frozen schema;
+`TestAuditEventSchemaMirrorMatchesContract` and the v1.5.0 activation example
+parity test in `internal/api` fail when the mirror drifts. Schema/parse failures
+are `400` and write neither events nor an `audit_batches` row; an over-500 batch
+or oversized body is `413`; signature, identity and semantic failures are
+`422`.
 A `batch_id` that is already stored with the same canonical bytes is a replay:
 the stored receipt is returned with `202` and nothing is written. Canonical
 bytes, not the raw body, are compared, so a retry that only changes timestamp
@@ -527,11 +535,20 @@ writing again. Duplicate or already-stored event ids keep their existing
 whole-batch `422 IDEMPOTENCY_CONFLICT` precedence. Successful and failed
 activation events project and export all v1.5.0 activation fields intact. For a
 mixed batch (accepted plus timing-rejected events), the accepted rows form the
-chain/export records while the signed batch header records the rejected signed
-event IDs in `rejected_event_ids`; offline batch-membership verification
-requires the exported records plus exactly those signed rejected IDs to cover
-the full signed canonical batch, so the batch still exports as one immutable
-file without weakening membership checks.
+chain/export records while the signed batch header records exactly those
+rejected signed event IDs in `rejected_event_ids`. Before writing a header the
+exporter validates the stored receipt: `accepted` equals the claimed event
+count, every rejected entry has `code=VALIDATION_FAILED`, IDs are unique,
+present in the signed canonical batch, correspond to a
+`BREAK_GLASS_ACTIVATION` event that actually violates
+`EventTime <= RecordedAt <= sent_at` against the signed `sent_at`, are disjoint
+from exported records, and exported identities plus rejected members partition
+the full signed batch exactly. The offline verifier independently recomputes
+the same invariants from the signed canonical bytes instead of trusting the
+header: unknown, duplicate, non-activation, valid-event, overlapping or
+count/partition tampering (for example reclassifying a legal
+`CERTIFICATE_ISSUED` or valid activation as rejected) fails closed. Thus the
+batch still exports as one immutable file without weakening membership checks.
 
 Migration `0014_s7_audit_tombstones.sql` adds `audit_event_tombstones`
 (`event_id`, `batch_id`, `content_hash`, `device_uuid`, `purged_at`). Purging a
@@ -995,9 +1012,12 @@ records are retained indefinitely and are never auto-deleted.
   not_before` is ACTIVE and `now == not_after` is EXPIRED.
 - Create and revoke idempotency scopes are persistent (no 24h expiry):
   `createBreakGlassEntitlement` and
-  `revokeBreakGlassEntitlement:<entitlement_id>`. Same key + same request body
-  replays the stored result (create `201`, revoke `200`, including after
-  revocation) with `status` recomputed; same key + different body is `409
+  `revokeBreakGlassEntitlement:<entitlement_id>`. Idempotency lookup/conflict
+  runs before field/window/revocation-reason validation and only the first
+  execution validates the input. Same key + same request body replays the
+  stored result (create `201`, revoke `200`, including after revocation) with
+  `status` recomputed; same key + different body — even when the new body is
+  itself invalid, such as a >15-day window or empty reason — is `409
   IDEMPOTENCY_CONFLICT`.
 - Create/revoke do not add a contract `AuditEvent` type or write management
   rows to `audit_events`. After a successful transaction the CA emits an
@@ -1032,11 +1052,29 @@ records are retained indefinitely and are never auto-deleted.
 - `MarkIssued` inserts the `break_glass_cache` row
   (`cache_id`, `entitlement_id`, authenticated initiator `device_uuid`,
   `request_id`, `serial`, `ca_key_id`, `expires_at=valid_before`) in the same
-  transaction as the request transition and `CERTIFICATE_ISSUED` audit; failure
-  rolls back, and replay/failure never inserts. `IssuedCertificate` carries
-  `break_glass_entitlement_id` only for `BREAK_GLASS_CACHE`; legacy stored
-  cache certificates backfill it from the request row or fail closed with
-  `500 INTERNAL_ERROR`.
+  transaction as the request transition and `CERTIFICATE_ISSUED` audit.
+  BreakGlass cache transactions share one lock order, `device_uuid` then
+  `entitlement_id` (Postgres transaction-scoped advisory locks; the memory
+  store's global transaction mutex): entitlement revoke locks the entitlement,
+  device revoke locks the device, and `MarkIssued` locks both before reloading
+  the request, entitlement and device. Inside that transaction `MarkIssued`
+  revalidates that the entitlement is still ACTIVE and matches
+  Subject/Target/TTL/window, the device is not revoked, and
+  `certificate.ValidBefore <= entitlement.NotAfter` (covering signer clock
+  second-boundary drift); only then does it write `ISSUED`, cache and
+  `CERTIFICATE_ISSUED`. A validation failure commits the terminal `FAILED`
+  state (revision+1) with contract `IssuanceFailure.code=INTERNAL_ERROR`,
+  `retryable=false`, a sanitized message and the existing `ISSUANCE_FAILED`
+  audit, without writing cache or certificate; infrastructure failures such as
+  a cache insert conflict still roll back so an APPROVED request can be
+  retried. Replay/failure never inserts a cache row. `IssuedCertificate`
+  carries `break_glass_entitlement_id` only for `BREAK_GLASS_CACHE`; legacy
+  stored cache certificates backfill it from the request row or fail closed
+  with `500 INTERNAL_ERROR`.
+- Certificate-create idempotency is checked before entitlement/body
+  revalidation: a same `Idempotency-Key`+body replay returns the stored result
+  even after the entitlement is revoked or expired, while a same key with a
+  different body (including an invalid one) is `409 IDEMPOTENCY_CONFLICT`.
 - Entitlement revocation queues every unexpired cache serial for the next KRL
   and soft-clears rows (expired rows are not queued); expiry stops renewal
   without evicting unexpired cache certs; device revocation clears cache rows

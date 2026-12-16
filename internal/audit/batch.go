@@ -157,7 +157,7 @@ func ParseBatch(raw []byte) (*ParsedBatch, error) {
 		events = append(events, parsed)
 	}
 	if hasActivation {
-		if err := validateStrictUTCTimestamp("sent_at", root["sent_at"]); err != nil {
+		if err := validateRFC3339NanoTimestamp("sent_at", root["sent_at"]); err != nil {
 			return nil, err
 		}
 	}
@@ -251,11 +251,12 @@ func parseEvent(index int, raw map[string]any) (map[string]any, ParsedEvent, err
 	}
 	eventType, _ := raw["EventType"].(string)
 	if eventType == string(EventTypeBreakGlassActivation) {
-		// v1.5.0 activation timing is parsed strictly as UTC RFC3339Nano (Z
-		// suffix, at most 9 fractional digits); malformed values remain a
-		// whole-batch 400, not a per-event receipt rejection.
+		// v1.5.0 activation timestamps follow contract Timestamp/T59: legal
+		// RFC3339 inputs including timezone offsets are accepted and
+		// normalized to UTC RFC3339Nano below. Malformed values or
+		// non-nanosecond fractional precision remain a whole-batch 400.
 		for _, key := range []string{"EventTime", "RecordedAt"} {
-			if err := validateStrictUTCTimestamp(prefix+"."+key, raw[key]); err != nil {
+			if err := validateRFC3339NanoTimestamp(prefix+"."+key, raw[key]); err != nil {
 				return nil, ParsedEvent{}, err
 			}
 		}
@@ -483,17 +484,19 @@ func requiredTimestamp(object map[string]any, field string) (time.Time, string, 
 	return timestampValue(field, value)
 }
 
-// strictUTCTimestampPattern is the v1.5.0 BreakGlass activation/batch timing
-// form: UTC Z suffix and at most nine fractional digits (no offsets).
-var strictUTCTimestampPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$`)
+// rfc3339NanoTimestampPattern accepts RFC3339 timestamps with either a Z
+// suffix or a numeric timezone offset and at most nine fractional digits.
+// Offsets are valid wire input; canonical output and comparisons always use
+// the normalized UTC RFC3339Nano value.
+var rfc3339NanoTimestampPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$`)
 
-func validateStrictUTCTimestamp(field string, value any) error {
+func validateRFC3339NanoTimestamp(field string, value any) error {
 	text, ok := value.(string)
 	if !ok {
 		return invalid(field, "must be a timestamp string")
 	}
-	if !strictUTCTimestampPattern.MatchString(text) {
-		return invalid(field, "must be strict UTC RFC3339Nano")
+	if !rfc3339NanoTimestampPattern.MatchString(text) {
+		return invalid(field, "must be RFC3339Nano timestamp with optional timezone offset")
 	}
 	if _, err := time.Parse(time.RFC3339Nano, text); err != nil {
 		return invalid(field, "must be RFC3339Nano: %v", err)

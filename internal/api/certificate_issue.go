@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	contract "sshca.local/contract"
 
@@ -44,8 +45,32 @@ func issueApproved(ctx context.Context, opts CertificateOptions, req *domain.Req
 		_ = opts.Requests.MarkFailed(ctx, req.ID, req.Revision, failure)
 		return req
 	}
-	if err := opts.Requests.MarkIssued(ctx, req.ID, req.Revision, encoded); err != nil && opts.Logger != nil {
-		opts.Logger.Error("mark request issued", "request_id", req.ID, "error", err)
+	if err := opts.Requests.MarkIssued(ctx, req.ID, req.Revision, encoded); err != nil {
+		if opts.Logger != nil {
+			opts.Logger.Error("mark request issued", "request_id", req.ID, "error", err)
+		}
+		latest, getErr := opts.Requests.GetRequest(ctx, req.ID)
+		if getErr != nil {
+			return req
+		}
+		// MarkIssued normally commits terminal FAILED itself when break-glass
+		// authorization changed before commit. If a service double returned the
+		// sentinel without transitioning the request, finish the terminal
+		// failure here so the request can never remain APPROVED with no issuer.
+		if errors.Is(err, domain.ErrBreakGlassAuthorizationChanged) && latest.Status == domain.StatusApproved {
+			failure := domain.Failure{
+				Code:      "INTERNAL_ERROR",
+				Message:   domain.ErrBreakGlassAuthorizationChanged.Error(),
+				Retryable: false,
+			}
+			if markErr := opts.Requests.MarkFailed(ctx, latest.ID, latest.Revision, failure); markErr != nil && opts.Logger != nil {
+				opts.Logger.Error("mark break glass request failed", "request_id", latest.ID, "error", markErr)
+			}
+			if reloaded, reloadErr := opts.Requests.GetRequest(ctx, req.ID); reloadErr == nil {
+				return reloaded
+			}
+		}
+		return latest
 	}
 	latest, err := opts.Requests.GetRequest(ctx, req.ID)
 	if err != nil {

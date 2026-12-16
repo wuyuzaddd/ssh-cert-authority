@@ -147,14 +147,18 @@ type t134Harness struct {
 	deviceKey ed25519.PrivateKey
 }
 
-func newT134Harness(t *testing.T, decision policy.Decision) *t134Harness {
+func newT134Harness(t *testing.T, decision policy.Decision, issuerClocks ...func() time.Time) *t134Harness {
 	t.Helper()
 	pol := &t134Policy{decision: decision}
 	var counting *t134CountingIssuer
 	h := newTLSHarnessWithDeps(t, false, tlsCertificateDeps{
 		Policy: pol,
 		Issuer: func(clock func() time.Time) api.CertificateIssuer {
-			counting = newT134Issuer(t, clock)
+			issuerClock := clock
+			if len(issuerClocks) > 0 && issuerClocks[0] != nil {
+				issuerClock = issuerClocks[0]
+			}
+			counting = newT134Issuer(t, issuerClock)
 			return counting
 		},
 	})
@@ -780,6 +784,194 @@ func TestT134BreakGlassTTLAndWindowClipping(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestT134BreakGlassCreateReplayPrecedesEntitlementRevocationAndExpiry(t *testing.T) {
+	t.Run("replay after entitlement revoke returns stored result", func(t *testing.T) {
+		h := newT134Harness(t, t134AllowedDecision(2))
+		base := h.base
+		entID := h.createEntitlement(t, tlsSubject, t133Target, 86400, base.Add(-time.Hour), base.Add(24*time.Hour))
+		body := h.certBody(entID, 3600, t133Target)
+		const key = "t134-replay-revoked-0001"
+		code, payload, _ := h.postCertificate(body, key)
+		if code != http.StatusAccepted {
+			t.Fatalf("first create status = %d: %s", code, payload)
+		}
+		var first contract.RequestReceipt
+		if err := json.Unmarshal(payload, &first); err != nil {
+			t.Fatal(err)
+		}
+		code, payload = h.getStatus(t, string(first.RequestID))
+		if code != http.StatusOK {
+			t.Fatalf("status = %d: %s", code, payload)
+		}
+		var status contract.CertificateStatusResponse
+		if err := json.Unmarshal(payload, &status); err != nil {
+			t.Fatal(err)
+		}
+		if status.Status != contract.RequestStatusIssued || status.Certificate == nil {
+			t.Fatalf("first issuance failed: %+v", status)
+		}
+		if h.issuer.callCount() != 1 {
+			t.Fatalf("issuer calls = %d, want 1", h.issuer.callCount())
+		}
+		h.revokeEntitlement(t, entID, "Primary CA restored")
+		eventsBefore := len(h.store.Events())
+		cacheBefore := len(h.store.BreakGlassCacheEntries())
+		code, payload, _ = h.postCertificate(body, key)
+		if code != http.StatusAccepted {
+			t.Fatalf("replay after entitlement revoke status = %d, want 202: %s", code, payload)
+		}
+		var replayed contract.RequestReceipt
+		if err := json.Unmarshal(payload, &replayed); err != nil {
+			t.Fatal(err)
+		}
+		if replayed.RequestID != first.RequestID || replayed.Status != "PENDING" {
+			t.Fatalf("replay receipt = %+v, want stored request %s", replayed, first.RequestID)
+		}
+		if h.issuer.callCount() != 1 || len(h.store.Events()) != eventsBefore ||
+			len(h.store.BreakGlassCacheEntries()) != cacheBefore {
+			t.Fatalf("replay after revoke caused side effects: calls=%d events=%d cache=%d",
+				h.issuer.callCount(), len(h.store.Events()), len(h.store.BreakGlassCacheEntries()))
+		}
+		diff := body
+		diff.TTLSeconds = 300
+		code, payload, _ = h.postCertificate(diff, key)
+		if code != http.StatusConflict {
+			t.Fatalf("same key different body after revoke status = %d: %s", code, payload)
+		}
+		requireProblemCode(t, payload, "IDEMPOTENCY_CONFLICT")
+		invalidDiff := body
+		invalidDiff.BreakGlassEntitlementID = ""
+		code, payload, _ = h.postCertificate(invalidDiff, key)
+		if code != http.StatusConflict {
+			t.Fatalf("same key invalid different body after revoke status = %d: %s", code, payload)
+		}
+		requireProblemCode(t, payload, "IDEMPOTENCY_CONFLICT")
+	})
+
+	t.Run("replay after entitlement expiry returns stored result", func(t *testing.T) {
+		h := newT134Harness(t, t134AllowedDecision(2))
+		base := h.base
+		entID := h.createEntitlement(t, tlsSubject, t133Target, 3600, base.Add(-time.Hour), base.Add(3600*time.Second))
+		body := h.certBody(entID, 300, t133Target)
+		const key = "t134-replay-expired-0001"
+		code, payload, _ := h.postCertificate(body, key)
+		if code != http.StatusAccepted {
+			t.Fatalf("first create status = %d: %s", code, payload)
+		}
+		var first contract.RequestReceipt
+		if err := json.Unmarshal(payload, &first); err != nil {
+			t.Fatal(err)
+		}
+		if h.issuer.callCount() != 1 {
+			t.Fatalf("issuer calls = %d, want 1", h.issuer.callCount())
+		}
+		h.testClock.Set(base.Add(3600 * time.Second))
+		code, payload, _ = h.postCertificate(body, key)
+		if code != http.StatusAccepted {
+			t.Fatalf("replay after entitlement expiry status = %d, want 202: %s", code, payload)
+		}
+		var replayed contract.RequestReceipt
+		if err := json.Unmarshal(payload, &replayed); err != nil {
+			t.Fatal(err)
+		}
+		if replayed.RequestID != first.RequestID {
+			t.Fatalf("replay request id = %s, want %s", replayed.RequestID, first.RequestID)
+		}
+		if h.issuer.callCount() != 1 || len(h.store.BreakGlassCacheEntries()) != 1 {
+			t.Fatalf("replay after expiry reissued: calls=%d cache=%d",
+				h.issuer.callCount(), len(h.store.BreakGlassCacheEntries()))
+		}
+		diff := body
+		diff.Audit.TargetUUID = contract.UUID(t133Target2)
+		code, payload, _ = h.postCertificate(diff, key)
+		if code != http.StatusConflict {
+			t.Fatalf("same key different body after expiry status = %d: %s", code, payload)
+		}
+		requireProblemCode(t, payload, "IDEMPOTENCY_CONFLICT")
+	})
+}
+
+func TestT134BreakGlassSignerClockCrossingWindowBoundaryFailsClosed(t *testing.T) {
+	base := time.Date(2026, 12, 16, 6, 0, 0, 900_000_000, time.UTC)
+	t.Run("signer clock crosses second and exceeds entitlement window", func(t *testing.T) {
+		issuerNow := base.Add(200 * time.Millisecond)
+		h := newT134Harness(t, t134AllowedDecision(2), func() time.Time { return issuerNow })
+		h.testClock.Set(base)
+		h.base = base
+		entID := h.createEntitlement(t, tlsSubject, t133Target, 300, base.Add(-time.Hour), base.Add(300*time.Second))
+		code, payload, _ := h.postCertificate(h.certBody(entID, 300, t133Target), t134Key("clock-cross"))
+		if code != http.StatusAccepted {
+			t.Fatalf("create status = %d: %s", code, payload)
+		}
+		var receipt contract.RequestReceipt
+		if err := json.Unmarshal(payload, &receipt); err != nil {
+			t.Fatal(err)
+		}
+		code, payload = h.getStatus(t, string(receipt.RequestID))
+		if code != http.StatusOK {
+			t.Fatalf("status = %d: %s", code, payload)
+		}
+		var status contract.CertificateStatusResponse
+		if err := json.Unmarshal(payload, &status); err != nil {
+			t.Fatal(err)
+		}
+		if status.Status != contract.RequestStatusFailed || status.Revision != 2 || status.Certificate != nil {
+			t.Fatalf("crossing clock status = %+v, want FAILED/2 with no certificate", status)
+		}
+		if status.Failure == nil || status.Failure.Code != "INTERNAL_ERROR" || status.Failure.Retryable ||
+			status.Failure.Message != domain.ErrBreakGlassAuthorizationChanged.Error() {
+			t.Fatalf("failure = %+v, want sanitized non-retryable INTERNAL_ERROR", status.Failure)
+		}
+		stored, err := h.store.GetRequest(context.Background(), string(receipt.RequestID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.Status != domain.StatusFailed || len(stored.Certificate) != 0 {
+			t.Fatalf("stored request leaked certificate or status: %s/%d cert=%s", stored.Status, stored.Revision, stored.Certificate)
+		}
+		if entries := h.store.BreakGlassCacheEntries(); len(entries) != 0 {
+			t.Fatalf("failed issuance wrote cache entries: %+v", entries)
+		}
+		var issuedEvents, failedEvents int
+		for _, event := range h.store.Events() {
+			switch event.EventType {
+			case audit.EventTypeCertificateIssued:
+				issuedEvents++
+			case audit.EventTypeIssuanceFailed:
+				failedEvents++
+			}
+		}
+		if issuedEvents != 0 || failedEvents != 1 {
+			t.Fatalf("audit certificate_issued=%d issuance_failed=%d, want 0/1", issuedEvents, failedEvents)
+		}
+		if h.issuer.callCount() != 1 {
+			t.Fatalf("issuer calls = %d, want 1", h.issuer.callCount())
+		}
+	})
+
+	t.Run("remaining exactly 300 succeeds when final valid_before fits", func(t *testing.T) {
+		issuerNow := base
+		h := newT134Harness(t, t134AllowedDecision(2), func() time.Time { return issuerNow })
+		h.testClock.Set(base)
+		h.base = base
+		notAfter := base.Add(300 * time.Second)
+		entID := h.createEntitlement(t, tlsSubject, t133Target, 300, base.Add(-time.Hour), notAfter)
+		_, status := h.issue(t, entID, 300, t134Key("clock-fit"))
+		if status.Status != contract.RequestStatusIssued || status.Certificate == nil {
+			t.Fatalf("boundary issuance failed: %+v", status)
+		}
+		wantValidBefore := base.UTC().Truncate(time.Second).Add(300 * time.Second)
+		if !status.Certificate.ValidBefore.Equal(wantValidBefore) || status.Certificate.ValidBefore.After(notAfter) {
+			t.Fatalf("valid_before = %s, want %s <= not_after %s",
+				status.Certificate.ValidBefore, wantValidBefore, notAfter)
+		}
+		entries := h.store.BreakGlassCacheEntries()
+		if len(entries) != 1 || !entries[0].ExpiresAt.Equal(status.Certificate.ValidBefore) {
+			t.Fatalf("cache entry mismatch: %+v", entries)
+		}
+	})
 }
 
 func TestT134EntitlementRevokeQueuesUnexpiredCertificatesAndStopsRenewal(t *testing.T) {

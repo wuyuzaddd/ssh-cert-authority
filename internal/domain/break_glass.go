@@ -310,13 +310,13 @@ func (s *BreakGlassService) WithManagementAuditHook(hook func(BreakGlassManageme
 // Create validates and persists a new entitlement. The created response is
 // idempotent per Idempotency-Key without expiry; a replay recomputes status.
 func (s *BreakGlassService) Create(ctx context.Context, in BreakGlassEntitlementInput, actor, idempotencyKey, requestHash string) (*BreakGlassEntitlement, bool, error) {
-	normalized, err := ValidateBreakGlassEntitlementInput(in)
-	if err != nil {
-		return nil, false, err
-	}
 	now := s.clock().UTC()
 	status, body, replayed, err := runPersistentIdempotent(ctx, s.repo, s.clock, "createBreakGlassEntitlement", idempotencyKey, requestHash,
 		func(repo Repository) (int, []byte, error) {
+			normalized, err := ValidateBreakGlassEntitlementInput(in)
+			if err != nil {
+				return 0, nil, err
+			}
 			id, err := s.newID()
 			if err != nil {
 				return 0, nil, err
@@ -397,13 +397,16 @@ func (s *BreakGlassService) Revoke(ctx context.Context, entitlementID, reason, a
 	if !ValidBreakGlassEntitlementID(entitlementID) {
 		return nil, false, ErrBreakGlassEntitlementNotFound
 	}
-	if err := ValidateBreakGlassRevocationReason(reason); err != nil {
-		return nil, false, err
-	}
 	now := s.clock().UTC()
 	scope := "revokeBreakGlassEntitlement:" + entitlementID
 	statusCode, body, replayed, err := runPersistentIdempotent(ctx, s.repo, s.clock, scope, idempotencyKey, requestHash,
 		func(repo Repository) (int, []byte, error) {
+			if err := ValidateBreakGlassRevocationReason(reason); err != nil {
+				return 0, nil, err
+			}
+			if err := repo.LockBreakGlassEntitlement(ctx, entitlementID); err != nil {
+				return 0, nil, err
+			}
 			ent, err := repo.GetBreakGlassEntitlement(ctx, entitlementID)
 			if err != nil {
 				if errors.Is(err, ErrNotFound) {

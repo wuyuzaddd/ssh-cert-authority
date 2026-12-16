@@ -7,6 +7,14 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 )
 
+// LockBreakGlassDevice is a no-op in memory because Store.WithTx holds the
+// store's global mutex for the whole transaction, matching the transaction
+// lock order used by Postgres.
+func (s *Store) LockBreakGlassDevice(context.Context, string) error { return nil }
+
+// LockBreakGlassEntitlement is a no-op in memory for the same reason.
+func (s *Store) LockBreakGlassEntitlement(context.Context, string) error { return nil }
+
 func (s *Store) CreateBreakGlassEntitlement(_ context.Context, e *domain.BreakGlassEntitlement) error {
 	defer s.lock()()
 	if _, ok := s.state.breakGlassEntitlements[e.EntitlementID]; ok {

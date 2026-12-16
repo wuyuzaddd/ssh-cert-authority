@@ -31,6 +31,26 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 		return
 	}
 	requestHash := hashRequest(raw, []byte(device.UUID))
+	// Idempotency lookup/conflict must precede body, identity and entitlement
+	// revalidation: a same-key/same-body replay returns the stored result even
+	// after the entitlement was revoked or expired, and a same-key/different
+	// body conflicts even when the new body is invalid. Only the first
+	// execution performs full validation.
+	if lookup, ok := opts.Requests.(IdempotentRequestLookup); ok {
+		stored, found, err := lookup.LookupCreateRequestIdempotency(r.Context(), idempotencyKey, requestHash)
+		if err != nil {
+			writeDomainProblem(w, r, err, problemCertificate)
+			return
+		}
+		if found {
+			if stored.Status == domain.StatusDenied {
+				writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", reasonDetail(stored.PolicyReasons))
+				return
+			}
+			writeCertificateRequestReceipt(w, r, opts, stored, true)
+			return
+		}
+	}
 	purpose := domain.NormalizePurpose(domain.CertificatePurpose(body.CertificatePurpose))
 	isBreakGlass := purpose == domain.PurposeBreakGlassCache
 	if isBreakGlass {
@@ -324,10 +344,13 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	if created.Status == domain.StatusApproved && !replayed {
 		created = issueApproved(r.Context(), opts, created)
 	}
+	writeCertificateRequestReceipt(w, r, opts, created, replayed)
+}
+
+func writeCertificateRequestReceipt(w http.ResponseWriter, r *http.Request, opts CertificateOptions, created *domain.Request, replayed bool) {
 	if opts.Logger != nil {
 		opts.Logger.Debug("certificate request accepted", "request_id", created.ID, "status", created.Status, "replayed", replayed)
 	}
-
 	w.Header().Set("Location", "/v1/certificates/"+created.ID)
 	w.Header().Set("ETag", etag(created.Revision))
 	writeJSON(w, http.StatusAccepted, contract.RequestReceipt{

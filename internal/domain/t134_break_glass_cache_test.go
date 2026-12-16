@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -164,6 +166,39 @@ func t134BGCertificate(requestID, entID, serial string, validBefore time.Time) [
 	return raw
 }
 
+func t134SeedMarkIssuedAuthority(t *testing.T, h *harness, entID string, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	ent := &domain.BreakGlassEntitlement{
+		EntitlementID: entID,
+		SubjectUUID:   subjectUUID,
+		TargetUUIDs:   []string{targetUUID},
+		TTLSeconds:    86400,
+		NotBefore:     now.Add(-time.Hour),
+		NotAfter:      now.Add(24 * time.Hour),
+		ApprovedBy:    "alice.admin@corp.example.com",
+		Reason:        "Regional CA outage contingency",
+		CreatedAt:     now.Add(-time.Hour),
+	}
+	if err := h.store.CreateBreakGlassEntitlement(ctx, ent); err != nil {
+		t.Fatalf("seed entitlement: %v", err)
+	}
+	device := &domain.Device{
+		UUID:            initiatorUUID,
+		Hostname:        "win-alice-01",
+		Platform:        domain.PlatformWindows,
+		ClientType:      domain.ClientTypeWindowsGUI,
+		ApprovalCapable: true,
+		SubjectUUID:     subjectUUID,
+		Revision:        1,
+		CreatedAt:       now.Add(-time.Hour),
+		UpdatedAt:       now.Add(-time.Hour),
+	}
+	if err := h.store.CreateDevice(ctx, device); err != nil {
+		t.Fatalf("seed device: %v", err)
+	}
+}
+
 func TestT134BreakGlassMarkIssuedCacheAndAtomicRollback(t *testing.T) {
 	now := time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC)
 	entID := "bge-2026-12-16-002"
@@ -171,6 +206,7 @@ func TestT134BreakGlassMarkIssuedCacheAndAtomicRollback(t *testing.T) {
 	t.Run("approved entitlement request issues once and inserts cache", func(t *testing.T) {
 		h := newHarness(t)
 		h.now = now
+		t134SeedMarkIssuedAuthority(t, h, entID, now)
 		req := t134BGRequest(entID, now)
 		created, replayed, err := h.svc.CreateRequest(context.Background(), req, "t134-dom-create-0001", "hash-create-1")
 		if err != nil || replayed {
@@ -218,6 +254,7 @@ func TestT134BreakGlassMarkIssuedCacheAndAtomicRollback(t *testing.T) {
 	t.Run("cache insert failure rolls back request and audit", func(t *testing.T) {
 		h := newHarness(t)
 		h.now = now
+		t134SeedMarkIssuedAuthority(t, h, entID, now)
 		req := t134BGRequest(entID, now)
 		created, _, err := h.svc.CreateRequest(context.Background(), req, "t134-dom-rollback-0001", "hash-rollback")
 		if err != nil {
@@ -253,6 +290,7 @@ func TestT134BreakGlassMarkIssuedCacheAndAtomicRollback(t *testing.T) {
 	t.Run("mark failed inserts no cache", func(t *testing.T) {
 		h := newHarness(t)
 		h.now = now
+		t134SeedMarkIssuedAuthority(t, h, entID, now)
 		req := t134BGRequest(entID, now)
 		created, _, err := h.svc.CreateRequest(context.Background(), req, "t134-dom-failed-0001", "hash-failed")
 		if err != nil {
@@ -302,6 +340,7 @@ func TestT134BreakGlassMarkIssuedCacheAndAtomicRollback(t *testing.T) {
 	t.Run("break glass certificate missing entitlement id is rejected", func(t *testing.T) {
 		h := newHarness(t)
 		h.now = now
+		t134SeedMarkIssuedAuthority(t, h, entID, now)
 		req := t134BGRequest(entID, now)
 		created, _, err := h.svc.CreateRequest(context.Background(), req, "t134-dom-missing-0001", "hash-missing")
 		if err != nil {
@@ -357,8 +396,8 @@ func TestT134EntitlementRevokeKRLContainsOnlyUnexpiredCacheSerial(t *testing.T) 
 	}
 
 	ent, _, err := breakGlass.Create(context.Background(), domain.BreakGlassEntitlementInput{
-		SubjectUUID: "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
-		TargetUUIDs: []string{"9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"},
+		SubjectUUID: subjectUUID,
+		TargetUUIDs: []string{targetUUID},
 		TTLSeconds:  86400,
 		NotBefore:   now.Add(-time.Hour),
 		NotAfter:    now.Add(24 * time.Hour),
@@ -366,6 +405,13 @@ func TestT134EntitlementRevokeKRLContainsOnlyUnexpiredCacheSerial(t *testing.T) 
 		Reason:      "Regional CA outage contingency",
 	}, "admin@corp.example.com", "t134-krl-ent-create-0001", "hash-krl-ent-create")
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateDevice(context.Background(), &domain.Device{
+		UUID: initiatorUUID, Hostname: "win-alice-01", Platform: domain.PlatformWindows,
+		ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: subjectUUID,
+		Revision: 1, CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour),
+	}); err != nil {
 		t.Fatal(err)
 	}
 	req := t134BGRequest(ent.EntitlementID, now)
@@ -404,4 +450,518 @@ func TestT134EntitlementRevokeKRLContainsOnlyUnexpiredCacheSerial(t *testing.T) 
 		t.Fatalf("generate KRL: %v", err)
 	}
 	assertKRLSerials(t, krl.KRL, caSigner, []uint64{6001}, []uint64{6002})
+}
+
+func t134AssertFailedNoLeak(t *testing.T, h *harness, requestID string) {
+	t.Helper()
+	stored, err := h.svc.GetRequest(context.Background(), requestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != domain.StatusFailed || stored.Revision != 2 {
+		t.Fatalf("request status/revision = %s/%d, want FAILED/2", stored.Status, stored.Revision)
+	}
+	if stored.Failure == nil || stored.Failure.Code != "INTERNAL_ERROR" || stored.Failure.Retryable ||
+		stored.Failure.Message != domain.ErrBreakGlassAuthorizationChanged.Error() {
+		t.Fatalf("failure = %+v, want sanitized non-retryable INTERNAL_ERROR", stored.Failure)
+	}
+	if len(stored.Certificate) != 0 {
+		t.Fatalf("failed issuance leaked certificate JSON: %s", stored.Certificate)
+	}
+	if entries := h.store.BreakGlassCacheEntries(); len(entries) != 0 {
+		t.Fatalf("failed issuance wrote cache entries: %+v", entries)
+	}
+	var issuanceFailed, certificateIssued int
+	for _, event := range h.store.Events() {
+		switch event.EventType {
+		case audit.EventTypeIssuanceFailed:
+			issuanceFailed++
+			var payload map[string]any
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload["failure_code"] != "INTERNAL_ERROR" {
+				t.Fatalf("ISSUANCE_FAILED failure_code = %v", payload["failure_code"])
+			}
+			if _, ok := payload["Certificate_Serial"]; ok {
+				t.Fatalf("ISSUANCE_FAILED leaked certificate fields: %s", event.Payload)
+			}
+		case audit.EventTypeCertificateIssued:
+			certificateIssued++
+		}
+	}
+	if issuanceFailed != 1 || certificateIssued != 0 {
+		t.Fatalf("audit events issuance_failed=%d certificate_issued=%d, want 1/0", issuanceFailed, certificateIssued)
+	}
+}
+
+func TestT134MarkIssuedRevalidatesBreakGlassAuthorizationAndTiming(t *testing.T) {
+	now := time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC)
+	entID := "bge-2026-12-16-010"
+
+	t.Run("entitlement revoked between sign and mark issued", func(t *testing.T) {
+		h := newHarness(t)
+		h.now = now
+		t134SeedMarkIssuedAuthority(t, h, entID, now)
+		req := t134BGRequest(entID, now)
+		created, _, err := h.svc.CreateRequest(context.Background(), req, "t134-reval-revoked-0001", "hash-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bg := domain.NewBreakGlassService(h.store, nil).WithClock(func() time.Time { return h.now })
+		if _, _, err := bg.Revoke(context.Background(), entID, "Primary CA restored", "admin",
+			"t134-reval-revoke-0001", "hash-revoke"); err != nil {
+			t.Fatal(err)
+		}
+		certJSON := t134BGCertificate(created.ID, entID, "6101", now.Add(time.Hour))
+		if err := h.svc.MarkIssued(context.Background(), created.ID, created.Revision, certJSON); !errors.Is(err, domain.ErrBreakGlassAuthorizationChanged) {
+			t.Fatalf("mark issued error = %v, want ErrBreakGlassAuthorizationChanged", err)
+		}
+		t134AssertFailedNoLeak(t, h, created.ID)
+	})
+
+	t.Run("device revoked between sign and mark issued", func(t *testing.T) {
+		h := newHarness(t)
+		h.now = now
+		t134SeedMarkIssuedAuthority(t, h, entID, now)
+		req := t134BGRequest(entID, now)
+		created, _, err := h.svc.CreateRequest(context.Background(), req, "t134-reval-dev-0001", "hash-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		device, err := h.store.GetDevice(context.Background(), initiatorUUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revokedAt := now.Add(-time.Second)
+		device.RevokedAt = &revokedAt
+		device.RevocationReason = "device stolen"
+		device.RevokedBy = "admin"
+		if err := h.store.UpdateDevice(context.Background(), device, device.Revision); err != nil {
+			t.Fatal(err)
+		}
+		certJSON := t134BGCertificate(created.ID, entID, "6102", now.Add(time.Hour))
+		if err := h.svc.MarkIssued(context.Background(), created.ID, created.Revision, certJSON); !errors.Is(err, domain.ErrBreakGlassAuthorizationChanged) {
+			t.Fatalf("mark issued error = %v, want ErrBreakGlassAuthorizationChanged", err)
+		}
+		t134AssertFailedNoLeak(t, h, created.ID)
+	})
+
+	t.Run("entitlement expired or scheduled", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			notBefore time.Time
+			notAfter  time.Time
+		}{
+			{name: "expired", notBefore: now.Add(-2 * time.Hour), notAfter: now.Add(-time.Second)},
+			{name: "scheduled", notBefore: now.Add(time.Hour), notAfter: now.Add(2 * time.Hour)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newHarness(t)
+				h.now = now
+				ent := &domain.BreakGlassEntitlement{
+					EntitlementID: entID, SubjectUUID: subjectUUID, TargetUUIDs: []string{targetUUID},
+					TTLSeconds: 86400, NotBefore: tc.notBefore, NotAfter: tc.notAfter,
+					ApprovedBy: "alice.admin@corp.example.com", Reason: "Regional CA outage contingency",
+					CreatedAt: now.Add(-2 * time.Hour),
+				}
+				if err := h.store.CreateBreakGlassEntitlement(context.Background(), ent); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.store.CreateDevice(context.Background(), &domain.Device{
+					UUID: initiatorUUID, Hostname: "win-alice-01", Platform: domain.PlatformWindows,
+					ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: subjectUUID,
+					Revision: 1, CreatedAt: now, UpdatedAt: now,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				req := t134BGRequest(entID, now)
+				created, _, err := h.svc.CreateRequest(context.Background(), req, "t134-reval-"+tc.name+"-0001", "hash-1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				certJSON := t134BGCertificate(created.ID, entID, "6103", now.Add(time.Minute))
+				if err := h.svc.MarkIssued(context.Background(), created.ID, created.Revision, certJSON); !errors.Is(err, domain.ErrBreakGlassAuthorizationChanged) {
+					t.Fatalf("mark issued error = %v, want ErrBreakGlassAuthorizationChanged", err)
+				}
+				t134AssertFailedNoLeak(t, h, created.ID)
+			})
+		}
+	})
+
+	t.Run("certificate valid_before crosses entitlement not_after", func(t *testing.T) {
+		h := newHarness(t)
+		h.now = now
+		t134SeedMarkIssuedAuthority(t, h, entID, now)
+		req := t134BGRequest(entID, now)
+		created, _, err := h.svc.CreateRequest(context.Background(), req, "t134-reval-window-0001", "hash-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Entitlement ends at now+24h; a signer clock crossing the boundary
+		// yields a certificate one second beyond the authorized window.
+		certJSON := t134BGCertificate(created.ID, entID, "6104", now.Add(24*time.Hour+time.Second))
+		if err := h.svc.MarkIssued(context.Background(), created.ID, created.Revision, certJSON); !errors.Is(err, domain.ErrBreakGlassAuthorizationChanged) {
+			t.Fatalf("mark issued error = %v, want ErrBreakGlassAuthorizationChanged", err)
+		}
+		t134AssertFailedNoLeak(t, h, created.ID)
+	})
+
+	t.Run("request ttl exceeds entitlement ttl", func(t *testing.T) {
+		h := newHarness(t)
+		h.now = now
+		ent := &domain.BreakGlassEntitlement{
+			EntitlementID: entID, SubjectUUID: subjectUUID, TargetUUIDs: []string{targetUUID},
+			TTLSeconds: 300, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+			ApprovedBy: "alice.admin@corp.example.com", Reason: "Regional CA outage contingency",
+			CreatedAt: now.Add(-time.Hour),
+		}
+		if err := h.store.CreateBreakGlassEntitlement(context.Background(), ent); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.store.CreateDevice(context.Background(), &domain.Device{
+			UUID: initiatorUUID, Hostname: "win-alice-01", Platform: domain.PlatformWindows,
+			ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: subjectUUID,
+			Revision: 1, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		req := t134BGRequest(entID, now)
+		req.RequestedTTLSeconds = 3600
+		req.PolicyTTLCapSeconds = 3600
+		created, _, err := h.svc.CreateRequest(context.Background(), req, "t134-reval-ttl-0001", "hash-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		certJSON := t134BGCertificate(created.ID, entID, "6105", now.Add(time.Hour))
+		if err := h.svc.MarkIssued(context.Background(), created.ID, created.Revision, certJSON); !errors.Is(err, domain.ErrBreakGlassAuthorizationChanged) {
+			t.Fatalf("mark issued error = %v, want ErrBreakGlassAuthorizationChanged", err)
+		}
+		t134AssertFailedNoLeak(t, h, created.ID)
+	})
+
+	t.Run("subject and target still match entitlement", func(t *testing.T) {
+		h := newHarness(t)
+		h.now = now
+		ent := &domain.BreakGlassEntitlement{
+			EntitlementID: entID, SubjectUUID: subjectUUID, TargetUUIDs: []string{"99999999-9999-4999-8999-999999999999"},
+			TTLSeconds: 86400, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+			ApprovedBy: "alice.admin@corp.example.com", Reason: "Regional CA outage contingency",
+			CreatedAt: now.Add(-time.Hour),
+		}
+		if err := h.store.CreateBreakGlassEntitlement(context.Background(), ent); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.store.CreateDevice(context.Background(), &domain.Device{
+			UUID: initiatorUUID, Hostname: "win-alice-01", Platform: domain.PlatformWindows,
+			ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: subjectUUID,
+			Revision: 1, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		req := t134BGRequest(entID, now)
+		created, _, err := h.svc.CreateRequest(context.Background(), req, "t134-reval-target-0001", "hash-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		certJSON := t134BGCertificate(created.ID, entID, "6106", now.Add(time.Hour))
+		if err := h.svc.MarkIssued(context.Background(), created.ID, created.Revision, certJSON); !errors.Is(err, domain.ErrBreakGlassAuthorizationChanged) {
+			t.Fatalf("mark issued error = %v, want ErrBreakGlassAuthorizationChanged", err)
+		}
+		t134AssertFailedNoLeak(t, h, created.ID)
+	})
+}
+
+func TestT134MarkIssuedAndRevocationRaceNeverLeavesOrphanCertificate(t *testing.T) {
+	now := time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC)
+	for iteration := 0; iteration < 20; iteration++ {
+		store := memory.New()
+		clock := func() time.Time { return now }
+		requests := domain.NewService(store, domain.DefaultConfig()).WithClock(clock)
+		breakGlass := domain.NewBreakGlassService(store, nil).WithClock(clock)
+		entID := fmt.Sprintf("bge-race-%02d", iteration)
+		ent := &domain.BreakGlassEntitlement{
+			EntitlementID: entID, SubjectUUID: subjectUUID, TargetUUIDs: []string{targetUUID},
+			TTLSeconds: 86400, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+			ApprovedBy: "alice.admin@corp.example.com", Reason: "Regional CA outage contingency",
+			CreatedAt: now.Add(-time.Hour),
+		}
+		if err := store.CreateBreakGlassEntitlement(context.Background(), ent); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CreateDevice(context.Background(), &domain.Device{
+			UUID: initiatorUUID, Hostname: "win-alice-01", Platform: domain.PlatformWindows,
+			ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: subjectUUID,
+			Revision: 1, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		req := t134BGRequest(entID, now)
+		serial := fmt.Sprintf("%d", 7000+iteration)
+		req.PublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFUEKYtKIbnZAfHzv1NPWoJwq9grjDpDKUGC1A0370Zg alice@host"
+		created, _, err := requests.CreateRequest(context.Background(), req,
+			fmt.Sprintf("t134-race-req-%02d", iteration), "hash-race")
+		if err != nil {
+			t.Fatal(err)
+		}
+		certJSON := t134BGCertificate(created.ID, entID, serial, now.Add(time.Hour))
+
+		start := make(chan struct{})
+		markErrCh := make(chan error, 1)
+		go func() {
+			<-start
+			markErrCh <- requests.MarkIssued(context.Background(), created.ID, created.Revision, certJSON)
+		}()
+		revokeErrCh := make(chan error, 1)
+		go func() {
+			<-start
+			_, _, err := breakGlass.Revoke(context.Background(), entID, "Primary CA restored", "admin",
+				fmt.Sprintf("t134-race-revoke-%02d", iteration), "hash-race-revoke")
+			revokeErrCh <- err
+		}()
+		close(start)
+		markErr := <-markErrCh
+		revokeErr := <-revokeErrCh
+		if revokeErr != nil {
+			t.Fatalf("iteration %d revoke error: %v", iteration, revokeErr)
+		}
+		stored, err := requests.GetRequest(context.Background(), created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := store.BreakGlassCacheEntries()
+		pending := store.PendingRevocations()
+		switch stored.Status {
+		case domain.StatusIssued:
+			if markErr != nil {
+				t.Fatalf("iteration %d issued with mark error %v", iteration, markErr)
+			}
+			if len(entries) != 1 || entries[0].ClearedAt == nil {
+				t.Fatalf("iteration %d issued but cache not revoked/cleared: %+v", iteration, entries)
+			}
+			if len(pending) != 1 || pending[0].Serial != serial {
+				t.Fatalf("iteration %d issued but KRL queue missing serial %s: %+v", iteration, serial, pending)
+			}
+		case domain.StatusFailed:
+			if !errors.Is(markErr, domain.ErrBreakGlassAuthorizationChanged) {
+				t.Fatalf("iteration %d failed with mark error %v", iteration, markErr)
+			}
+			if len(stored.Certificate) != 0 || len(entries) != 0 || len(pending) != 0 {
+				t.Fatalf("iteration %d failed but leaked cert/cache/KRL: cert=%s entries=%+v pending=%+v",
+					iteration, stored.Certificate, entries, pending)
+			}
+		default:
+			t.Fatalf("iteration %d unexpected status %s (markErr=%v)", iteration, stored.Status, markErr)
+		}
+	}
+}
+
+func TestT134MarkIssuedAndDeviceRevokeRaceNeverLeavesOrphanCertificate(t *testing.T) {
+	now := time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC)
+	for iteration := 0; iteration < 20; iteration++ {
+		store := memory.New()
+		clock := func() time.Time { return now }
+		requests := domain.NewService(store, domain.DefaultConfig()).WithClock(clock)
+		devices := domain.NewDeviceService(store, domain.DefaultDeviceConfig(), nil, nil).WithClock(clock)
+		entID := fmt.Sprintf("bge-dev-race-%02d", iteration)
+		ent := &domain.BreakGlassEntitlement{
+			EntitlementID: entID, SubjectUUID: subjectUUID, TargetUUIDs: []string{targetUUID},
+			TTLSeconds: 86400, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+			ApprovedBy: "alice.admin@corp.example.com", Reason: "Regional CA outage contingency",
+			CreatedAt: now.Add(-time.Hour),
+		}
+		if err := store.CreateBreakGlassEntitlement(context.Background(), ent); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CreateDevice(context.Background(), &domain.Device{
+			UUID: initiatorUUID, Hostname: "win-alice-01", Platform: domain.PlatformWindows,
+			ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: subjectUUID,
+			Revision: 1, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		req := t134BGRequest(entID, now)
+		serial := fmt.Sprintf("%d", 8000+iteration)
+		created, _, err := requests.CreateRequest(context.Background(), req,
+			fmt.Sprintf("t134-dev-race-req-%02d", iteration), "hash-dev-race")
+		if err != nil {
+			t.Fatal(err)
+		}
+		certJSON := t134BGCertificate(created.ID, entID, serial, now.Add(time.Hour))
+
+		start := make(chan struct{})
+		markErrCh := make(chan error, 1)
+		go func() {
+			<-start
+			markErrCh <- requests.MarkIssued(context.Background(), created.ID, created.Revision, certJSON)
+		}()
+		revokeErrCh := make(chan error, 1)
+		go func() {
+			<-start
+			_, _, err := devices.Revoke(context.Background(), initiatorUUID, domain.RevokeInput{
+				Reason: "device stolen", Actor: "admin",
+			}, fmt.Sprintf("t134-dev-race-revoke-%02d", iteration), "hash-dev-race-revoke")
+			revokeErrCh <- err
+		}()
+		close(start)
+		markErr := <-markErrCh
+		revokeErr := <-revokeErrCh
+		if revokeErr != nil {
+			t.Fatalf("iteration %d revoke error: %v", iteration, revokeErr)
+		}
+		stored, err := requests.GetRequest(context.Background(), created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := store.BreakGlassCacheEntries()
+		pending := store.PendingRevocations()
+		switch stored.Status {
+		case domain.StatusIssued:
+			if markErr != nil {
+				t.Fatalf("iteration %d issued with mark error %v", iteration, markErr)
+			}
+			if len(entries) != 1 || entries[0].ClearedAt == nil {
+				t.Fatalf("iteration %d issued but cache not cleared: %+v", iteration, entries)
+			}
+			if len(pending) != 1 || pending[0].Serial != serial {
+				t.Fatalf("iteration %d issued but KRL queue missing serial %s: %+v", iteration, serial, pending)
+			}
+		case domain.StatusFailed:
+			if !errors.Is(markErr, domain.ErrBreakGlassAuthorizationChanged) {
+				t.Fatalf("iteration %d failed with mark error %v", iteration, markErr)
+			}
+			if len(stored.Certificate) != 0 || len(entries) != 0 || len(pending) != 0 {
+				t.Fatalf("iteration %d failed but leaked cert/cache/KRL: cert=%s entries=%+v pending=%+v",
+					iteration, stored.Certificate, entries, pending)
+			}
+		default:
+			t.Fatalf("iteration %d unexpected status %s (markErr=%v)", iteration, stored.Status, markErr)
+		}
+	}
+}
+
+type t134LockRecordingRepo struct {
+	domain.Repository
+	mu    sync.Mutex
+	locks []string
+}
+
+type t134LockRecordingChild struct {
+	domain.Repository
+	parent *t134LockRecordingRepo
+}
+
+func (r *t134LockRecordingChild) LockBreakGlassDevice(ctx context.Context, deviceUUID string) error {
+	r.parent.mu.Lock()
+	r.parent.locks = append(r.parent.locks, "device:"+strings.ToLower(deviceUUID))
+	r.parent.mu.Unlock()
+	return r.Repository.LockBreakGlassDevice(ctx, deviceUUID)
+}
+
+func (r *t134LockRecordingChild) LockBreakGlassEntitlement(ctx context.Context, entitlementID string) error {
+	r.parent.mu.Lock()
+	r.parent.locks = append(r.parent.locks, "entitlement:"+domain.NormalizeBreakGlassEntitlementID(entitlementID))
+	r.parent.mu.Unlock()
+	return r.Repository.LockBreakGlassEntitlement(ctx, entitlementID)
+}
+
+func (r *t134LockRecordingRepo) LockBreakGlassDevice(ctx context.Context, deviceUUID string) error {
+	r.mu.Lock()
+	r.locks = append(r.locks, "device:"+strings.ToLower(deviceUUID))
+	r.mu.Unlock()
+	return r.Repository.LockBreakGlassDevice(ctx, deviceUUID)
+}
+
+func (r *t134LockRecordingRepo) LockBreakGlassEntitlement(ctx context.Context, entitlementID string) error {
+	r.mu.Lock()
+	r.locks = append(r.locks, "entitlement:"+domain.NormalizeBreakGlassEntitlementID(entitlementID))
+	r.mu.Unlock()
+	return r.Repository.LockBreakGlassEntitlement(ctx, entitlementID)
+}
+
+func TestT134BreakGlassLockOrderAndScopes(t *testing.T) {
+	now := time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	mem := memory.New()
+	rec := &t134LockRecordingRepo{Repository: mem}
+	// WithTx must hand the recorder into the transaction as well.
+	repo := &t134RecordingWrapper{Repository: mem, rec: rec}
+	requests := domain.NewService(repo, domain.DefaultConfig()).WithClock(clock)
+	breakGlass := domain.NewBreakGlassService(repo, nil).WithClock(clock)
+	devices := domain.NewDeviceService(repo, domain.DefaultDeviceConfig(), nil, nil).WithClock(clock)
+
+	entID := "bge-lock-order-01"
+	ent := &domain.BreakGlassEntitlement{
+		EntitlementID: entID, SubjectUUID: subjectUUID, TargetUUIDs: []string{targetUUID},
+		TTLSeconds: 86400, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+		ApprovedBy: "alice.admin@corp.example.com", Reason: "Regional CA outage contingency",
+		CreatedAt: now.Add(-time.Hour),
+	}
+	if err := mem.CreateBreakGlassEntitlement(context.Background(), ent); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.CreateDevice(context.Background(), &domain.Device{
+		UUID: initiatorUUID, Hostname: "win-alice-01", Platform: domain.PlatformWindows,
+		ClientType: domain.ClientTypeWindowsGUI, ApprovalCapable: true, SubjectUUID: subjectUUID,
+		Revision: 1, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req := t134BGRequest(entID, now)
+	created, _, err := requests.CreateRequest(context.Background(), req, "t134-lock-create-0001", "hash-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.reset()
+	certJSON := t134BGCertificate(created.ID, entID, "9901", now.Add(time.Hour))
+	if err := requests.MarkIssued(context.Background(), created.ID, created.Revision, certJSON); err != nil {
+		t.Fatal(err)
+	}
+	got := rec.snapshot()
+	want := []string{"device:" + initiatorUUID, "entitlement:" + entID}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("MarkIssued lock order = %v, want %v", got, want)
+	}
+
+	rec.reset()
+	if _, _, err := breakGlass.Revoke(context.Background(), entID, "Primary CA restored", "admin",
+		"t134-lock-revoke-0001", "hash-2"); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.snapshot(); len(got) != 1 || got[0] != "entitlement:"+entID {
+		t.Fatalf("entitlement revoke locks = %v, want entitlement only", got)
+	}
+
+	rec.reset()
+	if _, _, err := devices.Revoke(context.Background(), initiatorUUID, domain.RevokeInput{
+		Reason: "device stolen", Actor: "admin",
+	}, "t134-lock-dev-revoke-0001", "hash-3"); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.snapshot(); len(got) != 1 || got[0] != "device:"+initiatorUUID {
+		t.Fatalf("device revoke locks = %v, want device only", got)
+	}
+}
+
+type t134RecordingWrapper struct {
+	domain.Repository
+	rec *t134LockRecordingRepo
+}
+
+func (r *t134RecordingWrapper) WithTx(ctx context.Context, fn func(domain.Repository) error) error {
+	return r.Repository.WithTx(ctx, func(repo domain.Repository) error {
+		return fn(&t134LockRecordingChild{Repository: repo, parent: r.rec})
+	})
+}
+
+func (r *t134LockRecordingRepo) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.locks = nil
+}
+
+func (r *t134LockRecordingRepo) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.locks...)
 }

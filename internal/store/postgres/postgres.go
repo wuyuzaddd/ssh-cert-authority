@@ -427,6 +427,13 @@ func (b *baseRepo) CreateApproval(ctx context.Context, a *domain.Approval) error
 }
 
 func (b *baseRepo) LockIdempotency(ctx context.Context, scope, key string) error {
+	return b.lockAdvisory(ctx, scope, key)
+}
+
+// lockAdvisory takes a transaction-scoped Postgres advisory lock keyed by a
+// namespaced string. Distinct scope prefixes keep independent lock domains
+// (idempotency, audit batch, BreakGlass device/entitlement) from colliding.
+func (b *baseRepo) lockAdvisory(ctx context.Context, scope, key string) error {
 	sum := sha256.Sum256([]byte(scope + "\x00" + key))
 	_, err := b.q.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, hex.EncodeToString(sum[:]))
 	return err

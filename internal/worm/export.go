@@ -341,32 +341,45 @@ func exportHeader(claim *domain.AuditExportClaim) (audit.ExportHeader, error) {
 			return audit.ExportHeader{}, fmt.Errorf(
 				"audit batch %s stored receipt is invalid: %w", claim.Batch.BatchID, err)
 		}
+		if receipt.Accepted != len(events) {
+			return audit.ExportHeader{}, fmt.Errorf(
+				"audit batch %s stored receipt accepted %d events, claim has %d; refusing to write a partial batch",
+				claim.Batch.BatchID, receipt.Accepted, len(events))
+		}
 		for _, rejection := range receipt.Rejected {
+			if rejection.Code != "VALIDATION_FAILED" {
+				return audit.ExportHeader{}, fmt.Errorf(
+					"audit batch %s receipt rejects event %s with code %q, want VALIDATION_FAILED",
+					claim.Batch.BatchID, rejection.EventID, rejection.Code)
+			}
 			rejectedIDs = append(rejectedIDs, rejection.EventID)
 		}
 	}
-	membershipByID := make(map[string]struct{}, len(membership.EventIDs))
-	for _, id := range membership.EventIDs {
-		membershipByID[audit.UUIDValueKey(id)] = struct{}{}
-	}
-	seenRejected := make(map[string]struct{}, len(rejectedIDs))
-	for _, id := range rejectedIDs {
-		key := audit.UUIDValueKey(id)
-		if _, ok := membershipByID[key]; !ok {
-			return audit.ExportHeader{}, fmt.Errorf(
-				"audit batch %s receipt rejects event %s not present in the signed canonical payload",
-				claim.Batch.BatchID, id)
-		}
-		if _, duplicate := seenRejected[key]; duplicate {
-			return audit.ExportHeader{}, fmt.Errorf(
-				"audit batch %s receipt rejects event %s more than once", claim.Batch.BatchID, id)
-		}
-		seenRejected[key] = struct{}{}
-	}
-	if header.EventCount != len(events) || len(events)+len(rejectedIDs) != len(membership.EventIDs) {
+	if header.EventCount != len(events) {
 		return audit.ExportHeader{}, fmt.Errorf(
-			"audit batch %s event_count is %d, claim has %d events, %d rejected events and the signed canonical payload has %d; refusing to write a partial batch",
-			claim.Batch.BatchID, header.EventCount, len(events), len(rejectedIDs), len(membership.EventIDs))
+			"audit batch %s event_count is %d, claim has %d events; refusing to write a partial batch",
+			claim.Batch.BatchID, header.EventCount, len(events))
+	}
+	exportedIDs := make([]string, 0, len(events))
+	exportedIdentities := make([][]byte, 0, len(events))
+	for _, event := range events {
+		projected, err := audit.ProjectEvent(event)
+		if err != nil {
+			return audit.ExportHeader{}, fmt.Errorf("project audit event %s: %w", event.EventID, err)
+		}
+		identity, eventID, err := audit.ExportEventIdentity(projected)
+		if err != nil {
+			return audit.ExportHeader{}, fmt.Errorf("normalize audit event %s: %w", event.EventID, err)
+		}
+		if eventID == "" {
+			eventID = event.EventID
+		}
+		exportedIDs = append(exportedIDs, eventID)
+		exportedIdentities = append(exportedIdentities, identity)
+	}
+	if err := membership.ValidateExportMembership(rejectedIDs, exportedIDs, exportedIdentities); err != nil {
+		return audit.ExportHeader{}, fmt.Errorf(
+			"audit batch %s rejected/accepted membership is invalid: %w", claim.Batch.BatchID, err)
 	}
 	header.RecordType = audit.ExportRecordTypeBatchHeader
 	header.Source = audit.ExportSourceDevice
