@@ -85,6 +85,13 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       has no production caller today. Wiring it into startup, export or purge
       needs an independently persisted expected head; defer the decision and
       integration to S8 rather than adding a test-only helper call.
+- [ ] **S7 prefix-order-aware WORM file purge** — pre-existing gap, not fixed by
+      T153: `internal/worm.PurgeFiles` deletes any `*.jsonl` older than the
+      mtime cutoff (except `manifest.jsonl`) without checking contiguous
+      manifest/published chain-prefix order. A file purge must verify the
+      deleted files form a contiguous chain prefix from the current anchor and
+      update the persisted anchor/head accordingly before it can be trusted not
+      to leave an unverifiable WORM tail.
 - [x] **S12 BreakGlass entitlement management (T133)** — contract-v1.5.0 pin,
       migration `0016_s12_break_glass_entitlements.sql`, Postgres/memory
       entitlement persistence and status derivation, and the three management

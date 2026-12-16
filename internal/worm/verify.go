@@ -24,31 +24,74 @@ type VerifiedFile struct {
 	*audit.ExportFile
 }
 
-// VerifyStream verifies one JSONL export stream (header first) from its own
-// header anchor. It is the stdin/one-file path.
+// VerifyStream verifies one JSONL export stream (header first) from the
+// implicit {1, genesis} anchor. A stream that starts at a non-genesis purge
+// anchor requires VerifyStreamFrom or VerifyStreamFromWithKeys with the
+// independently persisted anchor; the header's own anchor is not trusted.
 func VerifyStream(reader io.Reader, publicKeyPEM string) (*VerifiedFile, error) {
-	return VerifyStreamWithKeys(reader, audit.SingleDeviceKey(publicKeyPEM))
+	return VerifyStreamFrom(reader, publicKeyPEM, audit.GenesisAnchor())
 }
 
-// VerifyStreamWithKeys verifies one JSONL export stream with per-device,
-// per-rotation public-key lookup.
+// VerifyStreamFrom verifies one JSONL export stream from an explicit anchor.
+func VerifyStreamFrom(reader io.Reader, publicKeyPEM string, anchor audit.ChainAnchor) (*VerifiedFile, error) {
+	return VerifyStreamFromWithKeys(reader, audit.SingleDeviceKey(publicKeyPEM), anchor)
+}
+
+// VerifyStreamWithKeys verifies one JSONL export stream from the implicit
+// {1, genesis} anchor with per-device, per-rotation public-key lookup.
 func VerifyStreamWithKeys(reader io.Reader, lookup audit.DeviceKeyLookup) (*VerifiedFile, error) {
+	return VerifyStreamFromWithKeys(reader, lookup, audit.GenesisAnchor())
+}
+
+// VerifyStreamFromWithKeys verifies one JSONL export stream from an explicit
+// anchor with per-device, per-rotation public-key lookup.
+func VerifyStreamFromWithKeys(reader io.Reader, lookup audit.DeviceKeyLookup, anchor audit.ChainAnchor) (*VerifiedFile, error) {
 	file, err := audit.ReadExportFileWithKeys(reader, lookup)
 	if err != nil {
 		return nil, err
 	}
+	if issue := audit.VerifyExportChain([]*audit.ExportFile{file}, anchor); issue != nil {
+		return nil, issue
+	}
 	return &VerifiedFile{ExportFile: file}, nil
 }
 
-// VerifyFile checks one export file against its detached .sha256 sidecar and
-// verifies every event from the anchor in its header (chain contiguity,
-// predecessor links, record hashes, batch_id membership, batch signature).
+// VerifyFile checks one export file against its detached .sha256 sidecar,
+// verifies every event, and requires the file to start at the implicit
+// {1, genesis} anchor. A non-genesis file requires VerifyFileFrom or
+// VerifyFileFromWithKeys with the independently persisted anchor; the header's
+// own anchor is not trusted.
 func VerifyFile(path, publicKeyPEM string) (*VerifiedFile, error) {
-	return VerifyFileWithKeys(path, audit.SingleDeviceKey(publicKeyPEM))
+	return VerifyFileFrom(path, publicKeyPEM, audit.GenesisAnchor())
+}
+
+// VerifyFileFrom checks one export file from an explicit anchor.
+func VerifyFileFrom(path, publicKeyPEM string, anchor audit.ChainAnchor) (*VerifiedFile, error) {
+	return VerifyFileFromWithKeys(path, audit.SingleDeviceKey(publicKeyPEM), anchor)
 }
 
 // VerifyFileWithKeys is VerifyFile with per-device, per-rotation key lookup.
 func VerifyFileWithKeys(path string, lookup audit.DeviceKeyLookup) (*VerifiedFile, error) {
+	return VerifyFileFromWithKeys(path, lookup, audit.GenesisAnchor())
+}
+
+// VerifyFileFromWithKeys is VerifyFileFrom with per-device, per-rotation key
+// lookup.
+func VerifyFileFromWithKeys(path string, lookup audit.DeviceKeyLookup, anchor audit.ChainAnchor) (*VerifiedFile, error) {
+	file, err := verifyFileWithKeys(path, lookup)
+	if err != nil {
+		return nil, err
+	}
+	if issue := audit.VerifyExportChain([]*audit.ExportFile{file.ExportFile}, anchor); issue != nil {
+		return nil, fmt.Errorf("%s: %w", path, issue)
+	}
+	return file, nil
+}
+
+// verifyFileWithKeys reads and verifies one export file without applying a
+// single-file anchor; directory verification applies the cross-file anchor to
+// the ordered files instead.
+func verifyFileWithKeys(path string, lookup audit.DeviceKeyLookup) (*VerifiedFile, error) {
 	handle, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -70,7 +113,7 @@ func VerifyFileWithKeys(path string, lookup audit.DeviceKeyLookup) (*VerifiedFil
 	if len(fields) < 1 {
 		return nil, fmt.Errorf("checksum for %s is empty", path)
 	}
-	if !strings.EqualFold(fields[0], checksum) {
+	if fields[0] != checksum || !validLowerHex64(fields[0]) {
 		return nil, fmt.Errorf("checksum mismatch for %s", path)
 	}
 	return &VerifiedFile{Path: path, Checksum: checksum, ExportFile: file}, nil
@@ -104,11 +147,14 @@ func VerifyDirectoryFromWithKeys(dir string, lookup audit.DeviceKeyLookup, ancho
 	if len(manifest.Entries) == 0 {
 		return nil, nil
 	}
+	if err := verifyManifestCoversDirectory(dir, manifest); err != nil {
+		return nil, err
+	}
 
 	files := make([]*VerifiedFile, 0, len(manifest.Entries))
 	for _, entry := range manifest.Entries {
 		path := filepath.Join(dir, entry.FileName)
-		file, err := VerifyFileWithKeys(path, lookup)
+		file, err := verifyFileWithKeys(path, lookup)
 		if err != nil {
 			return nil, err
 		}
@@ -130,6 +176,30 @@ func VerifyDirectoryFromWithKeys(dir string, lookup audit.DeviceKeyLookup, ancho
 		return nil, issue
 	}
 	return files, nil
+}
+
+// verifyManifestCoversDirectory proves the derived index and the actual export
+// files agree in both directions. A manifest that silently ignores an extra
+// JSONL shard could otherwise hide an omitted or duplicated export unit.
+func verifyManifestCoversDirectory(dir string, manifest *Manifest) error {
+	paths, err := filepath.Glob(filepath.Join(dir, "audit-v1-*.jsonl"))
+	if err != nil {
+		return err
+	}
+	listed := make(map[string]struct{}, len(manifest.Entries))
+	for _, entry := range manifest.Entries {
+		if _, duplicate := listed[entry.FileName]; duplicate {
+			return fmt.Errorf("manifest lists file %s more than once", entry.FileName)
+		}
+		listed[entry.FileName] = struct{}{}
+	}
+	for _, path := range paths {
+		name := filepath.Base(path)
+		if _, ok := listed[name]; !ok {
+			return fmt.Errorf("export file %s is not listed in manifest.jsonl", name)
+		}
+	}
+	return nil
 }
 
 // loadOrDeriveManifest reads manifest.jsonl. When it is absent (a directory

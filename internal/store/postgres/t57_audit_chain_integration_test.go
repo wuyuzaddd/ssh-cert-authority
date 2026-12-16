@@ -372,7 +372,14 @@ func t57PostgresEvent(n int) audit.Event {
 		EventType:     audit.EventTypeRequestReceived,
 		EventTime:     eventTime,
 		RecordedAt:    eventTime.Add(time.Millisecond),
-		Payload:       []byte(`{"Subject_UUID":"22222222-2222-4222-8222-222222222222","TTL_Seconds":300}`),
+		Payload: []byte(`{"Subject_UUID":"22222222-2222-4222-8222-222222222222",` +
+			`"Subject_Account":"alice@example.com","Subject_Type":"HUMAN",` +
+			`"ConnectionMode":"DIRECT","Initiator_UUID":"c0000000-0000-4000-8000-000000000001",` +
+			`"Initiator_Hostname":"cli-alice","Initiator_IP":"10.0.0.10",` +
+			`"Target_UUID":"80000000-0000-4000-8000-000000000001",` +
+			`"Target_Hostname":"prod-db","Target_IP":"10.0.0.20",` +
+			`"App_Context":"ssh","App_Context_Source":"DECLARED",` +
+			`"Principals":["alice"],"TTL_Seconds":300,"Request_Origin":"CLI"}`),
 	}
 }
 

@@ -17,7 +17,8 @@ its own credentials (details below).
 | `mock-idp` | `cmd/ca-mock-idp` | Mock IdP/CMDB attribute endpoint `POST /v1/attributes` returning `idp_groups`, `cmdb_groups`, `values` for the CA policy adapter | Development-only mock IdP; fixed groups, never returns an authorization decision and never replaces policy; mounts only `idp-token` |
 | `ca-bootstrap` | `compose target ca` | Waits for the mock OpenBao public key, publishes it to `ca-trust`, runs `ca-migrate`, imports the public key with `ca-admin key add` (exit code `3` means the key id is already registered, making restarts on the same volumes idempotent; conflicting key material fails the smoke) | One-shot bootstrap; mounts only `postgres-secret` and public `ca-trust`; no CA private material |
 | `ca` | real `cmd/ca-service` from this repo | Real CA process over HTTPS/TLS 1.3, real device mTLS issuance path, real `openbao-transit` signer HTTP path and real policy evaluation | Dev signer boundary is the mock OpenBao service; no production KMS claim |
-| `target-sshd` | Alpine OpenSSH (`target-sshd.Dockerfile`) | Linux Target sshd that trusts the CA public key via `TrustedUserCAKeys /trust/ca.pub`, user `smoke`, certificate-only login | Development target; no user passwords/keys are configured |
+| `target-sshd` | Alpine OpenSSH (`target-sshd.Dockerfile`) | Linux Target sshd that trusts the CA public key via `TrustedUserCAKeys /trust/ca.pub`, user `smoke` unlocked for certificate-only login, no authorized_keys | Development target; no user passwords/keys are configured |
+| `hop-sshd` (profile `e2e`) | Same Alpine OpenSSH image with `image: sshca-compose-hop-sshd:local` | TCP-only ProxyJump TransportHop sshd trusting the CA public key; used only by the core E2E `e2e` profile; holds no Target certificate | Development hop; started only with `--profile e2e` |
 
 The CA service is reached on `127.0.0.1:${SSHCA_COMPOSE_CA_PORT:-8443}` with the
 dev server CA certificate generated at runtime at
@@ -133,6 +134,65 @@ host directory is still removed. Ports are selected as five distinct free
 loopback ports when not supplied; CI uses fixed isolated ports and local runs
 can set `SSHCA_COMPOSE_*_PORT` explicitly to avoid the bind/close window.
 
+### Core access-flow E2E and coverage boundaries
+
+```bash
+scripts/compose-e2e.sh
+```
+
+The core E2E script uses the `e2e` compose profile (adding `hop-sshd` as a
+TCP-only ProxyJump TransportHop and a six-port allocation) and runs DIRECT
+enrollment->request->approval->issuance->certificate install/use->real Target
+sshd login, Via Transport Hop with real ProxyJump and audit `TransportHop_*`
+fields, App Context degradation (`UNAVAILABLE`/`unknown` plus
+`APP_CONTEXT_UNAVAILABLE`/`UNKNOWN_APP_CONTEXT` risk flags), two-person
+approval (distinct Subjects, non-initiator, duplicate/same-person/unrouted
+rejections), Single-Device Mode (`SINGLE_DEVICE_EXCEPTION` audited with no fake
+second approver), negative token/mTLS boundaries and an audit export/leak scan.
+To exercise Single-Device Mode the script recreates only the `ca` container
+with `SSHCA_COMPOSE_POLICY_FILE=/etc/sshca/policy-single-device.yaml` on the
+same Postgres state; `compose.yaml` exposes this non-secret policy selector
+(default `/etc/sshca/policy.yaml`). The main `policy.yaml` keeps
+`single_device_mode=false` and routes the two-person target group to a primary
+approver with two secondary routed devices. The script cleans up its isolated
+project, volumes and temporary keys on success/failure/interrupt and is run
+twice by CI with fixed ports (`SSHCA_COMPOSE_HOP_SSH_PORT` included). See
+[`E2E-COVERAGE.md`](E2E-COVERAGE.md) for the per-scenario assertions and the
+platform coverage matrix (Linux client CI, Windows x64/arm64 bwssh CI,
+deferred macOS, and separate manual target-host/BreakGlass gates).
+
+### Audit hash-chain, WORM export and offline verifier E2E
+
+```bash
+scripts/audit-export-e2e.sh
+```
+
+The T153 script starts a fresh isolated compose project (same topology and
+cleanup contract as the smoke), enrolls a GUI device with a T147 one-time token
+over HTTPS/mTLS, creates real CA-originated `REQUEST_RECEIVED` audit events
+through `POST /v1/certificates`, uploads signed device audit batches containing
+BreakGlass activation success/failure and timing-invalid per-event rejections,
+replays the batch idempotently, and exports the chain with `ca-audit-export`
+(baked into the compose CA image together with `ca-audit-verify`) to a private
+0700 local temporary directory mounted into the one-shot container. The export
+process runs with the invoking host UID/GID, so the 0600 export files remain
+host-owned and readable by the non-root CI host user. A
+host-side Python check independently verifies manifest ordering, SHA-256
+sidecars, file headers/anchor/head, canonical bytes and batch_hash/signature
+metadata fields, record-hash chain recomputation, accepted event ID order and
+activation projection; the offline verifier commands then run with
+`-device-key-dir`, explicit start anchors for non-genesis files and an
+independent Postgres chain-head expectation, recomputing device signatures,
+batch membership and `rejected_event_ids` legality, including fail-closed
+tamper cases (event payload, header metadata/unknown fields, signature,
+rejected metadata and sidecar). All keys, tokens, audit exports and the compose
+project/volumes are removed on exit (unless
+`SSHCA_COMPOSE_KEEP=1` keeps the compose project for debugging; the host temp
+directory is still removed). Export evidence may be copied to the dedicated NAS
+evidence directory by an operator; Postgres data/WAL and credentials never go
+to NAS or the repository. The compose workflow runs this E2E alongside the
+zero-to-deploy smoke.
+
 ## Configuration
 
 - `ca.env`: committed non-secret CA configuration sample (listen address, TLS
@@ -141,7 +201,13 @@ can set `SSHCA_COMPOSE_*_PORT` explicitly to avoid the bind/close window.
   HMAC secrets.
 - `policy.yaml`: committed development policy sample. Target group
   `compose-dev-targets` matches the mock IdP/CMDB attributes `dev` and
-  `team-a`, so it exercises `SSHCA_POLICY_ATTRIBUTE_URL`.
+  `team-a`, so it exercises `SSHCA_POLICY_ATTRIBUTE_URL`. Target group
+  `compose-two-person-targets` requires two approvals routed to
+  `compose-two-person-primary` with two secondary routed devices (one
+  different Subject) for the two-person E2E scenario.
+- `policy-single-device.yaml`: explicit `single_device_mode: true` policy used
+  by the E2E script via `SSHCA_COMPOSE_POLICY_FILE` to verify the audited
+  `SINGLE_DEVICE_EXCEPTION` with `required_approvals=1`.
 - Runtime-only generated files live in separate least-privilege local Docker
   volumes (never committed, never in the repository):
   - `ca-secrets` (mounted read-only at `/run/sshca` only by `ca`):
