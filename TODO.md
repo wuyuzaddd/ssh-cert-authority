@@ -92,13 +92,21 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       auth, persistent idempotency, transactional revocation-to-KRL/cache
       soft-clear, and internal structured management audit (no new contract
       AuditEvent). (2026-12-16 T133)
+- [x] **S12 BreakGlass activation audit ingestion (T135)** — mirror the
+      contract-v1.5.0 `AuditEvent` activation fields/conditions, enforce
+      strict UTC activation timestamps at parse time, reject
+      `EventTime > RecordedAt` / `RecordedAt > batch.sent_at` per event with
+      `202` receipt `VALIDATION_FAILED` (no new receipt code, no per-event
+      signature, historical `EventTime` allowed), and version the audit
+      projection (`projection_version=3`, migration
+      `0017_s12_audit_projection_v3.sql`) while freezing v1.3/v1.4 hashes.
+      (2026-12-16 T135)
 - [ ] **S12 BreakGlass cache lifecycle and activation** — populate
       `break_glass_cache` from `BREAK_GLASS_CACHE` issuance/renewal with
       `entitlement_id`, enforce entitlement Subject/Target/TTL/window and
       policy `break_glass_allowed` on issuance, stop renewal on entitlement
-      expiry, and ingest/validate `BREAK_GLASS_ACTIVATION` events including
-      `EventTime <= RecordedAt <= batch.sent_at`. Offline activation and
-      entitlement issuance remain S12 follow-ups.
+      expiry. Offline activation and entitlement issuance remain S12
+      follow-ups.
 - [ ] **Idempotency cleanup** — records carry `expires_at` but S1 has no delete
       job. Add a periodic cleanup task with a safe grace period.
 - [x] **CI Postgres** — `policy-ci.yml` runs a `postgres:16-alpine` service with

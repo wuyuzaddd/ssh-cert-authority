@@ -334,10 +334,16 @@ that the frozen `audit-event.schema.json` does not allow. The S7
 WORM/SIEM forwarder must call `audit.ProjectEvent(event)` for every row instead
 of exporting `payload` verbatim. The projection merges the envelope
 (`SchemaVersion`, `EventID`, `RequestID`, `EventType`, `EventTime`,
-`RecordedAt`) from the outbox row and keeps only the schema's property
-allowlist (`audit.ContractPayloadKeys()`); a drift test pins that list to the
-contract. The stored outbox format, state machine and emission timing are
-unchanged.
+`RecordedAt`) from the outbox row and keeps only the schema's versioned
+property allowlist; a drift test pins the current list
+(`audit.ContractPayloadKeys()`) to the contract. Projection versions are frozen
+for hash reproducibility: `1` is the v1.3.0 allowlist, `2` is the v1.4.0
+allowlist (six approval/LocalGrant fields, no v1.5.0 activation fields), and
+`3` (current) adds the nine v1.5.0 BreakGlass activation fields. Migration
+`0017_s12_audit_projection_v3.sql` widens the `projection_version` check to
+`IN (1,2,3)`; new rows persist `3`, historical rows keep their original version
+and record hash, and unknown versions fail closed. The stored outbox format,
+state machine and emission timing are unchanged.
 
 ### Audit hash chain (S7)
 
@@ -461,11 +467,19 @@ formats, pattern fields (`Routing_Denial_Reason`, `Certificate_Serial`,
 booleans, `Attestation`, `Principals` (1-16 unique SSH accounts, never a
 device UUID), `Policy_Reasons` and TTL bounds, timestamp formats and the
 conditional `allOf`/`not` clauses (SERVICE owner, transport hop fields,
-`UNAVAILABLE` app context, per-event-type required fields). The rules mirror
-the frozen schema; `TestAuditEventSchemaMirrorMatchesContract` in
-`internal/api` fails when the mirror drifts. Schema/parse failures are `400`
-and write neither events nor an `audit_batches` row; an over-500 batch or
-oversized body is `413`; signature, identity and semantic failures are `422`.
+`UNAVAILABLE` app context, per-event-type required fields and the v1.5.0
+`BREAK_GLASS_ACTIVATION` activation rules: required BreakGlass fields,
+`Certificate_Purpose=BREAK_GLASS_CACHE`, `Request_Origin=BREAK_GLASS`,
+`Activation_Mode=OFFLINE`, forbidden `Certificate_Serial`, fields/origin
+forbidden on non-activation events, `SUCCEEDED`/`FAILED` rules and
+`Reauth_Method` excluding `LOCAL_GRANT`). Activation `EventTime`/`RecordedAt`
+and the batch `sent_at` of a batch carrying an activation event must parse as
+strict UTC `RFC3339Nano` (Z suffix, at most 9 fractional digits). The rules
+mirror the frozen schema; `TestAuditEventSchemaMirrorMatchesContract` and the
+v1.5.0 activation example parity test in `internal/api` fail when the mirror
+drifts. Schema/parse failures are `400` and write neither events nor an
+`audit_batches` row; an over-500 batch or oversized body is `413`; signature,
+identity and semantic failures are `422`.
 A `batch_id` that is already stored with the same canonical bytes is a replay:
 the stored receipt is returned with `202` and nothing is written. Canonical
 bytes, not the raw body, are compared, so a retry that only changes timestamp
@@ -494,6 +508,22 @@ T64 no longer accepts cross-batch event duplicates: a fresh receipt reports
 `duplicates: 0`, while a replayed batch returns its original stored receipt.
 A legacy accepted-only export file written before T64 does not satisfy batch
 membership and is reported as unverifiable (quarantined); it is not repaired.
+
+T135 adds per-event timing validation for `BREAK_GLASS_ACTIVATION` events
+without changing the receipt codes or adding per-event signatures. After
+device authentication, batch signature/hash verification, batch-idempotency
+replay and the whole-batch event_id duplicate/conflict classification, each
+activation event must satisfy `EventTime <= RecordedAt <= batch.sent_at`
+(historical `EventTime` is allowed). A violation rejects only that event:
+`receipt.rejected[]` carries `{event_id, code: "VALIDATION_FAILED", message}`
+with the offending `EventTime`/`RecordedAt`/`sent_at` field name(s), the event
+is excluded from `accepted`, `audit_events`, the hash chain and the WORM
+outbox, while the rest of the batch is still accepted, stored and
+hash-chained. An all-rejected batch still returns `202` and stores its receipt
+and `audit_batches` idempotency row. Replays return the same stored receipt without
+writing again. Duplicate or already-stored event ids keep their existing
+whole-batch `422 IDEMPOTENCY_CONFLICT` precedence. Successful and failed
+activation events project and export all v1.5.0 activation fields intact.
 
 Migration `0014_s7_audit_tombstones.sql` adds `audit_event_tombstones`
 (`event_id`, `batch_id`, `content_hash`, `device_uuid`, `purged_at`). Purging a
