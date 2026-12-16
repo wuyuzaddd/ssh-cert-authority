@@ -1004,6 +1004,16 @@ ca-admin enrollment-token issue \
   MDM/CMDB responsibility delivered through this same operator path (or an
   equivalent seed tool calling `DeviceService.IssueEnrollmentToken`); the CA
   service itself never exposes a token-issuance endpoint.
+- **Performance baseline note (T147):** token issuance is an operator-only,
+  low-volume bootstrap path (`ca-admin`, one row per provisioned device), not
+  on the per-request certificate or audit hot paths. Migration `0018` adds a
+  single `created_by` column with a constant default to the low-volume
+  `enrollment_tokens` table (no new index, join or scan); `CreateEnrollmentToken`
+  still does one `INSERT` and `/readyz` runs one sign+verify probe per
+  readiness request, not per client request. The reusable load/performance
+  profile is T154 (`wuyuzaddd/ssh-ca-center#173`), which drives the real CA over
+  HTTP/mTLS and consumes this bootstrap path; reviewers can re-run the focused
+  token test with `go test ./internal/store/postgres -run TestIntegrationT147`.
 
 ### Management CLI (`cmd/ca-admin`)
 

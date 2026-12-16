@@ -38,6 +38,12 @@ type ProblemField struct {
 }
 
 // NewServer builds the HTTP server. ready is used by /readyz to check Postgres.
+//
+// Deprecated: legacy constructor. It wires only the database probe, so the
+// signer probe is nil and /readyz intentionally fails closed with 503
+// SERVICE_UNAVAILABLE even when ready succeeds. Production callers must build
+// the handler with NewHandlerWithProbes (database + signer probes) and pass it
+// to NewServerWithHandler.
 func NewServer(addr string, ready func(context.Context) error, logger *slog.Logger) *http.Server {
 	return NewServerWithHandler(addr, NewHandler(ready, logger))
 }
@@ -55,12 +61,20 @@ func NewServerWithHandler(addr string, handler http.Handler) *http.Server {
 }
 
 // NewHandler returns the routed handler without S2 device handlers.
+//
+// Deprecated: legacy constructor. It wires only the database probe, leaving
+// the signer probe nil so /readyz fails closed with 503 SERVICE_UNAVAILABLE;
+// use NewHandlerWithProbes for production readiness semantics.
 func NewHandler(ready func(context.Context) error, logger *slog.Logger) http.Handler {
 	return NewHandlerWithDevices(ready, logger, DeviceOptions{})
 }
 
 // NewHandlerWithDevices returns the routed handler with the S2 device
 // enrolment/revocation endpoints wired in when opts.Service is non-nil.
+//
+// Deprecated: legacy constructor. It wires only the database probe, leaving
+// the signer probe nil so /readyz always fails closed; use
+// NewHandlerWithProbes with both probes configured.
 func NewHandlerWithDevices(ready func(context.Context) error, logger *slog.Logger, opts DeviceOptions) http.Handler {
 	return NewHandlerWithServices(ready, logger, opts, CertificateOptions{})
 }
@@ -68,6 +82,10 @@ func NewHandlerWithDevices(ready func(context.Context) error, logger *slog.Logge
 // NewHandlerWithServices returns the routed handler with S2 device and S5
 // certificate/approval endpoints wired in when their services are configured.
 // S6 trust routes stay stubs; use NewHandlerWithAll to wire them.
+//
+// Deprecated: legacy constructor. It wires only the database probe, leaving
+// the signer probe nil so /readyz always fails closed; use
+// NewHandlerWithProbes with both probes configured.
 func NewHandlerWithServices(ready func(context.Context) error, logger *slog.Logger, devices DeviceOptions, certs CertificateOptions) http.Handler {
 	return NewHandlerWithAll(ready, logger, devices, certs, TrustOptions{}, AuditOptions{}, BreakGlassOptions{})
 }
@@ -86,12 +104,18 @@ type Probes struct {
 // BreakGlass entitlement routes wired when their typed options carry services;
 // unconfigured routes stay contract stubs. Options are explicit typed values so
 // an unknown or misspelled option is a compile-time error.
+//
+// Deprecated: legacy constructor. It wires only the database probe, leaving
+// the signer probe nil so /readyz always fails closed; use
+// NewHandlerWithProbes with both probes configured.
 func NewHandlerWithAll(ready func(context.Context) error, logger *slog.Logger, devices DeviceOptions, certs CertificateOptions, trust TrustOptions, auditOpts AuditOptions, breakGlassOpts BreakGlassOptions) http.Handler {
 	return NewHandlerWithProbes(Probes{Database: ready}, logger, devices, certs, trust, auditOpts, breakGlassOpts)
 }
 
 // NewHandlerWithProbes is NewHandlerWithAll with explicit Postgres and signer
-// readiness probes. /healthz remains a pure liveness endpoint.
+// readiness probes. /healthz remains a pure liveness endpoint. Both probes are
+// required in production; a nil probe fails closed, which is the intentional
+// behavior for legacy constructors that only wire Database.
 func NewHandlerWithProbes(probes Probes, logger *slog.Logger, devices DeviceOptions, certs CertificateOptions, trust TrustOptions, auditOpts AuditOptions, breakGlassOpts BreakGlassOptions) http.Handler {
 	if logger == nil {
 		logger = slog.Default()

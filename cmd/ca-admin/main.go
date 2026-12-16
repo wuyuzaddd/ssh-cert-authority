@@ -469,7 +469,7 @@ func parseEnrollmentToken(args []string, common commonFlags) (*admin.EnrollmentT
 		SubjectType:      *subjectType,
 		OwnerSubjectUUID: *ownerSubjectUUID,
 		TTL:              ttl,
-		Actor:            actorFor(common),
+		Actor:            enrollmentTokenActor(common),
 		DryRun:           common.dryRun,
 	}
 	if err := admin.ValidateIssueEnrollmentTokenRequest(request); err != nil {
@@ -555,6 +555,20 @@ func actorFor(common commonFlags) string {
 	}
 	for _, key := range []string{"SSHCA_ADMIN_ACTOR", "USER", "LOGNAME"} {
 		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+			return value
+		}
+	}
+	return "ca-admin"
+}
+
+// enrollmentTokenActor preserves the raw operator value so admin validation
+// can reject control characters before they are trimmed away.
+func enrollmentTokenActor(common commonFlags) string {
+	if common.actor != "" {
+		return common.actor
+	}
+	for _, key := range []string{"SSHCA_ADMIN_ACTOR", "USER", "LOGNAME"} {
+		if value := os.Getenv(key); value != "" {
 			return value
 		}
 	}

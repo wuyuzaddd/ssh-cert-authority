@@ -91,3 +91,36 @@ func TestReadyzRequiresDatabaseAndSigner(t *testing.T) {
 		})
 	}
 }
+
+// Legacy constructors only accept a database probe; the signer probe stays
+// nil and /readyz must fail closed intentionally even when the database is
+// healthy. Production uses NewHandlerWithProbes (see ca-service).
+func TestLegacyConstructorsFailClosedWithoutSignerProbe(t *testing.T) {
+	ok := func(context.Context) error { return nil }
+	handlers := map[string]http.Handler{
+		"NewHandler":             NewHandler(ok, nil),
+		"NewHandlerWithDevices":  NewHandlerWithDevices(ok, nil, DeviceOptions{}),
+		"NewHandlerWithServices": NewHandlerWithServices(ok, nil, DeviceOptions{}, CertificateOptions{}),
+		"NewHandlerWithAll":      NewHandlerWithAll(ok, nil, DeviceOptions{}, CertificateOptions{}, TrustOptions{}, AuditOptions{}, BreakGlassOptions{}),
+		"NewServer legacy ready": NewServer(":0", ok, nil).Handler,
+	}
+	for name, handler := range handlers {
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("legacy readyz status = %d, want 503", rec.Code)
+			}
+			if got := rec.Header().Get("Content-Type"); got != "application/problem+json" {
+				t.Fatalf("content type = %q, want problem+json", got)
+			}
+			var problem Problem
+			if err := json.Unmarshal(rec.Body.Bytes(), &problem); err != nil {
+				t.Fatalf("decode problem: %v", err)
+			}
+			if problem.Status != http.StatusServiceUnavailable || problem.Code != "SERVICE_UNAVAILABLE" {
+				t.Fatalf("unexpected problem: %+v", problem)
+			}
+		})
+	}
+}

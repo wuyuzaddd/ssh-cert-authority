@@ -75,10 +75,10 @@ type EnrollmentTokenIssue struct {
 // authoritative for enrolment, so they are validated before any write.
 func ValidateEnrollmentTokenSpec(spec EnrollmentTokenSpec) error {
 	if !IsUUID(spec.DeviceUUID) {
-		return ErrDeviceMismatch
+		return fmt.Errorf("%w: device_uuid must be a canonical UUID", ErrDeviceMismatch)
 	}
 	if !spec.ClientType.Valid() {
-		return ErrInvalidRequest
+		return fmt.Errorf("%w: client_type must be one of WINDOWS_GUI, LINUX_GUI, LINUX_HEADLESS, ANDROID_GUI", ErrInvalidRequest)
 	}
 	subject := Subject{
 		UUID:             spec.SubjectUUID,
@@ -86,7 +86,24 @@ func ValidateEnrollmentTokenSpec(spec EnrollmentTokenSpec) error {
 		Type:             spec.SubjectType,
 		OwnerSubjectUUID: spec.OwnerSubjectUUID,
 	}
-	return ValidateSubjectBinding(subject)
+	if err := ValidateSubjectBinding(subject); err != nil {
+		return err
+	}
+	return ValidateEnrollmentTokenActor(spec.CreatedBy)
+}
+
+// ValidateEnrollmentTokenActor validates the operator/automation identifier
+// stored as created_by. Direct domain callers may leave it empty for legacy
+// compatibility; when present it must be non-blank, within the length bound
+// and free of control characters before storage or stdout output.
+func ValidateEnrollmentTokenActor(actor string) error {
+	if actor == "" {
+		return nil
+	}
+	if strings.TrimSpace(actor) == "" || !validSingleLineText(actor, MaxEnrollmentActorRunes) {
+		return fmt.Errorf("%w: created_by must be 1-%d characters without control characters", ErrInvalidRequest, MaxEnrollmentActorRunes)
+	}
+	return nil
 }
 
 // IssueEnrollmentToken creates a one-time opaque token and stores only its
@@ -302,7 +319,7 @@ func validateEnrollInput(in EnrollInput) error {
 	if !IsUUID(in.SubjectUUID) {
 		return ErrSubjectInvalid
 	}
-	if strings.TrimSpace(in.SubjectAccount) == "" || len(in.SubjectAccount) > 256 {
+	if err := ValidateSubjectAccount(in.SubjectAccount); err != nil {
 		return ErrSubjectInvalid
 	}
 	if len(in.CSRPEM) == 0 {

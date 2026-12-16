@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,5 +81,36 @@ func TestEnrollmentTokenIssueStoresHashMetadataAndOperator(t *testing.T) {
 	}
 	if stored.CreatedBy != "operator@corp.example.com" || !stored.ExpiresAt.Equal(h.now.Add(2*time.Hour)) {
 		t.Fatalf("stored token = %+v", stored)
+	}
+}
+
+func TestEnrollmentTokenValidationRejectsControlAndOverlongText(t *testing.T) {
+	h := newDeviceHarness(t)
+	base := humanSpec(devGUI, domain.ClientTypeWindowsGUI)
+	cases := []struct {
+		name   string
+		mutate func(*domain.EnrollmentTokenSpec)
+		want   error
+	}{
+		{name: "account NUL", mutate: func(s *domain.EnrollmentTokenSpec) { s.SubjectAccount = "alice\x00admin" }, want: domain.ErrSubjectInvalid},
+		{name: "account CR", mutate: func(s *domain.EnrollmentTokenSpec) { s.SubjectAccount = "alice\radmin" }, want: domain.ErrSubjectInvalid},
+		{name: "account LF", mutate: func(s *domain.EnrollmentTokenSpec) { s.SubjectAccount = "alice\nadmin" }, want: domain.ErrSubjectInvalid},
+		{name: "account too long", mutate: func(s *domain.EnrollmentTokenSpec) { s.SubjectAccount = strings.Repeat("a", 257) }, want: domain.ErrSubjectInvalid},
+		{name: "actor NUL", mutate: func(s *domain.EnrollmentTokenSpec) { s.CreatedBy = "ops\x00admin" }, want: domain.ErrInvalidRequest},
+		{name: "actor CR", mutate: func(s *domain.EnrollmentTokenSpec) { s.CreatedBy = "ops\radmin" }, want: domain.ErrInvalidRequest},
+		{name: "actor LF", mutate: func(s *domain.EnrollmentTokenSpec) { s.CreatedBy = "ops\nadmin" }, want: domain.ErrInvalidRequest},
+		{name: "actor too long", mutate: func(s *domain.EnrollmentTokenSpec) { s.CreatedBy = strings.Repeat("a", 257) }, want: domain.ErrInvalidRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := base
+			tc.mutate(&spec)
+			if _, err := h.dev.IssueEnrollmentTokenResult(context.Background(), spec); !errors.Is(err, tc.want) {
+				t.Fatalf("IssueEnrollmentTokenResult error = %v, want %v", err, tc.want)
+			}
+			if tokens := h.store.EnrollmentTokens(); len(tokens) != 0 {
+				t.Fatalf("invalid spec stored %d enrollment tokens, want 0", len(tokens))
+			}
+		})
 	}
 }

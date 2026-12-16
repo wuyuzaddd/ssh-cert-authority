@@ -98,11 +98,73 @@ func TestCLIEnrollmentTokenDryRunWritesNothing(t *testing.T) {
 	if strings.Contains(stdout, "token: ") {
 		t.Fatalf("dry-run printed a token: %q", stdout)
 	}
-	// Any token produced would be stored under the SHA-256 of its plaintext;
-	// the absence of writes is verified by the dry-run result and by the
-	// repository remaining empty for this device.
+	if tokens := store.EnrollmentTokens(); len(tokens) != 0 {
+		t.Fatalf("dry-run stored %d enrollment tokens, want 0: %+v", len(tokens), tokens)
+	}
+	if devices := store.Devices(); len(devices) != 0 {
+		t.Fatalf("dry-run stored %d devices, want 0", len(devices))
+	}
+	if events := store.DeviceEvents(); len(events) != 0 {
+		t.Fatalf("dry-run stored %d device events, want 0", len(events))
+	}
+	if _, err := store.GetDevice(context.Background(), t147DeviceUUID); !errors.Is(err, domain.ErrDeviceNotFound) {
+		t.Fatalf("device lookup after dry-run = %v, want ErrDeviceNotFound", err)
+	}
 	if _, err := store.ConsumeEnrollmentToken(context.Background(), "no-such-hash", t147DeviceUUID, time.Now().UTC()); !errors.Is(err, domain.ErrEnrollmentTokenInvalid) {
 		t.Fatalf("unexpected consume result after dry-run: %v", err)
+	}
+}
+
+func TestCLIEnrollmentTokenRejectsInvalidActorAndAccountWithoutWrites(t *testing.T) {
+	cases := []struct {
+		name   string
+		flag   string
+		value  string
+		expect string
+	}{
+		{name: "actor NUL", flag: "--actor", value: "ops\x00admin", expect: "actor"},
+		{name: "actor CR", flag: "--actor", value: "ops\radmin", expect: "actor"},
+		{name: "actor LF", flag: "--actor", value: "ops\nadmin", expect: "actor"},
+		{name: "actor too long", flag: "--actor", value: strings.Repeat("a", 257), expect: "actor"},
+		{name: "account NUL", flag: "--subject-account", value: "alice\x00@corp.example.com", expect: "subject_account"},
+		{name: "account CR", flag: "--subject-account", value: "alice\r@corp.example.com", expect: "subject_account"},
+		{name: "account LF", flag: "--subject-account", value: "alice\n@corp.example.com", expect: "subject_account"},
+		{name: "account too long", flag: "--subject-account", value: strings.Repeat("a", 257), expect: "subject_account"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, opener := cliHarness(t)
+			args := []string{"enrollment-token", "issue",
+				"--device-uuid", t147DeviceUUID,
+				"--client-type", "WINDOWS_GUI",
+				"--subject-uuid", t147SubjectUUID,
+				"--subject-account", "alice@corp.example.com",
+				"--actor", "operator@corp.example.com"}
+			for i := 0; i < len(args); i++ {
+				if args[i] == tc.flag {
+					args[i+1] = tc.value
+				}
+			}
+			code, stdout, stderr := cliRun(t, opener, args...)
+			if code != 1 {
+				t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+			if stdout != "" {
+				t.Fatalf("invalid invocation wrote stdout: %q", stdout)
+			}
+			if !strings.Contains(stderr, tc.expect) {
+				t.Fatalf("stderr = %q, want mention of %q", stderr, tc.expect)
+			}
+			if tokens := store.EnrollmentTokens(); len(tokens) != 0 {
+				t.Fatalf("invalid invocation stored %d enrollment tokens, want 0", len(tokens))
+			}
+			if devices := store.Devices(); len(devices) != 0 {
+				t.Fatalf("invalid invocation stored %d devices, want 0", len(devices))
+			}
+			if events := store.DeviceEvents(); len(events) != 0 {
+				t.Fatalf("invalid invocation stored %d device events, want 0", len(events))
+			}
+		})
 	}
 }
 

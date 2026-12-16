@@ -67,33 +67,24 @@ func ValidateIssueEnrollmentTokenRequest(req IssueEnrollmentTokenRequest) error 
 
 func normalizeEnrollmentTokenRequest(req IssueEnrollmentTokenRequest) (normalizedEnrollmentTokenRequest, error) {
 	var out normalizedEnrollmentTokenRequest
+	// Validate account/actor raw values before normalization so trailing CR/LF
+	// or NUL cannot be silently trimmed into a valid value. The domain
+	// validators are the single source of truth for both CLI and enrollment.
+	if err := domain.ValidateSubjectAccount(req.SubjectAccount); err != nil {
+		return out, fmt.Errorf("subject_account: %w", err)
+	}
+	if err := domain.ValidateEnrollmentTokenActor(req.Actor); err != nil {
+		return out, fmt.Errorf("actor: %w", err)
+	}
 	out.deviceUUID = strings.TrimSpace(req.DeviceUUID)
-	if !domain.IsUUID(out.deviceUUID) {
-		return out, errors.New("device_uuid must be a canonical UUID")
-	}
 	out.clientType = domain.ClientType(strings.TrimSpace(req.ClientType))
-	if !out.clientType.Valid() {
-		return out, fmt.Errorf("client_type must be one of WINDOWS_GUI, LINUX_GUI, LINUX_HEADLESS, ANDROID_GUI")
-	}
 	out.subjectType = domain.SubjectType(strings.TrimSpace(req.SubjectType))
 	if out.subjectType == "" {
 		out.subjectType = domain.SubjectTypeHuman
 	}
 	out.subjectUUID = strings.TrimSpace(req.SubjectUUID)
-	if !domain.IsUUID(out.subjectUUID) {
-		return out, errors.New("subject_uuid must be a canonical UUID")
-	}
 	out.subjectAccount = strings.TrimSpace(req.SubjectAccount)
-	if out.subjectAccount == "" {
-		return out, errors.New("subject_account is required")
-	}
 	out.ownerSubjectUUID = strings.TrimSpace(req.OwnerSubjectUUID)
-	if out.subjectType == domain.SubjectTypeHuman && out.ownerSubjectUUID != "" {
-		return out, errors.New("owner_subject_uuid must not be set for HUMAN subjects")
-	}
-	if out.subjectType == domain.SubjectTypeService && out.ownerSubjectUUID == "" {
-		return out, errors.New("owner_subject_uuid is required for SERVICE subjects")
-	}
 	out.actor = strings.TrimSpace(req.Actor)
 	if out.actor == "" {
 		return out, errors.New("actor is required")
@@ -113,7 +104,7 @@ func normalizeEnrollmentTokenRequest(req IssueEnrollmentTokenRequest) (normalize
 		CreatedBy:        out.actor,
 	}
 	if err := domain.ValidateEnrollmentTokenSpec(out.spec); err != nil {
-		return out, fmt.Errorf("subject binding: %w", err)
+		return out, err
 	}
 	return out, nil
 }
