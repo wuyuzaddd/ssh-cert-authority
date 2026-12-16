@@ -170,6 +170,26 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       CI. Postgres data/WAL stay in the local Docker volume; mock components are
       development-only boundaries documented in `deploy/compose/README.md`.
       (2026-12-16 T148)
+- [x] **Load harness and performance acceptance (S13/T154)** —
+  `cmd/ca-loadtest` + `internal/loadtest` + `scripts/loadtest.sh` drive the real
+  CA over HTTPS/mTLS with deterministic 200k-device bulk seeding, the fixed
+  `smoke`/`ci`/`full` profiles from contract `docs/performance-baseline.md`
+  (mixed workload, audit batches ≤500, controlled bundle ETag change,
+  bundle/KRL/status conditional requests), streamed WORM export verification
+  (membership/chain/batch signatures), resource/storage budgets and
+  cleanup/finalize reporting. PR CI runs the lightweight smoke workflow; CI
+  scale runs the 200k medium-load workflow; local/release runbook is
+  `docs/performance-testing.md` (evidence to NAS, Postgres/WAL local). Known
+  contract note: frozen v1.5.0 OpenAPI has no ETag/304 for
+  `GET /v1/approvals/pending`; the harness sends the conditional header,
+  accepts the legal 200, and counts 304 correctness strictly for
+  bundle/KRL/certificate-status endpoints (`etag.pending_conditional_*`).
+  (2026-12-16 T154)
+- [ ] **Approvals pending conditional semantics** — the contract performance
+  table lists `If-None-Match` for `GET /v1/approvals/pending`, but the frozen
+  contract OpenAPI/handler define no ETag/304 for it. Decide a contract
+  revision/implementation follow-up instead of adding undocumented wire
+  behavior; the T154 harness records the deviation explicitly.
 - [ ] **Reverse-proxy mTLS** — revocation requires a peer certificate and
       `cmd/ca-service` verifies it directly. If TLS terminates at a trusted
       reverse proxy, the proxy must forward the verified client certificate and
