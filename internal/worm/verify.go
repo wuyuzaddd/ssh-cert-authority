@@ -70,7 +70,7 @@ func VerifyFileWithKeys(path string, lookup audit.DeviceKeyLookup) (*VerifiedFil
 	if len(fields) < 1 {
 		return nil, fmt.Errorf("checksum for %s is empty", path)
 	}
-	if !strings.EqualFold(fields[0], checksum) {
+	if fields[0] != checksum || !validLowerHex64(fields[0]) {
 		return nil, fmt.Errorf("checksum mismatch for %s", path)
 	}
 	return &VerifiedFile{Path: path, Checksum: checksum, ExportFile: file}, nil
@@ -104,6 +104,9 @@ func VerifyDirectoryFromWithKeys(dir string, lookup audit.DeviceKeyLookup, ancho
 	if len(manifest.Entries) == 0 {
 		return nil, nil
 	}
+	if err := verifyManifestCoversDirectory(dir, manifest); err != nil {
+		return nil, err
+	}
 
 	files := make([]*VerifiedFile, 0, len(manifest.Entries))
 	for _, entry := range manifest.Entries {
@@ -130,6 +133,30 @@ func VerifyDirectoryFromWithKeys(dir string, lookup audit.DeviceKeyLookup, ancho
 		return nil, issue
 	}
 	return files, nil
+}
+
+// verifyManifestCoversDirectory proves the derived index and the actual export
+// files agree in both directions. A manifest that silently ignores an extra
+// JSONL shard could otherwise hide an omitted or duplicated export unit.
+func verifyManifestCoversDirectory(dir string, manifest *Manifest) error {
+	paths, err := filepath.Glob(filepath.Join(dir, "audit-v1-*.jsonl"))
+	if err != nil {
+		return err
+	}
+	listed := make(map[string]struct{}, len(manifest.Entries))
+	for _, entry := range manifest.Entries {
+		if _, duplicate := listed[entry.FileName]; duplicate {
+			return fmt.Errorf("manifest lists file %s more than once", entry.FileName)
+		}
+		listed[entry.FileName] = struct{}{}
+	}
+	for _, path := range paths {
+		name := filepath.Base(path)
+		if _, ok := listed[name]; !ok {
+			return fmt.Errorf("export file %s is not listed in manifest.jsonl", name)
+		}
+	}
+	return nil
 }
 
 // loadOrDeriveManifest reads manifest.jsonl. When it is absent (a directory

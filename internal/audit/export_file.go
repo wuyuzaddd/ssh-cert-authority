@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/approvalassert"
 )
@@ -88,6 +89,48 @@ type ExportRecord struct {
 	PrevRecordHash string          `json:"prev_record_hash"`
 	RecordHash     string          `json:"record_hash"`
 	BatchID        string          `json:"batch_id,omitempty"`
+}
+
+var (
+	exportHeaderFields = map[string]struct{}{
+		"format_version": {}, "record_type": {}, "source": {}, "batch_id": {},
+		"device_uuid": {}, "batch_hash": {}, "canonical_bytes": {}, "signature": {},
+		"received_at": {}, "start_seq": {}, "end_seq": {}, "prev_record_hash": {},
+		"head_hash": {}, "event_count": {}, "rejected_event_ids": {},
+	}
+	exportSignatureFields = map[string]struct{}{
+		"algorithm": {}, "key_id": {}, "signature": {}, "signed_at": {}, "batch_hash": {},
+	}
+	exportRecordFields = map[string]struct{}{
+		"record_type": {}, "event": {}, "chain_seq": {}, "prev_record_hash": {},
+		"record_hash": {}, "batch_id": {},
+	}
+)
+
+// decodeStrictExportJSON rejects duplicate object keys, trailing data and
+// unknown fields. The offline verifier may not silently swallow a field that
+// the format does not define, because an unauthenticated header or record
+// extension would otherwise sit outside every semantic check.
+func decodeStrictExportJSON(raw []byte, allowed map[string]struct{}, out any, label string) (map[string]any, error) {
+	value, err := decodeCanonicalValue(bytes.TrimSpace(raw))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", label, err)
+	}
+	object, ok := value.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%s is not a JSON object", label)
+	}
+	for key := range object {
+		if _, ok := allowed[key]; !ok {
+			return nil, fmt.Errorf("%s has unknown field %q", label, key)
+		}
+	}
+	if out != nil {
+		if err := json.Unmarshal(bytes.TrimSpace(raw), out); err != nil {
+			return nil, fmt.Errorf("%s: %w", label, err)
+		}
+	}
+	return object, nil
 }
 
 // ExportFile is one verified export file: its header plus the event records in
@@ -178,8 +221,20 @@ func VerifyExportHeaderWithKeys(header ExportHeader, lookup DeviceKeyLookup) err
 		if header.BatchID == "" || header.DeviceUUID == "" || header.BatchHash == "" {
 			return fmt.Errorf("batch header is missing batch_id/device_uuid/batch_hash")
 		}
+		if strings.TrimSpace(header.ReceivedAt) == "" {
+			return fmt.Errorf("batch header is missing received_at")
+		}
+		if _, err := time.Parse(time.RFC3339Nano, header.ReceivedAt); err != nil {
+			return fmt.Errorf("batch header received_at is not RFC3339Nano: %w", err)
+		}
 		if header.Signature == nil {
 			return fmt.Errorf("batch header is missing the batch signature")
+		}
+		if strings.TrimSpace(header.Signature.SignedAt) == "" {
+			return fmt.Errorf("batch header signature is missing signed_at")
+		}
+		if _, err := time.Parse(time.RFC3339Nano, header.Signature.SignedAt); err != nil {
+			return fmt.Errorf("batch header signature.signed_at is not RFC3339Nano: %w", err)
 		}
 		if err := verifyHeaderBatchSignature(header, lookup); err != nil {
 			return err
@@ -305,8 +360,21 @@ func ReadExportFileWithKeys(reader io.Reader, lookup DeviceKeyLookup) (*ExportFi
 		}
 		if file == nil {
 			var header ExportHeader
-			if err := json.Unmarshal(raw, &header); err != nil {
-				return nil, fmt.Errorf("decode export header on line %d: %w", line, err)
+			headerFields, err := decodeStrictExportJSON(raw, exportHeaderFields, &header,
+				fmt.Sprintf("decode export header on line %d", line))
+			if err != nil {
+				return nil, err
+			}
+			if signatureValue, ok := headerFields["signature"]; ok && signatureValue != nil {
+				signatureObject, ok := signatureValue.(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("export header line %d signature is not an object", line)
+				}
+				for key := range signatureObject {
+					if _, ok := exportSignatureFields[key]; !ok {
+						return nil, fmt.Errorf("export header line %d signature has unknown field %q", line, key)
+					}
+				}
 			}
 			if header.RecordType == ExportRecordTypeEvent {
 				return nil, fmt.Errorf("export file line %d is an event, want a header first", line)
@@ -329,8 +397,9 @@ func ReadExportFileWithKeys(reader io.Reader, lookup DeviceKeyLookup) (*ExportFi
 			continue
 		}
 		var record ExportRecord
-		if err := json.Unmarshal(raw, &record); err != nil {
-			return nil, fmt.Errorf("decode export record on line %d: %w", line, err)
+		if _, err := decodeStrictExportJSON(raw, exportRecordFields, &record,
+			fmt.Sprintf("decode export record on line %d", line)); err != nil {
+			return nil, err
 		}
 		switch record.RecordType {
 		case ExportRecordTypeEvent:
@@ -392,6 +461,15 @@ func ReadExportFileWithKeys(reader io.Reader, lookup DeviceKeyLookup) (*ExportFi
 					record.BatchID, file.Header.BatchID),
 			}
 		}
+		if err := validateExportEventRecord(record); err != nil {
+			return nil, &Issue{
+				Index:    count,
+				ChainSeq: record.ChainSeq,
+				EventID:  eventID,
+				Kind:     BreakEnvelope,
+				Reason:   err.Error(),
+			}
+		}
 		file.Records = append(file.Records, record)
 		prev = record.RecordHash
 		seq++
@@ -429,6 +507,50 @@ func ReadExportFileWithKeys(reader io.Reader, lookup DeviceKeyLookup) (*ExportFi
 		}
 	}
 	return file, nil
+}
+
+// validateExportEventRecord enforces the T146 event-line contract: the event
+// is a schema-valid projected AuditEvent, its server-owned chain fields match
+// the independent record columns, and EventTime/RecordedAt are normalized UTC
+// timestamps at the microsecond precision the CA hashes and exports.
+func validateExportEventRecord(record ExportRecord) error {
+	value, err := decodeCanonicalValue(record.Event)
+	if err != nil {
+		return fmt.Errorf("decode exported event: %w", err)
+	}
+	event, ok := value.(map[string]any)
+	if !ok {
+		return fmt.Errorf("exported event is not a JSON object")
+	}
+	if err := validateEventSchema("event", event); err != nil {
+		return fmt.Errorf("exported event is not a valid contract AuditEvent: %w", err)
+	}
+	prev, ok := event["Prev_Record_Hash"].(string)
+	if !ok || prev != record.PrevRecordHash {
+		return fmt.Errorf("event Prev_Record_Hash %v does not match record prev_record_hash %s",
+			event["Prev_Record_Hash"], record.PrevRecordHash)
+	}
+	recordHash, ok := event["Record_Hash"].(string)
+	if !ok || recordHash != record.RecordHash {
+		return fmt.Errorf("event Record_Hash %v does not match record record_hash %s",
+			event["Record_Hash"], record.RecordHash)
+	}
+	for _, field := range []string{"EventTime", "RecordedAt"} {
+		text, ok := event[field].(string)
+		if !ok {
+			return fmt.Errorf("event %s is missing or not a string", field)
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, text)
+		if err != nil {
+			return fmt.Errorf("event %s is not RFC3339Nano: %w", field, err)
+		}
+		want := parsed.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+		if text != want {
+			return fmt.Errorf("event %s %q is not normalized UTC microsecond RFC3339Nano (want %q)",
+				field, text, want)
+		}
+	}
+	return nil
 }
 
 // verifyBatchMembership proves the file contains exactly the events the device

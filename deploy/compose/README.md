@@ -126,6 +126,33 @@ host directory is still removed. Ports are selected as five distinct free
 loopback ports when not supplied; CI uses fixed isolated ports and local runs
 can set `SSHCA_COMPOSE_*_PORT` explicitly to avoid the bind/close window.
 
+### Audit hash-chain, WORM export and offline verifier E2E
+
+```bash
+scripts/audit-export-e2e.sh
+```
+
+The T153 script starts a fresh isolated compose project (same topology and
+cleanup contract as the smoke), enrolls a GUI device with a T147 one-time token
+over HTTPS/mTLS, creates real CA-originated `REQUEST_RECEIVED` audit events
+through `POST /v1/certificates`, uploads signed device audit batches containing
+BreakGlass activation success/failure and timing-invalid per-event rejections,
+replays the batch idempotently, and exports the chain with `ca-audit-export`
+(baked into the compose CA image together with `ca-audit-verify`) to a private
+0700 local temporary directory mounted into the one-shot container. It checks
+header/manifest/SHA-256 sidecar, genesis/anchor/head, canonical bytes/signature,
+member ordering/completeness, `rejected_event_ids` legality and activation
+projection independently on the host, then runs the offline verifier commands
+with `-device-key-dir` and an independent Postgres chain-head expectation,
+including fail-closed tamper cases (event payload, header metadata/unknown
+fields, signature, rejected metadata and sidecar). All keys, tokens, audit
+exports and the compose project/volumes are removed on exit (unless
+`SSHCA_COMPOSE_KEEP=1` keeps the compose project for debugging; the host temp
+directory is still removed). Export evidence may be copied to the dedicated NAS
+evidence directory by an operator; Postgres data/WAL and credentials never go
+to NAS or the repository. The compose workflow runs this E2E alongside the
+zero-to-deploy smoke.
+
 ## Configuration
 
 - `ca.env`: committed non-secret CA configuration sample (listen address, TLS

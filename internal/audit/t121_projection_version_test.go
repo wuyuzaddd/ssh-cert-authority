@@ -188,7 +188,24 @@ func TestT121PreUpgradeWormExportStillVerifies(t *testing.T) {
 		ProjectionVersion: audit.ProjectionVersionLegacy,
 		Payload: []byte(`{
 			"Subject_UUID": "22222222-2222-4222-8222-222222222222",
+			"Subject_Account": "alice@example.com",
+			"Subject_Type": "HUMAN",
+			"ConnectionMode": "DIRECT",
+			"Initiator_UUID": "c0000000-0000-4000-8000-000000000001",
+			"Initiator_Hostname": "cli-alice",
+			"Initiator_IP": "10.0.0.10",
+			"Target_UUID": "80000000-0000-4000-8000-000000000001",
+			"Target_Hostname": "prod-db",
+			"Target_IP": "10.0.0.20",
+			"App_Context": "ssh",
+			"App_Context_Source": "DECLARED",
+			"Principals": ["alice"],
+			"TTL_Seconds": 300,
+			"Request_Origin": "CLI",
+			"Approver_UUID": "22222222-2222-4222-8222-222222222222",
+			"Approver_Account": "alice@example.com",
 			"Approval_Method": "LOCAL_GRANT",
+			"ApprovedAt": "2026-12-15T08:00:09Z",
 			"Auto_Sign": true,
 			"Grant_ID": "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b",
 			"Grant_Type": "LOCAL_GRANT",
@@ -206,6 +223,10 @@ func TestT121PreUpgradeWormExportStillVerifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacy.RecordHash = hashV1
+	projectedV1, err = audit.ProjectEvent(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
 	header := audit.ExportHeader{
 		FormatVersion:  audit.ExportFormatVersion,
 		RecordType:     audit.ExportRecordTypeAnchorHeader,
@@ -250,6 +271,20 @@ func TestT121PreUpgradeWormExportStillVerifies(t *testing.T) {
 		ProjectionVersion: audit.ProjectionVersionCurrent,
 		Payload: []byte(`{
 			"Subject_UUID": "22222222-2222-4222-8222-222222222222",
+			"Subject_Account": "alice@example.com",
+			"Subject_Type": "HUMAN",
+			"ConnectionMode": "DIRECT",
+			"Initiator_UUID": "c0000000-0000-4000-8000-000000000001",
+			"Initiator_Hostname": "cli-alice",
+			"Initiator_IP": "10.0.0.10",
+			"Target_UUID": "80000000-0000-4000-8000-000000000001",
+			"Target_Hostname": "prod-db",
+			"Target_IP": "10.0.0.20",
+			"App_Context": "ssh",
+			"App_Context_Source": "DECLARED",
+			"Principals": ["alice"],
+			"TTL_Seconds": 300,
+			"Request_Origin": "CLI",
 			"Grant_ID": "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b",
 			"Grant_Type": "LOCAL_GRANT",
 			"Local_Grant_Status": "REJECTED:EXPIRED"
@@ -262,6 +297,11 @@ func TestT121PreUpgradeWormExportStillVerifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	hashV2, err := audit.RecordHash(projectedV2, hashV1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.RecordHash = hashV2
+	projectedV2, err = audit.ProjectEvent(current)
 	if err != nil {
 		t.Fatal(err)
 	}

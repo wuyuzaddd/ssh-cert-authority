@@ -43,11 +43,25 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
+	startSeqSet, startHashSet := false, false
+	flags.Visit(func(flag *flag.Flag) {
+		switch flag.Name {
+		case "start-seq":
+			startSeqSet = true
+		case "start-hash":
+			startHashSet = true
+		}
+	})
+	if startSeqSet != startHashSet {
+		fmt.Fprintln(stderr, "ca-audit-verify: -start-seq and -start-hash must both be set")
+		return 2
+	}
 	anchor := audit.ChainAnchor{StartSeq: *startSeq, StartHash: *startHash}
 	if anchor.Normalize() != anchor {
 		fmt.Fprintln(stderr, "ca-audit-verify: -start-seq and -start-hash must both be set")
 		return 2
 	}
+	explicitAnchor := startSeqSet && startHashSet
 
 	var reader io.Reader = os.Stdin
 	if *inputPath != "-" {
@@ -86,7 +100,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if worm.IsExportFileStream(firstLine) {
-		return verifyExportFile(stream, lookup, *expectHeadSeq, *expectHeadHash, stdout, stderr)
+		return verifyExportFile(stream, lookup, anchor, explicitAnchor, *expectHeadSeq, *expectHeadHash, stdout, stderr)
 	}
 
 	envelopes, err := audit.DecodeEnvelopeJSONL(stream)
@@ -128,14 +142,36 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// verifyExportFile verifies a T61 per-batch export file from the anchor in its
-// header. -start-seq/-start-hash are not needed: the header carries them, and
-// they are part of what the checksum protects.
-func verifyExportFile(reader io.Reader, lookup audit.DeviceKeyLookup, expectSeq int64, expectHash string, stdout, stderr io.Writer) int {
+// verifyExportFile verifies a T61 per-batch export file. When the operator
+// supplies an explicit -start-seq/-start-hash anchor it must match the file
+// header; without those flags the self-describing header anchor is used.
+func verifyExportFile(reader io.Reader, lookup audit.DeviceKeyLookup, anchor audit.ChainAnchor, explicitAnchor bool, expectSeq int64, expectHash string, stdout, stderr io.Writer) int {
 	file, err := worm.VerifyStreamWithKeys(reader, lookup)
 	if err != nil {
 		fmt.Fprintf(stderr, "ca-audit-verify: %v\n", err)
 		return 1
+	}
+	if explicitAnchor {
+		if file.Header.StartSeq != anchor.StartSeq {
+			fmt.Fprintf(stderr, "ca-audit-verify: %v\n", &audit.Issue{
+				Index:    0,
+				ChainSeq: file.Header.StartSeq,
+				EventID:  "export-anchor",
+				Kind:     audit.BreakSequence,
+				Reason:   fmt.Sprintf("export file starts at chain_seq %d, want the explicit anchor %d", file.Header.StartSeq, anchor.StartSeq),
+			})
+			return 1
+		}
+		if file.Header.PrevRecordHash != anchor.StartHash {
+			fmt.Fprintf(stderr, "ca-audit-verify: %v\n", &audit.Issue{
+				Index:    0,
+				ChainSeq: file.Header.StartSeq,
+				EventID:  "export-anchor",
+				Kind:     audit.BreakPrevHash,
+				Reason:   fmt.Sprintf("export file prev_record_hash %s, want the explicit anchor %s", file.Header.PrevRecordHash, anchor.StartHash),
+			})
+			return 1
+		}
 	}
 	head := file.Head()
 	if expectSeq >= 0 || strings.TrimSpace(expectHash) != "" {

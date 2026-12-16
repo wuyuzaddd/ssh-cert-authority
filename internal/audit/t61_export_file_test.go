@@ -7,12 +7,40 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 )
+
+func t61ValidEvent(index int) map[string]any {
+	at := time.Date(2026, 12, 12, 12, 0, index%60, 0, time.UTC).Format(time.RFC3339Nano)
+	return map[string]any{
+		"SchemaVersion":      "1.0",
+		"EventID":            fmt.Sprintf("e0000000-0000-4000-8000-%012d", index+1),
+		"RequestID":          fmt.Sprintf("70000000-0000-4000-8000-%012d", index+1),
+		"EventType":          "REQUEST_RECEIVED",
+		"EventTime":          at,
+		"RecordedAt":         at,
+		"ConnectionMode":     "DIRECT",
+		"Subject_UUID":       "a0000000-0000-4000-8000-000000000001",
+		"Subject_Account":    "alice@example.com",
+		"Subject_Type":       "HUMAN",
+		"Initiator_UUID":     "c0000000-0000-4000-8000-000000000001",
+		"Initiator_Hostname": "cli-alice",
+		"Initiator_IP":       "10.0.0.10",
+		"Target_UUID":        "80000000-0000-4000-8000-000000000001",
+		"Target_Hostname":    "prod-db",
+		"Target_IP":          "10.0.0.20",
+		"App_Context":        "ssh",
+		"App_Context_Source": "DECLARED",
+		"Principals":         []any{"alice"},
+		"TTL_Seconds":        300,
+		"Request_Origin":     "CLI",
+	}
+}
 
 func t61SigningKey(t *testing.T) (ed25519.PrivateKey, string) {
 	t.Helper()
@@ -27,52 +55,136 @@ func t61SigningKey(t *testing.T) (ed25519.PrivateKey, string) {
 	return private, string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 }
 
-// t61FileWithCanonicalBytes builds a batch export file whose header carries
-// padding canonical bytes, plus one matching event record.
+// t61FileWithCanonicalBytes builds a batch export file whose signed canonical
+// events are schema-valid. padding inflates the 500-event batch with valid
+// AuditEvent fields (never an out-of-contract canonical root key) so the size
+// test can still exercise the maximum header path.
 func t61FileWithCanonicalBytes(t *testing.T, padding int) ([]byte, string) {
 	t.Helper()
 	private, publicPEM := t61SigningKey(t)
 	batchID := "b0000000-0000-4000-8000-000000000001"
 	deviceUUID := "d0000000-0000-4000-8000-000000000001"
-	event := audit.Event{
-		EventID:       "e0000000-0000-4000-8000-000000000001",
-		SchemaVersion: audit.SchemaVersion,
-		RequestID:     "70000000-0000-4000-8000-000000000001",
-		EventType:     audit.EventTypeRequestReceived,
-		EventTime:     time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC),
-		RecordedAt:    time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC),
-		Payload:       []byte(`{"Subject_UUID":"a0000000-0000-4000-8000-000000000001"}`),
-		ChainSeq:      1,
-		BatchID:       batchID,
-		Source:        "DEVICE",
+	sentAt := "2026-12-12T12:00:00Z"
+	eventCount := 1
+	if padding > 0 {
+		eventCount = audit.MaxAuditBatchEvents
 	}
-	projected, err := audit.ProjectEvent(event)
-	if err != nil {
+
+	buildEvents := func(sigLen int) []any {
+		events := make([]any, 0, eventCount)
+		for i := 0; i < eventCount; i++ {
+			event := t61ValidEvent(i)
+			if padding > 0 {
+				reasons := make([]any, 0, 32)
+				for n := 0; n < 32; n++ {
+					reasons = append(reasons, strings.Repeat("p", 256))
+				}
+				event["Policy_Reasons"] = reasons
+				event["Decision_Reason"] = strings.Repeat("d", 1024)
+				event["Attestation"] = map[string]any{
+					"signer":         "CLI",
+					"signature":      strings.Repeat("A", sigLen),
+					"signed_at":      event["EventTime"],
+					"nonce":          "AAAAAAAAAAA=",
+					"payload_sha256": strings.Repeat("a", 64),
+				}
+			}
+			events = append(events, event)
+		}
+		return events
+	}
+	canonicalFor := func(sigLen int) []byte {
+		raw, err := audit.CanonicalizeValue(map[string]any{
+			"batch_id":    batchID,
+			"device_uuid": deviceUUID,
+			"sent_at":     sentAt,
+			"events":      buildEvents(sigLen),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	sigLen := 16
+	canonical := canonicalFor(sigLen)
+	if padding > 0 {
+		target := padding + 4096
+		neededPerEvent := (target - len(canonical) + eventCount - 1) / eventCount
+		sigLen = ((16 + neededPerEvent + 3) / 4) * 4
+		if sigLen < 16 {
+			sigLen = 16
+		}
+		if sigLen > 16384 {
+			t.Fatalf("test configuration needs signature length %d, above schema max 16384", sigLen)
+		}
+		canonical = canonicalFor(sigLen)
+		if len(canonical) < padding {
+			t.Fatalf("valid canonical batch is %d bytes, want at least %d", len(canonical), padding)
+		}
+	}
+
+	var signedEvents struct {
+		Events []map[string]any `json:"events"`
+	}
+	if err := json.Unmarshal(canonical, &signedEvents); err != nil {
 		t.Fatal(err)
 	}
-	var signedEvent map[string]any
-	if err := json.Unmarshal(projected, &signedEvent); err != nil {
-		t.Fatal(err)
-	}
-	canonical, err := audit.CanonicalizeValue(map[string]any{
-		"batch_id":    batchID,
-		"device_uuid": deviceUUID,
-		"events":      []any{signedEvent},
-		"padding":     strings.Repeat("a", padding),
-		"sent_at":     "2026-12-12T12:00:00Z",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	recordHash, err := audit.RecordHash(projected, audit.GenesisHash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	event.PrevRecordHash = audit.GenesisHash
-	event.RecordHash = recordHash
-	projected, err = audit.ProjectEvent(event)
-	if err != nil {
-		t.Fatal(err)
+	var records []audit.ExportRecord
+	prev := audit.GenesisHash
+	for index, eventMap := range signedEvents.Events {
+		eventTimeText, _ := eventMap["EventTime"].(string)
+		recordedAtText, _ := eventMap["RecordedAt"].(string)
+		eventTime, err := time.Parse(time.RFC3339Nano, eventTimeText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recordedAt, err := time.Parse(time.RFC3339Nano, recordedAtText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eventID, _ := eventMap["EventID"].(string)
+		requestID, _ := eventMap["RequestID"].(string)
+		eventType, _ := eventMap["EventType"].(string)
+		rawEvent, err := audit.CanonicalizeValue(eventMap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event := audit.Event{
+			EventID:        eventID,
+			SchemaVersion:  audit.SchemaVersion,
+			RequestID:      requestID,
+			EventType:      audit.EventType(eventType),
+			EventTime:      eventTime,
+			RecordedAt:     recordedAt,
+			Payload:        rawEvent,
+			ChainSeq:       int64(index + 1),
+			PrevRecordHash: prev,
+			BatchID:        batchID,
+			Source:         "DEVICE",
+		}
+		projected, err := audit.ProjectEvent(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recordHash, err := audit.RecordHash(projected, prev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event.RecordHash = recordHash
+		projected, err = audit.ProjectEvent(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, audit.ExportRecord{
+			RecordType:     audit.ExportRecordTypeEvent,
+			Event:          projected,
+			ChainSeq:       event.ChainSeq,
+			PrevRecordHash: prev,
+			RecordHash:     recordHash,
+			BatchID:        batchID,
+		})
+		prev = recordHash
 	}
 	header := audit.ExportHeader{
 		FormatVersion:  audit.ExportFormatVersion,
@@ -86,32 +198,30 @@ func t61FileWithCanonicalBytes(t *testing.T, padding int) ([]byte, string) {
 			Algorithm: "ED25519",
 			KeyID:     deviceUUID,
 			Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(private, canonical)),
-			SignedAt:  "2026-12-12T12:00:00Z",
+			SignedAt:  sentAt,
 			BatchHash: audit.SHA256Hex(canonical),
 		},
-		ReceivedAt:     "2026-12-12T12:00:00Z",
+		ReceivedAt:     sentAt,
 		StartSeq:       1,
-		EndSeq:         1,
+		EndSeq:         int64(len(records)),
 		PrevRecordHash: audit.GenesisHash,
-		HeadHash:       recordHash,
-		EventCount:     1,
+		HeadHash:       prev,
+		EventCount:     len(records),
 	}
 	headerLine, err := audit.EncodeExportHeader(header)
 	if err != nil {
 		t.Fatalf("EncodeExportHeader with %d canonical bytes: %v", len(canonical), err)
 	}
-	recordLine, err := audit.EncodeExportRecord(audit.ExportRecord{
-		RecordType:     audit.ExportRecordTypeEvent,
-		Event:          projected,
-		ChainSeq:       1,
-		PrevRecordHash: audit.GenesisHash,
-		RecordHash:     recordHash,
-		BatchID:        batchID,
-	})
-	if err != nil {
-		t.Fatal(err)
+	var builder strings.Builder
+	builder.Write(headerLine)
+	for _, record := range records {
+		recordLine, err := audit.EncodeExportRecord(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		builder.Write(recordLine)
 	}
-	return append(headerLine, recordLine...), publicPEM
+	return []byte(builder.String()), publicPEM
 }
 
 // TestExportHeaderLimitIsAboveBase64BatchSize proves the scanner/header limit is
@@ -128,8 +238,9 @@ func TestExportHeaderLimitIsAboveBase64BatchSize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadExportFile with a maximum-size batch header: %v", err)
 	}
-	if len(file.Records) != 1 || file.Header.BatchID == "" {
-		t.Fatalf("file = %+v", file)
+	if len(file.Records) != audit.MaxAuditBatchEvents || file.Header.BatchID == "" {
+		t.Fatalf("large batch records = %d, want %d (batch %q)",
+			len(file.Records), audit.MaxAuditBatchEvents, file.Header.BatchID)
 	}
 	if got := len(strings.SplitN(string(body), "\n", 2)[0]); got <= audit.MaxAuditBatchBytes*4/3 {
 		t.Fatalf("header line = %d bytes, want more than 4/3 x %d", got, audit.MaxAuditBatchBytes)

@@ -602,6 +602,47 @@ files. `-action verify` rechecks sidecars, headers, the cross-file chain and
 batch signatures offline. The per-line scanner limit is above 4/3 of
 `MaxAuditBatchBytes`, so a maximum-size batch header reads back.
 
+T153 adds the S13 end-to-end audit export/verification evidence and hardens the
+offline verifier against the normative T146 rules without changing any wire
+API, field, event type or receipt code:
+- `TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E` drives the real
+  HTTPS/mTLS CA handler over Postgres: a CA-originated `REQUEST_RECEIVED`
+  event, two device-signed batches (multi-device, RFC3339 offset
+  canonicalization, BreakGlass activation `SUCCEEDED`/`FAILED` plus two
+  timing-invalid activations rejected per event), exact replay idempotency,
+  same-`batch_id` and cross-batch `event_id` conflicts, deterministic export
+  (`ca-audit-export`), independent structural/hash-chain checks, device key
+  directory verification, tamper matrix (`record`/`event` chain fields,
+  header metadata, signature, `rejected_event_ids`, member order/omission,
+  manifest/sidecar noise and missing keys), WORM purge anchor/head and
+  hot-row purge anchor/head verification.
+- The offline verifier now fails closed on non-canonical/duplicate JSON keys,
+  trailing data or unknown header/record/signature/manifest fields; validates
+  exported events against the frozen AuditEvent schema and normalized UTC
+  microsecond `EventTime`/`RecordedAt`; requires exported event
+  `Prev_Record_Hash`/`Record_Hash` to equal the record chain columns; validates
+  the exact `{batch_id, device_uuid, sent_at, events}` canonical root shape,
+  signed canonical batch event schema/timestamps, and requires accepted batch
+  members to preserve signed wire order after filtering rejected events; rejects
+  unsorted/duplicate/unknown manifest entries and manifest/files mismatch; and
+  rejects sidecars that are not lowercase 64-hex. `ca-audit-verify` honors an
+  explicit `-start-seq`/`-start-hash` anchor against a T61 export header
+  (without requiring it when omitted).
+- Existing T121/T135 Postgres projection compatibility tests remain green:
+  historical v1.3 `projection_version=1` and v1.4 `projection_version=2` rows
+  keep their original allowlists and frozen `record_hash` values through
+  upgrade, while new rows persist v1.5 `projection_version=3` and mixed-version
+  chains export and verify offline.
+- `scripts/audit-export-e2e.sh` runs the same T153 flow against the T148
+  compose stack (real CA, Postgres, mock OpenBao/IdP, Target sshd) using
+  `ca-admin` enrollment, real mTLS upload, `ca-audit-export` export to a 0700
+  local temporary directory, independent host-side Python chain/header/manifest
+  checks, and both offline verifier commands including tamper failures and an
+  independent expected-chain-head check. The temporary directory (keys, tokens,
+  audit JSONL/sidecars) is removed on exit and only local temp directories are
+  used for Postgres/export data; operators may copy reports/exports to the NAS
+  evidence share, never Postgres data/WAL or credentials.
+
 ## Run
 
 ```bash
@@ -741,6 +782,19 @@ go test ./internal/admin ./cmd/ca-admin -v
 
 # S13/T147: enrollment-token bootstrap CLI, readiness probes and signer probe.
 go test ./internal/signer ./internal/api ./internal/admin ./cmd/ca-admin -run 'ProbeSigning|Readyz|Healthz|EnrollmentToken' -v
+
+# S13/T153: strict WORM/offline verifier hardening, projection compatibility
+# and offline CLI anchor checks.
+go test ./internal/audit ./internal/worm ./cmd/ca-audit-verify -run 'T153|T121|T135|T61|T62|T65' -v
+
+# S13/T153: real CA HTTPS/mTLS + Postgres e2e export/offline verify/tamper test
+# (also covered by the CI Integration suite with 0 skips).
+SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
+  go test ./internal/store/postgres -run '^TestIntegrationT153' -count=1 -v
+
+# S13/T153: compose stack audit hash-chain/WORM/offline verifier E2E
+# (uses local temp directories; requires Docker and the pinned contract checkout).
+SSHCA_CONTRACT_DIR=../sshCA-center scripts/audit-export-e2e.sh
 
 # Postgres integration tests (migrations, concurrent revision, duplicate
 # approval, idempotency conflict, expiry outbox, request options, pending

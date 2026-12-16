@@ -36,6 +36,13 @@ func ParseBatchMembership(canonical []byte) (*BatchMembership, error) {
 	if !ok {
 		return nil, fmt.Errorf("batch canonical bytes are not a JSON object")
 	}
+	for key := range root {
+		switch key {
+		case "batch_id", "device_uuid", "sent_at", "events":
+		default:
+			return nil, fmt.Errorf("batch canonical bytes contain unknown field %q", key)
+		}
+	}
 	batchID, ok := root["batch_id"].(string)
 	if !ok || batchID == "" {
 		return nil, fmt.Errorf("batch canonical bytes are missing batch_id")
@@ -51,6 +58,9 @@ func ParseBatchMembership(canonical []byte) (*BatchMembership, error) {
 	sentAt, err := time.Parse(time.RFC3339Nano, sentAtText)
 	if err != nil {
 		return nil, fmt.Errorf("batch canonical sent_at is not RFC3339Nano: %w", err)
+	}
+	if sentAtText != sentAt.UTC().Format(time.RFC3339Nano) {
+		return nil, fmt.Errorf("batch canonical sent_at %q is not normalized UTC RFC3339Nano", sentAtText)
 	}
 	rawEvents, ok := root["events"].([]any)
 	if !ok {
@@ -74,22 +84,34 @@ func ParseBatchMembership(canonical []byte) (*BatchMembership, error) {
 		EventTimes:  make([]time.Time, 0, len(rawEvents)),
 		RecordedAts: make([]time.Time, 0, len(rawEvents)),
 	}
+	seenIDs := make(map[string]struct{}, len(rawEvents))
 	for index, rawEvent := range rawEvents {
 		event, ok := rawEvent.(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("batch canonical event %d is not an object", index)
 		}
 		prefix := fmt.Sprintf("events[%d]", index)
+		if err := validateEventSchema(prefix, event); err != nil {
+			return nil, fmt.Errorf("signed batch canonical event is invalid: %w", err)
+		}
+		if err := validateSignedCanonicalTimestamps(prefix, event); err != nil {
+			return nil, err
+		}
 		identity, eventID, err := eventMembershipIdentity(event, prefix)
 		if err != nil {
 			return nil, err
 		}
+		eventKey := UUIDValueKey(eventID)
+		if _, duplicate := seenIDs[eventKey]; duplicate {
+			return nil, fmt.Errorf("signed batch canonical bytes contain duplicate event_id %s", eventID)
+		}
+		seenIDs[eventKey] = struct{}{}
 		eventType, _ := event["EventType"].(string)
-		eventTime, err := membershipTimestamp(event, prefix, "EventTime")
+		eventTime, err := membershipTimestamp(event, prefix, "EventTime", false)
 		if err != nil {
 			return nil, err
 		}
-		recordedAt, err := membershipTimestamp(event, prefix, "RecordedAt")
+		recordedAt, err := membershipTimestamp(event, prefix, "RecordedAt", false)
 		if err != nil {
 			return nil, err
 		}
@@ -102,7 +124,43 @@ func ParseBatchMembership(canonical []byte) (*BatchMembership, error) {
 	return membership, nil
 }
 
-func membershipTimestamp(event map[string]any, prefix, field string) (time.Time, error) {
+// validateSignedCanonicalTimestamps enforces the T59/T146 canonicalization
+// rule on every timestamp property inside a signed batch event (including
+// nested Attestation.signed_at): the canonical payload is UTC RFC3339Nano, not
+// an arbitrary wire offset or precision.
+func validateSignedCanonicalTimestamps(prefix string, event map[string]any) error {
+	check := func(field string, value any) error {
+		text, ok := value.(string)
+		if !ok {
+			return nil
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, text)
+		if err != nil {
+			return fmt.Errorf("%s.%s is not RFC3339Nano: %w", prefix, field, err)
+		}
+		if text != parsed.UTC().Format(time.RFC3339Nano) {
+			return fmt.Errorf("%s.%s %q is not normalized UTC RFC3339Nano", prefix, field, text)
+		}
+		return nil
+	}
+	for _, key := range eventTimestampKeys {
+		if value, ok := event[key]; ok {
+			if err := check(key, value); err != nil {
+				return err
+			}
+		}
+	}
+	if attestation, ok := event["Attestation"].(map[string]any); ok {
+		if value, ok := attestation["signed_at"]; ok {
+			if err := check("Attestation.signed_at", value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func membershipTimestamp(event map[string]any, prefix, field string, microsecond bool) (time.Time, error) {
 	text, ok := event[field].(string)
 	if !ok || text == "" {
 		return time.Time{}, fmt.Errorf("%s.%s is missing", prefix, field)
@@ -110,6 +168,9 @@ func membershipTimestamp(event map[string]any, prefix, field string) (time.Time,
 	parsed, err := time.Parse(time.RFC3339Nano, text)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("%s.%s is not RFC3339Nano: %w", prefix, field, err)
+	}
+	if !microsecond && text != parsed.UTC().Format(time.RFC3339Nano) {
+		return time.Time{}, fmt.Errorf("%s.%s %q is not normalized UTC RFC3339Nano", prefix, field, text)
 	}
 	return parsed.UTC(), nil
 }
@@ -222,6 +283,25 @@ func (m *BatchMembership) ValidateExportMembership(rejectedIDs, exportedIDs []st
 	if len(exportedIdentities)+len(rejectedIDs) != len(m.EventIDs) {
 		return fmt.Errorf("signed batch %s events do not partition into %d exported + %d rejected signed events",
 			m.BatchID, len(exportedIdentities), len(rejectedIDs))
+	}
+	// Accepted events must preserve the signed batch's wire order after the
+	// rejected signed events are filtered out. Membership is a partition, not
+	// merely a multiset: reordering exported members would hide a reordered
+	// signed partition inside an otherwise self-consistent chain.
+	expectedIndex := 0
+	for index, identity := range m.Identities {
+		if _, rejected := rejectedIndexes[index]; rejected {
+			continue
+		}
+		if expectedIndex >= len(exportedIdentities) {
+			break
+		}
+		if string(exportedIdentities[expectedIndex]) != string(identity) ||
+			!SameUUIDValue(exportedIDs[expectedIndex], m.EventIDs[index]) {
+			return fmt.Errorf("exported event order does not match the signed batch %s event order at position %d: got event %s, want event %s",
+				m.BatchID, expectedIndex, exportedIDs[expectedIndex], m.EventIDs[index])
+		}
+		expectedIndex++
 	}
 	return nil
 }

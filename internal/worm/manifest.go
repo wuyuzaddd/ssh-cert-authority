@@ -2,6 +2,7 @@ package worm
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -57,26 +58,67 @@ func LoadManifest(dir string) (*Manifest, error) {
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 64*1024), audit.MaxExportLineBytes)
 	line := 0
+	seenFiles := make(map[string]struct{})
 	for scanner.Scan() {
 		line++
 		raw := strings.TrimSpace(scanner.Text())
 		if raw == "" {
 			continue
 		}
+		// The manifest is JSONL; duplicate keys, trailing data or undefined
+		// fields are format corruption, not an ignorable index extension.
+		if _, err := audit.CanonicalJSON([]byte(raw)); err != nil {
+			return nil, fmt.Errorf("decode export manifest line %d: %w", line, err)
+		}
 		var entry ManifestEntry
-		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+		decoder := json.NewDecoder(bytes.NewReader([]byte(raw)))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&entry); err != nil {
 			return nil, fmt.Errorf("decode export manifest line %d: %w", line, err)
 		}
 		if strings.TrimSpace(entry.FileName) == "" {
 			return nil, fmt.Errorf("export manifest line %d has no file_name", line)
+		}
+		if !validLowerHex64(entry.SHA256) {
+			return nil, fmt.Errorf("export manifest line %d sha256 %q is not 64 lowercase hex characters", line, entry.SHA256)
+		}
+		if entry.StartSeq < 1 || entry.EndSeq < entry.StartSeq {
+			return nil, fmt.Errorf("export manifest line %d has invalid chain range %d..%d",
+				line, entry.StartSeq, entry.EndSeq)
+		}
+		if entry.EventCount != int(entry.EndSeq-entry.StartSeq+1) {
+			return nil, fmt.Errorf("export manifest line %d event_count is %d, want %d for %d..%d",
+				line, entry.EventCount, entry.EndSeq-entry.StartSeq+1, entry.StartSeq, entry.EndSeq)
+		}
+		if _, duplicate := seenFiles[entry.FileName]; duplicate {
+			return nil, fmt.Errorf("export manifest line %d duplicates file_name %s", line, entry.FileName)
+		}
+		seenFiles[entry.FileName] = struct{}{}
+		if len(manifest.Entries) > 0 {
+			previous := manifest.Entries[len(manifest.Entries)-1]
+			if entry.StartSeq <= previous.StartSeq {
+				return nil, fmt.Errorf("export manifest line %d is not sorted by chain position (%d..%d after %d..%d)",
+					line, entry.StartSeq, entry.EndSeq, previous.StartSeq, previous.EndSeq)
+			}
 		}
 		manifest.Entries = append(manifest.Entries, entry)
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("read export manifest: %w", err)
 	}
-	manifest.Sort()
 	return manifest, nil
+}
+
+func validLowerHex64(value string) bool {
+	if len(value) != 64 || strings.ToLower(value) != value {
+		return false
+	}
+	for _, ch := range value {
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // Sort orders entries by chain position, which is the only valid verification

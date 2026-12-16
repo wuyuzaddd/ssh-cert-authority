@@ -539,12 +539,13 @@ func TestIntegrationT135ProjectionV3MigrationPreservesV1AndV2(t *testing.T) {
 	at := func(seq int) time.Time {
 		return time.Date(2026, 12, 15, 8, 0, seq, 0, time.UTC)
 	}
-	insert := func(seq int, version int, payload string) string {
+	common := `"Subject_UUID":"22222222-2222-4222-8222-222222222222","Subject_Account":"alice@example.com","Subject_Type":"HUMAN","ConnectionMode":"DIRECT","Initiator_UUID":"c0000000-0000-4000-8000-000000000001","Initiator_Hostname":"cli-alice","Initiator_IP":"10.0.0.10","Target_UUID":"80000000-0000-4000-8000-000000000001","Target_Hostname":"prod-db","Target_IP":"10.0.0.20","App_Context":"ssh","App_Context_Source":"DECLARED","Principals":["alice"],"TTL_Seconds":300`
+	insert := func(seq int, version int, eventType audit.EventType, payload string) string {
 		event := audit.Event{
 			EventID:           fmt.Sprintf("c1350000-0000-4000-8000-%012d", seq),
 			SchemaVersion:     audit.SchemaVersion,
 			RequestID:         "11111111-1111-4111-8111-111111111111",
-			EventType:         audit.EventTypeBreakGlassActivation,
+			EventType:         eventType,
 			EventTime:         at(seq),
 			RecordedAt:        at(seq),
 			Payload:           []byte(payload),
@@ -579,10 +580,10 @@ func TestIntegrationT135ProjectionV3MigrationPreservesV1AndV2(t *testing.T) {
 		}
 		return hash
 	}
-	v1Payload := `{"Subject_UUID":"22222222-2222-4222-8222-222222222222","Grant_ID":"not-a-uuid","Activation_Reason":"ignored-v1"}`
-	v2Payload := `{"Subject_UUID":"22222222-2222-4222-8222-222222222222","Grant_ID":"f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b","Grant_Type":"LOCAL_GRANT","Local_Grant_Status":"VERIFIED","Activation_Reason":"ignored-v2"}`
-	v1Hash := insert(1, audit.ProjectionVersionLegacy, v1Payload)
-	v2Hash := insert(2, audit.ProjectionVersionV14, v2Payload)
+	v1Payload := `{` + common + `,"Request_Origin":"CLI","Grant_ID":"not-a-uuid","Activation_Reason":"ignored-v1"}`
+	v2Payload := `{` + common + `,"Request_Origin":"CLI","Grant_ID":"f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b","Grant_Type":"LOCAL_GRANT","Local_Grant_Status":"VERIFIED","Activation_Reason":"ignored-v2"}`
+	v1Hash := insert(1, audit.ProjectionVersionLegacy, audit.EventTypeRequestReceived, v1Payload)
+	v2Hash := insert(2, audit.ProjectionVersionV14, audit.EventTypeRequestReceived, v2Payload)
 
 	if err := postgres.Migrate(ctx, pool); err != nil {
 		t.Fatalf("Migrate 0017: %v", err)
@@ -620,7 +621,12 @@ func TestIntegrationT135ProjectionV3MigrationPreservesV1AndV2(t *testing.T) {
 		EventType:     audit.EventTypeBreakGlassActivation,
 		EventTime:     at(3),
 		RecordedAt:    at(3),
-		Payload: []byte(`{"Subject_UUID":"22222222-2222-4222-8222-222222222222",` +
+		Payload: []byte(`{` + common + `,` +
+			`"Request_Origin":"BREAK_GLASS",` +
+			`"Certificate_Purpose":"BREAK_GLASS_CACHE",` +
+			`"PublicKey_Fingerprint_SHA256":"SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",` +
+			`"Break_Glass_Entitlement_ID":"bge-2026-12-15-001",` +
+			`"Cached_Certificate_Serial":"1844674407370955162",` +
 			`"Activation_Mode":"OFFLINE","Activation_Reason":"Primary CA outage",` +
 			`"Activation_Result":"SUCCEEDED","Reauthenticated":true,` +
 			`"Explicit_Confirmed":true,"Reauth_Method":"WINDOWS_HELLO"}`),
@@ -664,6 +670,10 @@ func TestIntegrationT135ProjectionV3MigrationPreservesV1AndV2(t *testing.T) {
 		if version < 3 && hasReason {
 			t.Fatalf("v%d projection kept v1.5 Activation_Reason: %s", version, projected)
 		}
+	}
+	if events[0].EventType != audit.EventTypeRequestReceived || events[1].EventType != audit.EventTypeRequestReceived ||
+		events[2].EventType != audit.EventTypeBreakGlassActivation {
+		t.Fatalf("unexpected event types: %s/%s/%s", events[0].EventType, events[1].EventType, events[2].EventType)
 	}
 	if issue := audit.VerifyChain(events, audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("mixed v1/v2/v3 chain failed verification: %v", issue)

@@ -93,8 +93,15 @@ func t61WriteExportFile(t *testing.T, count int) (string, audit.ExportHeader) {
 			EventType:     audit.EventTypeRequestReceived,
 			EventTime:     time.Date(2026, 12, 12, 9, 30, 0, 0, time.UTC),
 			RecordedAt:    time.Date(2026, 12, 12, 9, 30, 1, 0, time.UTC),
-			Payload:       []byte(`{"Subject_UUID":"44444444-4444-4444-8444-444444444444","TTL_Seconds":300}`),
-			ChainSeq:      header.StartSeq + int64(i),
+			Payload: []byte(`{"Subject_UUID":"44444444-4444-4444-8444-444444444444",` +
+				`"Subject_Account":"alice@example.com","Subject_Type":"HUMAN",` +
+				`"ConnectionMode":"DIRECT","Initiator_UUID":"c0000000-0000-4000-8000-000000000001",` +
+				`"Initiator_Hostname":"cli-alice","Initiator_IP":"10.0.0.10",` +
+				`"Target_UUID":"80000000-0000-4000-8000-000000000001",` +
+				`"Target_Hostname":"prod-db","Target_IP":"10.0.0.20",` +
+				`"App_Context":"ssh","App_Context_Source":"DECLARED",` +
+				`"Principals":["alice"],"TTL_Seconds":300,"Request_Origin":"CLI"}`),
+			ChainSeq: header.StartSeq + int64(i),
 		}
 		projected, err := audit.ProjectEvent(event)
 		if err != nil {
