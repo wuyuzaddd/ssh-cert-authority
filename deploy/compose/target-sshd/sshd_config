@@ -1,0 +1,22 @@
+# Development-only sshd configuration for compose acceptance and E2E tests.
+Port 22
+AddressFamily any
+ListenAddress 0.0.0.0
+
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_ecdsa_key
+HostKey /etc/ssh/ssh_host_rsa_key
+PidFile /run/sshd.pid
+
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AuthorizedKeysFile none
+TrustedUserCAKeys /trust/ca.pub
+UseDNS no
+PrintMotd no
+StrictModes yes
+LogLevel VERBOSE
+AllowUsers smoke
+Subsystem sftp internal-sftp

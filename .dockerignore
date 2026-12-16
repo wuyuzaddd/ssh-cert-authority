@@ -1,0 +1,11 @@
+# Local build artifacts and runtime state must not enter the compose build
+# context or be committed.
+.git
+.scratch
+.compose-state
+*.log
+*.test
+*.exe
+ssh-cert-authority
+ssh-cert-authority-linux-*
+deploy/compose/.state

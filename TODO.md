@@ -159,6 +159,16 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       failing closed with `503 SERVICE_UNAVAILABLE` Problem without leaking
       errors or secrets. Both remain internal ops endpoints outside the client
       OpenAPI contract; no `/metrics` listener was added. (2026-12-16 T147)
+- [x] **Compose integration stack and zero-to-deploy smoke (S13/T148)** —
+      root `compose.yaml` + `deploy/compose/` start Postgres, the real CA
+      service, mock OpenBao Transit KMS, mock IdP/CMDB attributes and a Linux Target sshd with
+      runtime-generated local secrets/dev certs, `ca.env`/`policy.yaml` samples
+      free of secrets, T147 `ca-admin enrollment-token issue` bootstrap and
+      `scripts/compose-smoke.sh` (readiness, enrollment, mTLS bundle/KRL,
+      Target sshd trust, fail-fast diagnostics and cleanup) wired into public
+      CI. Postgres data/WAL stay in the local Docker volume; mock components are
+      development-only boundaries documented in `deploy/compose/README.md`.
+      (2026-12-16 T148)
 - [ ] **Reverse-proxy mTLS** — revocation requires a peer certificate and
       `cmd/ca-service` verifies it directly. If TLS terminates at a trusted
       reverse proxy, the proxy must forward the verified client certificate and

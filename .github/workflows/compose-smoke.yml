@@ -1,0 +1,47 @@
+name: S13 compose smoke
+
+on:
+  push:
+    paths:
+      - "**/*.go"
+      - "go.mod"
+      - "go.sum"
+      - "compose.yaml"
+      - "deploy/compose/**"
+      - "scripts/compose-smoke.sh"
+      - ".github/workflows/compose-smoke.yml"
+  pull_request:
+    paths:
+      - "**/*.go"
+      - "go.mod"
+      - "go.sum"
+      - "compose.yaml"
+      - "deploy/compose/**"
+      - "scripts/compose-smoke.sh"
+      - ".github/workflows/compose-smoke.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  compose-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      # The CA module imports the frozen contract models via the sibling
+      # `../sshCA-center` path. Check out the public contract repo at the
+      # pinned tag and make the sibling build context resolvable.
+      - uses: actions/checkout@v4
+        with:
+          repository: wuyuzaddd/ssh-ca-center
+          ref: contract-v1.5.1
+          path: .contract
+      - name: Link contract repository for compose build context
+        run: ln -sfn "$GITHUB_WORKSPACE/.contract" "$GITHUB_WORKSPACE/../sshCA-center"
+      - name: Verify contract checkout pin
+        run: python3 scripts/check_contract_pin.py --contract-dir .contract
+      - name: Compose smoke (fresh deployment)
+        run: scripts/compose-smoke.sh
+      - name: Compose smoke repeatability (second fresh deployment)
+        run: scripts/compose-smoke.sh

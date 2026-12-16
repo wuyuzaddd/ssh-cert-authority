@@ -695,6 +695,25 @@ the handshake. Revocation additionally requires a peer certificate. Production
 must terminate TLS at a proxy only if that proxy forwards and verifies the
 client certificate; see `TODO.md`.
 
+## Compose integration environment (S13/T148)
+
+The repository-root `compose.yaml` and `deploy/compose/` provide a
+one-command Docker Compose development/acceptance stack with Postgres, the real `ca-service` process over HTTPS/TLS 1.3 and device
+mTLS, a mock OpenBao Transit KMS, a mock IdP/CMDB attribute endpoint and a
+Linux Target sshd trusting the CA public key. Runtime-only secrets and dev
+certificates are generated into local Docker volumes at startup; `ca.env` and
+`policy.yaml` contain no secrets or private keys. The T147
+`ca-admin enrollment-token issue` CLI bootstraps one-time tokens over the same
+operator path, and `scripts/compose-smoke.sh` runs the zero-to-deploy smoke
+(readiness, token issuance, enrollment, mTLS bundle/KRL, Target sshd trust)
+with fail-fast diagnostics and full container/volume cleanup. Postgres data
+and WAL stay in the local `postgres-data` Docker volume, never on NAS/SMB. The
+mock components and generated dev credentials are explicitly development-only
+and not production security boundaries. See `deploy/compose/README.md` for
+start/config/cleanup/mock boundaries/troubleshooting and the minimal
+upgrade/rollback path; production release upgrade/rollback documentation is
+owned by S13/T155.
+
 ## Tests
 
 ```bash
