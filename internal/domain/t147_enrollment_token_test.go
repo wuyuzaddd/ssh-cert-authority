@@ -84,6 +84,15 @@ func TestEnrollmentTokenIssueStoresHashMetadataAndOperator(t *testing.T) {
 	}
 }
 
+func TestEnrollmentTokenValidationHelpersRejectInvalidUTF8(t *testing.T) {
+	if err := domain.ValidateEnrollmentTokenActor("ops\xffadmin"); !errors.Is(err, domain.ErrInvalidRequest) {
+		t.Fatalf("ValidateEnrollmentTokenActor error = %v, want ErrInvalidRequest", err)
+	}
+	if err := domain.ValidateSubjectAccount("alice\xff@corp.example.com"); !errors.Is(err, domain.ErrSubjectInvalid) {
+		t.Fatalf("ValidateSubjectAccount error = %v, want ErrSubjectInvalid", err)
+	}
+}
+
 func TestEnrollmentTokenValidationRejectsControlAndOverlongText(t *testing.T) {
 	h := newDeviceHarness(t)
 	base := humanSpec(devGUI, domain.ClientTypeWindowsGUI)
@@ -96,10 +105,12 @@ func TestEnrollmentTokenValidationRejectsControlAndOverlongText(t *testing.T) {
 		{name: "account CR", mutate: func(s *domain.EnrollmentTokenSpec) { s.SubjectAccount = "alice\radmin" }, want: domain.ErrSubjectInvalid},
 		{name: "account LF", mutate: func(s *domain.EnrollmentTokenSpec) { s.SubjectAccount = "alice\nadmin" }, want: domain.ErrSubjectInvalid},
 		{name: "account too long", mutate: func(s *domain.EnrollmentTokenSpec) { s.SubjectAccount = strings.Repeat("a", 257) }, want: domain.ErrSubjectInvalid},
+		{name: "account invalid UTF-8", mutate: func(s *domain.EnrollmentTokenSpec) { s.SubjectAccount = "alice\xff@corp.example.com" }, want: domain.ErrSubjectInvalid},
 		{name: "actor NUL", mutate: func(s *domain.EnrollmentTokenSpec) { s.CreatedBy = "ops\x00admin" }, want: domain.ErrInvalidRequest},
 		{name: "actor CR", mutate: func(s *domain.EnrollmentTokenSpec) { s.CreatedBy = "ops\radmin" }, want: domain.ErrInvalidRequest},
 		{name: "actor LF", mutate: func(s *domain.EnrollmentTokenSpec) { s.CreatedBy = "ops\nadmin" }, want: domain.ErrInvalidRequest},
 		{name: "actor too long", mutate: func(s *domain.EnrollmentTokenSpec) { s.CreatedBy = strings.Repeat("a", 257) }, want: domain.ErrInvalidRequest},
+		{name: "actor invalid UTF-8", mutate: func(s *domain.EnrollmentTokenSpec) { s.CreatedBy = "ops\xffadmin" }, want: domain.ErrInvalidRequest},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

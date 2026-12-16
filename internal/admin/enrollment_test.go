@@ -25,10 +25,12 @@ func TestIssueEnrollmentTokenRejectsInvalidActorAndAccountWithoutWrites(t *testi
 		{name: "actor CR", mutate: func(r *admin.IssueEnrollmentTokenRequest) { r.Actor = "ops\radmin" }, want: domain.ErrInvalidRequest},
 		{name: "actor LF", mutate: func(r *admin.IssueEnrollmentTokenRequest) { r.Actor = "ops\nadmin" }, want: domain.ErrInvalidRequest},
 		{name: "actor too long", mutate: func(r *admin.IssueEnrollmentTokenRequest) { r.Actor = strings.Repeat("a", 257) }, want: domain.ErrInvalidRequest},
+		{name: "actor invalid UTF-8", mutate: func(r *admin.IssueEnrollmentTokenRequest) { r.Actor = "ops\xffadmin" }, want: domain.ErrInvalidRequest},
 		{name: "account NUL", mutate: func(r *admin.IssueEnrollmentTokenRequest) { r.SubjectAccount = "alice\x00admin" }, want: domain.ErrSubjectInvalid},
 		{name: "account CR", mutate: func(r *admin.IssueEnrollmentTokenRequest) { r.SubjectAccount = "alice\radmin" }, want: domain.ErrSubjectInvalid},
 		{name: "account LF", mutate: func(r *admin.IssueEnrollmentTokenRequest) { r.SubjectAccount = "alice\nadmin" }, want: domain.ErrSubjectInvalid},
 		{name: "account too long", mutate: func(r *admin.IssueEnrollmentTokenRequest) { r.SubjectAccount = strings.Repeat("a", 257) }, want: domain.ErrSubjectInvalid},
+		{name: "account invalid UTF-8", mutate: func(r *admin.IssueEnrollmentTokenRequest) { r.SubjectAccount = "alice\xff@corp.example.com" }, want: domain.ErrSubjectInvalid},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

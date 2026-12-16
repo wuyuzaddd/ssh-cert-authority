@@ -126,10 +126,12 @@ func TestCLIEnrollmentTokenRejectsInvalidActorAndAccountWithoutWrites(t *testing
 		{name: "actor CR", flag: "--actor", value: "ops\radmin", expect: "actor"},
 		{name: "actor LF", flag: "--actor", value: "ops\nadmin", expect: "actor"},
 		{name: "actor too long", flag: "--actor", value: strings.Repeat("a", 257), expect: "actor"},
+		{name: "actor invalid UTF-8", flag: "--actor", value: "ops\xffadmin", expect: "actor"},
 		{name: "account NUL", flag: "--subject-account", value: "alice\x00@corp.example.com", expect: "subject_account"},
 		{name: "account CR", flag: "--subject-account", value: "alice\r@corp.example.com", expect: "subject_account"},
 		{name: "account LF", flag: "--subject-account", value: "alice\n@corp.example.com", expect: "subject_account"},
 		{name: "account too long", flag: "--subject-account", value: strings.Repeat("a", 257), expect: "subject_account"},
+		{name: "account invalid UTF-8", flag: "--subject-account", value: "alice\xff@corp.example.com", expect: "subject_account"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
