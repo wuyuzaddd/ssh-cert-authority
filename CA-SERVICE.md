@@ -701,8 +701,10 @@ The repository-root `compose.yaml` and `deploy/compose/` provide a
 one-command Docker Compose development/acceptance stack with Postgres, the real `ca-service` process over HTTPS/TLS 1.3 and device
 mTLS, a mock OpenBao Transit KMS, a mock IdP/CMDB attribute endpoint and a
 Linux Target sshd trusting the CA public key. Runtime-only secrets and dev
-certificates are generated into local Docker volumes at startup; `ca.env` and
-`policy.yaml` contain no secrets or private keys. The T147
+certificates are generated at startup into separate least-privilege local
+Docker volumes (CA keys/certs only in the CA container, each mock receives
+only its own token, Postgres only its password); `ca.env` and `policy.yaml`
+contain no secrets or private keys. The T147
 `ca-admin enrollment-token issue` CLI bootstraps one-time tokens over the same
 operator path, and `scripts/compose-smoke.sh` runs the zero-to-deploy smoke
 (readiness, token issuance, enrollment, mTLS bundle/KRL, Target sshd trust)

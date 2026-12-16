@@ -23,7 +23,7 @@ import (
 const usageText = `usage: ca-admin [global flags] <command> [subcommand] [flags]
 
 commands:
-  key add        import an OpenSSH CA public key (never a private key)
+  key add        import an OpenSSH CA public key (never a private key; exit 3 if key_id already exists)
   key deprecate  move an ACTIVE CA key to DEPRECATED with a grace period
   key revoke     move a CA key to REVOKED; a reason is required
   bundle generate [--output FILE]
@@ -117,6 +117,10 @@ func runWithOpener(args []string, stdout, stderr io.Writer, opener repositoryOpe
 			return 0
 		}
 		fmt.Fprintf(stderr, "ca-admin: %v\n", err)
+		if errors.Is(err, domain.ErrCAKeyExists) {
+			// Structured idempotency signal for scripts (e.g. compose bootstrap).
+			return 3
+		}
 		return 1
 	}
 

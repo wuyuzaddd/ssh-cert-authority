@@ -2,23 +2,18 @@ name: S13 compose smoke
 
 on:
   push:
-    paths:
+    paths: &compose-paths
       - "**/*.go"
       - "go.mod"
       - "go.sum"
       - "compose.yaml"
       - "deploy/compose/**"
       - "scripts/compose-smoke.sh"
+      - "scripts/check_contract_pin.py"
+      - ".dockerignore"
       - ".github/workflows/compose-smoke.yml"
   pull_request:
-    paths:
-      - "**/*.go"
-      - "go.mod"
-      - "go.sum"
-      - "compose.yaml"
-      - "deploy/compose/**"
-      - "scripts/compose-smoke.sh"
-      - ".github/workflows/compose-smoke.yml"
+    paths: *compose-paths
 
 permissions:
   contents: read
@@ -27,6 +22,15 @@ jobs:
   compose-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      # Fixed loopback-only ports on the isolated GitHub-hosted runner avoid
+      # the bind/close port-allocation race. Local runs can override any port
+      # with SSHCA_COMPOSE_*_PORT or use the script's automatic selection.
+      SSHCA_COMPOSE_CA_PORT: "28443"
+      SSHCA_COMPOSE_PG_PORT: "25543"
+      SSHCA_COMPOSE_OPENBAO_PORT: "28201"
+      SSHCA_COMPOSE_IDP_PORT: "28081"
+      SSHCA_COMPOSE_SSH_PORT: "22222"
     steps:
       - uses: actions/checkout@v4
       # The CA module imports the frozen contract models via the sibling

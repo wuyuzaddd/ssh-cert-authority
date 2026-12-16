@@ -161,9 +161,10 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       OpenAPI contract; no `/metrics` listener was added. (2026-12-16 T147)
 - [x] **Compose integration stack and zero-to-deploy smoke (S13/T148)** —
       root `compose.yaml` + `deploy/compose/` start Postgres, the real CA
-      service, mock OpenBao Transit KMS, mock IdP/CMDB attributes and a Linux Target sshd with
-      runtime-generated local secrets/dev certs, `ca.env`/`policy.yaml` samples
-      free of secrets, T147 `ca-admin enrollment-token issue` bootstrap and
+      service, mock OpenBao Transit KMS, mock IdP/CMDB attributes and a Linux
+      Target sshd with runtime-generated secrets/dev certs in least-privilege
+      local volumes, `ca.env`/`policy.yaml` samples free of secrets, T147
+      `ca-admin enrollment-token issue` bootstrap and
       `scripts/compose-smoke.sh` (readiness, enrollment, mTLS bundle/KRL,
       Target sshd trust, fail-fast diagnostics and cleanup) wired into public
       CI. Postgres data/WAL stay in the local Docker volume; mock components are

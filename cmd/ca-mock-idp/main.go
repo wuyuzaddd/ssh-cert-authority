@@ -12,7 +12,6 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -21,6 +20,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/devhttp"
 )
 
 type config struct {
@@ -71,30 +72,17 @@ func main() {
 
 func loadConfig() (config, error) {
 	cfg := config{
-		listenAddr: envOr("MOCK_IDP_LISTEN_ADDR", "0.0.0.0:8080"),
-		idpGroups:  splitList(envOr("MOCK_IDP_GROUPS", "team-a")),
-		cmdbGroups: splitList(envOr("MOCK_IDP_CMDB_GROUPS", "dev")),
-		values:     parseValues(envOr("MOCK_IDP_VALUES", "environment=compose-dev")),
+		listenAddr: devhttp.EnvOr("MOCK_IDP_LISTEN_ADDR", "0.0.0.0:8080"),
+		idpGroups:  splitList(devhttp.EnvOr("MOCK_IDP_GROUPS", "team-a")),
+		cmdbGroups: splitList(devhttp.EnvOr("MOCK_IDP_CMDB_GROUPS", "dev")),
+		values:     parseValues(devhttp.EnvOr("MOCK_IDP_VALUES", "environment=compose-dev")),
 	}
-	cfg.token = strings.TrimSpace(os.Getenv("MOCK_IDP_TOKEN"))
-	if path := strings.TrimSpace(os.Getenv("MOCK_IDP_TOKEN_FILE")); path != "" {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return cfg, fmt.Errorf("read MOCK_IDP_TOKEN_FILE: %w", err)
-		}
-		cfg.token = strings.TrimSpace(string(data))
+	token, err := devhttp.LoadToken("MOCK_IDP_TOKEN", "MOCK_IDP_TOKEN_FILE")
+	if err != nil {
+		return cfg, err
 	}
-	if cfg.token == "" {
-		return cfg, errors.New("MOCK_IDP_TOKEN or MOCK_IDP_TOKEN_FILE is required")
-	}
+	cfg.token = token
 	return cfg, nil
-}
-
-func envOr(key, fallback string) string {
-	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-		return value
-	}
-	return fallback
 }
 
 func splitList(raw string) []string {
@@ -134,7 +122,7 @@ func (s *mockIDP) handler(logger *log.Logger) http.Handler {
 		_, _ = io.WriteString(w, "ok\n")
 	})
 	mux.HandleFunc("POST /v1/attributes", s.handleAttributes)
-	return logRequests(mux, logger)
+	return devhttp.LogRequests(mux, logger)
 }
 
 func (s *mockIDP) handleAttributes(w http.ResponseWriter, r *http.Request) {
@@ -142,62 +130,23 @@ func (s *mockIDP) handleAttributes(w http.ResponseWriter, r *http.Request) {
 	const prefix = "Bearer "
 	if !strings.HasPrefix(auth, prefix) ||
 		subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, prefix)), []byte(s.token)) != 1 {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		devhttp.WriteJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var input map[string]any
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(&input); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		devhttp.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
 		return
 	}
 	if len(input) == 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "request body is required"})
+		devhttp.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "request body is required"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	devhttp.WriteJSON(w, http.StatusOK, map[string]any{
 		"idp_groups":  s.idpGroups,
 		"cmdb_groups": s.cmdbGroups,
 		"values":      s.values,
-	})
-}
-
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
-}
-
-type statusRecorder struct {
-	http.ResponseWriter
-	status int
-}
-
-func (r *statusRecorder) WriteHeader(status int) {
-	if r.status == 0 {
-		r.status = status
-	}
-	r.ResponseWriter.WriteHeader(status)
-}
-
-func (r *statusRecorder) Write(data []byte) (int, error) {
-	if r.status == 0 {
-		r.status = http.StatusOK
-	}
-	return r.ResponseWriter.Write(data)
-}
-
-func logRequests(next http.Handler, logger *log.Logger) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		rec := &statusRecorder{ResponseWriter: w}
-		next.ServeHTTP(rec, r)
-		status := rec.status
-		if status == 0 {
-			status = http.StatusOK
-		}
-		// Never log request headers or bodies (the adapter token is in headers).
-		logger.Printf("%s %s -> %d %s", r.Method, r.URL.Path, status, time.Since(start).Round(time.Millisecond))
 	})
 }

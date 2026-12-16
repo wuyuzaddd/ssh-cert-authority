@@ -27,6 +27,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/devhttp"
 )
 
 type config struct {
@@ -74,29 +76,16 @@ func main() {
 
 func loadConfig() (config, error) {
 	cfg := config{
-		listenAddr: envOr("MOCK_OPENBAO_LISTEN_ADDR", "0.0.0.0:8200"),
-		keyName:    envOr("MOCK_OPENBAO_KEY_NAME", "ca"),
-		dataDir:    envOr("MOCK_OPENBAO_DATA_DIR", "/data"),
+		listenAddr: devhttp.EnvOr("MOCK_OPENBAO_LISTEN_ADDR", "0.0.0.0:8200"),
+		keyName:    devhttp.EnvOr("MOCK_OPENBAO_KEY_NAME", "ca"),
+		dataDir:    devhttp.EnvOr("MOCK_OPENBAO_DATA_DIR", "/data"),
 	}
-	cfg.token = strings.TrimSpace(os.Getenv("MOCK_OPENBAO_TOKEN"))
-	if path := strings.TrimSpace(os.Getenv("MOCK_OPENBAO_TOKEN_FILE")); path != "" {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return cfg, fmt.Errorf("read MOCK_OPENBAO_TOKEN_FILE: %w", err)
-		}
-		cfg.token = strings.TrimSpace(string(data))
+	token, err := devhttp.LoadToken("MOCK_OPENBAO_TOKEN", "MOCK_OPENBAO_TOKEN_FILE")
+	if err != nil {
+		return cfg, err
 	}
-	if cfg.token == "" {
-		return cfg, errors.New("MOCK_OPENBAO_TOKEN or MOCK_OPENBAO_TOKEN_FILE is required")
-	}
+	cfg.token = token
 	return cfg, nil
-}
-
-func envOr(key, fallback string) string {
-	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-		return value
-	}
-	return fallback
 }
 
 func newMockOpenBao(cfg config) (*mockOpenBao, error) {
@@ -150,14 +139,14 @@ func (s *mockOpenBao) handler(logger *log.Logger) http.Handler {
 	mux.HandleFunc("GET /dev/ca.pub", s.handleSSHPublicKey)
 	mux.HandleFunc("GET /v1/transit/keys/{name}", s.requireToken(s.handleKey))
 	mux.HandleFunc("POST /v1/transit/sign/{name}", s.requireToken(s.handleSign))
-	return logRequests(mux, logger)
+	return devhttp.LogRequests(mux, logger)
 }
 
 func (s *mockOpenBao) requireToken(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		got := r.Header.Get("X-Vault-Token")
 		if subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
-			writeJSON(w, http.StatusForbidden, map[string]any{"errors": []string{"permission denied"}})
+			devhttp.WriteJSON(w, http.StatusForbidden, map[string]any{"errors": []string{"permission denied"}})
 			return
 		}
 		next(w, r)
@@ -166,11 +155,11 @@ func (s *mockOpenBao) requireToken(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *mockOpenBao) handleKey(w http.ResponseWriter, r *http.Request) {
 	if r.PathValue("name") != s.keyName {
-		writeJSON(w, http.StatusNotFound, map[string]any{"errors": []string{"key not found"}})
+		devhttp.WriteJSON(w, http.StatusNotFound, map[string]any{"errors": []string{"key not found"}})
 		return
 	}
 	publicKey := base64.StdEncoding.EncodeToString(s.publicKey)
-	writeJSON(w, http.StatusOK, map[string]any{
+	devhttp.WriteJSON(w, http.StatusOK, map[string]any{
 		"data": map[string]any{
 			"type":           "ed25519",
 			"latest_version": 1,
@@ -190,7 +179,7 @@ type signRequest struct {
 
 func (s *mockOpenBao) handleSign(w http.ResponseWriter, r *http.Request) {
 	if r.PathValue("name") != s.keyName {
-		writeJSON(w, http.StatusNotFound, map[string]any{"errors": []string{"key not found"}})
+		devhttp.WriteJSON(w, http.StatusNotFound, map[string]any{"errors": []string{"key not found"}})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
@@ -198,24 +187,24 @@ func (s *mockOpenBao) handleSign(w http.ResponseWriter, r *http.Request) {
 	decoder.DisallowUnknownFields()
 	var req signRequest
 	if err := decoder.Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []string{"invalid sign request"}})
+		devhttp.WriteJSON(w, http.StatusBadRequest, map[string]any{"errors": []string{"invalid sign request"}})
 		return
 	}
 	if req.HashAlgorithm != "none" || req.Prehashed {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []string{"ed25519 transit signing requires hash_algorithm=none and prehashed=false"}})
+		devhttp.WriteJSON(w, http.StatusBadRequest, map[string]any{"errors": []string{"ed25519 transit signing requires hash_algorithm=none and prehashed=false"}})
 		return
 	}
 	if req.KeyVersion != 0 && req.KeyVersion != 1 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []string{"unknown key version"}})
+		devhttp.WriteJSON(w, http.StatusBadRequest, map[string]any{"errors": []string{"unknown key version"}})
 		return
 	}
 	input, err := base64.StdEncoding.DecodeString(req.Input)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []string{"input is not base64"}})
+		devhttp.WriteJSON(w, http.StatusBadRequest, map[string]any{"errors": []string{"input is not base64"}})
 		return
 	}
 	signature := ed25519.Sign(s.privateKey, input)
-	writeJSON(w, http.StatusOK, map[string]any{
+	devhttp.WriteJSON(w, http.StatusOK, map[string]any{
 		"data": map[string]any{
 			"signature": "vault:v1:" + base64.StdEncoding.EncodeToString(signature),
 		},
@@ -225,48 +214,9 @@ func (s *mockOpenBao) handleSign(w http.ResponseWriter, r *http.Request) {
 func (s *mockOpenBao) handleSSHPublicKey(w http.ResponseWriter, _ *http.Request) {
 	publicKey, err := ssh.NewPublicKey(s.publicKey)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"errors": []string{"public key unavailable"}})
+		devhttp.WriteJSON(w, http.StatusInternalServerError, map[string]any{"errors": []string{"public key unavailable"}})
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = fmt.Fprintf(w, "%s mock-openbao-dev-ca\n", strings.TrimSpace(string(ssh.MarshalAuthorizedKey(publicKey))))
-}
-
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
-}
-
-type statusRecorder struct {
-	http.ResponseWriter
-	status int
-}
-
-func (r *statusRecorder) WriteHeader(status int) {
-	if r.status == 0 {
-		r.status = status
-	}
-	r.ResponseWriter.WriteHeader(status)
-}
-
-func (r *statusRecorder) Write(data []byte) (int, error) {
-	if r.status == 0 {
-		r.status = http.StatusOK
-	}
-	return r.ResponseWriter.Write(data)
-}
-
-func logRequests(next http.Handler, logger *log.Logger) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		rec := &statusRecorder{ResponseWriter: w}
-		next.ServeHTTP(rec, r)
-		status := rec.status
-		if status == 0 {
-			status = http.StatusOK
-		}
-		// Never log request headers, bodies or vault tokens.
-		logger.Printf("%s %s -> %d %s", r.Method, r.URL.Path, status, time.Since(start).Round(time.Millisecond))
-	})
 }

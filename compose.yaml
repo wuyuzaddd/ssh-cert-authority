@@ -2,8 +2,11 @@
 #
 # Services: Postgres, real CA service, mock OpenBao Transit KMS, mock IdP/CMDB
 # attribute endpoint and a Linux Target sshd trusting the CA public key.
-# All runtime secrets are generated into local Docker volumes by ca-dev-init.
-# Postgres data/WAL stay in the local postgres-data Docker volume, never NAS.
+# All runtime secrets are generated into least-privilege local Docker volumes
+# by ca-dev-init: CA private keys/certs live only in ca-secrets (mounted only
+# by the CA container), each mock service receives only its own token, and
+# Postgres receives only its password. Postgres data/WAL stay in the local
+# postgres-data Docker volume, never NAS.
 #
 # Start:   docker compose up -d --build
 # Cleanup: docker compose down -v --remove-orphans
@@ -34,8 +37,14 @@ services:
     image: sshca-compose-dev-init:local
     environment:
       SSHCA_COMPOSE_RUNTIME_DIR: /run/sshca
+      SSHCA_COMPOSE_POSTGRES_DIR: /run/sshca-postgres
+      SSHCA_COMPOSE_OPENBAO_DIR: /run/sshca-openbao
+      SSHCA_COMPOSE_IDP_DIR: /run/sshca-idp
     volumes:
-      - ca-runtime:/run/sshca
+      - ca-secrets:/run/sshca
+      - postgres-secret:/run/sshca-postgres
+      - openbao-token:/run/sshca-openbao
+      - idp-token:/run/sshca-idp
     restart: "no"
     mem_limit: 64m
 
@@ -44,10 +53,10 @@ services:
     environment:
       POSTGRES_USER: sshca
       POSTGRES_DB: sshca
-      POSTGRES_PASSWORD_FILE: /run/sshca/postgres-password
+      POSTGRES_PASSWORD_FILE: /run/sshca-postgres/postgres-password
     volumes:
       - postgres-data:/var/lib/postgresql/data
-      - ca-runtime:/run/sshca:ro
+      - postgres-secret:/run/sshca-postgres:ro
     depends_on:
       ca-init:
         condition: service_completed_successfully
@@ -73,12 +82,12 @@ services:
     image: sshca-compose-mock-openbao:local
     environment:
       MOCK_OPENBAO_LISTEN_ADDR: 0.0.0.0:8200
-      MOCK_OPENBAO_TOKEN_FILE: /run/sshca/openbao-token
+      MOCK_OPENBAO_TOKEN_FILE: /run/sshca-openbao/openbao-token
       MOCK_OPENBAO_DATA_DIR: /data
       MOCK_OPENBAO_KEY_NAME: ca
     volumes:
       - openbao-data:/data
-      - ca-runtime:/run/sshca:ro
+      - openbao-token:/run/sshca-openbao:ro
     depends_on:
       ca-init:
         condition: service_completed_successfully
@@ -104,12 +113,12 @@ services:
     image: sshca-compose-mock-idp:local
     environment:
       MOCK_IDP_LISTEN_ADDR: 0.0.0.0:8080
-      MOCK_IDP_TOKEN_FILE: /run/sshca/idp-token
+      MOCK_IDP_TOKEN_FILE: /run/sshca-idp/idp-token
       MOCK_IDP_GROUPS: team-a
       MOCK_IDP_CMDB_GROUPS: dev
       MOCK_IDP_VALUES: environment=compose-dev
     volumes:
-      - ca-runtime:/run/sshca:ro
+      - idp-token:/run/sshca-idp:ro
     depends_on:
       ca-init:
         condition: service_completed_successfully
@@ -132,10 +141,10 @@ services:
     entrypoint: ["/usr/local/bin/ca-entrypoint.sh"]
     command: ["/usr/local/bin/ca-bootstrap.sh"]
     environment:
-      SSHCA_COMPOSE_RUNTIME_DIR: /run/sshca
+      SSHCA_COMPOSE_POSTGRES_DIR: /run/sshca-postgres
       SSHCA_COMPOSE_TRUST_DIR: /trust
     volumes:
-      - ca-runtime:/run/sshca
+      - postgres-secret:/run/sshca-postgres:ro
       - ca-trust:/trust
     depends_on:
       ca-init:
@@ -156,8 +165,14 @@ services:
     command: ["ca-service"]
     environment:
       SSHCA_COMPOSE_RUNTIME_DIR: /run/sshca
+      SSHCA_COMPOSE_POSTGRES_DIR: /run/sshca-postgres
+      SSHCA_COMPOSE_OPENBAO_DIR: /run/sshca-openbao
+      SSHCA_COMPOSE_IDP_DIR: /run/sshca-idp
     volumes:
-      - ca-runtime:/run/sshca:ro
+      - ca-secrets:/run/sshca:ro
+      - postgres-secret:/run/sshca-postgres:ro
+      - openbao-token:/run/sshca-openbao:ro
+      - idp-token:/run/sshca-idp:ro
     depends_on:
       ca-bootstrap:
         condition: service_completed_successfully
@@ -201,7 +216,10 @@ services:
     mem_limit: 128m
 
 volumes:
-  ca-runtime:
+  ca-secrets:
   ca-trust:
+  postgres-secret:
+  openbao-token:
+  idp-token:
   postgres-data:
   openbao-data:

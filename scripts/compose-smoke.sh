@@ -7,10 +7,11 @@
 # trust bundle/KRL, checks the mock IdP attribute endpoint and verifies that the
 # Linux Target sshd is reachable with the CA public key trusted.
 #
-# Generated secrets, private keys and tokens stay in temporary files (0700) and
-# named compose volumes; they are never written to the repository or printed.
-# Containers and volumes are removed on success, failure and interrupt unless
-# SSHCA_COMPOSE_KEEP=1 is set for post-debugging.
+# Generated secrets, private keys and tokens stay in temporary files (0700 dir,
+# 0600 files) and named compose volumes; they are never written to the
+# repository or printed. Containers and volumes are removed on success, failure
+# and interrupt unless SSHCA_COMPOSE_KEEP=1 is set for post-debugging (which
+# keeps the compose project on success too; the host temp dir is still removed).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,6 +30,7 @@ if [ ! -f "$SSHCA_CONTRACT_DIR/models/go/go.mod" ]; then
   echo "compose smoke: contract checkout not found at $SSHCA_CONTRACT_DIR (set SSHCA_CONTRACT_DIR)" >&2
   exit 1
 fi
+SSHCA_CONTRACT_DIR="$(cd "$SSHCA_CONTRACT_DIR" && pwd)"
 export SSHCA_CONTRACT_DIR
 
 for bin in docker curl openssl python3 ssh-keyscan ssh-keygen; do
@@ -38,21 +40,46 @@ for bin in docker curl openssl python3 ssh-keyscan ssh-keygen; do
   fi
 done
 
-free_port() {
-  python3 - <<'PY'
-import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
-PY
-}
+# Validate the contract checkout tag before building the images so a stale or
+# wrong contract checkout fails fast instead of producing a mismatched image.
+if ! python3 "$ROOT/scripts/check_contract_pin.py" --contract-dir "$SSHCA_CONTRACT_DIR"; then
+  echo "compose smoke: contract checkout at $SSHCA_CONTRACT_DIR does not match the CI-pinned tag" >&2
+  exit 1
+fi
 
-: "${SSHCA_COMPOSE_CA_PORT:=$(free_port)}"
-: "${SSHCA_COMPOSE_PG_PORT:=$(free_port)}"
-: "${SSHCA_COMPOSE_OPENBAO_PORT:=$(free_port)}"
-: "${SSHCA_COMPOSE_IDP_PORT:=$(free_port)}"
-: "${SSHCA_COMPOSE_SSH_PORT:=$(free_port)}"
+# Pick five distinct loopback ports while holding the sockets open, then close
+# them before Compose binds. CI sets fixed isolated ports via workflow env and
+# local runs can override any port with SSHCA_COMPOSE_*_PORT to avoid the small
+# bind/close window entirely.
+ports=($(python3 - <<'PY'
+import socket
+sockets = []
+ports = []
+try:
+    while len(ports) < 5:
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        if port in ports:
+            sock.close()
+            continue
+        ports.append(port)
+        sockets.append(sock)
+    print(" ".join(str(port) for port in ports))
+finally:
+    for sock in sockets:
+        sock.close()
+PY
+))
+if [ "${#ports[@]}" -ne 5 ]; then
+  echo "compose smoke: failed to allocate five distinct loopback ports" >&2
+  exit 1
+fi
+: "${SSHCA_COMPOSE_CA_PORT:=${ports[0]}}"
+: "${SSHCA_COMPOSE_PG_PORT:=${ports[1]}}"
+: "${SSHCA_COMPOSE_OPENBAO_PORT:=${ports[2]}}"
+: "${SSHCA_COMPOSE_IDP_PORT:=${ports[3]}}"
+: "${SSHCA_COMPOSE_SSH_PORT:=${ports[4]}}"
 export SSHCA_COMPOSE_CA_PORT SSHCA_COMPOSE_PG_PORT SSHCA_COMPOSE_OPENBAO_PORT \
   SSHCA_COMPOSE_IDP_PORT SSHCA_COMPOSE_SSH_PORT
 
@@ -126,7 +153,7 @@ wait_ready /readyz ready || fail "CA /readyz did not become ready"
 
 # Mock IdP must serve the IdP/CMDB attribute interface used by the policy
 # adapter. Run inside the container so the generated token stays there.
-idp_json="$(compose exec -T mock-idp sh -c 'curl -fsS -H "Authorization: Bearer $(cat /run/sshca/idp-token)" -H "Content-Type: application/json" --data-binary "{\"subject_uuid\":\"11111111-1111-4111-8111-111111111111\",\"target_uuid\":\"33333333-3333-4333-8333-333333333333\"}" http://127.0.0.1:8080/v1/attributes')" ||
+idp_json="$(compose exec -T mock-idp sh -c 'curl -fsS -H "Authorization: Bearer $(cat /run/sshca-idp/idp-token)" -H "Content-Type: application/json" --data-binary "{\"subject_uuid\":\"11111111-1111-4111-8111-111111111111\",\"target_uuid\":\"33333333-3333-4333-8333-333333333333\"}" http://127.0.0.1:8080/v1/attributes')" ||
   fail "mock IdP attribute endpoint request failed"
 printf '%s' "$idp_json" | python3 -c '
 import json, sys
@@ -136,7 +163,8 @@ assert "dev" in data.get("cmdb_groups", []), data
 ' || fail "mock IdP returned unexpected attributes"
 
 # Use the T147 bootstrap CLI to issue a one-time enrollment token. The
-# plaintext token is captured in memory only and never echoed.
+# plaintext token is written only to a 0600 file under the 0700 temp directory
+# (never printed/echoed) and removed once the enrollment request is prepared.
 device_uuid="22222222-2222-4222-8222-222222222222"
 subject_uuid="11111111-1111-4111-8111-111111111111"
 subject_account="smoke@corp.example.com"
