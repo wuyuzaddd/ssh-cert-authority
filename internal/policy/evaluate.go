@@ -88,54 +88,65 @@ func (p *YAMLProvider) Evaluate(ctx context.Context, in Input) (Decision, error)
 	if requiredApprovals > 2 {
 		requiredApprovals = 2
 	}
+	breakGlass := in.CertificatePurpose == string(domain.PurposeBreakGlassCache)
 	// Single-device mode must never silently cap or drop the configured count:
 	// it requires exactly one approver, so any other value is a contradiction
 	// that must fail closed instead of being reinterpreted by the caller.
-	if singleDeviceMode && requiredApprovals != 1 {
+	// BREAK_GLASS_CACHE is authorized by its entitlement and is explicitly not
+	// blocked by required_approvals or single-device approval semantics.
+	if !breakGlass && singleDeviceMode && requiredApprovals != 1 {
 		return Denied(p.doc.PolicyID, ReasonSingleDeviceRequiresOne), nil
 	}
 
 	autoSign := p.autoSignAllowed(matched)
-	// Zero approvals are only meaningful as an explicit auto-sign candidate.
-	// When the matched groups disable auto-sign the policy is contradictory;
-	// deny rather than return an ALLOW that could be issued without approval.
-	if requiredApprovals == 0 && !autoSign {
-		return Denied(p.doc.PolicyID, ReasonZeroApprovalsRequiresAutoSign), nil
-	}
-	if in.LocalGrantPresented && !in.LocalGrantValid {
-		return Denied(p.doc.PolicyID, ReasonLocalGrantInvalid), nil
-	}
-	// Zero approvals have no human fallback: without a LocalGrant assertion the
-	// request can never be satisfied, so deny instead of returning an ALLOW
-	// that a caller might issue or leave pending forever.
-	if requiredApprovals == 0 && !in.LocalGrantPresented {
-		return Denied(p.doc.PolicyID, ReasonLocalGrantRequired), nil
-	}
-	if requiredApprovals > 1 {
-		autoSign = false
-		reasons = appendReason(reasons, ReasonTwoPersonAutoSignDeny)
-	} else if autoSign {
-		if in.LocalGrantPresented {
-			reasons = appendReason(reasons, ReasonAutoSignAllowed)
-		} else {
-			autoSign = false
-			reasons = appendReason(reasons, ReasonLocalGrantRequired)
+	if !breakGlass {
+		// Zero approvals are only meaningful as an explicit auto-sign candidate.
+		// When the matched groups disable auto-sign the policy is contradictory;
+		// deny rather than return an ALLOW that could be issued without approval.
+		if requiredApprovals == 0 && !autoSign {
+			return Denied(p.doc.PolicyID, ReasonZeroApprovalsRequiresAutoSign), nil
 		}
+		if in.LocalGrantPresented && !in.LocalGrantValid {
+			return Denied(p.doc.PolicyID, ReasonLocalGrantInvalid), nil
+		}
+		// Zero approvals have no human fallback: without a LocalGrant assertion the
+		// request can never be satisfied, so deny instead of returning an ALLOW
+		// that a caller might issue or leave pending forever.
+		if requiredApprovals == 0 && !in.LocalGrantPresented {
+			return Denied(p.doc.PolicyID, ReasonLocalGrantRequired), nil
+		}
+		if requiredApprovals > 1 {
+			autoSign = false
+			reasons = appendReason(reasons, ReasonTwoPersonAutoSignDeny)
+		} else if autoSign {
+			if in.LocalGrantPresented {
+				reasons = appendReason(reasons, ReasonAutoSignAllowed)
+			} else {
+				autoSign = false
+				reasons = appendReason(reasons, ReasonLocalGrantRequired)
+			}
+		}
+	} else {
+		// BreakGlass cache issuance never uses the LocalGrant auto-sign path.
+		autoSign = false
 	}
 
 	approver := ""
 	route := domain.ApproverRoute{}
 	if requiredApprovals > 0 {
 		approver = in.ApproverDeviceUUID
-		route = domain.ApproverRoute{Kind: domain.ApproverRouteExplicit}
-		if approver == "" {
+		if approver != "" {
+			route = domain.ApproverRoute{Kind: domain.ApproverRouteExplicit}
+		} else {
 			approver, route = p.resolveApprover(in, groupNames)
 		}
-		if approver == "" {
+		if approver == "" && !breakGlass {
 			return Denied(p.doc.PolicyID, ReasonApproverNotResolved), nil
 		}
-		route.AllowCrossSubject = p.allowCrossSubject()
-		reasons = appendReason(reasons, route.Reason())
+		if approver != "" {
+			route.AllowCrossSubject = p.allowCrossSubject()
+			reasons = appendReason(reasons, route.Reason())
+		}
 	}
 
 	return Decision{

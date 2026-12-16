@@ -266,10 +266,11 @@ func run(logger *slog.Logger) error {
 		Admin:           adminAuth,
 		RequirePeerCert: cfg.TLSCertFile != "",
 	}, api.CertificateOptions{
-		Requests: svc,
-		Devices:  deviceSvc,
-		Policy:   policyProvider,
-		Issuer:   issuer,
+		Requests:   svc,
+		Devices:    deviceSvc,
+		Policy:     policyProvider,
+		Issuer:     issuer,
+		BreakGlass: breakGlassSvc,
 		ApproverAuth: func(token, mtlsFingerprint string) (api.ApproverPrincipal, error) {
 			claims, err := tokenManager.VerifyApproverToken(token, mtlsFingerprint)
 			if err != nil {

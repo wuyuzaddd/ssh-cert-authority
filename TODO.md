@@ -101,12 +101,15 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       projection (`projection_version=3`, migration
       `0017_s12_audit_projection_v3.sql`) while freezing v1.3/v1.4 hashes.
       (2026-12-16 T135)
-- [ ] **S12 BreakGlass cache lifecycle and activation** — populate
-      `break_glass_cache` from `BREAK_GLASS_CACHE` issuance/renewal with
-      `entitlement_id`, enforce entitlement Subject/Target/TTL/window and
-      policy `break_glass_allowed` on issuance, stop renewal on entitlement
-      expiry. Offline activation and entitlement issuance remain S12
-      follow-ups.
+- [x] **S12 BreakGlass cache issuance/renewal and revocation (T134)** —
+      `BREAK_GLASS_CACHE` issuance/renewal on `POST /v1/certificates` enforces
+      ACTIVE entitlement/Subject/Target/TTL/window and policy
+      `break_glass_allowed`, bypasses per-issuance approval/LocalGrant for
+      `required_approvals` 0/1/2 with no forged grant/approval audit, writes
+      `break_glass_cache` atomically with `MarkIssued`/`CERTIFICATE_ISSUED`,
+      maps the v1.5 error codes, backfills or fails closed legacy certificate
+      responses, and integrates entitlement/device revocation with KRL queueing.
+      (2026-12-16 T134)
 - [ ] **Idempotency cleanup** — records carry `expires_at` but S1 has no delete
       job. Add a periodic cleanup task with a safe grace period.
 - [x] **CI Postgres** — `policy-ci.yml` runs a `postgres:16-alpine` service with
@@ -156,9 +159,10 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       revocation to the next `krl_version` in the KRL generation transaction and
       emits a cumulative unsigned KRL containing all rows `krl_version <= N`.
       Historical rows are never dropped from later KRLs. (T55)
-- [ ] **S12 populate `break_glass_cache`** — S2 clears entries and queues their
-      serials; T133 added `entitlement_id` linkage and entitlement-revocation
-      clearing. S12 still owns pre-issuance, renewal and cache row population.
+- [x] **S12 populate `break_glass_cache`** — T133 added `entitlement_id`
+      linkage and entitlement-revocation clearing; T134 populates cache rows
+      atomically on real `BREAK_GLASS_CACHE` issuance/renewal and verifies KRL
+      queue/revocation integration (expired serials not queued). (2026-12-16 T134)
 - [ ] **Device CA key management** — `internal/deviceca.Load` reads a PEM key
       from disk. Move the device CA key to an HSM/KMS and add rotation/CRL or
       OCSP strategy; the current revocation check is a database lookup during
@@ -234,10 +238,9 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
 - [x] **410 Gone retention** — S5 keeps `EXPIRED` requests queryable through
       a configurable retention window, then the cleanup worker sets a purge
       tombstone so polling returns `410 REQUEST_EXPIRED`; unknown ids stay 404.
-- [ ] **BreakGlass entitlement enforcement** — S4 enforces TTL/single
-      principal/no forwarding for `BREAK_GLASS_CACHE`, but S5 does not validate
-      `break_glass_entitlement_id` against the entitlements table. S12 owns
-      entitlement approval and reuse rules.
+- [x] **BreakGlass entitlement enforcement** — T134 wires entitlement
+      validation/precedence, Subject/Target/TTL/window constraints, direct
+      issuance bypass and cache-row persistence into the S5 create path. (2026-12-16 T134)
 - [ ] **Post-sign crash recovery** — the decision transaction commits
       `APPROVED` before signing; a crash between the two leaves a request stuck
       in `APPROVED`. Add a reconciliation worker that retries or fails stale
