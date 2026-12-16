@@ -435,11 +435,16 @@ Every following line is one event and never repeats the batch payload:
 
 CA-originated events (`batch_id IS NULL`) have no batch provenance, so they are
 written to their own file with `"record_type":"anchor_header","source":"CA"` and
-no signature. Verification starts from the header's `start_seq`/
-`prev_record_hash` anchor, checks sequence contiguity, every predecessor link and
-record hash, `event_count`, the header `head_hash`, each record's `batch_id`
-membership, and (with a device key) the canonical bytes, `batch_hash` and
-detached Ed25519/ECDSA-P256 batch signature. For a device batch it also parses
+no signature. The header's `start_seq`/`prev_record_hash` anchor is not trusted
+as a starting point: by default verification starts only from the implicit
+`{1, genesis}` anchor and rejects a non-genesis file. A stream whose prefix was
+purged must be verified with explicit `-start-seq`/`-start-hash` taken from the
+independently persisted `audit_chain` anchor, and the header's `start_seq`/
+`prev_record_hash` must match that supplied anchor. Verification then checks
+sequence contiguity, every predecessor link and record hash, `event_count`, the
+header `head_hash`, each record's `batch_id` membership, and (with a device key)
+the canonical bytes, `batch_hash` and detached Ed25519/ECDSA-P256 batch
+signature. For a device batch it also parses
 the signed canonical events and proves each one appears exactly once in the file
 with the same normalized content (chain fields removed, database timestamps at
 microsecond precision); a valid signature attached to an unrelated event, a
@@ -595,7 +600,13 @@ rows `PUBLISHED`; a failed write marks them `FAILED` with an incremented attempt
 count, `last_error` and `next_attempt_at`, so a later run retries them without
 duplicating a chain sequence. `-action purge` removes published hot rows after
 the one-year hot window and JSONL files after the seven-year WORM window.
-`-worm-retention 0` (or any non-positive value) disables WORM file purge,
+**Known pre-existing gap (not fixed by T153):** `internal/worm.PurgeFiles`
+deletes any `*.jsonl` file in the export directory whose mtime is older than
+the cutoff (except `manifest.jsonl`) without verifying that the deleted files
+form a contiguous published chain prefix in manifest order. A prefix-order- and
+anchor-aware purge is required before relying on file purge alone to preserve a
+verifiable WORM tail; see `TODO.md`. `-worm-retention 0` (or any non-positive
+value) disables WORM file purge,
 matching ca-service's `AuditWORMRetention > 0` guard: the command prints an
 explicit disabled message, still applies hot-row retention, and deletes no WORM
 files. `-action verify` rechecks sidecars, headers, the cross-file chain and
