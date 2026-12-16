@@ -187,6 +187,67 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       CI. Postgres data/WAL stay in the local Docker volume; mock components are
       development-only boundaries documented in `deploy/compose/README.md`.
       (2026-12-16 T148)
+- [ ] **Load harness and performance acceptance (S13/T154)** —
+  Implementation delivered: `cmd/ca-loadtest` + `internal/loadtest` +
+  `scripts/loadtest.sh` drive the real CA over HTTPS/mTLS with deterministic
+  200k-device bulk seeding, the fixed `smoke`/`ci`/`full` profiles from
+  contract `docs/performance-baseline.md` (mixed workload, audit batches ≤500,
+  controlled bundle ETag change via external `ca-admin`, bundle/KRL/status
+  conditional requests, pending 200 snapshot requests), streamed WORM export
+  verification via the shared `worm.VerifyDirectoryFromWithKeys` verifier plus
+  exact membership/chain-head checks, fail-closed resource/storage budgets,
+  per-round WORM/report/sliced-log archives, local staging/transient cleanup,
+  environment/hardware-deviation reporting, and external HTTP/mTLS E2E +
+  failure-path tests. PR CI runs the lightweight smoke workflow on every PR and
+  the real CA E2E job; CI scale runs the 200k medium-load workflow;
+  local/release runbook is `docs/performance-testing.md` (evidence to NAS,
+  Postgres/WAL local).
+  **Status: performance baseline NOT met — CI-scale FAIL, release full profile
+  not run.** Historical pre-review artifacts: smoke PASS at
+  `5c92cfa5b9ff5830e8d81ad6f6f9b55720dff917`
+  (`/mnt/sshca-nas/tmp/sshca-s13/T154-smoke/report.json`, SHA-256
+  `66baf908ed7e325b4e63cbfa598b6d7540f3a341b03e60010dc564f093d85ffd`);
+  historical CI-scale report at
+  `5a558276e9e634b533bdf862f1ecc76df91993dc`
+  (`/mnt/sshca-nas/tmp/sshca-s13/T154-ci/report.json`, SHA-256
+  `a2ef0cb27d08c59481df4464ce7cd4185c16229acd3a7d9ee5ba4fb2bcedbf41`) **FAILED**
+  with observed deviations: legal success 0.1337 (4,010/30,001), HTTP
+  throughput 33.42 req/s (target ≥247.50), audit 56.25 events/s (target
+  ≥1,237.50), p95 5,026.6 ms, harness peak CPU 2.671/2.0 cores, audit accepted
+  16,250/66,500 events (missing 49,750, export incomplete). The report records
+  these threshold failures and does not evidence host contention (earlier
+  attribution to `5c92cfa`/contention corrected). Post-review NAS evidence:
+  smoke PASS at `f35f60b4dba093ec47f6b37e03e11e364ab3be83`
+  (`T154-smoke-review-20261216T145346Z/report.json` SHA-256
+  `7df0d0e385c3caf00925328c54a90d0e1cc20eff4ae35c9ccf04cbc4fff9dcd8`;
+  `T154-smoke-ci-review-20261216T145444Z/report.json` SHA-256
+  `eae604c8e0bd8a3598eed9b02b80ba814278ed528090aed2314b301b4bdec35d`);
+  post-merge smoke PASS at `008347b43c2f756c0d89ffb7966d16a392b42bf0`
+  (`T154-smoke-review-postmerge-20261216T150754Z/report.json` SHA-256
+  `3fa6c8fd0ca1ed697148c83d60824adff943929ff0e840a334520a82732b1808`,
+  `round-1/archive.json` SHA-256
+  `fa52141f361836898cd3e97b936a30f9b00fdc3c445f5c534a871b2ab8bf251b`);
+  post-review CI-scale **FAIL** at `f35f60b4dba093ec47f6b37e03e11e364ab3be83`
+  (`T154-ci-review-20261216T145552Z/report.json` SHA-256
+  `b2ff8a0b6375ff30af6ad43190c7e83cc4e0a7b0924307e7dbcbbc1caef46fd2`: legal
+  success 0.1658, HTTP throughput 40.23 req/s, audit 125 events/s, p95
+  5,005 ms, audit accepted 29,750/68,750, export incomplete, harness peak CPU
+  2.354/2.0 cores, cleanup PASS). Release full profile has not been run and
+  remains pending T156/reference 12C/8G idle environment; do not claim the
+  performance baseline is met until a reviewed full profile passes.
+  Contract docs-only errata (no wire/API/schema change; `contract-v1.5.1` tag
+  not moved): `GET /v1/approvals/pending` is a 200 snapshot with no ETag/304
+  semantics; baseline §2.1/§3/§4 and the harness assert 200-only and the
+  misleading pending conditional metrics/gap were removed; baseline §1.3 now
+  explicitly documents the shared-runtime exception (shared runtime TLS/token/
+  mock keys are run-scoped, no per-round key files exist, per-round cleanup
+  archives sliced live logs with hashes, truncates/vacuums transient DB state
+  and removes local staging, and shared runtime keys/logs are removed at run
+  exit). (2026-12-16 T154)
+- [x] **Approvals pending conditional semantics** — resolved by the T154
+  contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
+  `GET /v1/approvals/pending` returns a 200 snapshot and does not define
+  `ETag`/`If-None-Match`/304; no wire/API change was made.
 - [ ] **Reverse-proxy mTLS** — revocation requires a peer certificate and
       `cmd/ca-service` verifies it directly. If TLS terminates at a trusted
       reverse proxy, the proxy must forward the verified client certificate and

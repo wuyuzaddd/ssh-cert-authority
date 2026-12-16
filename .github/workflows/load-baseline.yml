@@ -1,0 +1,23 @@
+name: S13 load baseline (CI 200k scale)
+
+on:
+  push:
+    branches:
+      - main
+      - integration/s13
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  load-ci-scale:
+    uses: ./.github/workflows/load-harness.yml
+    with:
+      profile: ci
+      job_name: CA load harness CI scale (200k devices, 250 req/s)
+      timeout_minutes: 45
+      artifact_name: load-ci-scale-report
+      retention_days: 30

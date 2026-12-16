@@ -1,0 +1,332 @@
+# CA load harness and performance acceptance runbook (S13 / T154)
+
+This runbook covers the repeatable CA load harness delivered by
+`wuyuzaddd/ssh-ca-center#173` (T154 / S13-9). The normative thresholds,
+reference environment, fixed workload profile, measurement method and storage
+budgets are owned by the contract repository's
+[`docs/performance-baseline.md`](https://github.com/wuyuzaddd/ssh-ca-center/blob/main/docs/performance-baseline.md)
+at `contract-v1.5.1`; this document explains how to run and operate the CA
+implementation against that baseline. The harness never relaxes or substitutes
+those values, and it does not change the frozen wire contract.
+
+## Components
+
+- `cmd/ca-loadtest` + `internal/loadtest` — external HTTP/mTLS harness:
+  deterministic 200k-device dataset seeding (bulk Postgres COPY, streaming, no
+  dump files), pre-seeded pending-approval and status-poll pools, open-loop
+  mixed workload at the fixed profile rate, device-signed audit batch uploads
+  (batch size from the profile, ≤500), controlled mid-measurement bundle ETag
+  change with 200→304 verification through the external `ca-admin` CLI process
+  (never an in-process domain call), process/cgroup/storage sampling with
+  fail-closed sampling errors, streamed WORM export verification
+  (reusing `worm.VerifyDirectoryFromWithKeys` for sidecars/manifest/chain/
+  batch signatures plus exact sent-event/batch membership), per-round
+  transient-state cleanup/vacuum/checkpoint and local staging removal,
+  deterministic per-round archive manifests, and machine-readable
+  `report.json` output.
+- `scripts/loadtest.sh` — runbook entrypoint. It validates the contract pin,
+  builds the CA binaries, starts an ephemeral local-disk Postgres container and
+  the T148-compatible dev services (`ca-dev-init` runtime secrets/certs,
+  `ca-mock-openbao`, `ca-mock-idp`, `deploy/compose/policy.yaml`), migrates and
+  imports the mock CA public key with `ca-admin`, starts the real `ca-service`
+  process over TLS, runs the harness with `--admin-bin` and per-round log
+  archiving, archives per-round evidence, and cleans up containers/processes/local state
+  on success, failure and interrupt. It reuses the T147
+  `ca-admin` bootstrap/CLI path, the T148 `ca-dev-init`/mock service binaries
+  and `deploy/compose/policy.yaml`; it runs the CA/mocks as local binaries
+  (not Compose) so the fixed CPU/memory budgets apply on the 12-core/8 GiB
+  workstation and in CI. The harness still drives the real CA over external
+  HTTPS + mTLS and invokes `ca-admin` as an external process for the controlled
+  bundle change.
+- `.github/workflows/load-harness.yml` — shared reusable workflow used by the
+  smoke and CI-scale callers; it records runner hardware into the evidence
+  directory as well as the machine-readable report.
+- `.github/workflows/load-smoke.yml` — PR CI lightweight smoke (`smoke` profile)
+  on **every push and pull_request** (no path filters) plus the real CA
+  HTTP/mTLS integration E2E/failure-path Go test job; it never silently skips.
+- `.github/workflows/load-baseline.yml` — CI 200k-device scale profile (`ci`
+  profile), run on pushes to `main`/`integration/s13`, nightly schedule and
+  manual dispatch; it never replaces the release full-profile gate.
+
+The load traffic uses only external HTTPS + mTLS endpoints against a real CA
+process and real Postgres. No internal function micro-benchmark is used as
+performance evidence.
+
+## Fixed profiles and assertions
+
+The process reads the fixed profiles from `internal/loadtest/profile.go`, which
+mirrors `docs/performance-baseline.md`:
+
+| Profile | Devices / subjects / targets | HTTP rate | Warmup / measure | Rounds | Audit | Use |
+|---|---|---:|---|---:|---|---|
+| `smoke` | 1,000 / 100 / 100 | 50 req/s | 5 s / 15 s | 1 | 50 events/batch, 100 events/s | PR CI smoke |
+| `ci` | 200,000 / 20,000 / 10,000 | 250 req/s | 30 s / 120 s | 1 | 250 events/batch, 1,250 events/s | CI scale profile |
+| `full` | 200,000 / 20,000 / 10,000 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | Release full profile |
+
+Audit request rates are computed from the profile's audit event target and
+batch size (for example `full` = 10 audit POST/s; `ci` = 5 POST/s; `smoke` = 2
+POST/s). The remaining non-audit requests are split across the six non-audit
+endpoints by renormalizing the §2.1 weights (30/30/15/10/10/4, sum 99) so the
+total endpoint request rate equals the profile HTTP rate.
+
+Throughput is legal requests completed **within the measured window** (audit
+batches included) divided by the actual measured-window elapsed seconds
+(`actual_seconds`, measured from the warmup end to the actual window close;
+warmup excluded); audit event throughput is the measurement-window `accepted`
+receipt events divided by that same actual elapsed time. A measured request
+that completes after the fixed window closes is classified `post_window`
+(`metrics.post_window`) and excluded from measured legal/success/latency/
+throughput statistics, so a slow drain cannot pass by keeping the configured
+denominator. `wall_seconds` records the total time including post-window drain,
+and post-window unexpected 5xx responses still fail the round.
+
+Assertions implement §4 of the baseline for `ci`/`full`: zero unexpected 5xx,
+legal success rate ≥99.9%, interactive p95/p99 ≤250/500 ms and audit-batch
+p95/p99 ≤500/1,000 ms, throughput ≥99% of the configured request/audit target,
+audit zero loss/duplicate/rejected with export/chain/batch-signature
+verification, 100% ETag/304 correctness, component CPU/RSS and storage
+budgets, and cleanup. PR `smoke` executes only the §2.3 assertions (no §4
+p95/p99 or throughput gates; it skips the controlled-ETag-change gate too) but
+still exercises and reports those values so a slow drain is visible. Any failure
+leaves a non-zero exit status, a report with `findings` and bounded
+`failure_samples`, and logs in the evidence directory.
+
+### Interpretation notes / contract-to-implementation alignment
+
+- `GET /v1/approvals/pending` is a 200 list snapshot in the frozen
+  `contract-v1.5.0` OpenAPI surface and CA handler; it has no ETag/304
+  semantics. The contract baseline (`docs/performance-baseline.md` §2.1/§3/§4
+  docs-only erratum) now documents this explicitly, and the harness sends no
+  `If-None-Match` for that endpoint, asserts a 200 JSON snapshot with
+  `server_time`, and counts 304 correctness strictly for the endpoints that
+  define conditional requests (`GET /v1/ca/public-keys`,
+  `GET /v1/revocations/krl`, `GET /v1/certificates/{request_id}`).
+- Device mTLS certificates and audit migrations use the real CA mTLS/JWT/API
+  code paths. The 200k dataset is bulk-loaded with deterministic device keys,
+  X.509 certificates and Postgres `COPY`; all active load devices are real
+  registered devices that authenticate over TLS and upload device-signed audit
+  batches. No private keys or database dumps are written to the repository or
+  evidence directory.
+- The CA service and mocks run with the reference component budgets:
+  Postgres `--memory=3g --cpus=4` with local bind-mounted PGDATA/WAL,
+  `GOMAXPROCS=4`/`GOMEMLIMIT=1280MiB` for CA, `GOMAXPROCS=2` for the harness.
+  Locally on 12+ CPUs `taskset` splits CA/harness/mocks across the reference
+  cores; in CI (and on smaller hosts) both mock services are still pinned to
+  **one shared allowed CPU** with `taskset` when available, and each mock has
+  `GOMAXPROCS=1`/`GOMEMLIMIT=192MiB` (combined 384MiB soft target). The sampler
+  monitors both mock PIDs as one `mocks` component and asserts combined peak
+  RSS ≤ 512MiB and CPU ≤ 1 core; CI otherwise leaves CA/harness CPU
+  unrestricted per repository CI rules, while Postgres keeps its 4-CPU cgroup
+  quota. Postgres data/WAL are measured from the local work directory by
+  default and, when `--postgres-data-container` is configured (as
+  `scripts/loadtest.sh` does with the running Postgres container), through
+  `docker exec <container> du -sb /var/lib/postgresql/data` so non-root CI
+  runners never walk container-owned (`uid 999`, `0700`) bind-mounted PGDATA.
+  NAS paths are never passed to the storage sampler or Postgres.
+- Storage sampling is fail-closed: a `WalkDir`/`Info` error, missing directory,
+  container `docker exec`/parse error, empty container name, `statfs` error, or
+  missing/zero available-space reading is recorded as a violation
+  (`storage.errors`/`storage.free_bytes_valid=false`) and fails the round
+  rather than being ignored. The container `du -sb` output must be a single
+  non-negative integer byte count with an optional path.
+- The controlled bundle ETag change invokes the external `ca-admin bundle
+  generate` process with the harness database URL and a per-round local staging
+  output file; it does not call `domain.NewTrustService` in-process as workload
+  behavior. The T148 compose services are the same binaries/config/assets used
+  here, and the T147 `ca-admin` bootstrap path imports the initial mock CA key.
+- `--work-dir` is the local temporary staging root for each round (owned by the
+  harness/runbook): per-round controlled-change outputs are created there and
+  the directory is removed and verified gone at round end (`cleanup.
+  local_stage_removed`); it is not evidence storage and never receives Postgres
+  data/WAL secrets. Evidence/log/WORM paths are under `--evidence-dir` only.
+- Environment assessment: `report.json` records actual CPU cores, memory, swap,
+  kernel, CI/runner identity and an `environment` block comparing them with the
+  12C/8GiB/no-swap reference (`hardware_deviations`, per-axis deviation flags,
+  unchanged-threshold policy). CI hardware differences are therefore visible in
+  the machine-readable report and summary, not only workflow logs.
+- Per-round cleanup and shared-runtime exception (contract baseline §1.3
+  docs-only erratum, no wire change, `contract-v1.5.1` tag not moved):
+  `scripts/loadtest.sh` generates the shared runtime keys/TLS certificates
+  once per invocation under the private local `$WORK/runtime` and mock secret
+  directories (mode `0600`, never in the repo/evidence). CA, mocks and
+  Postgres reuse those shared keys across all rounds, so there are no
+  per-round key files to delete after an individual round; they are removed
+  when the run exits and `$WORK` is deleted (verified as `workdir_removed` in
+  `runner_cleanup`; `SSHCA_LOADTEST_KEEP=1` is an explicit debug opt-out).
+  Live CA/mock logs in `$WORK/logs` are likewise append-only per-run files.
+  At each round end the harness records per-file offsets, copies that round's
+  appended byte range to `round-N/logs/<name>` with byte counts and SHA-256 in
+  the round report and `archive.json`, truncates/cleans transient DB rows plus
+  `VACUUM`/checkpoint, removes per-round local staging (`local_stage_removed`)
+  and checks disk headroom; it does not truncate the live log files mid-run.
+  The runbook copies the full live `$WORK/logs` (including Postgres/migration/
+  bootstrap logs) to the evidence `logs/` directory and removes `$WORK` at
+  exit. The accepted per-round implementation is therefore log slicing and
+  per-round hashed archiving plus transient-state/staging cleanup, with shared
+  runtime logs/keys retained only for the duration of the run and removed at
+  final cleanup — not per-round deletion of shared runtime keys or logs.
+
+## Commands
+
+Prerequisites: Go 1.24, Docker Engine + Compose v2, `curl`, Python 3, and a
+contract checkout at `contract-v1.5.1` (set `SSHCA_CONTRACT_DIR` if it is not
+the sibling `../sshCA-center`, which must be linked to the pinned checkout for
+the Go `replace` used by all CA builds).
+
+```bash
+# PR CI lightweight smoke (small data, short window; §2.3 assertions: no
+# unexpected 5xx, legal statuses/throughput, 304, audit export/chain, cleanup;
+# no p95/p99 or ETag-change gate). Safe to run often; cleans up state.
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.1 \
+  scripts/loadtest.sh --profile smoke --evidence-dir ./loadtest-evidence/smoke
+
+# CI 200k-device scale profile (medium load + integrity assertions + budget).
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.1 \
+  scripts/loadtest.sh --profile ci --evidence-dir ./loadtest-evidence/ci
+
+# Local/release full profile runbook (12 cores / 8 GiB, 3 measured rounds of
+# 300 s after 60 s warmup at 1,000 req/s and 5,000 audit events/s).
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.1 \
+  scripts/loadtest.sh --profile full \
+    --evidence-dir /mnt/sshca-nas/tmp/sshca-s13/T154-full-$(date -u +%Y%m%dT%H%M%SZ)
+
+# Local short sanity check of the full-property rate for debugging only (one
+# round; NOT a 3-round release full-profile claim; the report records the
+# override in notes):
+scripts/loadtest.sh --profile full --rounds 1 --evidence-dir /tmp/t154-full-short
+```
+
+The script prints the evidence path and exits non-zero on any assertion or
+infrastructure failure. `report.json` (and `round-N/report.json`) is the
+machine-readable evidence; `summary.txt` is a human summary; `logs/` holds CA,
+mock, migration and Postgres logs. Each round is archived independently under
+`round-N/`:
+
+- `round-N/worm/` — streamed WORM JSONL export, sidecars and manifest verified
+  by the harness;
+- `round-N/logs/` — per-round slice of the live CA/mock log files with byte
+  counts and SHA-256 in the report/archive;
+- `round-N/report.json` — round metrics/findings/resources/cleanup;
+- `round-N/archive.json` — deterministic manifest with report/WORM/log hashes,
+  WORM file count/bytes, local-stage-removal and transient-row-cleanup fields.
+
+Between rounds the harness archives that round's per-file log slice (byte
+counts + SHA-256 in `round-N/report.json` and `round-N/archive.json`), truncates
+transient DB tables, vacuums/checkpoints, removes per-round local staging
+(temporary controlled-bundle outputs), and verifies local disk headroom.
+Live CA/mock logs and the shared runtime TLS/token/mock keys are per-run
+resources under `$WORK` shared across rounds; they are not deleted per round
+because no per-round key files exist, and are removed at final run exit after
+the full logs are copied to evidence. Evidence is only written under the
+evidence directory (NAS or CI artifact for release/CI runs). `ca-loadtest
+finalize` merges the runner's container/workdir cleanup status into
+`report.json` after the script stops services and removes local state.
+
+Sample post-run checks:
+
+```bash
+jq '.passed, .findings, .rounds[] | {round, passed, metrics: {requests: .metrics.total_requests, success_rate: .metrics.success_rate, p95: .metrics.interactive_latency_ms.p95_ms, audit: .metrics.audit_integrity, resources: .metrics.resources.passed, cleanup: .metrics.cleanup.passed}}' \
+  /mnt/sshca-nas/tmp/sshca-s13/T154-full-*/report.json
+```
+
+### Local full-profile runbook (12 cores / 8 GiB, no swap)
+
+1. Confirm no other heavy processes are running (`uptime`/`free -m`); the
+   reference measurement assumes an otherwise idle 12C/8G host. Confirm the
+   local root disk has at least ~8 GiB free (Postgres data+WAL stay on local
+   disk under `/var/tmp`; the script enforces `≤4 GiB Postgres+WAL`,
+   `≤1 GiB` temporary files, total `≤5 GiB` and `≥2 GiB` free in the report).
+2. Put the contract checkout at `contract-v1.5.1` outside the CA repo and set
+   `SSHCA_CONTRACT_DIR`.
+3. Ensure the SMB NAS is mounted at `/mnt/sshca-nas` with writable
+   `/mnt/sshca-nas/tmp/sshca-s13`. The script writes reports/logs/WORM only to
+   that evidence directory, never Postgres data/WAL. NAS credentials remain in
+   an operator-owned 0600 file outside the repo (the runbook does not read or
+   log them). If the NAS mount is unavailable, the script falls back to
+   `loadtest-evidence/` locally and records the degradation in
+   `runner_cleanup.evidence_degraded`; the core smoke is never blocked by SMB.
+4. Run the full command above (3 rounds are required for a release full-profile
+   claim). For a shorter local sanity run use `--rounds 1` and label the report
+   as non-release evidence.
+5. Verify `report.json` has `passed: true`, all three rounds pass
+   independently, each `round-N/archive.json` exists with matching hashes/logs/
+   WORM, `environment` records actual hardware/deviations (reference should be
+   `meets_reference: true` on the release reference host), `runner_cleanup`
+   shows container/workdir removed and zero leftover processes, and archive the
+   NAS evidence path in the ticket/handoff record.
+
+On failure the script prints component log tails, stops services, removes the
+container and workdir (unless `SSHCA_LOADTEST_KEEP=1` is set explicitly for
+debugging), merges cleanup into the report, and exits non-zero. Do not edit
+thresholds or durations to make a run pass; any environment/hardware deviation
+must be recorded in the report/issue and a contract docs-only revision is
+required before changing the baseline.
+
+### Current evidence status (honest, not a release baseline claim)
+
+**The performance baseline is NOT met:** the CI-scale profile failed its
+thresholds and the release full profile has not been run. All paths below are
+under `/mnt/sshca-nas/tmp/sshca-s13/`; hashes are SHA-256 of each `report.json`
+(unless stated otherwise).
+
+Historical pre-review artifacts (superseded by the reviewed runs below; kept
+for traceability):
+
+- Pre-review smoke at `5c92cfa5b9ff5830e8d81ad6f6f9b55720dff917`:
+  `T154-smoke/report.json` (SHA-256
+  `66baf908ed7e325b4e63cbfa598b6d7540f3a341b03e60010dc564f093d85ffd`)
+  reported PASS under the then-current smoke assertions (p95 1,237.7 ms was
+  reported but smoke does not enforce §4 latency gates).
+- Historical CI-scale at `5a558276e9e634b533bdf862f1ecc76df91993dc`:
+  `T154-ci/report.json` (SHA-256
+  `a2ef0cb27d08c59481df4464ce7cd4185c16229acd3a7d9ee5ba4fb2bcedbf41`)
+  **FAIL** — legal success 0.1337 (4,010/30,001), HTTP throughput 33.42 req/s
+  (target ≥247.50), audit 56.25 events/s (target ≥1,237.50), interactive p95
+  5,026.6 ms, harness peak CPU 2.671 cores over the 2.0-core budget, audit
+  accepted 16,250/66,500 events (missing 49,750, export incomplete). These are
+  the observed threshold-failure deviations recorded in the report; the report
+  does not evidence host contention (earlier notes that attributed this report
+  to `5c92cfa` and asserted contention are corrected).
+
+Post-review reviewed evidence on NAS:
+
+- `T154-smoke-review-20261216T145346Z/report.json` — commit
+  `f35f60b4dba093ec47f6b37e03e11e364ab3be83`, smoke PASS, SHA-256
+  `7df0d0e385c3caf00925328c54a90d0e1cc20eff4ae35c9ccf04cbc4fff9dcd8`.
+- `T154-smoke-ci-review-20261216T145444Z/report.json` — commit
+  `f35f60b4dba093ec47f6b37e03e11e364ab3be83`, smoke PASS, SHA-256
+  `eae604c8e0bd8a3598eed9b02b80ba814278ed528090aed2314b301b4bdec35d`.
+- `T154-smoke-review-postmerge-20261216T150754Z/report.json` — merge HEAD
+  `008347b43c2f756c0d89ffb7966d16a392b42bf0`, smoke PASS, SHA-256
+  `3fa6c8fd0ca1ed697148c83d60824adff943929ff0e840a334520a82732b1808`;
+  `round-1/archive.json` SHA-256
+  `fa52141f361836898cd3e97b936a30f9b00fdc3c445f5c534a871b2ab8bf251b`.
+- `T154-ci-review-20261216T145552Z/report.json` — commit
+  `f35f60b4dba093ec47f6b37e03e11e364ab3be83`, CI-scale **FAIL**, SHA-256
+  `b2ff8a0b6375ff30af6ad43190c7e83cc4e0a7b0924307e7dbcbbc1caef46fd2`:
+  legal success 0.1658 (4,827/29,117), HTTP throughput 40.23 req/s (target
+  ≥247.50), audit 125.00 events/s (target ≥1,237.50), interactive p95
+  5,005.1 ms, audit accepted 29,750/68,750 events (missing 37,750, export
+  incomplete), harness peak CPU 2.354 cores over the 2.0-core budget, cleanup
+  PASS. This is a threshold failure (the report records reference hardware
+  with no hardware deviations); it is not a baseline pass.
+- Release full profile: **not run**; pending T156 and the idle reference
+  12C/8 GiB/no-swap environment (3 measured rounds). Do not claim the capacity
+  baseline is met until a reviewed full profile passes and is archived.
+
+## Performance-sensitive rerun rule
+
+Per contract `docs/agents/review-checklist.md` and the baseline §5, changes to
+issuance/signer, Postgres persistence/transactions/queries, audit chain/batch
+ingestion/export, CA public-key bundle/KRL/ETag, auth/token/mTLS paths, or this
+load harness itself must rerun or cite the baseline before merge/release:
+
+- at minimum the CI-scale profile (`ci`) for affected changes/PRs that touch
+  those paths, with the report/evidence cited in the PR/issue;
+- the release full profile (`full`, 3 rounds) before an S13/release claim and
+  for any change to the fixed data/load/environment/threshold specification
+  (which additionally requires a reviewed contract docs-only change first).
+
+Changes that alter the dataset size, workload mix, reference environment,
+measurement method or thresholds must not be landed by editing the harness
+alone. Record any failure or deviation in the PR/issue with the report path.
