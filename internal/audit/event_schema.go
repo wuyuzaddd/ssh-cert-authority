@@ -38,12 +38,13 @@ const (
 )
 
 type eventField struct {
-	kind    eventFieldKind
-	constV  string
-	enum    map[string]struct{}
-	pattern *regexp.Regexp
-	minLen  int
-	maxLen  int
+	kind      eventFieldKind
+	constV    string
+	notConstV string
+	enum      map[string]struct{}
+	pattern   *regexp.Regexp
+	minLen    int
+	maxLen    int
 
 	minItems   int
 	maxItems   int
@@ -129,7 +130,7 @@ var eventSchema = map[string]eventField{
 	"Principals":                   {kind: fieldPrincipals, minItems: 1, maxItems: 16, unique: true},
 	"PublicKey_Algorithm":          {kind: fieldEnum, enum: enumSet("ssh-ed25519", "ecdsa-sha2-nistp256", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")},
 	"PublicKey_Fingerprint_SHA256": {kind: fieldString, pattern: fingerprintPattern},
-	"Reauth_Method":                {kind: fieldEnum, enum: enumSet("WINDOWS_HELLO", "FIDO2", "TPM", "PASSWORD", "SSO", "LOCAL_GRANT")},
+	"Reauth_Method":                {kind: fieldEnum, enum: enumSet("WINDOWS_HELLO", "FIDO2", "TPM", "PASSWORD", "SSO", "LOCAL_GRANT"), notConstV: "LOCAL_GRANT"},
 	"Reauthenticated":              {kind: fieldBoolean},
 	"Record_Hash":                  {kind: fieldHex64},
 	"RecordedAt":                   {kind: fieldTimestamp},
@@ -195,6 +196,7 @@ func (kind eventFieldKind) String() string {
 type EventSchemaRule struct {
 	Kind       string
 	ConstValue string
+	NotConst   string
 	Enum       []string
 	Pattern    string
 	MinLen     int
@@ -234,6 +236,7 @@ func exportEventRules(rules map[string]eventField) map[string]EventSchemaRule {
 		exported := EventSchemaRule{
 			Kind:       rule.kind.String(),
 			ConstValue: rule.constV,
+			NotConst:   rule.notConstV,
 			MinLen:     rule.minLen,
 			MaxLen:     rule.maxLen,
 			MinItems:   rule.minItems,
@@ -379,6 +382,9 @@ func validateEventField(path string, rule eventField, value any) error {
 		}
 		if _, ok := rule.enum[text]; !ok {
 			return invalid(path, "is not an allowed value")
+		}
+		if rule.notConstV != "" && text == rule.notConstV {
+			return invalid(path, "must not be %s", rule.notConstV)
 		}
 	case fieldTTL:
 		number, ok := value.(jsonNumber)

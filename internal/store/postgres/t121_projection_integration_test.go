@@ -138,8 +138,8 @@ func t121InsertChainedRow(t *testing.T, pool *pgxpool.Pool, event *audit.Event, 
 }
 
 // T121: a database with pre-T115 v1 rows upgrades cleanly, keeps their hashes,
-// backfills/verifies them under v1 projection, accepts new v2 rows and exports
-// a continuous WORM chain.
+// backfills/verifies them under v1 projection, accepts new current (v3) rows and
+// exports a continuous WORM chain.
 func TestIntegrationT121UpgradeBackfillNewV2AndWormContinuity(t *testing.T) {
 	pool, schema := t121ScratchBeforeProjection(t)
 	ctx := context.Background()
@@ -227,7 +227,7 @@ func TestIntegrationT121UpgradeBackfillNewV2AndWormContinuity(t *testing.T) {
 	}
 
 	// Every read path must carry projection_version: GetAuditEvent sees v1 on
-	// the old row and v2 on the new row.
+	// the old row and current (v3) on the new row.
 	oldStored, _, err := store.GetAuditEvent(ctx, t121Event(1, 0, legacyPayloads[0]).EventID)
 	if err != nil {
 		t.Fatalf("GetAuditEvent old: %v", err)
@@ -240,7 +240,8 @@ func TestIntegrationT121UpgradeBackfillNewV2AndWormContinuity(t *testing.T) {
 		t.Fatalf("GetAuditEvent new: %v", err)
 	}
 	if newStored.ProjectionVersion != audit.ProjectionVersionCurrent {
-		t.Fatalf("GetAuditEvent new projection_version = %d, want 2", newStored.ProjectionVersion)
+		t.Fatalf("GetAuditEvent new projection_version = %d, want %d",
+			newStored.ProjectionVersion, audit.ProjectionVersionCurrent)
 	}
 
 	events := t57ReadEvents(t, pool)
@@ -271,7 +272,7 @@ func TestIntegrationT121UpgradeBackfillNewV2AndWormContinuity(t *testing.T) {
 // instead of silently corrupting/relabelling the chain.
 func TestIntegrationT121MigrationRejectsPreReleaseT115Rows(t *testing.T) {
 	pool, _ := t121ScratchBeforeProjection(t)
-	event := t121Event(1, audit.ProjectionVersionCurrent,
+	event := t121Event(1, audit.ProjectionVersionV14,
 		`{"Subject_UUID":"22222222-2222-4222-8222-222222222222","Grant_ID":"f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b","Grant_Type":"LOCAL_GRANT","Local_Grant_Status":"REJECTED:EXPIRED"}`)
 	hash := t121InsertChainedRow(t, pool, &event, 1, audit.GenesisHash)
 	err := postgres.Migrate(context.Background(), pool)

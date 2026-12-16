@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -139,6 +140,7 @@ func ParseBatch(raw []byte) (*ParsedBatch, error) {
 
 	normalizedEvents := make([]any, 0, len(rawEvents))
 	events := make([]ParsedEvent, 0, len(rawEvents))
+	hasActivation := false
 	for index, rawEvent := range rawEvents {
 		eventMap, ok := rawEvent.(map[string]any)
 		if !ok {
@@ -148,8 +150,16 @@ func ParseBatch(raw []byte) (*ParsedBatch, error) {
 		if err != nil {
 			return nil, err
 		}
+		if parsed.EventType == EventTypeBreakGlassActivation {
+			hasActivation = true
+		}
 		normalizedEvents = append(normalizedEvents, normalized)
 		events = append(events, parsed)
+	}
+	if hasActivation {
+		if err := validateStrictUTCTimestamp("sent_at", root["sent_at"]); err != nil {
+			return nil, err
+		}
 	}
 
 	signature, err := parseBatchSignature(root["signature"])
@@ -239,6 +249,17 @@ func parseEvent(index int, raw map[string]any) (map[string]any, ParsedEvent, err
 	if err := validateEventSchema(prefix, raw); err != nil {
 		return nil, ParsedEvent{}, err
 	}
+	eventType, _ := raw["EventType"].(string)
+	if eventType == string(EventTypeBreakGlassActivation) {
+		// v1.5.0 activation timing is parsed strictly as UTC RFC3339Nano (Z
+		// suffix, at most 9 fractional digits); malformed values remain a
+		// whole-batch 400, not a per-event receipt rejection.
+		for _, key := range []string{"EventTime", "RecordedAt"} {
+			if err := validateStrictUTCTimestamp(prefix+"."+key, raw[key]); err != nil {
+				return nil, ParsedEvent{}, err
+			}
+		}
+	}
 	// Timestamps are normalized to UTC RFC3339Nano before hashing. This is the
 	// T59 canonicalization rule; wire offsets/format variants are equivalent.
 	normalized, err := normalizeEventTimestamps(prefix, raw)
@@ -255,7 +276,6 @@ func parseEvent(index int, raw map[string]any) (map[string]any, ParsedEvent, err
 	}
 	eventID, _ := raw["EventID"].(string)
 	requestID, _ := raw["RequestID"].(string)
-	eventType, _ := raw["EventType"].(string)
 	payload, err := CanonicalizeValue(normalized)
 	if err != nil {
 		return nil, ParsedEvent{}, invalid(prefix, "canonicalize event: %v", err)
@@ -461,6 +481,24 @@ func requiredTimestamp(object map[string]any, field string) (time.Time, string, 
 		return time.Time{}, "", invalid(field, "is required")
 	}
 	return timestampValue(field, value)
+}
+
+// strictUTCTimestampPattern is the v1.5.0 BreakGlass activation/batch timing
+// form: UTC Z suffix and at most nine fractional digits (no offsets).
+var strictUTCTimestampPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$`)
+
+func validateStrictUTCTimestamp(field string, value any) error {
+	text, ok := value.(string)
+	if !ok {
+		return invalid(field, "must be a timestamp string")
+	}
+	if !strictUTCTimestampPattern.MatchString(text) {
+		return invalid(field, "must be strict UTC RFC3339Nano")
+	}
+	if _, err := time.Parse(time.RFC3339Nano, text); err != nil {
+		return invalid(field, "must be RFC3339Nano: %v", err)
+	}
+	return nil
 }
 
 func timestampValue(field string, value any) (time.Time, string, error) {

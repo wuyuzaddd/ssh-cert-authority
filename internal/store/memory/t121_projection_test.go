@@ -10,9 +10,9 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/store/memory"
 )
 
-// T121: in-memory events and the memory store default to projection v2 and
-// persist the version with the event.
-func TestT121MemoryStoreDefaultsToProjectionV2(t *testing.T) {
+// T121/T135: in-memory events and the memory store default to projection v3
+// and persist the version with the event.
+func TestT121MemoryStoreDefaultsToCurrentProjection(t *testing.T) {
 	ctx := context.Background()
 	store := memory.New()
 	at := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
@@ -26,7 +26,8 @@ func TestT121MemoryStoreDefaultsToProjectionV2(t *testing.T) {
 		Payload: []byte(`{
 			"Grant_ID": "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b",
 			"Grant_Type": "LOCAL_GRANT",
-			"Local_Grant_Status": "REJECTED:EXPIRED"
+			"Local_Grant_Status": "REJECTED:EXPIRED",
+			"Activation_Reason": "Primary CA outage"
 		}`),
 	}
 	if err := store.AppendAudit(ctx, event); err != nil {
@@ -57,14 +58,17 @@ func TestT121MemoryStoreDefaultsToProjectionV2(t *testing.T) {
 		t.Fatal(err)
 	}
 	if events[0].RecordHash != wantHash {
-		t.Fatalf("record hash = %s, want v2 hash %s", events[0].RecordHash, wantHash)
+		t.Fatalf("record hash = %s, want current hash %s", events[0].RecordHash, wantHash)
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(projected, &payload); err != nil {
 		t.Fatal(err)
 	}
 	if payload["Grant_ID"] != "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b" {
-		t.Fatalf("v2 projection missing Grant_ID: %s", projected)
+		t.Fatalf("current projection missing Grant_ID: %s", projected)
+	}
+	if payload["Activation_Reason"] != "Primary CA outage" {
+		t.Fatalf("v3 projection missing Activation_Reason: %s", projected)
 	}
 	if issue := audit.VerifyChain(events, audit.GenesisAnchor()); issue != nil {
 		t.Fatalf("VerifyChain: %v", issue)

@@ -135,7 +135,7 @@ func BackfillAuditChain(ctx context.Context, pool *pgxpool.Pool) error {
 					// them v1. If the stored hash matches v2 instead, refuse to
 					// guess: rewriting or re-labelling would break the chain.
 					alt := event
-					alt.ProjectionVersion = audit.ProjectionVersionCurrent
+					alt.ProjectionVersion = audit.ProjectionVersionV14
 					if altProjected, altErr := audit.ProjectEvent(alt); altErr == nil {
 						if altHash, altHashErr := audit.RecordHash(altProjected, prev); altHashErr == nil &&
 							altHash == event.RecordHash {

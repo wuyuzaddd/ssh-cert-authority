@@ -113,7 +113,10 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 		receipt := AuditBatchReceipt{
 			BatchID:    batch.BatchID,
 			Duplicates: 0,
-			Rejected:   []AuditRejection{},
+			Rejected:   plan.rejected,
+		}
+		if receipt.Rejected == nil {
+			receipt.Rejected = []AuditRejection{}
 		}
 		for _, event := range plan.accepted {
 			if err := repo.AppendAudit(ctx, audit.Event{
@@ -149,10 +152,12 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 }
 
 // batchPlan is the classified form of a parsed batch: the events that still
-// need appending. It is built before the audit_batches row is inserted so a
-// conflict aborts the whole batch.
+// need appending and the per-event rejections recorded in the receipt. It is
+// built before the audit_batches row is inserted so a conflict aborts the whole
+// batch.
 type batchPlan struct {
 	accepted []audit.ParsedEvent
+	rejected []AuditRejection
 }
 
 // planBatchEvents resolves every event_id before any write. Event IDs are
@@ -160,6 +165,11 @@ type batchPlan struct {
 // event_id already present in a hot audit row or a purge tombstone under any
 // batch, is a whole-batch conflict. Only an exact same batch_id canonical
 // replay is accepted before this point.
+//
+// After the whole-batch conflict classification, BREAK_GLASS_ACTIVATION events
+// must satisfy EventTime <= RecordedAt <= batch.sent_at. A timing violation
+// rejects only that event in the receipt (VALIDATION_FAILED); it never rejects
+// the whole batch and never reaches audit_events, the chain or the WORM outbox.
 func planBatchEvents(ctx context.Context, repo Repository, batch *audit.ParsedBatch) (*batchPlan, error) {
 	plan := &batchPlan{}
 	seen := make(map[string]struct{}, len(batch.Events))
@@ -186,7 +196,15 @@ func planBatchEvents(ctx context.Context, repo Repository, batch *audit.ParsedBa
 				return nil, fmt.Errorf("%w: event_id %s is already stored as a tombstone",
 					ErrAuditEventConflict, event.EventID)
 			case errors.Is(tombstoneErr, ErrNotFound):
-				plan.accepted = append(plan.accepted, event)
+				if message := activationTimeViolation(event, batch.SentAt); message != "" {
+					plan.rejected = append(plan.rejected, AuditRejection{
+						EventID: event.EventID,
+						Code:    "VALIDATION_FAILED",
+						Message: message,
+					})
+				} else {
+					plan.accepted = append(plan.accepted, event)
+				}
 			default:
 				return nil, tombstoneErr
 			}
@@ -195,6 +213,24 @@ func planBatchEvents(ctx context.Context, repo Repository, batch *audit.ParsedBa
 		}
 	}
 	return plan, nil
+}
+
+// activationTimeViolation enforces the v1.5.0 BreakGlass activation ordering
+// rule. EventTime may be historical; only future EventTime/RecordedAt values
+// are rejected. The message names every offending field and stays well under
+// the contract's 512-rune receipt message limit.
+func activationTimeViolation(event audit.ParsedEvent, sentAt time.Time) string {
+	if event.EventType != audit.EventTypeBreakGlassActivation {
+		return ""
+	}
+	var violations []string
+	if event.EventTime.After(event.RecordedAt) {
+		violations = append(violations, "EventTime must be <= RecordedAt")
+	}
+	if event.RecordedAt.After(sentAt) {
+		violations = append(violations, "RecordedAt must be <= sent_at")
+	}
+	return strings.Join(violations, "; ")
 }
 
 func decodeAuditReceipt(raw []byte) (AuditBatchReceipt, error) {
