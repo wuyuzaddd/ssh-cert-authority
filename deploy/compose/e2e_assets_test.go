@@ -137,3 +137,45 @@ func TestComposePostgresHealthcheckWaitsForTcpReady(t *testing.T) {
 		t.Fatal("postgres healthcheck must check TCP, not the initdb temporary Unix socket, so ca-bootstrap cannot race startup")
 	}
 }
+
+func TestComposeE2ECoverageEvidenceIsAccurate(t *testing.T) {
+	data, err := os.ReadFile("E2E-COVERAGE.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	for _, want := range []string{
+		"mock CA and fake `ssh`/`sshd`/`systemctl` binaries",
+		"TestS113RealSSHAgentAndCertificateFilePaths",
+		"8e989ca60db2462510ee07055e2513bea8e462f5",
+		"ec033da1ca2d7e0d1f515e1b4d0682b28d4330f9",
+		"actions/runs/49794430381",
+		"actions/runs/49794277452",
+		"macOS is deferred/manual and is **not** claimed green",
+		"Observed_Source_IP",
+		"Declared_TransportHop_IP",
+		"SKIP_DIAGNOSTIC_LOGS=1",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Fatalf("E2E-COVERAGE.md missing %q", want)
+		}
+	}
+	if strings.Contains(doc, "fake bindings and real") {
+		t.Fatal("E2E-COVERAGE.md must not claim internal/e2e runs real ssh/sshd")
+	}
+	script, err := os.ReadFile(filepath.Join("..", "..", "scripts", "compose_e2e.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"SKIP_DIAGNOSTIC_LOGS",
+		"class LeakScanError",
+		"assert_no_sensitive_material",
+		"ALL_DEVICE_UUIDS",
+		"assert_event_ip_reconciliation",
+	} {
+		if !strings.Contains(string(script), want) {
+			t.Fatalf("compose_e2e.py missing %q", want)
+		}
+	}
+}
