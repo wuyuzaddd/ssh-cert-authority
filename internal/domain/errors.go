@@ -5,11 +5,12 @@ import "errors"
 // Stable domain errors. The HTTP layer (S5) maps these to RFC 9457 Problem
 // codes from the frozen contract; S1 only exposes them to callers/tests.
 var (
-	ErrNotFound          = errors.New("not found")
-	ErrRevisionConflict  = errors.New("revision conflict")
-	ErrRequestNotPending = errors.New("request is not pending")
-	ErrAlreadyDecided    = errors.New("approval already decided")
-	ErrRequestExpired    = errors.New("request expired")
+	ErrNotFound           = errors.New("not found")
+	ErrStorageUnavailable = errors.New("storage unavailable")
+	ErrRevisionConflict   = errors.New("revision conflict")
+	ErrRequestNotPending  = errors.New("request is not pending")
+	ErrAlreadyDecided     = errors.New("approval already decided")
+	ErrRequestExpired     = errors.New("request expired")
 
 	ErrDuplicateApproval      = errors.New("duplicate approval by subject")
 	ErrSecondApproverRequired = errors.New("second approver must be a different subject")

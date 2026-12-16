@@ -45,11 +45,21 @@ func (s *DeviceService) AuthenticateDevice(ctx context.Context, token, mtlsFinge
 	if device.Revoked() {
 		return nil, ErrDeviceRevoked
 	}
-	if device.MTLSFingerprintSHA256 != "" && !securecompare.FingerprintEqual(device.MTLSFingerprintSHA256, mtlsFingerprint) {
-		return nil, ErrDeviceMismatch
+	if err := ValidateDeviceMTLSFingerprint(device, mtlsFingerprint); err != nil {
+		return nil, err
 	}
 	_ = s.repo.TouchDevice(ctx, deviceUUID, s.clock().UTC())
 	return device, nil
+}
+
+// ValidateDeviceMTLSFingerprint enforces the stored device-to-mTLS binding.
+// A missing or corrupt stored fingerprint fails closed: the token and the
+// presented certificate must both bind to a non-empty registered fingerprint.
+func ValidateDeviceMTLSFingerprint(device *Device, presented string) error {
+	if device == nil || !securecompare.FingerprintEqual(device.MTLSFingerprintSHA256, presented) {
+		return ErrDeviceMismatch
+	}
+	return nil
 }
 
 // AuthorizeApprover is the S5 guard for approval endpoints. Only live GUI

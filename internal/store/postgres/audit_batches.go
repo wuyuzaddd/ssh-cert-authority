@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
@@ -402,21 +401,21 @@ func (b *baseRepo) PurgePublishedAuditEvents(ctx context.Context, publishedBefor
 	if b.inTx {
 		return b.purgeAuditPrefix(ctx, publishedBefore, limit)
 	}
-	pool, ok := b.q.(*pgxpool.Pool)
+	pool, ok := unwrapPool(b.q)
 	if !ok {
 		return 0, errors.New("purge published audit events requires a pool or transaction")
 	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("begin audit purge: %w", err)
+		return 0, wrapStorageError(err)
 	}
-	removed, err := (&baseRepo{q: tx, inTx: true}).purgeAuditPrefix(ctx, publishedBefore, limit)
+	removed, err := (&baseRepo{q: unavailableQuerier{q: tx}, inTx: true}).purgeAuditPrefix(ctx, publishedBefore, limit)
 	if err != nil {
 		_ = tx.Rollback(ctx)
 		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return 0, fmt.Errorf("commit audit purge: %w", err)
+		return 0, wrapStorageError(err)
 	}
 	return removed, nil
 }

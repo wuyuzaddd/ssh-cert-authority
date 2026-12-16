@@ -36,7 +36,9 @@ func (p *YAMLProvider) Evaluate(ctx context.Context, in Input) (Decision, error)
 		return Denied("", ReasonProviderUnavailable), fmt.Errorf("%w: uninitialized provider", ErrProviderError)
 	}
 	if err := validateInput(in); err != nil {
-		return Denied(p.doc.PolicyID, ReasonInvalidInput, err.Error()), fmt.Errorf("%w: %v", ErrProviderError, err)
+		// Policy_Reasons is persisted and audited; keep it to stable codes and
+		// never copy validation/provider error text into the decision.
+		return Denied(p.doc.PolicyID, ReasonInvalidInput), fmt.Errorf("%w: %v", ErrProviderError, err)
 	}
 
 	if p.attributes != nil {

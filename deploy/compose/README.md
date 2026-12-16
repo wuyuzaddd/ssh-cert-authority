@@ -117,10 +117,17 @@ images, waits for `/healthz`/`/readyz`, verifies the mock IdP attribute
 endpoint, issues one one-time enrollment token via `ca-admin`, generates a
 device CSR and enrolls it over HTTPS, performs an mTLS-authenticated CA
 trust-bundle read (plus ETag/304) and KRL read, and verifies the Target sshd
-is reachable with the same CA public key in `/trust/ca.pub`. On failure it
-dumps compose status/logs and removes containers, networks and volumes. On
-success it also removes them. Run it twice (as CI does) to verify clean
-repeatability. Set `SSHCA_COMPOSE_KEEP=1` to keep the compose project and its
+is reachable with the same CA public key in `/trust/ca.pub`. It also runs the
+T152 security checks against the real stack: missing mTLS, missing bearer,
+tampered token and enrollment-token replay must return 401; `/metrics` must be
+absent (404); stopping `mock-openbao` must make `/readyz` return a sanitized
+503 while `/healthz` stays live, and restarting it must restore readiness; and
+compose logs are scanned for private keys, Authorization/Bearer headers and
+the plaintext enrollment/device tokens (never printing them). Temporary token
+files are removed after the scan and the private temp directory (also holding
+the client-generated 0600 device key) is removed on exit. On failure it dumps
+compose status/logs and removes containers, networks and volumes. On success it
+also removes them. Run it twice (as CI does) to verify clean repeatability. Set `SSHCA_COMPOSE_KEEP=1` to keep the compose project and its
 volumes after the run (on success or failure) for inspection; the temporary
 host directory is still removed. Ports are selected as five distinct free
 loopback ports when not supplied; CI uses fixed isolated ports and local runs
