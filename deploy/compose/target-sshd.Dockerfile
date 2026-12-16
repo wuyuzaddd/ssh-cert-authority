@@ -5,6 +5,7 @@
 FROM alpine:3.20
 RUN apk add --no-cache openssh-server openssh-keygen \
  && adduser -D -s /bin/sh smoke \
+ && passwd -d smoke \
  && mkdir -p /run/sshd /trust /home/smoke/.ssh \
  && chmod 700 /home/smoke/.ssh \
  && chown -R smoke:smoke /home/smoke

@@ -33,6 +33,7 @@ COPY --from=build /out/ca-service /out/ca-admin /out/ca-migrate /out/ca-audit-ex
 COPY deploy/compose/ca-entrypoint.sh /usr/local/bin/ca-entrypoint.sh
 COPY deploy/compose/ca-bootstrap.sh /usr/local/bin/ca-bootstrap.sh
 COPY deploy/compose/policy.yaml /etc/sshca/policy.yaml
+COPY deploy/compose/policy-single-device.yaml /etc/sshca/policy-single-device.yaml
 RUN chmod 0755 /usr/local/bin/ca-entrypoint.sh /usr/local/bin/ca-bootstrap.sh
 ENTRYPOINT ["/usr/local/bin/ca-entrypoint.sh"]
 CMD ["ca-service"]

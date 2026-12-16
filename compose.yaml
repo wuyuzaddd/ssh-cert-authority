@@ -63,7 +63,7 @@ services:
     ports:
       - "127.0.0.1:${SSHCA_COMPOSE_PG_PORT:-55433}:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U sshca -d sshca"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U sshca -d sshca"]
       interval: 2s
       timeout: 5s
       retries: 30
@@ -168,6 +168,7 @@ services:
       SSHCA_COMPOSE_POSTGRES_DIR: /run/sshca-postgres
       SSHCA_COMPOSE_OPENBAO_DIR: /run/sshca-openbao
       SSHCA_COMPOSE_IDP_DIR: /run/sshca-idp
+      SSHCA_POLICY_FILE: ${SSHCA_COMPOSE_POLICY_FILE:-/etc/sshca/policy.yaml}
     volumes:
       - ca-secrets:/run/sshca:ro
       - postgres-secret:/run/sshca-postgres:ro
@@ -206,6 +207,29 @@ services:
         condition: service_completed_successfully
     ports:
       - "127.0.0.1:${SSHCA_COMPOSE_SSH_PORT:-2222}:22"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 3s
+    restart: unless-stopped
+    mem_limit: 128m
+
+  hop-sshd:
+    profiles: ["e2e"]
+    build:
+      context: .
+      dockerfile: deploy/compose/target-sshd.Dockerfile
+      args: *build-args
+    image: sshca-compose-hop-sshd:local
+    volumes:
+      - ca-trust:/trust:ro
+    depends_on:
+      ca-bootstrap:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${SSHCA_COMPOSE_HOP_SSH_PORT:-2223}:22"
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
       interval: 2s
