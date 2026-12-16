@@ -101,6 +101,28 @@ func TestCLIDryRunKeyAddWritesNothing(t *testing.T) {
 	}
 }
 
+func TestCLIKeyAddExistingReturnsStructuredExitCode(t *testing.T) {
+	store, opener := cliHarness(t)
+	_, line := cliKey(t)
+	path := filepath.Join(t.TempDir(), "ca.pub")
+	if err := os.WriteFile(path, []byte(line+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := cliRun(t, opener, "key", "add", "--key-id", "ca-dup", "--public-key-file", path); code != 0 {
+		t.Fatalf("first add exit=%d stderr=%s", code, stderr)
+	}
+	code, _, stderr := cliRun(t, opener, "key", "add", "--key-id", "ca-dup", "--public-key-file", path)
+	if code != 3 {
+		t.Fatalf("duplicate key add exit=%d, want 3 (stderr=%s)", code, stderr)
+	}
+	if !strings.Contains(stderr, "CA key already exists") {
+		t.Fatalf("duplicate key add stderr = %q", stderr)
+	}
+	if keys, _ := store.ListCAKeys(t.Context()); len(keys) != 1 {
+		t.Fatalf("duplicate add changed keys: %+v", keys)
+	}
+}
+
 func TestCLIRejectsPrivateKeyAndLastActiveRotation(t *testing.T) {
 	store, opener := cliHarness(t)
 	privatePath := filepath.Join(t.TempDir(), "ca")

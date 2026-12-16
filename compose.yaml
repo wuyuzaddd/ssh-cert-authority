@@ -1,0 +1,225 @@
+# S13 development/acceptance integration stack.
+#
+# Services: Postgres, real CA service, mock OpenBao Transit KMS, mock IdP/CMDB
+# attribute endpoint and a Linux Target sshd trusting the CA public key.
+# All runtime secrets are generated into least-privilege local Docker volumes
+# by ca-dev-init: CA private keys/certs live only in ca-secrets (mounted only
+# by the CA container), each mock service receives only its own token, and
+# Postgres receives only its password. Postgres data/WAL stay in the local
+# postgres-data Docker volume, never NAS.
+#
+# Start:   docker compose up -d --build
+# Cleanup: docker compose down -v --remove-orphans
+# The mock components and dev certs are NOT production security boundaries.
+x-build-args: &build-args
+  HTTP_PROXY: ${HTTP_PROXY:-}
+  HTTPS_PROXY: ${HTTPS_PROXY:-}
+  NO_PROXY: ${NO_PROXY:-}
+  GOPROXY: ${GOPROXY:-}
+
+x-ca-build: &ca-build
+  context: .
+  dockerfile: deploy/compose/Dockerfile
+  target: ca
+  args: *build-args
+  additional_contexts:
+    contract: ${SSHCA_CONTRACT_DIR:-../sshCA-center}
+
+services:
+  ca-init:
+    build:
+      context: .
+      dockerfile: deploy/compose/Dockerfile
+      target: dev-init
+      args: *build-args
+      additional_contexts:
+        contract: ${SSHCA_CONTRACT_DIR:-../sshCA-center}
+    image: sshca-compose-dev-init:local
+    environment:
+      SSHCA_COMPOSE_RUNTIME_DIR: /run/sshca
+      SSHCA_COMPOSE_POSTGRES_DIR: /run/sshca-postgres
+      SSHCA_COMPOSE_OPENBAO_DIR: /run/sshca-openbao
+      SSHCA_COMPOSE_IDP_DIR: /run/sshca-idp
+    volumes:
+      - ca-secrets:/run/sshca
+      - postgres-secret:/run/sshca-postgres
+      - openbao-token:/run/sshca-openbao
+      - idp-token:/run/sshca-idp
+    restart: "no"
+    mem_limit: 64m
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sshca
+      POSTGRES_DB: sshca
+      POSTGRES_PASSWORD_FILE: /run/sshca-postgres/postgres-password
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - postgres-secret:/run/sshca-postgres:ro
+    depends_on:
+      ca-init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${SSHCA_COMPOSE_PG_PORT:-55433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sshca -d sshca"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+    mem_limit: 512m
+
+  mock-openbao:
+    build:
+      context: .
+      dockerfile: deploy/compose/Dockerfile
+      target: mock-openbao
+      args: *build-args
+      additional_contexts:
+        contract: ${SSHCA_CONTRACT_DIR:-../sshCA-center}
+    image: sshca-compose-mock-openbao:local
+    environment:
+      MOCK_OPENBAO_LISTEN_ADDR: 0.0.0.0:8200
+      MOCK_OPENBAO_TOKEN_FILE: /run/sshca-openbao/openbao-token
+      MOCK_OPENBAO_DATA_DIR: /data
+      MOCK_OPENBAO_KEY_NAME: ca
+    volumes:
+      - openbao-data:/data
+      - openbao-token:/run/sshca-openbao:ro
+    depends_on:
+      ca-init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${SSHCA_COMPOSE_OPENBAO_PORT:-18200}:8200"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8200/healthz | grep -qx ok"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 3s
+    restart: unless-stopped
+    mem_limit: 64m
+
+  mock-idp:
+    build:
+      context: .
+      dockerfile: deploy/compose/Dockerfile
+      target: mock-idp
+      args: *build-args
+      additional_contexts:
+        contract: ${SSHCA_CONTRACT_DIR:-../sshCA-center}
+    image: sshca-compose-mock-idp:local
+    environment:
+      MOCK_IDP_LISTEN_ADDR: 0.0.0.0:8080
+      MOCK_IDP_TOKEN_FILE: /run/sshca-idp/idp-token
+      MOCK_IDP_GROUPS: team-a
+      MOCK_IDP_CMDB_GROUPS: dev
+      MOCK_IDP_VALUES: environment=compose-dev
+    volumes:
+      - idp-token:/run/sshca-idp:ro
+    depends_on:
+      ca-init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${SSHCA_COMPOSE_IDP_PORT:-18080}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz | grep -qx ok"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 3s
+    restart: unless-stopped
+    mem_limit: 64m
+
+  ca-bootstrap:
+    build: *ca-build
+    image: sshca-compose-ca:local
+    env_file:
+      - deploy/compose/ca.env
+    entrypoint: ["/usr/local/bin/ca-entrypoint.sh"]
+    command: ["/usr/local/bin/ca-bootstrap.sh"]
+    environment:
+      SSHCA_COMPOSE_POSTGRES_DIR: /run/sshca-postgres
+      SSHCA_COMPOSE_TRUST_DIR: /trust
+    volumes:
+      - postgres-secret:/run/sshca-postgres:ro
+      - ca-trust:/trust
+    depends_on:
+      ca-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      mock-openbao:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 128m
+
+  ca:
+    build: *ca-build
+    image: sshca-compose-ca:local
+    env_file:
+      - deploy/compose/ca.env
+    entrypoint: ["/usr/local/bin/ca-entrypoint.sh"]
+    command: ["ca-service"]
+    environment:
+      SSHCA_COMPOSE_RUNTIME_DIR: /run/sshca
+      SSHCA_COMPOSE_POSTGRES_DIR: /run/sshca-postgres
+      SSHCA_COMPOSE_OPENBAO_DIR: /run/sshca-openbao
+      SSHCA_COMPOSE_IDP_DIR: /run/sshca-idp
+    volumes:
+      - ca-secrets:/run/sshca:ro
+      - postgres-secret:/run/sshca-postgres:ro
+      - openbao-token:/run/sshca-openbao:ro
+      - idp-token:/run/sshca-idp:ro
+    depends_on:
+      ca-bootstrap:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      mock-openbao:
+        condition: service_healthy
+      mock-idp:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${SSHCA_COMPOSE_CA_PORT:-8443}:8443"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS --cacert /run/sshca/server-ca.pem https://127.0.0.1:8443/readyz | grep -qx ready"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+    mem_limit: 256m
+
+  target-sshd:
+    build:
+      context: .
+      dockerfile: deploy/compose/target-sshd.Dockerfile
+      args: *build-args
+    image: sshca-compose-target-sshd:local
+    volumes:
+      - ca-trust:/trust:ro
+    depends_on:
+      ca-bootstrap:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${SSHCA_COMPOSE_SSH_PORT:-2222}:22"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 3s
+    restart: unless-stopped
+    mem_limit: 128m
+
+volumes:
+  ca-secrets:
+  ca-trust:
+  postgres-secret:
+  openbao-token:
+  idp-token:
+  postgres-data:
+  openbao-data:

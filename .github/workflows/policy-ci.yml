@@ -2,19 +2,20 @@ name: S3 policy CI
 
 on:
   push:
-    paths:
+    paths: &policy-paths
       - "**/*.go"
       - "go.mod"
       - "go.sum"
       - "internal/store/postgres/migrations/**"
+      - "compose.yaml"
+      - "deploy/compose/**"
+      - "scripts/check_contract_pin.py"
+      - "scripts/**"
+      - ".dockerignore"
+      - ".github/workflows/compose-smoke.yml"
       - ".github/workflows/policy-ci.yml"
   pull_request:
-    paths:
-      - "**/*.go"
-      - "go.mod"
-      - "go.sum"
-      - "internal/store/postgres/migrations/**"
-      - ".github/workflows/policy-ci.yml"
+    paths: *policy-paths
 
 permissions:
   contents: read
