@@ -64,8 +64,9 @@ func runLoad(args []string) int {
 	deviceCACert := fs.String("device-ca-cert", "", "PEM file of the internal device mTLS CA cert")
 	deviceCAKey := fs.String("device-ca-key", "", "PEM file of the internal device mTLS CA key")
 	tokenSecretFile := fs.String("token-hmac-secret-file", "", "file holding the CA device-token HMAC secret")
-	evidenceDir := fs.String("evidence-dir", "", "directory for report.json, summary.txt and WORM exports")
-	workDir := fs.String("work-dir", "", "local temporary work directory recorded in notes")
+	evidenceDir := fs.String("evidence-dir", "", "directory for report.json, summary.txt and per-round WORM/log archives")
+	workDir := fs.String("work-dir", "", "local temporary work directory for per-round staging (cleaned after each round)")
+	adminBin := fs.String("admin-bin", "ca-admin", "external ca-admin CLI used for the controlled bundle/ETag change")
 	gitCommit := fs.String("git-commit", "", "Git commit SHA for the report")
 	contractTag := fs.String("contract-tag", "", "contract tag for the report")
 	postgresDataDir := fs.String("postgres-data-dir", "", "local Postgres data+WAL directory for storage budget sampling")
@@ -73,8 +74,10 @@ func runLoad(args []string) int {
 	quiet := fs.Bool("quiet", false, "suppress progress logs on stderr")
 	var components stringList
 	var tempDirs stringList
+	var logFiles stringList
 	fs.Var(&components, "component", "resource component: name=pid:1,2 or name=self (repeatable)")
 	fs.Var(&tempDirs, "temp-dir", "local temporary directory included in the storage budget (repeatable)")
+	fs.Var(&logFiles, "log-file", "live component log file to archive per round (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -130,6 +133,7 @@ func runLoad(args []string) int {
 		DatabaseURL: *databaseURL, CAURL: strings.TrimRight(*caURL, "/"),
 		ServerCAPEM: serverCAPEM, DeviceCACertPEM: deviceCertPEM, DeviceCAKeyPEM: deviceKeyPEM,
 		TokenSecret: tokenSecret, EvidenceDir: *evidenceDir, WorkDir: *workDir,
+		AdminBinary: *adminBin, LogFiles: logFiles,
 		Components: parsedComponents,
 		Storage: loadtest.StorageConfig{
 			PostgresDataDir: *postgresDataDir, TempDirs: tempDirs, FreeSpacePath: *freeSpacePath,

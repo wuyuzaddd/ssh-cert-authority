@@ -16,21 +16,34 @@ those values, and it does not change the frozen wire contract.
   dump files), pre-seeded pending-approval and status-poll pools, open-loop
   mixed workload at the fixed profile rate, device-signed audit batch uploads
   (batch size from the profile, ≤500), controlled mid-measurement bundle ETag
-  change with 200→304 verification, process/cgroup/storage sampling,
-  streamed WORM export verification (sidecars/manifest/chain/batch signatures/
-  exact sent-event membership), transient-state cleanup/vacuum, and
-  machine-readable `report.json` output.
+  change with 200→304 verification through the external `ca-admin` CLI process
+  (never an in-process domain call), process/cgroup/storage sampling with
+  fail-closed sampling errors, streamed WORM export verification
+  (reusing `worm.VerifyDirectoryFromWithKeys` for sidecars/manifest/chain/
+  batch signatures plus exact sent-event/batch membership), per-round
+  transient-state cleanup/vacuum/checkpoint and local staging removal,
+  deterministic per-round archive manifests, and machine-readable
+  `report.json` output.
 - `scripts/loadtest.sh` — runbook entrypoint. It validates the contract pin,
   builds the CA binaries, starts an ephemeral local-disk Postgres container and
   the T148-compatible dev services (`ca-dev-init` runtime secrets/certs,
   `ca-mock-openbao`, `ca-mock-idp`, `deploy/compose/policy.yaml`), migrates and
   imports the mock CA public key with `ca-admin`, starts the real `ca-service`
-  process over TLS, runs the harness, archives logs/report/WORM evidence, and
-  cleans up containers/processes/local state on success, failure and interrupt.
-  It reuses the T147 bootstrap/CLI path and T148 service behavior but runs the
-  CA/mocks as local binaries with the fixed CPU/memory budgets so the 200k
-  device dataset and 1,000 req/s profile fit the 12-core/8 GiB workstation.
-- `.github/workflows/load-smoke.yml` — PR CI lightweight smoke (`smoke` profile).
+  process over TLS, runs the harness with `--admin-bin`/per-round log paths,
+  archives per-round evidence, and cleans up containers/processes/local state
+  on success, failure and interrupt. It reuses the T147
+  `ca-admin` bootstrap/CLI path, the T148 `ca-dev-init`/mock service binaries
+  and `deploy/compose/policy.yaml`; it runs the CA/mocks as local binaries
+  (not Compose) so the fixed CPU/memory budgets apply on the 12-core/8 GiB
+  workstation and in CI. The harness still drives the real CA over external
+  HTTPS + mTLS and invokes `ca-admin` as an external process for the controlled
+  bundle change.
+- `.github/workflows/load-harness.yml` — shared reusable workflow used by the
+  smoke and CI-scale callers; it records runner hardware into the evidence
+  directory as well as the machine-readable report.
+- `.github/workflows/load-smoke.yml` — PR CI lightweight smoke (`smoke` profile)
+  on **every push and pull_request** (no path filters) plus the real CA
+  HTTP/mTLS integration E2E/failure-path Go test job; it never silently skips.
 - `.github/workflows/load-baseline.yml` — CI 200k-device scale profile (`ci`
   profile), run on pushes to `main`/`integration/s13`, nightly schedule and
   manual dispatch; it never replaces the release full-profile gate.
@@ -56,12 +69,16 @@ POST/s). The remaining non-audit requests are split across the six non-audit
 endpoints by renormalizing the §2.1 weights (30/30/15/10/10/4, sum 99) so the
 total endpoint request rate equals the profile HTTP rate.
 
-Throughput is completed legal requests (audit batches included) divided by the
-fixed measurement window duration (warmup excluded); audit event throughput is
-summed `accepted` receipt events divided by that same window. The separate
-`wall_seconds` field records how long measured requests took to drain after the
-window, without shrinking the throughput denominator; slow completions are
-caught by the latency percentiles and timeout failures.
+Throughput is legal requests completed **within the measured window** (audit
+batches included) divided by the actual measured-window elapsed seconds
+(`actual_seconds`, measured from the warmup end to the actual window close;
+warmup excluded); audit event throughput is the measurement-window `accepted`
+receipt events divided by that same actual elapsed time. A measured request
+that completes after the fixed window closes is classified `post_window`
+(`metrics.post_window`) and excluded from measured legal/success/latency/
+throughput statistics, so a slow drain cannot pass by keeping the configured
+denominator. `wall_seconds` records the total time including post-window drain,
+and post-window unexpected 5xx responses still fail the round.
 
 Assertions implement §4 of the baseline: zero unexpected 5xx, legal success
 rate ≥99.9%, interactive p95/p99 ≤250/500 ms and audit-batch p95/p99
@@ -73,17 +90,16 @@ loss/duplicate/rejected with export/chain/batch-signature verification,
 leaves a non-zero exit status, a report with `findings` and bounded
 `failure_samples`, and logs in the evidence directory.
 
-### Interpretation notes / known contract-to-implementation detail
+### Interpretation notes / contract-to-implementation alignment
 
-- `GET /v1/approvals/pending` is listed with `If-None-Match` in the baseline
-  table, but the frozen `contract-v1.5.0` OpenAPI surface (and current CA
-  handler) has no ETag/304 semantics for that endpoint. The harness sends a
-  conditional header, accepts the documented legal 200 response, verifies the
-  JSON body, and counts 304 correctness strictly for the endpoints that define
-  conditional requests (`GET /v1/ca/public-keys`, `GET /v1/revocations/krl`,
-  `GET /v1/certificates/{request_id}`). It reports
-  `etag.pending_conditional_sent`/`etag.pending_conditional_304` separately so
-  this deviation is visible rather than silently passed off as a 304.
+- `GET /v1/approvals/pending` is a 200 list snapshot in the frozen
+  `contract-v1.5.0` OpenAPI surface and CA handler; it has no ETag/304
+  semantics. The contract baseline (`docs/performance-baseline.md` §2.1/§3/§4
+  docs-only erratum) now documents this explicitly, and the harness sends no
+  `If-None-Match` for that endpoint, asserts a 200 JSON snapshot with
+  `server_time`, and counts 304 correctness strictly for the endpoints that
+  define conditional requests (`GET /v1/ca/public-keys`,
+  `GET /v1/revocations/krl`, `GET /v1/certificates/{request_id}`).
 - Device mTLS certificates and audit migrations use the real CA mTLS/JWT/API
   code paths. The 200k dataset is bulk-loaded with deterministic device keys,
   X.509 certificates and Postgres `COPY`; all active load devices are real
@@ -92,11 +108,35 @@ leaves a non-zero exit status, a report with `findings` and bounded
   evidence directory.
 - The CA service and mocks run with the reference component budgets:
   Postgres `--memory=3g --cpus=4` with local bind-mounted PGDATA/WAL,
-  `GOMAXPROCS=4`/`GOMEMLIMIT=1280MiB` for CA, `GOMAXPROCS=2` for the harness,
-  and `taskset` pinning locally when 12 CPUs are available (CI leaves CPU
-  unrestricted as required by repository CI rules, while Postgres still uses
-  its 4-CPU cgroup quota). Postgres data/WAL are measured from the local work
-  directory; NAS paths are never passed to the storage sampler or Postgres.
+  `GOMAXPROCS=4`/`GOMEMLIMIT=1280MiB` for CA, `GOMAXPROCS=2` for the harness.
+  Locally on 12+ CPUs `taskset` splits CA/harness/mocks across the reference
+  cores; in CI (and on smaller hosts) both mock services are still pinned to
+  **one shared allowed CPU** with `taskset` when available, and each mock has
+  `GOMAXPROCS=1`/`GOMEMLIMIT=192MiB` (combined 384MiB soft target). The sampler
+  monitors both mock PIDs as one `mocks` component and asserts combined peak
+  RSS ≤ 512MiB and CPU ≤ 1 core; CI otherwise leaves CA/harness CPU
+  unrestricted per repository CI rules, while Postgres keeps its 4-CPU cgroup
+  quota. Postgres data/WAL are measured from the local work directory; NAS
+  paths are never passed to the storage sampler or Postgres.
+- Storage sampling is fail-closed: a `WalkDir`/`Info` error, missing directory,
+  `statfs` error, or missing/zero available-space reading is recorded as a
+  violation (`storage.errors`/`storage.free_bytes_valid=false`) and fails the
+  round rather than being ignored.
+- The controlled bundle ETag change invokes the external `ca-admin bundle
+  generate` process with the harness database URL and a per-round local staging
+  output file; it does not call `domain.NewTrustService` in-process as workload
+  behavior. The T148 compose services are the same binaries/config/assets used
+  here, and the T147 `ca-admin` bootstrap path imports the initial mock CA key.
+- `--work-dir` is the local temporary staging root for each round (owned by the
+  harness/runbook): per-round controlled-change outputs are created there and
+  the directory is removed and verified gone at round end (`cleanup.
+  local_stage_removed`); it is not evidence storage and never receives Postgres
+  data/WAL secrets. Evidence/log/WORM paths are under `--evidence-dir` only.
+- Environment assessment: `report.json` records actual CPU cores, memory, swap,
+  kernel, CI/runner identity and an `environment` block comparing them with the
+  12C/8GiB/no-swap reference (`hardware_deviations`, per-axis deviation flags,
+  unchanged-threshold policy). CI hardware differences are therefore visible in
+  the machine-readable report and summary, not only workflow logs.
 
 ## Commands
 
@@ -131,10 +171,23 @@ scripts/loadtest.sh --profile full --rounds 1 --evidence-dir /tmp/t154-full-shor
 The script prints the evidence path and exits non-zero on any assertion or
 infrastructure failure. `report.json` (and `round-N/report.json`) is the
 machine-readable evidence; `summary.txt` is a human summary; `logs/` holds CA,
-mock, migration and Postgres logs; `round-N/worm/` holds the streamed WORM
-JSONL export verified by the harness. `ca-loadtest finalize` merges the
-runner's container/workdir cleanup status into `report.json` after the script
-stops services and removes local state.
+mock, migration and Postgres logs. Each round is archived independently under
+`round-N/`:
+
+- `round-N/worm/` — streamed WORM JSONL export, sidecars and manifest verified
+  by the harness;
+- `round-N/logs/` — per-round slice of the live CA/mock log files with byte
+  counts and SHA-256 in the report/archive;
+- `round-N/report.json` — round metrics/findings/resources/cleanup;
+- `round-N/archive.json` — deterministic manifest with report/WORM/log hashes,
+  WORM file count/bytes, local-stage-removal and transient-row-cleanup fields.
+
+Between rounds the harness truncates transient DB tables, vacuums/checkpoints,
+removes per-round local staging (temporary controlled-bundle outputs), and
+verifies local disk headroom; evidence is only written under the evidence
+directory (NAS or CI artifact for release/CI runs). `ca-loadtest finalize`
+merges the runner's container/workdir cleanup status into `report.json` after
+the script stops services and removes local state.
 
 Sample post-run checks:
 
@@ -162,9 +215,12 @@ jq '.passed, .findings, .rounds[] | {round, passed, metrics: {requests: .metrics
 4. Run the full command above (3 rounds are required for a release full-profile
    claim). For a shorter local sanity run use `--rounds 1` and label the report
    as non-release evidence.
-5. Verify `report.json` has `passed: true`, all three rounds pass independently,
-   `runner_cleanup` shows container/workdir removed and zero leftover
-   processes, and archive the NAS evidence path in the ticket/handoff record.
+5. Verify `report.json` has `passed: true`, all three rounds pass
+   independently, each `round-N/archive.json` exists with matching hashes/logs/
+   WORM, `environment` records actual hardware/deviations (reference should be
+   `meets_reference: true` on the release reference host), `runner_cleanup`
+   shows container/workdir removed and zero leftover processes, and archive the
+   NAS evidence path in the ticket/handoff record.
 
 On failure the script prints component log tails, stops services, removes the
 container and workdir (unless `SSHCA_LOADTEST_KEEP=1` is set explicitly for
@@ -172,6 +228,19 @@ debugging), merges cleanup into the report, and exits non-zero. Do not edit
 thresholds or durations to make a run pass; any environment/hardware deviation
 must be recorded in the report/issue and a contract docs-only revision is
 required before changing the baseline.
+
+### Current evidence status (honest, not a release baseline claim)
+
+- Implementation branch smoke at `5c92cfa`: PASS (pre-review artifact
+  `/mnt/sshca-nas/tmp/sshca-s13/T154-smoke/report.json`).
+- CI-scale (`ci`) at `5c92cfa`: **FAIL** (`T154-ci/report.json` under
+  contention: legal success 13.4%, throughput 33.4 req/s, harness peak CPU
+  2.67 cores over the 2-core budget; audit export incomplete because of failed
+  requests). This is a failure, not a baseline pass.
+- Full profile: **not yet run**; pending T156 / the reference 12C/8G idle
+  environment. Do not claim the capacity baseline is met until a reviewed full
+  profile passes. Post-review reruns are recorded in the ticket/TODO with their
+  exact evidence paths and hashes.
 
 ## Performance-sensitive rerun rule
 

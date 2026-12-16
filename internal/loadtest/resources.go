@@ -90,9 +90,16 @@ type ResourceSampler struct {
 	started        bool
 	stopped        bool
 	storageMetrics StorageMetrics
+	storageErrors  []string
 	sampleEvery    time.Duration
 	storageEvery   time.Duration
 }
+
+// Test seams for failure-path sampling tests. Production uses the OS calls.
+var (
+	walkDirFunc = filepath.WalkDir
+	statfsFunc  = syscall.Statfs
+)
 
 // NewResourceSampler builds a sampler with profile budgets attached to each
 // component by name.
@@ -197,6 +204,7 @@ func (s *ResourceSampler) result() *ResourceMetrics {
 	}
 	s.mu.Lock()
 	storage := s.storageMetrics
+	storage.Errors = append([]string(nil), s.storageErrors...)
 	s.mu.Unlock()
 	metrics.Storage = &storage
 	EvaluateResourceBudgets(s.profile, metrics)
@@ -240,6 +248,12 @@ func EvaluateResourceBudgets(profile BenchmarkProfile, metrics *ResourceMetrics)
 		if st.TotalMax == 0 && (st.PostgresDataMax > 0 || st.TempMax > 0) {
 			st.TotalMax = st.PostgresDataMax + st.TempMax
 		}
+		if len(st.Errors) > 0 {
+			violations = append(violations, fmt.Sprintf("storage: sampler errors: %v", st.Errors))
+		}
+		if !st.FreeBytesValid || st.FreeBytes == 0 {
+			violations = append(violations, "storage: free space could not be determined (missing or zero)")
+		}
 		if st.PostgresDataMax > 0 && st.PostgresDataBytes > st.PostgresDataMax {
 			violations = append(violations, fmt.Sprintf("storage: postgres data+WAL %d bytes exceeds budget %d bytes", st.PostgresDataBytes, st.PostgresDataMax))
 		}
@@ -249,7 +263,7 @@ func EvaluateResourceBudgets(profile BenchmarkProfile, metrics *ResourceMetrics)
 		if st.TotalMax > 0 && st.TotalPeakBytes > st.TotalMax {
 			violations = append(violations, fmt.Sprintf("storage: local total peak %d bytes exceeds budget %d bytes", st.TotalPeakBytes, st.TotalMax))
 		}
-		if st.FreeMin > 0 && st.FreeBytes > 0 && st.FreeBytes < st.FreeMin {
+		if st.FreeBytesValid && st.FreeMin > 0 && st.FreeBytes < st.FreeMin {
 			violations = append(violations, fmt.Sprintf("storage: free space %d bytes is below required %d bytes", st.FreeBytes, st.FreeMin))
 		}
 	} else {
@@ -261,11 +275,25 @@ func EvaluateResourceBudgets(profile BenchmarkProfile, metrics *ResourceMetrics)
 
 func (s *ResourceSampler) sampleStorage() {
 	var pgBytes, tempBytes uint64
+	var errs []string
 	if s.storage.PostgresDataDir != "" {
-		pgBytes = directorySize(s.storage.PostgresDataDir)
+		n, err := directorySize(s.storage.PostgresDataDir)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("postgres data directory %s: %v", s.storage.PostgresDataDir, err))
+		} else {
+			pgBytes = n
+		}
 	}
 	for _, dir := range s.storage.TempDirs {
-		tempBytes += directorySize(dir)
+		if dir == "" {
+			continue
+		}
+		n, err := directorySize(dir)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("temp directory %s: %v", dir, err))
+		} else {
+			tempBytes += n
+		}
 	}
 	freePath := s.storage.FreeSpacePath
 	if freePath == "" {
@@ -275,13 +303,30 @@ func (s *ResourceSampler) sampleStorage() {
 		freePath = s.storage.TempDirs[0]
 	}
 	var free uint64
-	if freePath != "" {
-		if info, err := os.Stat(freePath); err == nil && !info.IsDir() {
-			freePath = filepath.Dir(freePath)
-		}
-		var stat syscall.Statfs_t
-		if err := syscall.Statfs(freePath, &stat); err == nil {
-			free = uint64(stat.Bavail) * uint64(stat.Bsize)
+	freeValid := false
+	if freePath == "" {
+		errs = append(errs, "free-space path is not configured")
+	} else {
+		info, err := os.Stat(freePath)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("stat free-space path %s: %v", freePath, err))
+		} else {
+			if !info.IsDir() {
+				freePath = filepath.Dir(freePath)
+			}
+			var stat syscall.Statfs_t
+			if err := statfsFunc(freePath, &stat); err != nil {
+				errs = append(errs, fmt.Sprintf("statfs free-space path %s: %v", freePath, err))
+			} else if stat.Bavail == 0 || stat.Bsize == 0 {
+				errs = append(errs, fmt.Sprintf("statfs free-space path %s returned zero capacity", freePath))
+			} else {
+				free = uint64(stat.Bavail) * uint64(stat.Bsize)
+				if free == 0 {
+					errs = append(errs, fmt.Sprintf("free space for %s reported zero", freePath))
+				} else {
+					freeValid = true
+				}
+			}
 		}
 	}
 	s.mu.Lock()
@@ -297,30 +342,49 @@ func (s *ResourceSampler) sampleStorage() {
 	if total > st.TotalPeakBytes {
 		st.TotalPeakBytes = total
 	}
-	st.FreeBytes = free
+	if freeValid {
+		st.FreeBytes = free
+		st.FreeBytesValid = true
+	} else if len(errs) > 0 {
+		st.FreeBytes = 0
+		st.FreeBytesValid = false
+	}
+	for _, message := range errs {
+		found := false
+		for _, existing := range s.storageErrors {
+			if existing == message {
+				found = true
+				break
+			}
+		}
+		if !found && len(s.storageErrors) < 50 {
+			s.storageErrors = append(s.storageErrors, message)
+		}
+	}
 }
 
-func directorySize(root string) uint64 {
+func directorySize(root string) (uint64, error) {
 	if root == "" {
-		return 0
+		return 0, nil
 	}
 	var total uint64
-	_ = filepath.WalkDir(root, func(_ string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return nil
+	err := walkDirFunc(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return fmt.Errorf("walk %s: %w", path, walkErr)
 		}
 		info, err := entry.Info()
 		if err != nil {
-			return nil
+			return fmt.Errorf("stat %s: %w", path, err)
 		}
-		if !info.IsDir() {
-			if info.Size() > 0 {
-				total += uint64(info.Size())
-			}
+		if !info.IsDir() && info.Size() > 0 {
+			total += uint64(info.Size())
 		}
 		return nil
 	})
-	return total
+	if err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
 func (s *ResourceSampler) sampleMonitor(monitor *componentMonitor, now time.Time) {
@@ -578,17 +642,92 @@ func readProcInfo(pid int) (procInfo, bool) {
 	return procInfo{pid: pid, ppid: ppid, ticks: utime + stime, rss: rss}, true
 }
 
-// HostInfo records the measured runtime hardware for the report.
+// HostInfo records the measured runtime hardware and runner identity for the
+// report. CPUCores is the effective affinity-aware runtime.NumCPU value.
 type HostInfo struct {
-	CPUCores int    `json:"cpu_cores"`
-	MemoryMB uint64 `json:"memory_mb"`
-	OS       string `json:"os"`
-	Arch     string `json:"arch"`
+	CPUCores     int    `json:"cpu_cores"`
+	AffinityCPUs int    `json:"affinity_cpus"`
+	MemoryMB     uint64 `json:"memory_mb"`
+	SwapMB       uint64 `json:"swap_mb"`
+	OS           string `json:"os"`
+	Arch         string `json:"arch"`
+	Kernel       string `json:"kernel,omitempty"`
+	CI           bool   `json:"ci"`
+	RunnerName   string `json:"runner_name,omitempty"`
+	RunnerOS     string `json:"runner_os,omitempty"`
+	RunnerImage  string `json:"runner_image,omitempty"`
 }
 
-// ReadHostInfo reads static hardware facts without external commands.
+// Reference hardware from contract docs/performance-baseline.md §1.2.
+const (
+	ReferenceCPUCores = 12
+	ReferenceMemoryMB = uint64(8192)
+	ReferenceSwapMB   = uint64(0)
+)
+
+// EnvironmentAssessment compares the actual runner with the reference
+// environment and records deviations in the machine-readable report. Thresholds
+// are never relaxed when the environment differs.
+type EnvironmentAssessment struct {
+	ReferenceCPUCores  int      `json:"reference_cpu_cores"`
+	ReferenceMemoryMB  uint64   `json:"reference_memory_mb"`
+	ReferenceSwapMB    uint64   `json:"reference_swap_mb"`
+	ActualCPUCores     int      `json:"actual_cpu_cores"`
+	ActualMemoryMB     uint64   `json:"actual_memory_mb"`
+	ActualSwapMB       uint64   `json:"actual_swap_mb"`
+	MeetsReference     bool     `json:"meets_reference"`
+	CPUDeviation       bool     `json:"cpu_deviation"`
+	MemoryDeviation    bool     `json:"memory_deviation"`
+	SwapDeviation      bool     `json:"swap_deviation"`
+	HardwareDeviations []string `json:"hardware_deviations,omitempty"`
+	ThresholdPolicy    string   `json:"threshold_policy"`
+}
+
+// AssessEnvironment records hardware deviations from the fixed reference
+// environment. Missing/short readings are deviations, never silently ignored.
+func AssessEnvironment(host HostInfo) EnvironmentAssessment {
+	out := EnvironmentAssessment{
+		ReferenceCPUCores: ReferenceCPUCores,
+		ReferenceMemoryMB: ReferenceMemoryMB,
+		ReferenceSwapMB:   ReferenceSwapMB,
+		ActualCPUCores:    host.CPUCores,
+		ActualMemoryMB:    host.MemoryMB,
+		ActualSwapMB:      host.SwapMB,
+		ThresholdPolicy:   "baseline thresholds unchanged; deviations recorded in report",
+	}
+	if host.CPUCores != ReferenceCPUCores {
+		out.CPUDeviation = true
+		out.HardwareDeviations = append(out.HardwareDeviations,
+			fmt.Sprintf("cpu_cores=%d (reference=%d)", host.CPUCores, ReferenceCPUCores))
+	}
+	if host.MemoryMB != ReferenceMemoryMB {
+		out.MemoryDeviation = true
+		out.HardwareDeviations = append(out.HardwareDeviations,
+			fmt.Sprintf("memory_mb=%d (reference=%d)", host.MemoryMB, ReferenceMemoryMB))
+	}
+	if host.SwapMB != ReferenceSwapMB {
+		out.SwapDeviation = true
+		out.HardwareDeviations = append(out.HardwareDeviations,
+			fmt.Sprintf("swap_mb=%d (reference=%d, no swap required)", host.SwapMB, ReferenceSwapMB))
+	}
+	out.MeetsReference = len(out.HardwareDeviations) == 0
+	return out
+}
+
+// ReadHostInfo reads static hardware/runner facts without external commands.
+// CPUCores is the host logical CPU count from /proc/cpuinfo (not the harness's
+// taskset affinity), while AffinityCPUs records the process affinity.
 func ReadHostInfo() HostInfo {
-	info := HostInfo{CPUCores: runtime.NumCPU(), OS: runtime.GOOS, Arch: runtime.GOARCH}
+	info := HostInfo{
+		CPUCores:     runtime.NumCPU(),
+		AffinityCPUs: runtime.NumCPU(),
+		OS:           runtime.GOOS,
+		Arch:         runtime.GOARCH,
+		CI:           os.Getenv("GITHUB_ACTIONS") == "true" || os.Getenv("CI") != "",
+		RunnerName:   strings.TrimSpace(os.Getenv("RUNNER_NAME")),
+		RunnerOS:     strings.TrimSpace(os.Getenv("RUNNER_OS")),
+		RunnerImage:  strings.TrimSpace(os.Getenv("ImageOS")),
+	}
 	if data, err := os.ReadFile("/proc/cpuinfo"); err == nil {
 		count := 0
 		for _, line := range strings.Split(string(data), "\n") {
@@ -600,16 +739,24 @@ func ReadHostInfo() HostInfo {
 			info.CPUCores = count
 		}
 	}
+	if data, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
+		info.Kernel = strings.TrimSpace(string(data))
+	}
 	if data, err := os.ReadFile("/proc/meminfo"); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
-			if strings.HasPrefix(line, "MemTotal:") {
-				fields := strings.Fields(line)
-				if len(fields) >= 2 {
-					if kb, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
-						info.MemoryMB = kb / 1024
-					}
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			switch fields[0] {
+			case "MemTotal:":
+				if kb, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+					info.MemoryMB = kb / 1024
 				}
-				break
+			case "SwapTotal:":
+				if kb, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+					info.SwapMB = kb / 1024
+				}
 			}
 		}
 	}

@@ -265,10 +265,50 @@ CA_PREFIX=()
 MOCK_PREFIX=()
 HARNESS_PREFIX=()
 PG_CPU_ARGS=(--cpus=4)
-if [ "$is_ci" = "0" ] && [ "$(nproc)" -ge 12 ]; then
-  CA_PREFIX=(taskset -c 0-3)
-  MOCK_PREFIX=(taskset -c 4)
-  HARNESS_PREFIX=(taskset -c 5-6)
+CPUS_OUT="$(python3 - <<'PY'
+import os
+try:
+    cpus = sorted(os.sched_getaffinity(0))
+except Exception:
+    cpus = list(range(os.cpu_count() or 1))
+print(" ".join(str(c) for c in cpus))
+PY
+)"
+read -r -a ALL_CPUS <<< "$CPUS_OUT"
+[ "${#ALL_CPUS[@]}" -ge 1 ] || { echo "loadtest: unable to determine allowed CPUs" >&2; exit 1; }
+cpus_slice() {
+  local start="$1" count="$2" out=()
+  local i
+  for ((i = start; i < start + count && i < ${#ALL_CPUS[@]}; i++)); do
+    out+=("${ALL_CPUS[$i]}")
+  done
+  local IFS=,
+  echo "${out[*]}"
+}
+if command -v taskset >/dev/null 2>&1; then
+  if [ "$is_ci" = "0" ] && [ "${#ALL_CPUS[@]}" -ge 12 ]; then
+    CA_PREFIX=(taskset -c "$(cpus_slice 0 4)")
+    MOCK_PREFIX=(taskset -c "$(cpus_slice 4 1)")
+    HARNESS_PREFIX=(taskset -c "$(cpus_slice 5 2)")
+  else
+    # CI runs without the local CA/harness affinity split, but both mock
+    # services still share one allowed CPU so their combined CPU budget (1 core)
+    # is enforced by affinity as well as GOMAXPROCS=1/sampler assertion.
+    mock_idx=0
+    if [ "${#ALL_CPUS[@]}" -ge 2 ]; then
+      mock_idx=1
+    fi
+    MOCK_PREFIX=(taskset -c "${ALL_CPUS[$mock_idx]}")
+  fi
+else
+  log "taskset not available; mock CPU affinity pinning is skipped on this host"
+fi
+# Mock services share one 1-CPU budget and a combined <=512MiB RSS budget.
+# Each process gets a 192MiB Go soft memory limit (combined 384MiB target) and
+# the sampler asserts their combined RSS stays <=512MiB (mocks=pid:a,b).
+MOCK_GOMEMLIMIT="192MiB"
+if [ "${#MOCK_PREFIX[@]}" -gt 0 ]; then
+  log "mock services share CPU affinity (${MOCK_PREFIX[*]}), GOMEMLIMIT=${MOCK_GOMEMLIMIT} each (combined 384MiB soft limit; sampler cap 512MiB)"
 fi
 
 log "starting local Postgres (data=$WORK/postgres-data, port=$PG_PORT)"
@@ -294,7 +334,7 @@ MOCK_OPENBAO_LISTEN_ADDR="127.0.0.1:${OPENBAO_PORT}" \
 MOCK_OPENBAO_TOKEN_FILE="$WORK/openbao-secret/openbao-token" \
 MOCK_OPENBAO_DATA_DIR="$WORK/mocks/openbao" \
 MOCK_OPENBAO_KEY_NAME=ca \
-  env GOMAXPROCS=1 GOMEMLIMIT=384MiB "${MOCK_PREFIX[@]}" "$BIN_DIR/ca-mock-openbao" \
+  env GOMAXPROCS=1 GOMEMLIMIT="${MOCK_GOMEMLIMIT}" "${MOCK_PREFIX[@]}" "$BIN_DIR/ca-mock-openbao" \
   >"$WORK/logs/mock-openbao.log" 2>&1 &
 OPENBAO_PID=$!
 MOCK_IDP_LISTEN_ADDR="127.0.0.1:${IDP_PORT}" \
@@ -302,7 +342,7 @@ MOCK_IDP_TOKEN_FILE="$WORK/idp-secret/idp-token" \
 MOCK_IDP_GROUPS=team-a \
 MOCK_IDP_CMDB_GROUPS=dev \
 MOCK_IDP_VALUES=environment=compose-dev \
-  env GOMAXPROCS=1 GOMEMLIMIT=384MiB "${MOCK_PREFIX[@]}" "$BIN_DIR/ca-mock-idp" \
+  env GOMAXPROCS=1 GOMEMLIMIT="${MOCK_GOMEMLIMIT}" "${MOCK_PREFIX[@]}" "$BIN_DIR/ca-mock-idp" \
   >"$WORK/logs/mock-idp.log" 2>&1 &
 IDP_PID=$!
 deadline=$((SECONDS + 30))
@@ -314,6 +354,13 @@ until curl -fsS --max-time 2 "http://127.0.0.1:${IDP_PORT}/healthz" 2>/dev/null 
   [ "$SECONDS" -lt "$deadline" ] || fail "mock IdP did not start"
   sleep 0.2
 done
+if [ "${#MOCK_PREFIX[@]}" -gt 0 ] && [ -r "/proc/${OPENBAO_PID}/status" ] && [ -r "/proc/${IDP_PID}/status" ]; then
+  openbao_cpus="$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "/proc/${OPENBAO_PID}/status")"
+  idp_cpus="$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "/proc/${IDP_PID}/status")"
+  if [ -z "$openbao_cpus" ] || [ "$openbao_cpus" != "$idp_cpus" ] || [[ "$openbao_cpus" == *,* ]] || [[ "$openbao_cpus" == *-* ]]; then
+    fail "mock CPU affinity assertion failed (openbao=$openbao_cpus idp=$idp_cpus)"
+  fi
+fi
 
 log "applying migrations and importing the mock CA public key"
 "$BIN_DIR/ca-migrate" >"$WORK/logs/migrate.log" 2>&1 || fail "ca-migrate failed"
@@ -391,6 +438,10 @@ HARNESS_ARGS=(
   --token-hmac-secret-file "$WORK/runtime/token-hmac-secret"
   --evidence-dir "$EVID"
   --work-dir "$WORK"
+  --admin-bin "$BIN_DIR/ca-admin"
+  --log-file "$WORK/logs/ca.log"
+  --log-file "$WORK/logs/mock-openbao.log"
+  --log-file "$WORK/logs/mock-idp.log"
   --git-commit "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
   --contract-tag "$CONTRACT_TAG"
   --postgres-data-dir "$WORK/postgres-data"

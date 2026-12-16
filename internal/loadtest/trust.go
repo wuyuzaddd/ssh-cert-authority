@@ -1,18 +1,17 @@
 package loadtest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"os/exec"
 	"strings"
-	"time"
 
 	contract "sshca.local/contract"
-
-	"github.com/cloudtools/ssh-cert-authority/internal/domain"
-	"github.com/cloudtools/ssh-cert-authority/internal/store/postgres"
 )
 
 // TrustInitial is the observed trust state before the workload starts.
@@ -112,23 +111,72 @@ func FetchTrustInitial(ctx context.Context, client *http.Client, token, caURL st
 	return &TrustInitial{BundleETag: etag, BundleVersion: version, KRLEtag: krlEtag, KRLBytes: len(krlBody)}, nil
 }
 
-// PerformControlledBundleChange advances the bundle through the real trust
-// service (the same operation as `ca-admin bundle generate`), then proves over
-// the external API that the first probe returns 200 + a new ETag/body and the
-// following matching conditional probe returns empty 304.
-func PerformControlledBundleChange(ctx context.Context, store *postgres.Store, client *http.Client, token, caURL, oldETag string) *ETagChangeResult {
+// PerformControlledBundleChange advances the bundle through the external
+// administrative CLI (`ca-admin bundle generate`, the T147/T148 admin seam)
+// rather than calling the in-process domain service, then proves over the
+// external HTTP/mTLS API that the first probe returns 200 + a new ETag/body and
+// the following matching conditional probe returns empty 304.
+func PerformControlledBundleChange(ctx context.Context, adminBinary, databaseURL, stageDir string,
+	client *http.Client, token, caURL, oldETag string) *ETagChangeResult {
 	result := &ETagChangeResult{Attempted: true, OldETag: oldETag}
-	trust := domain.NewTrustService(store, domain.TrustConfig{
-		MaxTTL: time.Hour, ClockSkew: 30 * time.Second,
-	})
-	bundle, err := trust.GenerateBundle(ctx, "loadtest-harness", "controlled ETag change during performance measurement")
-	if err != nil {
-		result.Error = fmt.Sprintf("generate bundle: %v", err)
+	if strings.TrimSpace(adminBinary) == "" {
+		adminBinary = "ca-admin"
+	}
+	if strings.TrimSpace(stageDir) == "" {
+		stageDir = os.TempDir()
+	}
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		result.Error = fmt.Sprintf("create admin staging directory: %v", err)
 		return result
 	}
-	result.NewETag = bundle.ETag
-	if bundle.ETag == "" || bundle.ETag == oldETag {
-		result.Error = fmt.Sprintf("bundle ETag did not change (old=%q new=%q)", oldETag, bundle.ETag)
+	out, err := os.CreateTemp(stageDir, "controlled-bundle-*.json")
+	if err != nil {
+		result.Error = fmt.Sprintf("create controlled bundle output file: %v", err)
+		return result
+	}
+	outputPath := out.Name()
+	if err := out.Close(); err != nil {
+		_ = os.Remove(outputPath)
+		result.Error = fmt.Sprintf("close controlled bundle output file: %v", err)
+		return result
+	}
+	defer func() { _ = os.Remove(outputPath) }()
+
+	cmd := exec.CommandContext(ctx, adminBinary, "--actor", "loadtest-harness", "bundle", "generate",
+		"--output", outputPath, "--reason", "controlled ETag change during performance measurement")
+	env := os.Environ()
+	if databaseURL != "" {
+		filtered := env[:0]
+		for _, kv := range env {
+			if !strings.HasPrefix(kv, "SSHCA_DATABASE_URL=") {
+				filtered = append(filtered, kv)
+			}
+		}
+		env = append(filtered, "SSHCA_DATABASE_URL="+databaseURL)
+	}
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		result.Error = fmt.Sprintf("ca-admin bundle generate failed: %v: %s", err, truncateBody(stderr.Bytes()))
+		return result
+	}
+	var newETag string
+	for _, line := range strings.Split(stdout.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if value, ok := strings.CutPrefix(line, "bundle_etag:"); ok {
+			newETag = strings.TrimSpace(value)
+			break
+		}
+	}
+	if newETag == "" {
+		result.Error = fmt.Sprintf("ca-admin bundle generate did not report bundle_etag: %s", truncateBody(stdout.Bytes()))
+		return result
+	}
+	result.NewETag = newETag
+	if newETag == oldETag {
+		result.Error = fmt.Sprintf("bundle ETag did not change (old=%q new=%q)", oldETag, newETag)
 		return result
 	}
 	status, body, headers, err := doAuthorizedGET(ctx, client, token, strings.TrimRight(caURL, "/")+"/v1/ca/public-keys", "")
@@ -137,8 +185,8 @@ func PerformControlledBundleChange(ctx context.Context, store *postgres.Store, c
 		return result
 	}
 	gotETag := headers.Get("ETag")
-	if status != http.StatusOK || gotETag != bundle.ETag {
-		result.Error = fmt.Sprintf("first probe after change status=%d etag=%q, want 200 etag=%q", status, gotETag, bundle.ETag)
+	if status != http.StatusOK || gotETag != newETag {
+		result.Error = fmt.Sprintf("first probe after change status=%d etag=%q, want 200 etag=%q", status, gotETag, newETag)
 		return result
 	}
 	if _, err := ValidateBundleJSON(body); err != nil {
@@ -146,14 +194,14 @@ func PerformControlledBundleChange(ctx context.Context, store *postgres.Store, c
 		return result
 	}
 	result.First200OK = true
-	status, body, headers, err = doAuthorizedGET(ctx, client, token, strings.TrimRight(caURL, "/")+"/v1/ca/public-keys", bundle.ETag)
+	status, body, headers, err = doAuthorizedGET(ctx, client, token, strings.TrimRight(caURL, "/")+"/v1/ca/public-keys", newETag)
 	if err != nil {
 		result.Error = fmt.Sprintf("conditional probe after change: %v", err)
 		return result
 	}
-	if status != http.StatusNotModified || len(body) != 0 || headers.Get("ETag") != bundle.ETag {
+	if status != http.StatusNotModified || len(body) != 0 || headers.Get("ETag") != newETag {
 		result.Error = fmt.Sprintf("conditional probe after change status=%d body=%d etag=%q, want 304 empty etag=%q",
-			status, len(body), headers.Get("ETag"), bundle.ETag)
+			status, len(body), headers.Get("ETag"), newETag)
 		return result
 	}
 	result.Next304OK = true

@@ -14,38 +14,10 @@ permissions:
 
 jobs:
   load-ci-scale:
-    name: CA load harness CI scale (200k devices, 250 req/s)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      SSHCA_CONTRACT_DIR: ${{ github.workspace }}/.contract
-      SSHCA_LOADTEST_EVIDENCE_DIR: ${{ github.workspace }}/loadtest-evidence
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: wuyuzaddd/ssh-ca-center
-          ref: contract-v1.5.1
-          path: .contract
-      - name: Link pinned contract checkout for CA Go replace
-        run: ln -sfn "$GITHUB_WORKSPACE/.contract" "$GITHUB_WORKSPACE/../sshCA-center"
-      - name: Verify contract checkout pin
-        run: python3 scripts/check_contract_pin.py --contract-dir .contract
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.24.x"
-      - name: Record runner hardware
-        run: |
-          echo "runner_cpus=$(nproc)"
-          free -m
-          df -h /
-      - name: Run CI 200k-device scale load profile
-        run: scripts/loadtest.sh --profile ci --evidence-dir "$SSHCA_LOADTEST_EVIDENCE_DIR"
-      - name: Upload CI scale report, logs and WORM summary
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: load-ci-scale-report
-          path: loadtest-evidence/
-          if-no-files-found: warn
-          retention-days: 30
+    uses: ./.github/workflows/load-harness.yml
+    with:
+      profile: ci
+      job_name: CA load harness CI scale (200k devices, 250 req/s)
+      timeout_minutes: 45
+      artifact_name: load-ci-scale-report
+      retention_days: 30

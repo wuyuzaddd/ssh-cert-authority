@@ -174,22 +174,31 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   `cmd/ca-loadtest` + `internal/loadtest` + `scripts/loadtest.sh` drive the real
   CA over HTTPS/mTLS with deterministic 200k-device bulk seeding, the fixed
   `smoke`/`ci`/`full` profiles from contract `docs/performance-baseline.md`
-  (mixed workload, audit batches ≤500, controlled bundle ETag change,
-  bundle/KRL/status conditional requests), streamed WORM export verification
-  (membership/chain/batch signatures), resource/storage budgets and
-  cleanup/finalize reporting. PR CI runs the lightweight smoke workflow; CI
-  scale runs the 200k medium-load workflow; local/release runbook is
-  `docs/performance-testing.md` (evidence to NAS, Postgres/WAL local). Known
-  contract note: frozen v1.5.0 OpenAPI has no ETag/304 for
-  `GET /v1/approvals/pending`; the harness sends the conditional header,
-  accepts the legal 200, and counts 304 correctness strictly for
-  bundle/KRL/certificate-status endpoints (`etag.pending_conditional_*`).
-  (2026-12-16 T154)
-- [ ] **Approvals pending conditional semantics** — the contract performance
-  table lists `If-None-Match` for `GET /v1/approvals/pending`, but the frozen
-  contract OpenAPI/handler define no ETag/304 for it. Decide a contract
-  revision/implementation follow-up instead of adding undocumented wire
-  behavior; the T154 harness records the deviation explicitly.
+  (mixed workload, audit batches ≤500, controlled bundle ETag change via
+  external `ca-admin`, bundle/KRL/status conditional requests, pending 200
+  snapshot requests), streamed WORM export verification via the shared
+  `worm.VerifyDirectoryFromWithKeys` verifier plus exact membership/chain-head
+  checks, fail-closed resource/storage budgets, per-round WORM/report/log
+  archives, local staging/transient cleanup, environment/hardware-deviation
+  reporting, and external HTTP/mTLS E2E + failure-path tests. PR CI runs the
+  lightweight smoke workflow on every PR and the real CA E2E job; CI scale runs
+  the 200k medium-load workflow; local/release runbook is
+  `docs/performance-testing.md` (evidence to NAS, Postgres/WAL local).
+  **Evidence status (not a capacity baseline claim):** smoke PASS at
+  `5c92cfa` (`/mnt/sshca-nas/tmp/sshca-s13/T154-smoke/report.json`); CI scale
+  **FAILED** at `5c92cfa` under host contention
+  (`/mnt/sshca-nas/tmp/sshca-s13/T154-ci/report.json`: success rate 13.4%,
+  harness peak CPU 2.67 > 2 cores, incomplete audit export); full profile has
+  not been run and remains pending T156/reference 12C/8G idle environment. Do
+  not claim the performance baseline is met until full profile passes.
+  Contract docs-only erratum: `GET /v1/approvals/pending` is a 200 snapshot with
+  no ETag/304 semantics; baseline §2.1/§3/§4 and the harness assert 200-only and
+  the misleading pending conditional metrics/gap were removed. (2026-12-16
+  T154)
+- [x] **Approvals pending conditional semantics** — resolved by the T154
+  contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
+  `GET /v1/approvals/pending` returns a 200 snapshot and does not define
+  `ETag`/`If-None-Match`/304; no wire/API change was made.
 - [ ] **Reverse-proxy mTLS** — revocation requires a peer certificate and
       `cmd/ca-service` verifies it directly. If TLS terminates at a trusted
       reverse proxy, the proxy must forward the verified client certificate and

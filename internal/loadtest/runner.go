@@ -3,9 +3,14 @@ package loadtest
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -28,6 +33,8 @@ type RunConfig struct {
 	TokenSecret     []byte
 	EvidenceDir     string
 	WorkDir         string
+	AdminBinary     string
+	LogFiles        []string
 	Components      []ComponentSpec
 	Storage         StorageConfig
 	GitCommit       string
@@ -50,15 +57,36 @@ func Run(ctx context.Context, cfg *RunConfig) (*Report, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("nil run config")
 	}
-	if cfg.EvidenceDir == "" {
-		return nil, fmt.Errorf("evidence directory is required")
-	}
 	spec, err := ProfileSpec(cfg.ProfileName)
 	if err != nil {
 		return nil, err
 	}
+	return runProfile(ctx, cfg, spec)
+}
+
+// runProfile is Run with an explicit profile; tests use it with a small-scale
+// fixture profile while production code always resolves a fixed profile name.
+func runProfile(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile) (*Report, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("nil run config")
+	}
+	if cfg.EvidenceDir == "" {
+		return nil, fmt.Errorf("evidence directory is required")
+	}
 	if len(cfg.TokenSecret) == 0 || len(cfg.ServerCAPEM) == 0 || len(cfg.DeviceCACertPEM) == 0 || len(cfg.DeviceCAKeyPEM) == 0 {
 		return nil, fmt.Errorf("server CA, device CA and token HMAC secret material are required")
+	}
+	if cfg.WorkDir != "" {
+		if err := os.MkdirAll(cfg.WorkDir, 0o700); err != nil {
+			return nil, fmt.Errorf("create work directory: %w", err)
+		}
+		info, err := os.Stat(cfg.WorkDir)
+		if err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("work directory %s is not a usable directory", cfg.WorkDir)
+		}
+	}
+	if strings.TrimSpace(cfg.AdminBinary) == "" {
+		cfg.AdminBinary = "ca-admin"
 	}
 	ds, err := NewDataset(spec, cfg.DeviceCACertPEM, cfg.DeviceCAKeyPEM)
 	if err != nil {
@@ -86,11 +114,13 @@ func Run(ctx context.Context, cfg *RunConfig) (*Report, error) {
 		components = append(components, ComponentSpec{Name: "harness", Self: true})
 	}
 
+	host := ReadHostInfo()
 	report := &Report{
 		SchemaVersion: ReportSchemaVersion, Ticket: TicketID,
 		GitCommit: cfg.GitCommit, ContractTag: cfg.ContractTag,
 		BaselineDocument: spec.BaselineDocument, BaselineContract: spec.BaselineContract,
-		Tool: "ca-loadtest", Host: ReadHostInfo(), Profile: ProfileSummaryFrom(spec),
+		Tool: "ca-loadtest", Host: host, Environment: AssessEnvironment(host),
+		Profile:         ProfileSummaryFrom(spec),
 		RoundsRequested: rounds, EvidenceDir: cfg.EvidenceDir, Passed: true,
 	}
 	if rounds != spec.Rounds {
@@ -111,6 +141,7 @@ func Run(ctx context.Context, cfg *RunConfig) (*Report, error) {
 	layout := NewWorkloadLayout(ds)
 	decisionCount := DecisionRequestsNeeded(spec)
 	pollCount := PollRequestsNeeded(spec)
+	logOffsets := make(map[string]int64)
 
 	for round := 1; round <= rounds; round++ {
 		if ctx.Err() != nil {
@@ -118,7 +149,7 @@ func Run(ctx context.Context, cfg *RunConfig) (*Report, error) {
 			report.Findings = append(report.Findings, Finding{Code: "CONTEXT_CANCELLED", Message: ctx.Err().Error()})
 			break
 		}
-		rr := runOneRound(ctx, cfg, spec, ds, layout, store, components, round, seedSeconds, decisionCount, pollCount)
+		rr := runOneRound(ctx, cfg, spec, ds, layout, store, components, round, seedSeconds, decisionCount, pollCount, logOffsets)
 		report.Rounds = append(report.Rounds, rr)
 		if !rr.Passed {
 			report.Passed = false
@@ -147,7 +178,7 @@ func Run(ctx context.Context, cfg *RunConfig) (*Report, error) {
 
 func runOneRound(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, ds *Dataset, layout WorkloadLayout,
 	store *postgres.Store, components []ComponentSpec, round int, seedSeconds float64,
-	decisionCount, pollCount int) *RoundReport {
+	decisionCount, pollCount int, logOffsets map[string]int64) *RoundReport {
 	started := time.Now().UTC()
 	pool := store.Pool()
 	rr := &RoundReport{Round: round, StartedAt: started,
@@ -156,15 +187,27 @@ func runOneRound(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, ds 
 			Approvers: layout.ApproverCount, DecisionRequests: decisionCount, PollRequests: pollCount,
 			SeedSeconds: seedSeconds,
 		}}
+	stageDir, stageErr := createRoundStage(cfg.WorkDir, round)
+	stageRemoved := false
+	if stageDir != "" {
+		defer func() {
+			if !stageRemoved {
+				_ = os.RemoveAll(stageDir)
+			}
+		}()
+	}
 	fail := func(code string, err error) *RoundReport {
 		rr.Findings = append(rr.Findings, Finding{Code: code, Message: err.Error()})
 		rr.Passed = false
 		rr.EndedAt = time.Now().UTC()
-		rel, writeErr := WriteRoundReport(cfg.EvidenceDir, round, rr)
-		if writeErr == nil {
-			rr.Artifacts.RoundReport = rel
+		rr.Artifacts.RoundReport = filepath.Join(fmt.Sprintf("round-%d", round), "report.json")
+		if _, writeErr := WriteRoundReport(cfg.EvidenceDir, round, rr); writeErr != nil {
+			rr.Findings = append(rr.Findings, Finding{Code: "REPORT_WRITE_ERROR", Message: writeErr.Error()})
 		}
 		return rr
+	}
+	if stageErr != nil {
+		return fail("HARNESS_ERROR", fmt.Errorf("create round local staging directory: %w", stageErr))
 	}
 
 	nonce := make([]byte, 8)
@@ -186,9 +229,16 @@ func runOneRound(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, ds 
 	if err != nil {
 		resources := sampler.Stop()
 		cleanup := cleanupAndMeasure(ctx, pool)
+		if removeErr := removeRoundStage(stageDir, &stageRemoved); removeErr != nil {
+			cleanup.Errors = append(cleanup.Errors, removeErr.Error())
+			cleanup.Passed = false
+		} else {
+			cleanup.LocalStageRemoved = true
+		}
 		rr.Metrics = &RoundMetrics{Resources: resources, Cleanup: cleanup, Diagnostics: []string{err.Error()}}
 		return fail("HARNESS_SETUP_ERROR", err)
 	}
+	engine.stageDir = stageDir
 	windowSeconds, wallSeconds, runErr := engine.runWorkload(ctx)
 	engine.closeClients()
 	if runErr != nil {
@@ -196,6 +246,11 @@ func runOneRound(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, ds 
 	}
 	metrics := engine.collector.Metrics(windowSeconds)
 	metrics.WallSeconds = wallSeconds
+	if metrics.PostWindow.Requests > 0 {
+		metrics.Diagnostics = append(metrics.Diagnostics,
+			fmt.Sprintf("%d measured requests completed after the measurement window (legal=%d failed=%d); excluded from measured throughput",
+				metrics.PostWindow.Requests, metrics.PostWindow.Legal, metrics.PostWindow.Failed))
+	}
 	etagMetrics, change := engine.trustState.snapshot()
 	metrics.ETag = &etagMetrics
 	metrics.ETagChange = change
@@ -229,12 +284,39 @@ func runOneRound(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, ds 
 	metrics.AuditIntegrity = integrity
 
 	cleanup := cleanupAndMeasure(ctx, pool)
+	if err := removeRoundStage(stageDir, &stageRemoved); err != nil {
+		cleanup.Errors = append(cleanup.Errors, err.Error())
+	} else {
+		cleanup.LocalStageRemoved = true
+	}
+	cleanup.Passed = len(cleanup.Errors) == 0
 	metrics.Cleanup = cleanup
 	metrics.Resources = sampler.Stop()
+	logsDir, archivedLogs, logErr := archiveRoundLogs(cfg.EvidenceDir, round, cfg.LogFiles, logOffsets)
+	if logErr != nil {
+		cleanup.Errors = append(cleanup.Errors, fmt.Sprintf("archive round logs: %v", logErr))
+		cleanup.Passed = false
+	} else if logsDir != "" {
+		rr.Artifacts.LogsDirectory = logsDir
+		rr.Artifacts.LogFiles = archivedLogs
+	}
 
 	findings := Evaluate(spec, metrics)
 	if runErr != nil {
 		findings = append(findings, Finding{Code: "RUN_HARNESS_ERROR", Message: runErr.Error()})
+	}
+	if len(cleanup.Errors) > 0 {
+		// Evaluate already includes CLEANUP when the profile requires cleanup;
+		// keep the explicit finding for rooms where clean assertions are off.
+		foundCleanup := false
+		for _, finding := range findings {
+			if finding.Code == "CLEANUP" {
+				foundCleanup = true
+			}
+		}
+		if !foundCleanup {
+			findings = append(findings, Finding{Code: "CLEANUP", Message: fmt.Sprintf("cleanup failed: %v", cleanup.Errors)})
+		}
 	}
 	metrics.Findings = findings
 	metrics.Passed = len(findings) == 0
@@ -242,11 +324,15 @@ func runOneRound(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, ds 
 	rr.Findings = findings
 	rr.Passed = len(findings) == 0
 	rr.EndedAt = time.Now().UTC()
-	if rel, writeErr := WriteRoundReport(cfg.EvidenceDir, round, rr); writeErr == nil {
-		rr.Artifacts.RoundReport = rel
-	} else {
+	rr.Artifacts.RoundReport = filepath.Join(fmt.Sprintf("round-%d", round), "report.json")
+	rr.Artifacts.ArchiveManifest = filepath.Join(fmt.Sprintf("round-%d", round), "archive.json")
+	if _, writeErr := WriteRoundReport(cfg.EvidenceDir, round, rr); writeErr != nil {
 		rr.Findings = append(rr.Findings, Finding{Code: "REPORT_WRITE_ERROR", Message: writeErr.Error()})
 		rr.Passed = false
+	} else if archiveErr := WriteRoundArchive(cfg.EvidenceDir, round, rr); archiveErr != nil {
+		rr.Findings = append(rr.Findings, Finding{Code: "REPORT_WRITE_ERROR", Message: archiveErr.Error()})
+		rr.Passed = false
+		_, _ = WriteRoundReport(cfg.EvidenceDir, round, rr)
 	}
 	progress(cfg, "round %d %s: requests=%d legal=%d 5xx=%d success=%.5f throughput=%.1f req/s audit=%.1f events/s",
 		round, passLabel(rr.Passed), metrics.TotalRequests, metrics.LegalRequests, metrics.Unexpected5xx,
@@ -279,6 +365,11 @@ func cleanupAndMeasure(ctx context.Context, pool *pgxpool.Pool) *CleanupResult {
 	} else {
 		cleanup.Vacuumed = true
 	}
+	if _, err := pool.Exec(ctx, `CHECKPOINT`); err != nil {
+		cleanup.Errors = append(cleanup.Errors, fmt.Sprintf("checkpoint after cleanup: %v", err))
+	} else {
+		cleanup.Checkpointed = true
+	}
 	after, err := DatabaseSize(ctx, pool)
 	if err != nil {
 		cleanup.Errors = append(cleanup.Errors, fmt.Sprintf("database size after cleanup: %v", err))
@@ -297,6 +388,117 @@ func cleanupAndMeasure(ctx context.Context, pool *pgxpool.Pool) *CleanupResult {
 	}
 	cleanup.Passed = len(cleanup.Errors) == 0
 	return cleanup
+}
+
+func createRoundStage(workDir string, round int) (string, error) {
+	base := workDir
+	if strings.TrimSpace(base) == "" {
+		base = os.TempDir()
+	}
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(base, fmt.Sprintf("round-%d-stage-", round))
+}
+
+func removeRoundStage(stageDir string, removed *bool) error {
+	if stageDir == "" {
+		return nil
+	}
+	if err := os.RemoveAll(stageDir); err != nil {
+		return fmt.Errorf("remove round local staging directory: %w", err)
+	}
+	if _, err := os.Stat(stageDir); !os.IsNotExist(err) {
+		if err != nil {
+			return fmt.Errorf("verify round local staging removal: %w", err)
+		}
+		return fmt.Errorf("round local staging directory still exists: %s", stageDir)
+	}
+	if removed != nil {
+		*removed = true
+	}
+	return nil
+}
+
+// archiveRoundLogs copies the bytes appended to each configured log file since
+// the previous round into evidenceDir/round-N/logs/<name>, computing a SHA-256
+// for each archived slice. This preserves per-round logs without mutating the
+// live process log files.
+func archiveRoundLogs(evidenceDir string, round int, logFiles []string, offsets map[string]int64) (string, []ArchivedFile, error) {
+	if len(logFiles) == 0 {
+		return "", nil, nil
+	}
+	if offsets == nil {
+		offsets = make(map[string]int64)
+	}
+	logsRel := filepath.Join(fmt.Sprintf("round-%d", round), "logs")
+	logsDir := filepath.Join(evidenceDir, logsRel)
+	if err := os.MkdirAll(logsDir, 0o750); err != nil {
+		return "", nil, err
+	}
+	names := make([]string, 0, len(logFiles))
+	unique := make(map[string]bool)
+	for _, source := range logFiles {
+		clean := filepath.Clean(strings.TrimSpace(source))
+		if clean == "" || clean == "." {
+			continue
+		}
+		if unique[clean] {
+			continue
+		}
+		unique[clean] = true
+		names = append(names, clean)
+	}
+	sort.Strings(names)
+	archived := make([]ArchivedFile, 0, len(names))
+	usedNames := make(map[string]bool)
+	for _, source := range names {
+		file, err := os.Open(source)
+		if err != nil {
+			return "", nil, fmt.Errorf("open log %s: %w", source, err)
+		}
+		info, err := file.Stat()
+		if err != nil {
+			file.Close()
+			return "", nil, fmt.Errorf("stat log %s: %w", source, err)
+		}
+		start := offsets[source]
+		if start < 0 || start > info.Size() {
+			start = 0
+		}
+		if _, err := file.Seek(start, io.SeekStart); err != nil {
+			file.Close()
+			return "", nil, fmt.Errorf("seek log %s: %w", source, err)
+		}
+		base := filepath.Base(source)
+		if usedNames[base] {
+			base = fmt.Sprintf("%d-%s", len(usedNames), base)
+		}
+		usedNames[base] = true
+		destPath := filepath.Join(logsDir, base)
+		dest, err := os.OpenFile(destPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+		if err != nil {
+			file.Close()
+			return "", nil, fmt.Errorf("create archived log %s: %w", destPath, err)
+		}
+		hasher := sha256.New()
+		written, copyErr := io.Copy(io.MultiWriter(dest, hasher), file)
+		closeErr := dest.Close()
+		file.Close()
+		if copyErr != nil {
+			return "", nil, fmt.Errorf("archive log %s: %w", source, copyErr)
+		}
+		if closeErr != nil {
+			return "", nil, fmt.Errorf("close archived log %s: %w", destPath, closeErr)
+		}
+		offsets[source] = start + written
+		archived = append(archived, ArchivedFile{
+			Name:   filepath.Join("logs", base),
+			Bytes:  written,
+			SHA256: hex.EncodeToString(hasher.Sum(nil)),
+		})
+	}
+	return logsRel, archived, nil
 }
 
 // ReadEvidenceFile reads a report artifact for tests/tools.

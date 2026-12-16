@@ -15,6 +15,10 @@ type Phase string
 const (
 	PhaseWarmup  Phase = "warmup"
 	PhaseMeasure Phase = "measure"
+	// PhaseDrain is a measured-phase request that completed after the fixed
+	// measurement window closed. It is reported separately and excluded from
+	// measured legal/throughput/latency statistics so a slow drain cannot pass.
+	PhaseDrain Phase = "post_window"
 )
 
 // Observation is one completed (or failed) external HTTP request.
@@ -29,6 +33,9 @@ type Observation struct {
 	Unexpected5xx bool
 	Error         string
 	RequestID     string
+	// CompletedAt is the wall-clock completion time used to classify a request
+	// that finishes after the fixed measurement window as post-window drain.
+	CompletedAt time.Time
 }
 
 // AuditObservation is one POST /v1/audit/events receipt outcome.
@@ -102,18 +109,16 @@ type AuditIntegrity struct {
 
 // ETagMetrics counts conditional-request outcomes for bundle/KRL/status.
 type ETagMetrics struct {
-	Expected304            int      `json:"expected_304"`
-	Got304                 int      `json:"got_304"`
-	Expected200            int      `json:"expected_200"`
-	Got200                 int      `json:"got_200"`
-	ConditionalRequests    int      `json:"conditional_requests"`
-	UnconditionalRequests  int      `json:"unconditional_requests"`
-	PendingConditionalSent int      `json:"pending_conditional_sent"`
-	PendingConditional304  int      `json:"pending_conditional_304"`
-	BundleConditional      int      `json:"bundle_conditional"`
-	KRL                    int      `json:"krl_requests"`
-	StatusConditional      int      `json:"status_conditional"`
-	Violations             []string `json:"violations,omitempty"`
+	Expected304           int      `json:"expected_304"`
+	Got304                int      `json:"got_304"`
+	Expected200           int      `json:"expected_200"`
+	Got200                int      `json:"got_200"`
+	ConditionalRequests   int      `json:"conditional_requests"`
+	UnconditionalRequests int      `json:"unconditional_requests"`
+	BundleConditional     int      `json:"bundle_conditional"`
+	KRL                   int      `json:"krl_requests"`
+	StatusConditional     int      `json:"status_conditional"`
+	Violations            []string `json:"violations,omitempty"`
 }
 
 // ETagChangeResult records the controlled mid-measurement bundle update and
@@ -148,26 +153,32 @@ type ComponentResource struct {
 	Samples      int     `json:"samples"`
 }
 
-// StorageMetrics records local disk usage during the run.
+// StorageMetrics records local disk usage during the run. Sampling errors and
+// a missing/zero free-space reading fail closed (FreeBytesValid=false).
 type StorageMetrics struct {
-	PostgresDataBytes uint64 `json:"postgres_data_bytes"`
-	TempBytes         uint64 `json:"temp_bytes"`
-	TotalPeakBytes    uint64 `json:"total_peak_bytes"`
-	FreeBytes         uint64 `json:"free_bytes_at_end"`
-	PostgresDataMax   uint64 `json:"postgres_data_max_bytes,omitempty"`
-	TempMax           uint64 `json:"temp_max_bytes,omitempty"`
-	TotalMax          uint64 `json:"total_max_bytes,omitempty"`
-	FreeMin           uint64 `json:"free_min_bytes,omitempty"`
+	PostgresDataBytes uint64   `json:"postgres_data_bytes"`
+	TempBytes         uint64   `json:"temp_bytes"`
+	TotalPeakBytes    uint64   `json:"total_peak_bytes"`
+	FreeBytes         uint64   `json:"free_bytes_at_end"`
+	FreeBytesValid    bool     `json:"free_bytes_valid"`
+	PostgresDataMax   uint64   `json:"postgres_data_max_bytes,omitempty"`
+	TempMax           uint64   `json:"temp_max_bytes,omitempty"`
+	TotalMax          uint64   `json:"total_max_bytes,omitempty"`
+	FreeMin           uint64   `json:"free_min_bytes,omitempty"`
+	Errors            []string `json:"errors,omitempty"`
 }
 
-// CleanupResult records transient-state/database cleanup at round end.
+// CleanupResult records transient-state/database/local-stage cleanup at round
+// end.
 type CleanupResult struct {
-	Passed        bool     `json:"passed"`
-	RowsRemoved   int64    `json:"transient_rows_removed"`
-	Vacuumed      bool     `json:"vacuumed"`
-	DBBytesBefore int64    `json:"db_bytes_before"`
-	DBBytesAfter  int64    `json:"db_bytes_after"`
-	Errors        []string `json:"errors,omitempty"`
+	Passed            bool     `json:"passed"`
+	RowsRemoved       int64    `json:"transient_rows_removed"`
+	Vacuumed          bool     `json:"vacuumed"`
+	Checkpointed      bool     `json:"checkpointed"`
+	LocalStageRemoved bool     `json:"local_stage_removed"`
+	DBBytesBefore     int64    `json:"db_bytes_before"`
+	DBBytesAfter      int64    `json:"db_bytes_after"`
+	Errors            []string `json:"errors,omitempty"`
 }
 
 // RequestFailure is a bounded diagnostic sample of failed requests.
@@ -202,6 +213,7 @@ type RoundMetrics struct {
 	InteractiveLatency LatencyMetrics             `json:"interactive_latency_ms"`
 	AuditLatency       LatencyMetrics             `json:"audit_latency_ms"`
 	Warmup             PhaseMetrics               `json:"warmup"`
+	PostWindow         PhaseMetrics               `json:"post_window"`
 	AuditIntegrity     *AuditIntegrity            `json:"audit_integrity,omitempty"`
 	ETag               *ETagMetrics               `json:"etag,omitempty"`
 	ETagChange         *ETagChangeResult          `json:"etag_change,omitempty"`
@@ -245,6 +257,7 @@ type Collector struct {
 	interactiveLat   []float64
 	auditLat         []float64
 	warmup           phaseAccumulator
+	postWindow       phaseAccumulator
 	auditBatches     int
 	auditSent        int64
 	auditAccepted    int64
@@ -266,6 +279,34 @@ func NewCollector(profile BenchmarkProfile) *Collector {
 		warmup: phaseAccumulator{
 			statusCounts: make(map[int]int),
 		},
+		postWindow: phaseAccumulator{
+			statusCounts: make(map[int]int),
+		},
+	}
+}
+
+// ClassifyCompletion maps a measured-phase request that completed after the
+// fixed measurement window to PhaseDrain. Warmup and already-classified
+// requests are unchanged.
+func ClassifyCompletion(phase Phase, completedAt, windowEnd time.Time) Phase {
+	if phase == PhaseMeasure && !windowEnd.IsZero() && completedAt.After(windowEnd) {
+		return PhaseDrain
+	}
+	return phase
+}
+
+func recordPhase(acc *phaseAccumulator, obs Observation) {
+	acc.requests++
+	acc.statusCounts[obs.Status]++
+	if obs.Error != "" {
+		acc.failed++
+	} else if obs.Legal {
+		acc.legal++
+	} else {
+		acc.failed++
+	}
+	if obs.Unexpected5xx {
+		acc.unexpected5xx++
 	}
 }
 
@@ -284,18 +325,11 @@ func (c *Collector) Record(obs Observation) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if obs.Phase == PhaseWarmup {
-		c.warmup.requests++
-		c.warmup.statusCounts[obs.Status]++
-		if obs.Error != "" {
-			c.warmup.failed++
-		} else if obs.Legal {
-			c.warmup.legal++
+	if obs.Phase == PhaseWarmup || obs.Phase == PhaseDrain {
+		if obs.Phase == PhaseWarmup {
+			recordPhase(&c.warmup, obs)
 		} else {
-			c.warmup.failed++
-		}
-		if obs.Unexpected5xx {
-			c.warmup.unexpected5xx++
+			recordPhase(&c.postWindow, obs)
 		}
 		if !obs.Legal && len(c.failures) < maxFailureSamples {
 			c.failures = append(c.failures, RequestFailure{
@@ -363,9 +397,14 @@ func (c *Collector) RecordAudit(obs AuditObservation) {
 			})
 		}
 	}
-	if obs.Phase == PhaseWarmup {
+	switch obs.Phase {
+	case PhaseWarmup:
 		c.warmup.auditBatches++
 		c.warmup.auditAccepted += obs.Accepted
+		return
+	case PhaseDrain:
+		c.postWindow.auditBatches++
+		c.postWindow.auditAccepted += obs.Accepted
 		return
 	}
 	c.measureBatches++
@@ -451,6 +490,15 @@ func (c *Collector) Metrics(actualSeconds float64) *RoundMetrics {
 			AuditBatches:  c.warmup.auditBatches,
 			AuditAccepted: c.warmup.auditAccepted,
 		},
+		PostWindow: PhaseMetrics{
+			Requests:      c.postWindow.requests,
+			Legal:         c.postWindow.legal,
+			Failed:        c.postWindow.failed,
+			Unexpected5xx: c.postWindow.unexpected5xx,
+			StatusCounts:  statusCountsString(c.postWindow.statusCounts),
+			AuditBatches:  c.postWindow.auditBatches,
+			AuditAccepted: c.postWindow.auditAccepted,
+		},
 		AuditIntegrity: &AuditIntegrity{
 			Batches:               c.auditBatches,
 			SentEvents:            c.auditSent,
@@ -515,6 +563,9 @@ func Evaluate(profile BenchmarkProfile, m *RoundMetrics) []Finding {
 	th := profile.Thresholds
 	if m.Unexpected5xx > th.MaxUnexpected5xx {
 		add("UNEXPECTED_5XX", "unexpected 5xx = %d, want <= %d", m.Unexpected5xx, th.MaxUnexpected5xx)
+	}
+	if m.PostWindow.Unexpected5xx > th.MaxUnexpected5xx {
+		add("UNEXPECTED_5XX", "post-window unexpected 5xx = %d, want <= %d", m.PostWindow.Unexpected5xx, th.MaxUnexpected5xx)
 	}
 	if m.SuccessRate < th.MinSuccessRate {
 		add("SUCCESS_RATE", "legal success rate = %.6f, want >= %.6f", m.SuccessRate, th.MinSuccessRate)

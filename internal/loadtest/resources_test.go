@@ -2,9 +2,13 @@ package loadtest
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -54,8 +58,177 @@ func TestResourceSamplerMeasuresSelfAndStorage(t *testing.T) {
 	if metrics.Storage == nil || metrics.Storage.PostgresDataBytes < 4096 || metrics.Storage.TempBytes < 4096 {
 		t.Fatalf("storage metrics = %+v", metrics.Storage)
 	}
+	if !metrics.Storage.FreeBytesValid || metrics.Storage.FreeBytes == 0 {
+		t.Fatalf("free space not recorded as valid: %+v", metrics.Storage)
+	}
 	if !metrics.Passed {
 		t.Fatalf("unexpected violations for tiny self setup: %v", metrics.Violations)
+	}
+}
+
+func TestResourceSamplerFailsClosedOnStorageWriteError(t *testing.T) {
+	profile, _ := ProfileSpec("smoke")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "blob"), make([]byte, 8192), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Use the real sampler with a tight temporary-file budget so the violation
+	// is produced through actual directory sampling, not just a helper call.
+	profile.Budgets.LocalPeakBytes = 1024
+	sampler := NewResourceSampler(profile, []ComponentSpec{
+		{Name: "postgres", Self: true},
+		{Name: "ca", Self: true},
+		{Name: "mocks", Self: true},
+		{Name: "harness", Self: true},
+	}, StorageConfig{PostgresDataDir: dir, TempDirs: []string{dir}, FreeSpacePath: dir})
+	if err := sampler.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	metrics := sampler.Stop()
+	if metrics.Passed {
+		t.Fatal("oversized storage passed through the real sampler")
+	}
+	if metrics.Storage == nil || metrics.Storage.TotalPeakBytes < 8192 {
+		t.Fatalf("sampled storage = %+v", metrics.Storage)
+	}
+	if !strings.Contains(strings.Join(metrics.Violations, ";"), "storage") {
+		t.Fatalf("violations = %v", metrics.Violations)
+	}
+}
+
+func TestStorageSamplerFailsClosedOnWalkAndStatfsErrors(t *testing.T) {
+	profile, _ := ProfileSpec("smoke")
+	dir := t.TempDir()
+	// Missing/unreadable data directory must be recorded fail-closed.
+	missing := filepath.Join(dir, "does-not-exist")
+	sampler := NewResourceSampler(profile, []ComponentSpec{
+		{Name: "postgres", Self: true},
+		{Name: "ca", Self: true},
+		{Name: "mocks", Self: true},
+		{Name: "harness", Self: true},
+	}, StorageConfig{PostgresDataDir: missing, FreeSpacePath: dir})
+	if err := sampler.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	metrics := sampler.Stop()
+	if metrics.Passed || metrics.Storage == nil || len(metrics.Storage.Errors) == 0 {
+		t.Fatalf("missing data directory did not fail closed: %+v", metrics)
+	}
+	if metrics.Storage.FreeBytesValid != true {
+		t.Fatalf("valid free space should still be sampled: %+v", metrics.Storage)
+	}
+
+	// Simulate an unreadable subpath / WalkDir permission error through the
+	// package seam and verify directorySize and the sampler fail closed.
+	originalWalk := walkDirFunc
+	t.Cleanup(func() { walkDirFunc = originalWalk })
+	walkDirFunc = func(root string, fn fs.WalkDirFunc) error {
+		return fn(filepath.Join(root, "unreadable"), nil, errors.New("permission denied"))
+	}
+	if _, err := directorySize(dir); err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("directorySize walk error = %v, want permission denied", err)
+	}
+	sampler = NewResourceSampler(profile, []ComponentSpec{
+		{Name: "postgres", Self: true}, {Name: "ca", Self: true},
+		{Name: "mocks", Self: true}, {Name: "harness", Self: true},
+	}, StorageConfig{PostgresDataDir: dir, FreeSpacePath: dir})
+	if err := sampler.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	metrics = sampler.Stop()
+	if metrics.Passed || metrics.Storage == nil || len(metrics.Storage.Errors) == 0 {
+		t.Fatalf("walk permission error did not fail closed: %+v", metrics)
+	}
+	walkDirFunc = originalWalk
+
+	// Simulate statfs failure and verify FreeBytesValid=false and a violation.
+	originalStatfs := statfsFunc
+	t.Cleanup(func() { statfsFunc = originalStatfs })
+	statfsFunc = func(string, *syscall.Statfs_t) error { return errors.New("statfs unavailable") }
+	sampler = NewResourceSampler(profile, []ComponentSpec{
+		{Name: "postgres", Self: true}, {Name: "ca", Self: true},
+		{Name: "mocks", Self: true}, {Name: "harness", Self: true},
+	}, StorageConfig{PostgresDataDir: dir, FreeSpacePath: dir})
+	if err := sampler.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	metrics = sampler.Stop()
+	if metrics.Passed || metrics.Storage == nil || metrics.Storage.FreeBytesValid || len(metrics.Storage.Errors) == 0 {
+		t.Fatalf("statfs failure did not fail closed: %+v", metrics)
+	}
+	if !strings.Contains(strings.Join(metrics.Violations, ";"), "free space could not be determined") {
+		t.Fatalf("violations = %v", metrics.Violations)
+	}
+}
+
+func TestResourceSamplerCombinesMockBudgets(t *testing.T) {
+	profile, _ := ProfileSpec("smoke")
+	dir := t.TempDir()
+	cmd1 := exec.Command("sleep", "5")
+	cmd2 := exec.Command("sleep", "5")
+	if err := cmd1.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd2.Start(); err != nil {
+		_ = cmd1.Process.Kill()
+		_ = cmd1.Wait()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd1.Process.Kill()
+		_ = cmd2.Process.Kill()
+		_ = cmd1.Wait()
+		_ = cmd2.Wait()
+	})
+	// Force a combined-budget violation to prove both mock PIDs are sampled as
+	// one 1-CPU/0.5GiB-budget component rather than checked independently.
+	profile.Budgets.MocksRSSBytes = 1
+	profile.Budgets.MocksCPUCores = 1
+	sampler := NewResourceSampler(profile, []ComponentSpec{
+		{Name: "postgres", Self: true},
+		{Name: "ca", Self: true},
+		{Name: "mocks", PIDs: []int{cmd1.Process.Pid, cmd2.Process.Pid}},
+		{Name: "harness", Self: true},
+	}, StorageConfig{PostgresDataDir: dir, FreeSpacePath: dir})
+	if err := sampler.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	metrics := sampler.Stop()
+	var mocks *ComponentResource
+	for i := range metrics.Components {
+		if metrics.Components[i].Name == "mocks" {
+			mocks = &metrics.Components[i]
+		}
+	}
+	if mocks == nil || mocks.Samples == 0 || mocks.PeakRSSBytes == 0 {
+		t.Fatalf("combined mocks monitor not sampled: %+v", mocks)
+	}
+	if mocks.MaxRSSBytes != 1 || mocks.MaxCPUCores != 1 {
+		t.Fatalf("mocks budget = rss %d cpu %v", mocks.MaxRSSBytes, mocks.MaxCPUCores)
+	}
+	if metrics.Passed || !strings.Contains(strings.Join(metrics.Violations, ";"), "mocks") {
+		t.Fatalf("combined mock budget violation not recorded: %+v", metrics)
+	}
+}
+
+func TestAssessEnvironmentRecordsReferenceDeviations(t *testing.T) {
+	ref := AssessEnvironment(HostInfo{CPUCores: 12, MemoryMB: 8192, SwapMB: 0})
+	if !ref.MeetsReference || len(ref.HardwareDeviations) != 0 {
+		t.Fatalf("reference environment assessed as deviating: %+v", ref)
+	}
+	ci := AssessEnvironment(HostInfo{CPUCores: 4, MemoryMB: 16384, SwapMB: 2048})
+	if ci.MeetsReference || !ci.CPUDeviation || !ci.MemoryDeviation || !ci.SwapDeviation {
+		t.Fatalf("runner deviations missing: %+v", ci)
+	}
+	joined := strings.Join(ci.HardwareDeviations, "; ")
+	for _, want := range []string{"cpu_cores=4", "memory_mb=16384", "swap_mb=2048"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("deviations %q missing %q", joined, want)
+		}
+	}
+	if ci.ThresholdPolicy == "" {
+		t.Fatal("threshold policy note missing")
 	}
 }
 

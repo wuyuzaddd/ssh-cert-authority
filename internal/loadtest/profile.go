@@ -213,16 +213,3 @@ func (p BenchmarkProfile) EndpointRates() map[Endpoint]float64 {
 	}
 	return rates
 }
-
-// ExpectedAuditBatches returns the planned number of audit batch requests for
-// one phase (warmup or measurement).
-func (p BenchmarkProfile) ExpectedAuditBatches(phase time.Duration) int {
-	rate := p.AuditEventsPerSec / float64(p.AuditBatchSize)
-	return int(rate*phase.Seconds() + 0.5)
-}
-
-// ExpectedRequests returns the planned request count (including audit
-// batches) for one phase.
-func (p BenchmarkProfile) ExpectedRequests(phase time.Duration) int {
-	return int(p.HTTPRate*phase.Seconds() + 0.5)
-}

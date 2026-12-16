@@ -1,6 +1,7 @@
 package loadtest
 
 import (
+	"context"
 	"math"
 	"testing"
 	"time"
@@ -37,6 +38,113 @@ func TestPercentileNearestRank(t *testing.T) {
 	}
 	if got := PercentileNearestRank(big, 99); got != 99 {
 		t.Errorf("p99(1..100) = %v, want 99", got)
+	}
+}
+
+func TestClassifyCompletionMovesPostWindowMeasureToDrain(t *testing.T) {
+	windowEnd := time.Date(2026, 12, 16, 12, 0, 15, 0, time.UTC)
+	if got := ClassifyCompletion(PhaseMeasure, windowEnd, windowEnd); got != PhaseMeasure {
+		t.Fatalf("completion at boundary = %q, want measure", got)
+	}
+	if got := ClassifyCompletion(PhaseMeasure, windowEnd.Add(time.Millisecond), windowEnd); got != PhaseDrain {
+		t.Fatalf("post-window measure = %q, want post_window", got)
+	}
+	if got := ClassifyCompletion(PhaseWarmup, windowEnd.Add(time.Second), windowEnd); got != PhaseWarmup {
+		t.Fatalf("warmup reclassified = %q", got)
+	}
+	if got := ClassifyCompletion(PhaseMeasure, windowEnd.Add(time.Second), time.Time{}); got != PhaseMeasure {
+		t.Fatalf("zero window end reclassified = %q", got)
+	}
+}
+
+func TestCollectorSeparatesPostWindowDrainAndAudit(t *testing.T) {
+	profile, _ := ProfileSpec("smoke")
+	c := NewCollector(profile)
+	c.Record(Observation{Endpoint: EndpointCreate, Phase: PhaseMeasure, Status: 202, Duration: 10 * time.Millisecond, Legal: true})
+	c.Record(Observation{Endpoint: EndpointCreate, Phase: PhaseDrain, Status: 202, Duration: 500 * time.Millisecond, Legal: true})
+	c.RecordAudit(AuditObservation{Phase: PhaseMeasure, SentEvents: 50, Accepted: 50, ReceiptOK: true})
+	c.RecordAudit(AuditObservation{Phase: PhaseDrain, SentEvents: 50, Accepted: 50, ReceiptOK: true})
+	m := c.Metrics(1)
+	if m.TotalRequests != 1 || m.LegalRequests != 1 {
+		t.Fatalf("measured totals = %d/%d, want 1/1", m.TotalRequests, m.LegalRequests)
+	}
+	if m.PostWindow.Requests != 1 || m.PostWindow.Legal != 1 {
+		t.Fatalf("post-window = %+v, want 1/1", m.PostWindow)
+	}
+	if m.InteractiveLatency.Count != 1 || m.InteractiveLatency.MaxMS != 10 {
+		t.Fatalf("interactive latency included drain: %+v", m.InteractiveLatency)
+	}
+	if m.AuditIntegrity.SentEvents != 100 || m.AuditIntegrity.ReceiptAccepted != 100 {
+		t.Fatalf("audit integrity totals = %+v, want 100 total", m.AuditIntegrity)
+	}
+	if m.AuditIntegrity.MeasurementSentEvents != 50 || m.AuditIntegrity.MeasurementAccepted != 50 {
+		t.Fatalf("measurement audit totals = %+v, want 50", m.AuditIntegrity)
+	}
+	if m.PostWindow.AuditBatches != 1 || m.PostWindow.AuditAccepted != 50 {
+		t.Fatalf("post-window audit = %+v", m.PostWindow)
+	}
+}
+
+func TestRunWorkloadSlowDrainCannotPass(t *testing.T) {
+	base, err := ProfileSpec("smoke")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := base
+	spec.Warmup = 10 * time.Millisecond
+	spec.Duration = 100 * time.Millisecond
+	spec.HTTPRate = 100
+	spec.AuditEventsPerSec = 0
+	spec.Weights = map[Endpoint]float64{EndpointCreate: 100}
+	spec.Thresholds.MinHTTPRate = 99
+	spec.Thresholds.MinAuditEventRate = 0
+	spec.Thresholds.EnforceLatency = false
+	spec.Thresholds.RequireAuditExact = false
+	spec.Thresholds.Require304Correct = false
+	spec.Thresholds.RequireETagChange = false
+	spec.Thresholds.RequireResourceCap = false
+	spec.Thresholds.RequireClean = false
+	spec.Thresholds.MaxRequestTimeout = 2 * time.Second
+	engine := &roundEngine{
+		spec:      spec,
+		collector: NewCollector(spec),
+		controlledChangeFn: func(context.Context, time.Time) <-chan struct{} {
+			done := make(chan struct{})
+			close(done)
+			return done
+		},
+	}
+	engine.executeFn = func(_ context.Context, endpoint Endpoint, phase Phase) Observation {
+		time.Sleep(250 * time.Millisecond)
+		return Observation{Endpoint: endpoint, Phase: phase, Status: 202, Duration: 250 * time.Millisecond, Legal: true}
+	}
+	actualSeconds, wallSeconds, err := engine.runWorkload(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := engine.collector.Metrics(actualSeconds)
+	m.WallSeconds = wallSeconds
+	if m.LegalRequests != 0 {
+		t.Fatalf("post-window completions counted as measured legal: %+v", m)
+	}
+	if m.HTTPThroughput != 0 {
+		t.Fatalf("slow drain throughput = %v, want 0", m.HTTPThroughput)
+	}
+	if m.PostWindow.Requests == 0 {
+		t.Fatalf("slow drain produced no post-window requests: %+v", m.PostWindow)
+	}
+	if wallSeconds <= actualSeconds {
+		t.Fatalf("wall %.3fs should exceed actual measured window %.3fs for a slow drain", wallSeconds, actualSeconds)
+	}
+	findings := Evaluate(spec, m)
+	found := false
+	for _, finding := range findings {
+		if finding.Code == "HTTP_THROUGHPUT" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("slow drain findings %+v missing HTTP_THROUGHPUT", findings)
 	}
 }
 

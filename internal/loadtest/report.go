@@ -1,10 +1,14 @@
 package loadtest
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -32,10 +36,35 @@ type ProfileSummary struct {
 	Budgets           Budgets            `json:"budgets"`
 }
 
+// ArchivedFile is one archived per-round log file with its checksum.
+type ArchivedFile struct {
+	Name   string `json:"name"`
+	Bytes  int64  `json:"bytes"`
+	SHA256 string `json:"sha256"`
+}
+
 // Artifacts lists the per-round evidence paths relative to the evidence dir.
 type Artifacts struct {
-	WormDirectory string `json:"worm_directory,omitempty"`
-	RoundReport   string `json:"round_report,omitempty"`
+	WormDirectory   string         `json:"worm_directory,omitempty"`
+	RoundReport     string         `json:"round_report,omitempty"`
+	LogsDirectory   string         `json:"logs_directory,omitempty"`
+	LogFiles        []ArchivedFile `json:"log_files,omitempty"`
+	ArchiveManifest string         `json:"archive_manifest,omitempty"`
+}
+
+// RoundArchive is the deterministic per-round archive manifest written after
+// the report/WORM/logs for that round are closed and flushed.
+type RoundArchive struct {
+	Round                int            `json:"round"`
+	ReportPath           string         `json:"report_path"`
+	ReportSHA256         string         `json:"report_sha256"`
+	WormDirectory        string         `json:"worm_directory"`
+	WormManifestSHA256   string         `json:"worm_manifest_sha256,omitempty"`
+	WormFileCount        int            `json:"worm_file_count"`
+	WormTotalBytes       int64          `json:"worm_total_bytes"`
+	Logs                 []ArchivedFile `json:"logs,omitempty"`
+	LocalStageRemoved    bool           `json:"local_stage_removed"`
+	TransientRowsRemoved int64          `json:"transient_rows_removed"`
 }
 
 // SeedMetrics records dataset preparation timing/counts per round.
@@ -76,23 +105,24 @@ type RunnerCleanup struct {
 
 // Report is the aggregate machine-readable evidence.
 type Report struct {
-	SchemaVersion    string         `json:"schema_version"`
-	Ticket           string         `json:"ticket"`
-	GeneratedAt      time.Time      `json:"generated_at"`
-	GitCommit        string         `json:"git_commit"`
-	ContractTag      string         `json:"contract_tag"`
-	BaselineDocument string         `json:"baseline_document"`
-	BaselineContract string         `json:"baseline_contract"`
-	Tool             string         `json:"tool"`
-	Host             HostInfo       `json:"host"`
-	Profile          ProfileSummary `json:"profile"`
-	RoundsRequested  int            `json:"rounds_requested"`
-	EvidenceDir      string         `json:"evidence_dir"`
-	Passed           bool           `json:"passed"`
-	Findings         []Finding      `json:"findings,omitempty"`
-	Rounds           []*RoundReport `json:"rounds"`
-	Cleanup          *RunnerCleanup `json:"runner_cleanup,omitempty"`
-	Notes            []string       `json:"notes,omitempty"`
+	SchemaVersion    string                `json:"schema_version"`
+	Ticket           string                `json:"ticket"`
+	GeneratedAt      time.Time             `json:"generated_at"`
+	GitCommit        string                `json:"git_commit"`
+	ContractTag      string                `json:"contract_tag"`
+	BaselineDocument string                `json:"baseline_document"`
+	BaselineContract string                `json:"baseline_contract"`
+	Tool             string                `json:"tool"`
+	Host             HostInfo              `json:"host"`
+	Environment      EnvironmentAssessment `json:"environment"`
+	Profile          ProfileSummary        `json:"profile"`
+	RoundsRequested  int                   `json:"rounds_requested"`
+	EvidenceDir      string                `json:"evidence_dir"`
+	Passed           bool                  `json:"passed"`
+	Findings         []Finding             `json:"findings,omitempty"`
+	Rounds           []*RoundReport        `json:"rounds"`
+	Cleanup          *RunnerCleanup        `json:"runner_cleanup,omitempty"`
+	Notes            []string              `json:"notes,omitempty"`
 }
 
 // ProfileSummaryFrom spec builds the report profile block.
@@ -158,6 +188,74 @@ func WriteRoundReport(evidenceDir string, round int, rr *RoundReport) (string, e
 	return rel, nil
 }
 
+// WriteRoundArchive writes round-N/archive.json with deterministic hashes of
+// the archived report, logs and WORM export for that round.
+func WriteRoundArchive(evidenceDir string, round int, rr *RoundReport) error {
+	roundDir := filepath.Join(evidenceDir, fmt.Sprintf("round-%d", round))
+	reportRel := filepath.Join(fmt.Sprintf("round-%d", round), "report.json")
+	reportHash, err := fileSHA256(filepath.Join(evidenceDir, reportRel))
+	if err != nil {
+		return fmt.Errorf("hash round report: %w", err)
+	}
+	archive := RoundArchive{
+		Round:         round,
+		ReportPath:    reportRel,
+		ReportSHA256:  reportHash,
+		WormDirectory: filepath.Join(fmt.Sprintf("round-%d", round), "worm"),
+		Logs:          append([]ArchivedFile(nil), rr.Artifacts.LogFiles...),
+	}
+	if rr.Metrics != nil && rr.Metrics.Cleanup != nil {
+		archive.LocalStageRemoved = rr.Metrics.Cleanup.LocalStageRemoved
+		archive.TransientRowsRemoved = rr.Metrics.Cleanup.RowsRemoved
+	}
+	wormDir := filepath.Join(roundDir, "worm")
+	if info, statErr := os.Stat(wormDir); statErr == nil && info.IsDir() {
+		var paths []string
+		if walkErr := filepath.WalkDir(wormDir, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if !entry.IsDir() {
+				paths = append(paths, path)
+			}
+			return nil
+		}); walkErr != nil {
+			return fmt.Errorf("walk WORM archive: %w", walkErr)
+		}
+		sort.Strings(paths)
+		for _, path := range paths {
+			info, statErr := os.Stat(path)
+			if statErr != nil {
+				return fmt.Errorf("stat WORM archive file: %w", statErr)
+			}
+			archive.WormFileCount++
+			archive.WormTotalBytes += info.Size()
+			if filepath.Base(path) == "manifest.jsonl" {
+				sum, hashErr := fileSHA256(path)
+				if hashErr != nil {
+					return fmt.Errorf("hash WORM manifest: %w", hashErr)
+				}
+				archive.WormManifestSHA256 = sum
+			}
+		}
+	}
+	archiveRel := filepath.Join(fmt.Sprintf("round-%d", round), "archive.json")
+	return WriteJSONAtomic(filepath.Join(evidenceDir, archiveRel), archive)
+}
+
+func fileSHA256(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
 // WriteAggregateReport writes report.json and a human summary.txt.
 func WriteAggregateReport(evidenceDir string, report *Report) error {
 	if err := os.MkdirAll(evidenceDir, 0o750); err != nil {
@@ -196,7 +294,12 @@ func FormatSummary(report *Report) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "T154 load harness report (profile=%s rounds=%d)\n", report.Profile.Name, len(report.Rounds))
 	fmt.Fprintf(&b, "commit=%s contract=%s baseline=%s\n", report.GitCommit, report.ContractTag, report.BaselineDocument)
-	fmt.Fprintf(&b, "host=%d vCPU %d MiB %s/%s\n", report.Host.CPUCores, report.Host.MemoryMB, report.Host.OS, report.Host.Arch)
+	fmt.Fprintf(&b, "host=%d vCPU (affinity=%d) %d MiB swap=%d MiB %s/%s kernel=%s ci=%v runner=%s image=%s\n",
+		report.Host.CPUCores, report.Host.AffinityCPUs, report.Host.MemoryMB, report.Host.SwapMB, report.Host.OS, report.Host.Arch,
+		report.Host.Kernel, report.Host.CI, report.Host.RunnerName, report.Host.RunnerImage)
+	fmt.Fprintf(&b, "environment: reference=%d vCPU/%d MiB/no-swap meets_reference=%v deviations=%v\n",
+		report.Environment.ReferenceCPUCores, report.Environment.ReferenceMemoryMB,
+		report.Environment.MeetsReference, report.Environment.HardwareDeviations)
 	fmt.Fprintf(&b, "overall: %s\n", passLabel(report.Passed))
 	for _, rr := range report.Rounds {
 		fmt.Fprintf(&b, "\nround %d: %s\n", rr.Round, passLabel(rr.Passed))
@@ -207,6 +310,8 @@ func FormatSummary(report *Report) string {
 			}
 			continue
 		}
+		fmt.Fprintf(&b, "  window actual=%.3fs configured=%.1fs wall=%.3fs post_window_requests=%d post_window_legal=%d post_window_5xx=%d\n",
+			m.ActualSeconds, m.ConfiguredSeconds, m.WallSeconds, m.PostWindow.Requests, m.PostWindow.Legal, m.PostWindow.Unexpected5xx)
 		fmt.Fprintf(&b, "  requests=%d legal=%d failed=%d 5xx=%d success=%.6f throughput=%.2f req/s\n",
 			m.TotalRequests, m.LegalRequests, m.FailedRequests, m.Unexpected5xx, m.SuccessRate, m.HTTPThroughput)
 		fmt.Fprintf(&b, "  interactive p50/p95/p99=%.2f/%.2f/%.2f ms; audit p95/p99=%.2f/%.2f ms\n",
@@ -239,8 +344,12 @@ func FormatSummary(report *Report) string {
 			}
 		}
 		if m.Cleanup != nil {
-			fmt.Fprintf(&b, "  cleanup passed=%v vacuum=%v db_before=%d db_after=%d\n",
-				m.Cleanup.Passed, m.Cleanup.Vacuumed, m.Cleanup.DBBytesBefore, m.Cleanup.DBBytesAfter)
+			fmt.Fprintf(&b, "  cleanup passed=%v vacuum=%v checkpoint=%v local_stage_removed=%v db_before=%d db_after=%d\n",
+				m.Cleanup.Passed, m.Cleanup.Vacuumed, m.Cleanup.Checkpointed, m.Cleanup.LocalStageRemoved,
+				m.Cleanup.DBBytesBefore, m.Cleanup.DBBytesAfter)
+		}
+		if rr.Artifacts.ArchiveManifest != "" {
+			fmt.Fprintf(&b, "  archive manifest=%s logs=%d\n", rr.Artifacts.ArchiveManifest, len(rr.Artifacts.LogFiles))
 		}
 		for _, f := range rr.Findings {
 			fmt.Fprintf(&b, "  FINDING %s: %s\n", f.Code, f.Message)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -113,10 +114,10 @@ func ExportAllPending(ctx context.Context, store *postgres.Store, dir string) (i
 	return exportedEvents, exportedFiles, nil
 }
 
-// VerifyRoundAudit streams the exported WORM directory file-by-file (bounded
-// memory even for 1.8M events), verifies sidecars/manifest/chain/batch
-// signatures, and compares exported device-batch members with the exact sent
-// event/batch set.
+// VerifyRoundAudit streams the exported WORM directory through the shared
+// worm.VerifyDirectoryFromWithKeys verifier (sidecars/manifest/chain/batch
+// signatures and record hashes), then compares exported device-batch members
+// with the exact sent event/batch set and the database chain head.
 func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledger *auditLedger,
 	lookup audit.DeviceKeyLookup, base *AuditIntegrity) *AuditIntegrity {
 	out := &AuditIntegrity{}
@@ -140,26 +141,13 @@ func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledge
 		addErr("ledger directed event count %d != receipt sent total %d", len(sentKeys), base.SentEvents)
 	}
 
-	entries, err := os.ReadDir(dir)
+	files, err := worm.VerifyDirectoryFromWithKeys(dir, lookup, audit.GenesisAnchor())
 	if err != nil {
-		addErr("read WORM export directory: %v", err)
+		addErr("verify WORM export directory: %v", err)
+		out.ExportVerified = false
 		return out
 	}
-	manifest, err := worm.LoadManifest(dir)
-	if err != nil {
-		addErr("load WORM manifest: %v", err)
-		return out
-	}
-	if len(manifest.Entries) == 0 && len(entries) > 0 {
-		// LoadManifest returns empty without an index; VerifyDirectory derives
-		// from files. Derive here too for completeness.
-		manifest, err = deriveManifest(dir)
-		if err != nil {
-			addErr("derive WORM manifest: %v", err)
-			return out
-		}
-	}
-	if len(sentKeys) > 0 && len(manifest.Entries) == 0 {
+	if len(sentKeys) > 0 && len(files) == 0 {
 		addErr("sent %d audit events but export directory has no files", len(sentKeys))
 	}
 
@@ -169,32 +157,11 @@ func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledge
 		prevSeq            int64
 		prevHash           = audit.GenesisHash
 		totalFiles         int
-		totalRecords       int
 		deviceEvents       int
 		deviceBatches      int
-		caFiles            = 0
 	)
-	for _, entry := range manifest.Entries {
-		path := dir + "/" + entry.FileName
-		file, err := worm.VerifyFileWithKeys(path, lookup)
-		if err != nil {
-			addErr("verify export file %s: %v", entry.FileName, err)
-			// Continue to surface more evidence, but the result is already failed.
-			continue
-		}
-		if !strings.EqualFold(entry.SHA256, file.Checksum) {
-			addErr("manifest checksum for %s does not match file", entry.FileName)
-		}
-		if err := entry.MatchesHeader(file.Header); err != nil {
-			addErr("manifest entry mismatch for %s: %v", entry.FileName, err)
-		}
+	for _, file := range files {
 		header := file.Header
-		if header.StartSeq != prevSeq+1 {
-			addErr("export chain gap at %s: start_seq=%d want %d", entry.FileName, header.StartSeq, prevSeq+1)
-		}
-		if header.PrevRecordHash != prevHash {
-			addErr("export chain break at %s: prev_record_hash=%s want %s", entry.FileName, header.PrevRecordHash, prevHash)
-		}
 		prevSeq = header.EndSeq
 		prevHash = header.HeadHash
 		totalFiles++
@@ -212,24 +179,19 @@ func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledge
 					EventID string `json:"EventID"`
 				}
 				if err := json.Unmarshal(record.Event, &event); err != nil {
-					addErr("decode exported event in %s: %v", entry.FileName, err)
+					addErr("decode exported event in %s: %v", filepath.Base(file.Path), err)
 					continue
 				}
 				key, err := parseUUIDKey(event.EventID)
 				if err != nil {
-					addErr("exported event ID invalid in %s: %v", entry.FileName, err)
+					addErr("exported event ID invalid in %s: %v", filepath.Base(file.Path), err)
 					continue
 				}
 				exportedDeviceKeys = append(exportedDeviceKeys, key)
 				deviceEvents++
-				totalRecords++
 			}
-		} else {
-			caFiles++
-			totalRecords += len(file.Records)
 		}
 	}
-	_ = caFiles
 	for batchID := range sentBatches {
 		if _, ok := exportedBatches[batchID]; !ok {
 			addErr("sent batch %s missing from export", batchID)
@@ -241,8 +203,8 @@ func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledge
 
 	// Compare exported vs sent device event multiset.
 	sortUUIDKeys(exportedDeviceKeys)
-	exportedUnique, exportedDups := uniqueUUIDKeys(exportedDeviceKeys)
-	missing, extra := compareUUIDKeySets(sentKeysSorted, sentUnique, exportedDeviceKeys, exportedUnique)
+	_, exportedDups := uniqueUUIDKeys(exportedDeviceKeys)
+	missing, extra := compareUUIDKeySets(sentKeysSorted, exportedDeviceKeys)
 	out.ExportFiles = totalFiles
 	out.ExportDeviceBatches = deviceBatches
 	out.ExportDeviceEvents = int64(deviceEvents)
@@ -261,7 +223,9 @@ func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledge
 
 	var headSeq int64
 	var headHash string
-	if err := pool.QueryRow(ctx, `SELECT last_seq, last_hash FROM audit_chain WHERE id = 1`).Scan(&headSeq, &headHash); err != nil {
+	if pool == nil {
+		addErr("read audit chain head: database pool is unavailable")
+	} else if err := pool.QueryRow(ctx, `SELECT last_seq, last_hash FROM audit_chain WHERE id = 1`).Scan(&headSeq, &headHash); err != nil {
 		addErr("read audit chain head: %v", err)
 	} else {
 		out.ChainHeadSeq = headSeq
@@ -272,37 +236,6 @@ func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledge
 	}
 	out.ExportVerified = len(out.Errors) == 0
 	return out
-}
-
-func deriveManifest(dir string) (*worm.Manifest, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	manifest := &worm.Manifest{}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasPrefix(name, "audit-v1-") || !strings.HasSuffix(name, ".jsonl") {
-			continue
-		}
-		path := dir + "/" + name
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return nil, err
-		}
-		sum := audit.SHA256Hex(raw)
-		firstLine := raw
-		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
-			firstLine = raw[:idx]
-		}
-		var header audit.ExportHeader
-		if err := json.Unmarshal(firstLine, &header); err != nil {
-			return nil, fmt.Errorf("decode header of %s: %w", name, err)
-		}
-		manifest.Upsert(worm.EntryFromHeader(name, sum, header))
-	}
-	manifest.Sort()
-	return manifest, nil
 }
 
 func sortUUIDKeys(keys []uuidKey) {
@@ -324,48 +257,38 @@ func uniqueUUIDKeys(sorted []uuidKey) (unique int, duplicates int) {
 	return unique, duplicates
 }
 
-func compareUUIDKeySets(sent []uuidKey, sentUnique int, exported []uuidKey, exportedUnique int) (missing int, extra int) {
+func compareUUIDKeySets(sent []uuidKey, exported []uuidKey) (missing int, extra int) {
 	i, j := 0, 0
-	for i < len(sent) {
-		// skip duplicates in sent for set comparison
-		if i > 0 && sent[i] == sent[i-1] {
+	for i < len(sent) || j < len(exported) {
+		for i > 0 && i < len(sent) && sent[i] == sent[i-1] {
 			i++
-			continue
 		}
-		for j < len(exported) && j > 0 && exported[j] == exported[j-1] {
+		for j > 0 && j < len(exported) && exported[j] == exported[j-1] {
 			j++
 		}
-		if j >= len(exported) {
-			missing++
-			i++
-			continue
-		}
-		if j > 0 && exported[j] == exported[j-1] {
-			j++
-			continue
-		}
-		cmp := bytes.Compare(sent[i][:], exported[j][:])
 		switch {
-		case cmp == 0:
-			i++
+		case i >= len(sent) && j >= len(exported):
+			return missing, extra
+		case i >= len(sent):
+			extra++
 			j++
-		case cmp < 0:
+		case j >= len(exported):
 			missing++
 			i++
 		default:
-			extra++
-			j++
+			cmp := bytes.Compare(sent[i][:], exported[j][:])
+			switch {
+			case cmp == 0:
+				i++
+				j++
+			case cmp < 0:
+				missing++
+				i++
+			default:
+				extra++
+				j++
+			}
 		}
 	}
-	for j < len(exported) {
-		if j > 0 && exported[j] == exported[j-1] {
-			j++
-			continue
-		}
-		extra++
-		j++
-	}
-	_ = sentUnique
-	_ = exportedUnique
 	return missing, extra
 }

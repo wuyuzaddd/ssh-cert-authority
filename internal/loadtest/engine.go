@@ -83,6 +83,13 @@ type roundEngine struct {
 	auditBatchSeq   atomic.Uint64
 	clients         []*http.Client
 	manager         *devicetoken.Manager
+	stageDir        string
+	windowEnd       time.Time
+	// Test seams: production leaves these nil and uses executeRequest /
+	// startControlledETagChange. They let engine tests drive slow-drain and
+	// controlled-change failure paths without internal service calls.
+	executeFn          func(context.Context, Endpoint, Phase) Observation
+	controlledChangeFn func(context.Context, time.Time) <-chan struct{}
 }
 
 func newRoundEngine(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, ds *Dataset, layout WorkloadLayout,
@@ -194,24 +201,33 @@ func (e *roundEngine) nextSeq(endpoint Endpoint) uint64 {
 }
 
 func (e *roundEngine) execute(ctx context.Context, endpoint Endpoint, phase Phase) Observation {
-	switch endpoint {
-	case EndpointCreate:
-		return e.createRequest(ctx, phase)
-	case EndpointStatus:
-		return e.statusRequest(ctx, phase)
-	case EndpointPending:
-		return e.pendingRequest(ctx, phase)
-	case EndpointDecision:
-		return e.decisionRequest(ctx, phase)
-	case EndpointBundle:
-		return e.trustRequest(ctx, phase, EndpointBundle)
-	case EndpointKRL:
-		return e.trustRequest(ctx, phase, EndpointKRL)
-	case EndpointAudit:
-		return e.auditRequest(ctx, phase)
-	default:
-		return Observation{Endpoint: endpoint, Phase: phase, Error: "unknown endpoint"}
+	var obs Observation
+	if e.executeFn != nil {
+		obs = e.executeFn(ctx, endpoint, phase)
+	} else {
+		switch endpoint {
+		case EndpointCreate:
+			obs = e.createRequest(ctx, phase)
+		case EndpointStatus:
+			obs = e.statusRequest(ctx, phase)
+		case EndpointPending:
+			obs = e.pendingRequest(ctx, phase)
+		case EndpointDecision:
+			obs = e.decisionRequest(ctx, phase)
+		case EndpointBundle:
+			obs = e.trustRequest(ctx, phase, EndpointBundle)
+		case EndpointKRL:
+			obs = e.trustRequest(ctx, phase, EndpointKRL)
+		case EndpointAudit:
+			obs = e.auditRequest(ctx, phase)
+		default:
+			obs = Observation{Endpoint: endpoint, Phase: phase, Error: "unknown endpoint"}
+		}
 	}
+	if obs.CompletedAt.IsZero() {
+		obs.CompletedAt = time.Now().UTC()
+	}
+	return obs
 }
 
 func doHTTP(ctx context.Context, client *http.Client, method, rawURL, token, idempotencyKey string, headers map[string]string, body []byte) (int, []byte, http.Header, error) {
@@ -398,8 +414,10 @@ func (e *roundEngine) pendingRequest(ctx context.Context, phase Phase) Observati
 	seq := e.nextSeq(EndpointPending)
 	idx := int(seq) % len(e.approverRuntime)
 	rt := e.approverRuntime[idx]
-	headers := map[string]string{"If-None-Match": `"loadtest-pending-cache"`}
-	status, body, _, err := doHTTP(ctx, rt.client, http.MethodGet, e.cfg.CAURL+"/v1/approvals/pending?limit=20", rt.approverToken, "", headers, nil)
+	// The frozen contract defines GET /v1/approvals/pending as a 200 snapshot
+	// response with no ETag/If-None-Match semantics (docs/performance-baseline
+	// erratum); assert the documented 200 response only.
+	status, body, _, err := doHTTP(ctx, rt.client, http.MethodGet, e.cfg.CAURL+"/v1/approvals/pending?limit=20", rt.approverToken, "", nil, nil)
 	duration := time.Since(start)
 	obs := Observation{Endpoint: EndpointPending, Phase: phase, Status: status, Duration: duration}
 	if err != nil {
@@ -407,34 +425,15 @@ func (e *roundEngine) pendingRequest(ctx context.Context, phase Phase) Observati
 		return obs
 	}
 	obs.Unexpected5xx = status >= 500 && status <= 599
-	if status == http.StatusNotModified {
-		if len(body) != 0 {
-			obs.Error = "pending 304 carried a body"
-			return obs
-		}
-		obs.Legal = true
-		if phase == PhaseMeasure {
-			e.trustState.metricMu.Lock()
-			e.trustState.metrics.PendingConditionalSent++
-			e.trustState.metrics.PendingConditional304++
-			e.trustState.metricMu.Unlock()
-		}
-		return obs
-	}
 	var list struct {
 		Items      []json.RawMessage `json:"items"`
 		ServerTime string            `json:"server_time"`
 	}
 	if status != http.StatusOK || json.Unmarshal(body, &list) != nil || list.ServerTime == "" {
-		obs.Error = fmt.Sprintf("pending list status=%d body=%s", status, truncateBody(body))
+		obs.Error = fmt.Sprintf("pending snapshot expected 200 list with server_time, got status=%d body=%s", status, truncateBody(body))
 		return obs
 	}
 	obs.Legal = true
-	if phase == PhaseMeasure {
-		e.trustState.metricMu.Lock()
-		e.trustState.metrics.PendingConditionalSent++
-		e.trustState.metricMu.Unlock()
-	}
 	return obs
 }
 
@@ -602,6 +601,11 @@ func (e *roundEngine) recordTrustSpecific(endpoint Endpoint, conditional bool) {
 	}
 }
 
+func (e *roundEngine) recordAudit(phase Phase, completedAt time.Time, auditObs AuditObservation) {
+	auditObs.Phase = ClassifyCompletion(phase, completedAt, e.windowEnd)
+	e.collector.RecordAudit(auditObs)
+}
+
 func (e *roundEngine) auditRequest(ctx context.Context, phase Phase) Observation {
 	start := time.Now()
 	seq := e.auditBatchSeq.Add(1) - 1
@@ -609,24 +613,27 @@ func (e *roundEngine) auditRequest(ctx context.Context, phase Phase) Observation
 	rt := e.auditRuntime[idx]
 	payload, err := e.auditBuilders[idx].Build(seq, e.spec.AuditBatchSize, time.Now().UTC())
 	if err != nil {
-		obs := Observation{Endpoint: EndpointAudit, Phase: phase, Duration: time.Since(start), Error: "build batch: " + err.Error()}
-		e.collector.RecordAudit(AuditObservation{Phase: phase, ReceiptOK: false, Error: obs.Error})
+		completed := time.Now().UTC()
+		obs := Observation{Endpoint: EndpointAudit, Phase: phase, Duration: time.Since(start), Error: "build batch: " + err.Error(), CompletedAt: completed}
+		e.recordAudit(phase, completed, AuditObservation{ReceiptOK: false, Error: obs.Error})
 		return obs
 	}
 	if err := e.ledger.Add(payload); err != nil {
-		obs := Observation{Endpoint: EndpointAudit, Phase: phase, Duration: time.Since(start), Error: "ledger add: " + err.Error()}
-		e.collector.RecordAudit(AuditObservation{Phase: phase, ReceiptOK: false, Error: obs.Error})
+		completed := time.Now().UTC()
+		obs := Observation{Endpoint: EndpointAudit, Phase: phase, Duration: time.Since(start), Error: "ledger add: " + err.Error(), CompletedAt: completed}
+		e.recordAudit(phase, completed, AuditObservation{ReceiptOK: false, Error: obs.Error})
 		return obs
 	}
 	idem := "load-audit-" + payload.BatchID
 	status, body, _, reqErr := doHTTP(ctx, rt.client, http.MethodPost, e.cfg.CAURL+"/v1/audit/events", rt.token, idem, nil, payload.Body)
 	duration := time.Since(start)
-	obs := Observation{Endpoint: EndpointAudit, Phase: phase, Status: status, Duration: duration}
-	auditObs := AuditObservation{Phase: phase, SentEvents: len(payload.EventIDs), ReceiptOK: false}
+	completed := time.Now().UTC()
+	obs := Observation{Endpoint: EndpointAudit, Phase: phase, Status: status, Duration: duration, CompletedAt: completed}
+	auditObs := AuditObservation{SentEvents: len(payload.EventIDs), ReceiptOK: false}
 	if reqErr != nil {
 		obs.Error = reqErr.Error()
 		auditObs.Error = obs.Error
-		e.collector.RecordAudit(auditObs)
+		e.recordAudit(phase, completed, auditObs)
 		return obs
 	}
 	obs.Unexpected5xx = status >= 500 && status <= 599
@@ -654,11 +661,14 @@ func (e *roundEngine) auditRequest(ctx context.Context, phase Phase) Observation
 		}
 		auditObs.Error = obs.Error
 	}
-	e.collector.RecordAudit(auditObs)
+	e.recordAudit(phase, completed, auditObs)
 	return obs
 }
 
 func (e *roundEngine) startControlledETagChange(ctx context.Context, changeAt time.Time) <-chan struct{} {
+	if e.controlledChangeFn != nil {
+		return e.controlledChangeFn(ctx, changeAt)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -672,7 +682,8 @@ func (e *roundEngine) startControlledETagChange(ctx context.Context, changeAt ti
 		e.trustState.mu.Lock()
 		defer e.trustState.mu.Unlock()
 		rt := e.trustRuntime[0]
-		result := PerformControlledBundleChange(ctx, e.store, rt.client, rt.token, e.cfg.CAURL, e.trustState.bundleETag)
+		result := PerformControlledBundleChange(ctx, e.cfg.AdminBinary, e.cfg.DatabaseURL, e.stageDir,
+			rt.client, rt.token, e.cfg.CAURL, e.trustState.bundleETag)
 		if result.NewETag != "" {
 			e.trustState.bundleETag = result.NewETag
 		}
@@ -719,18 +730,35 @@ func waitUntil(ctx context.Context, target time.Time) bool {
 	}
 }
 
-// runWorkload executes the warmup and measured profile, returning wall seconds
-// of the measured window.
+// runWorkload executes the warmup and measured profile. It returns the actual
+// measured-window elapsed seconds (used as the throughput denominator) and the
+// wall seconds including post-window drain. Requests completing after the fixed
+// measurement window are classified as PhaseDrain and excluded from measured
+// legal/throughput/latency statistics.
 func (e *roundEngine) runWorkload(ctx context.Context) (float64, float64, error) {
 	rates := e.spec.EndpointRates()
 	warmupSeconds := e.spec.Warmup.Seconds()
 	durationSeconds := e.spec.Duration.Seconds()
 	t0 := time.Now().UTC().Add(100 * time.Millisecond)
 	warmupEnd := t0.Add(e.spec.Warmup)
+	windowEnd := warmupEnd.Add(e.spec.Duration)
+	e.windowEnd = windowEnd
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	changeDone := e.startControlledETagChange(runCtx, warmupEnd.Add(e.spec.Duration/2))
+
+	recordWithPhase := func(obs Observation) {
+		obs.Phase = ClassifyCompletion(obs.Phase, obs.CompletedAt, e.windowEnd)
+		if obs.Phase == PhaseDrain && obs.CompletedAt.IsZero() {
+			obs.CompletedAt = time.Now().UTC()
+		}
+		e.collector.Record(obs)
+	}
+	recordAuditWithPhase := func(obs AuditObservation, completedAt time.Time) {
+		obs.Phase = ClassifyCompletion(obs.Phase, completedAt, e.windowEnd)
+		e.collector.RecordAudit(obs)
+	}
 
 	var schedulerWG sync.WaitGroup
 	var workerWG sync.WaitGroup
@@ -752,15 +780,16 @@ func (e *roundEngine) runWorkload(ctx context.Context) (float64, float64, error)
 				defer workerWG.Done()
 				for phase := range queue {
 					if runCtx.Err() != nil {
-						obs := Observation{Endpoint: endpoint, Phase: phase, Error: "measurement_drain_timeout"}
-						e.collector.Record(obs)
+						completed := time.Now().UTC()
+						obs := Observation{Endpoint: endpoint, Phase: phase, Error: "measurement_drain_timeout", CompletedAt: completed}
+						recordWithPhase(obs)
 						if endpoint == EndpointAudit {
-							e.collector.RecordAudit(AuditObservation{Phase: phase, ReceiptOK: false, Error: obs.Error})
+							recordAuditWithPhase(AuditObservation{Phase: phase, ReceiptOK: false, Error: obs.Error}, completed)
 						}
 						continue
 					}
 					obs := e.execute(runCtx, endpoint, phase)
-					e.collector.Record(obs)
+					recordWithPhase(obs)
 				}
 			}(endpoint, queue)
 		}
@@ -779,10 +808,11 @@ func (e *roundEngine) runWorkload(ctx context.Context) (float64, float64, error)
 					case <-runCtx.Done():
 						return false
 					default:
-						obs := Observation{Endpoint: endpoint, Phase: phase, Error: "scheduler_queue_full"}
-						e.collector.Record(obs)
+						completed := time.Now().UTC()
+						obs := Observation{Endpoint: endpoint, Phase: phase, Error: "scheduler_queue_full", CompletedAt: completed}
+						recordWithPhase(obs)
 						if endpoint == EndpointAudit {
-							e.collector.RecordAudit(AuditObservation{Phase: phase, ReceiptOK: false, Error: obs.Error})
+							recordAuditWithPhase(AuditObservation{Phase: phase, ReceiptOK: false, Error: obs.Error}, completed)
 						}
 					}
 				}
@@ -794,9 +824,20 @@ func (e *roundEngine) runWorkload(ctx context.Context) (float64, float64, error)
 			dispatch(measureCount, warmupEnd, PhaseMeasure)
 		}(endpoint, rate, warmupCount, measureCount, queue)
 	}
-	// Wait for schedulers to finish dispatching, then let workers drain.
-	// The measure window closes when all measured requests finish.
+	// Schedulers finish dispatching at the end of the nominal measured window.
+	// Actual elapsed time is measured from the nominal warmup end to the later
+	// of the scheduled window end and the actual scheduler completion, so a
+	// delayed dispatch cannot shrink the throughput denominator.
 	schedulerWG.Wait()
+	schedulerDone := time.Now().UTC()
+	actualWindowEnd := windowEnd
+	if schedulerDone.After(actualWindowEnd) {
+		actualWindowEnd = schedulerDone
+	}
+	actualSeconds := actualWindowEnd.Sub(warmupEnd).Seconds()
+	if actualSeconds <= 0 {
+		actualSeconds = durationSeconds
+	}
 	workersDone := make(chan struct{})
 	go func() {
 		workerWG.Wait()
@@ -815,17 +856,11 @@ func (e *roundEngine) runWorkload(ctx context.Context) (float64, float64, error)
 	}
 	<-changeDone
 	wallEnd := time.Now().UTC()
-	// Throughput uses the fixed measurement window from the end of warmup to
-	// the scheduled end of the profile. Requests are dispatched at the fixed
-	// open-loop times inside that window; latency thresholds (not a shrinking
-	// denominator) judge slow completions, while drain/finish wall time is
-	// recorded separately in wall_seconds.
-	windowSeconds := durationSeconds
 	wallSeconds := wallEnd.Sub(warmupEnd).Seconds()
 	if wallSeconds > durationSeconds+1.0 {
 		e.collector.AddDiagnostic("measurement requests drained %.3fs past the %.1fs window", wallSeconds-durationSeconds, durationSeconds)
 	}
-	return windowSeconds, wallSeconds, nil
+	return actualSeconds, wallSeconds, nil
 }
 
 func maxInt(a, b int) int {
