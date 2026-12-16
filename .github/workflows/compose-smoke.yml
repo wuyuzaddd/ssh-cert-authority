@@ -9,6 +9,8 @@ on:
       - "compose.yaml"
       - "deploy/compose/**"
       - "scripts/compose-smoke.sh"
+      - "scripts/compose-e2e.sh"
+      - "scripts/compose_e2e.py"
       - "scripts/check_contract_pin.py"
       - ".dockerignore"
       - ".github/workflows/compose-smoke.yml"
@@ -21,7 +23,7 @@ permissions:
 jobs:
   compose-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       # Fixed loopback-only ports on the isolated GitHub-hosted runner avoid
       # the bind/close port-allocation race. Local runs can override any port
@@ -31,6 +33,7 @@ jobs:
       SSHCA_COMPOSE_OPENBAO_PORT: "28201"
       SSHCA_COMPOSE_IDP_PORT: "28081"
       SSHCA_COMPOSE_SSH_PORT: "22222"
+      SSHCA_COMPOSE_HOP_SSH_PORT: "22223"
     steps:
       - uses: actions/checkout@v4
       # The CA module imports the frozen contract models via the sibling
@@ -49,3 +52,7 @@ jobs:
         run: scripts/compose-smoke.sh
       - name: Compose smoke repeatability (second fresh deployment)
         run: scripts/compose-smoke.sh
+      - name: Compose core E2E (DIRECT, TransportHop, degraded app context, two-person, Single-Device Mode)
+        run: scripts/compose-e2e.sh
+      - name: Compose core E2E repeatability (second fresh deployment)
+        run: scripts/compose-e2e.sh

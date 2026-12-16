@@ -25,9 +25,17 @@ approval_capability:
 
 approver_routing:
   default_self: true
-  fallback_enabled: true
-  fallback_after_seconds: 15
+  fallback_enabled: false
   allow_cross_subject: false
+  secondary_device_uuids:
+    - 30000000-0000-4000-8000-000000000008
+    - 30000000-0000-4000-8000-000000000004
+  rules:
+    - name: compose-two-person-primary
+      match:
+        target_groups:
+          - compose-two-person-targets
+      device_uuid: 30000000-0000-4000-8000-000000000003
 
 target_groups:
   - name: compose-dev-targets
@@ -36,3 +44,10 @@ target_groups:
     idp_groups:
       - team-a
     ttl_cap_seconds: 900
+  - name: compose-two-person-targets
+    target_uuids:
+      - 30000000-0000-4000-8000-000000000007
+    idp_groups:
+      - team-a
+    ttl_cap_seconds: 900
+    required_approvals: 2

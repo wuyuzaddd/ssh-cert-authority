@@ -18,6 +18,7 @@ COPY . .
 RUN go build -trimpath -ldflags="-s -w" -o /out/ca-service ./cmd/ca-service \
  && go build -trimpath -ldflags="-s -w" -o /out/ca-admin ./cmd/ca-admin \
  && go build -trimpath -ldflags="-s -w" -o /out/ca-migrate ./cmd/ca-migrate \
+ && go build -trimpath -ldflags="-s -w" -o /out/ca-audit-export ./cmd/ca-audit-export \
  && go build -trimpath -ldflags="-s -w" -o /out/ca-dev-init ./cmd/ca-dev-init \
  && go build -trimpath -ldflags="-s -w" -o /out/ca-mock-openbao ./cmd/ca-mock-openbao \
  && go build -trimpath -ldflags="-s -w" -o /out/ca-mock-idp ./cmd/ca-mock-idp
@@ -26,10 +27,11 @@ FROM alpine:3.20 AS runtime
 RUN apk add --no-cache ca-certificates curl
 
 FROM runtime AS ca
-COPY --from=build /out/ca-service /out/ca-admin /out/ca-migrate /usr/local/bin/
+COPY --from=build /out/ca-service /out/ca-admin /out/ca-migrate /out/ca-audit-export /usr/local/bin/
 COPY deploy/compose/ca-entrypoint.sh /usr/local/bin/ca-entrypoint.sh
 COPY deploy/compose/ca-bootstrap.sh /usr/local/bin/ca-bootstrap.sh
 COPY deploy/compose/policy.yaml /etc/sshca/policy.yaml
+COPY deploy/compose/policy-single-device.yaml /etc/sshca/policy-single-device.yaml
 RUN chmod 0755 /usr/local/bin/ca-entrypoint.sh /usr/local/bin/ca-bootstrap.sh
 ENTRYPOINT ["/usr/local/bin/ca-entrypoint.sh"]
 CMD ["ca-service"]
