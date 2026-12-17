@@ -58,8 +58,13 @@ loopback only.
 From the CA repository root:
 
 ```bash
-docker compose -f compose.yaml up -d --build
+export PROJECT=sshca-demo      # explicit project name for every later command
+docker compose -p "$PROJECT" -f compose.yaml up -d --build
 ```
+
+All later manual `docker compose` commands in this document pass the same
+`-p "$PROJECT"` (define it again with `export PROJECT=sshca-demo` in a fresh
+shell), so they operate on the same containers and volumes.
 
 This starts `ca-init` (one-shot), Postgres, mock OpenBao, mock IdP, then
 `ca-bootstrap` (one-shot) and finally the CA, and publishes the Target sshd
@@ -68,7 +73,7 @@ stack:
 
 ```bash
 # Copy the runtime dev TLS CA certificate out of the container.
-docker compose -p <project> -f compose.yaml \
+docker compose -p "$PROJECT" -f compose.yaml \
   cp ca:/run/sshca/server-ca.pem ./server-ca.pem
 
 curl --cacert ./server-ca.pem https://127.0.0.1:8443/healthz   # ok
@@ -86,7 +91,7 @@ The frozen contract has no HTTP enrollment-token endpoint. Use the T147
 `ca-admin` bootstrap CLI inside the running stack:
 
 ```bash
-docker compose -p <project> -f compose.yaml \
+docker compose -p "$PROJECT" -f compose.yaml \
   run --rm --no-deps -T ca \
   ca-admin enrollment-token issue \
     --device-uuid 22222222-2222-4222-8222-222222222222 \
@@ -315,7 +320,8 @@ zero-to-deploy smoke.
 ## Cleanup
 
 ```bash
-docker compose -p <project> -f compose.yaml \
+export PROJECT=sshca-demo   # same project name as the stack being removed
+docker compose -p "$PROJECT" -f compose.yaml \
   down -v --remove-orphans
 ```
 

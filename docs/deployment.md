@@ -154,12 +154,17 @@ touches or validates a manually running stack.
 
 ### Upgrade
 
+All commands in this section use `$PROJECT`; in a fresh shell set
+`export PROJECT=sshca-demo` (or the existing running stack's project name)
+first so every command targets the same containers and volumes.
+
 1. Keep Postgres state on local persistent storage; back it up first with
    `pg_dump` to a host-side `0600` file (never commit or place DB dumps on the
    NAS):
 
    ```bash
-   docker compose -p <project> -f compose.yaml exec -T postgres \
+   export PROJECT=sshca-demo   # same project name as the running stack
+   docker compose -p "$PROJECT" -f compose.yaml exec -T postgres \
      sh -c 'export PGPASSWORD="$(cat /run/sshca-postgres/postgres-password)"; \
             pg_dump -U sshca -d sshca' > backup-sshca.sql
    chmod 600 backup-sshca.sql
@@ -170,6 +175,7 @@ touches or validates a manually running stack.
    (same `$PROJECT`/directory as before):
 
    ```bash
+   export PROJECT=sshca-demo   # same project name as the running stack
    docker compose -p "$PROJECT" -f compose.yaml up -d --build
    ```
 
@@ -238,7 +244,8 @@ volumes. Rollback is an operator procedure with explicit limits:
   and `/readyz`/smoke fail closed. Reset with:
 
   ```bash
-  docker compose -p <project> -f compose.yaml down -v --remove-orphans
+  export PROJECT=sshca-demo   # same project name as the stack being reset
+  docker compose -p "$PROJECT" -f compose.yaml down -v --remove-orphans
   ```
 
 The T155 `scripts/upgrade-rollback-smoke.sh` executes and verifies the
@@ -296,8 +303,11 @@ requires the backup/restore procedure.
 
 ## 6. Troubleshooting and cleanup
 
+Commands below use the same `$PROJECT` as §3/§4 (for example
+`export PROJECT=sshca-demo`, or the actual running stack's project name):
+
 - Readiness failing closed (`/readyz` `503 SERVICE_UNAVAILABLE`): inspect
-  `docker compose -p <project> -f compose.yaml logs ca postgres mock-openbao`;
+  `docker compose -p "$PROJECT" -f compose.yaml logs ca postgres mock-openbao`;
   the probe fails closed when Postgres is unreachable or the configured signer
   cannot perform the live sign/verify probe (e.g., mock OpenBao stopped or a
   stale token volume). `/healthz` stays live. Do not disable verification or
@@ -312,7 +322,7 @@ requires the backup/restore procedure.
   allocate free loopback ports. CI pins isolated fixed ports.
 - Enrollment token rejected: tokens are one-time, bound and expire; re-issue
   with `ca-admin enrollment-token issue`; never reuse/log tokens.
-- Cleanup: `docker compose -p <project> -f compose.yaml down -v
+- Cleanup: `docker compose -p "$PROJECT" -f compose.yaml down -v
   --remove-orphans` removes containers, networks and local `postgres-data`,
   `openbao-data`, `ca-secrets`, `ca-trust`, `postgres-secret`, `openbao-token`
   and `idp-token` volumes. Remove temporary `server-ca.pem`, token/backup/export

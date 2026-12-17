@@ -327,19 +327,34 @@ func TestT155ReleaseDeploymentDocsSamplesAndUpgradeSmoke(t *testing.T) {
 		"not executed",
 		"mock",
 		"development-only",
+		"export PROJECT=sshca-demo",
+		`docker compose -p "$PROJECT" -f compose.yaml`,
 	} {
 		if !strings.Contains(docText, want) {
 			t.Errorf("docs/deployment.md is missing %q", want)
 		}
 	}
+	if strings.Contains(docText, "<project>") {
+		t.Error("docs/deployment.md contains literal <project> placeholder in manual commands")
+	}
 	composeDocs, err := os.ReadFile("README.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"../../docs/deployment.md", "scripts/upgrade-rollback-smoke.sh", "no automatic rollback"} {
-		if !strings.Contains(string(composeDocs), want) {
+	composeText := string(composeDocs)
+	for _, want := range []string{
+		"../../docs/deployment.md",
+		"scripts/upgrade-rollback-smoke.sh",
+		"no automatic rollback",
+		"export PROJECT=sshca-demo",
+		`docker compose -p "$PROJECT" -f compose.yaml`,
+	} {
+		if !strings.Contains(composeText, want) {
 			t.Errorf("deploy/compose/README.md is missing %q", want)
 		}
+	}
+	if strings.Contains(composeText, "<project>") {
+		t.Error("deploy/compose/README.md contains literal <project> placeholder in manual commands")
 	}
 
 	prod, err := os.ReadFile("../../deploy/production/ca.env.example")
