@@ -248,6 +248,7 @@ func shouldScanComposeAsset(rel string) bool {
 	}
 	for _, prefix := range []string{
 		"deploy/compose/",
+		"deploy/production/",
 		"scripts/",
 		"cmd/ca-dev-init/",
 		"cmd/ca-mock-openbao/",
@@ -291,5 +292,114 @@ func TestT152ComposePublishedPortsAreInternalOnly(t *testing.T) {
 	lower := strings.ToLower(string(data))
 	if strings.Contains(lower, "metrics") {
 		t.Fatal("compose.yaml must not expose a metrics listener/port")
+	}
+}
+
+func TestT155ReleaseDeploymentDocsSamplesAndUpgradeSmoke(t *testing.T) {
+	docs, err := os.ReadFile("../../docs/deployment.md")
+	if err != nil {
+		t.Fatalf("missing CA deployment/upgrade/rollback doc: %v", err)
+	}
+	docText := string(docs)
+	for _, want := range []string{
+		"Prerequisites",
+		"Secrets, tokens, KMS and IdP boundaries",
+		"Postgres data and WAL",
+		"NAS",
+		"Zero-to-deploy",
+		"Upgrade",
+		"Rollback",
+		"no automatic rollback",
+		"forward-only",
+		"pg_dump",
+		"scripts/compose-smoke.sh",
+		"scripts/upgrade-rollback-smoke.sh",
+		"ca-admin enrollment-token issue",
+		"down -v",
+		"Performance baseline: NOT met",
+		"T156",
+		"真实目标机 sshd",
+		"BreakGlass",
+		"not executed",
+		"mock",
+		"development-only",
+	} {
+		if !strings.Contains(docText, want) {
+			t.Errorf("docs/deployment.md is missing %q", want)
+		}
+	}
+	composeDocs, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"../../docs/deployment.md", "scripts/upgrade-rollback-smoke.sh", "no automatic rollback"} {
+		if !strings.Contains(string(composeDocs), want) {
+			t.Errorf("deploy/compose/README.md is missing %q", want)
+		}
+	}
+
+	prod, err := os.ReadFile("../../deploy/production/ca.env.example")
+	if err != nil {
+		t.Fatalf("missing production non-secret config sample: %v", err)
+	}
+	prodText := string(prod)
+	for _, want := range []string{
+		"# Production non-secret configuration sample",
+		"SSHCA_LISTEN_ADDR=127.0.0.1:8443",
+		"SSHCA_SIGNER_BACKEND=openbao-transit",
+		"SSHCA_SIGNER_DEV_MODE=false",
+		"SSHCA_TLS_CERT_FILE=",
+		"SSHCA_TLS_KEY_FILE=",
+		"SSHCA_DEVICE_CA_CERT_FILE=",
+		"SSHCA_DEVICE_CA_KEY_FILE=",
+		"SSHCA_POLICY_FILE=",
+		"SSHCA_POLICY_ATTRIBUTE_URL=",
+		"# Secret values",
+	} {
+		if !strings.Contains(prodText, want) {
+			t.Errorf("deploy/production/ca.env.example is missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"mock-openbao", "mock-idp", "compose-dev-ca", "BEGIN PRIVATE KEY"} {
+		if strings.Contains(prodText, forbidden) {
+			t.Errorf("production sample must not reference %q", forbidden)
+		}
+	}
+
+	script := filepath.Join("..", "..", "scripts", "upgrade-rollback-smoke.sh")
+	info, err := os.Stat(script)
+	if err != nil {
+		t.Fatalf("missing upgrade/rollback smoke script: %v", err)
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		t.Fatal("scripts/upgrade-rollback-smoke.sh is not executable")
+	}
+	scriptData, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"check_contract_pin.py",
+		"ca-admin enrollment-token issue",
+		"pg_dump",
+		"ca-audit-export",
+		"ca-audit-verify",
+		"down -v",
+	} {
+		if !strings.Contains(string(scriptData), want) {
+			t.Errorf("upgrade-rollback-smoke.sh is missing %q", want)
+		}
+	}
+	workflow, err := os.ReadFile("../../.github/workflows/compose-smoke.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"scripts/upgrade-rollback-smoke.sh", "scripts/upgrade-rollback-smoke.sh"} {
+		if !strings.Contains(string(workflow), want) {
+			t.Errorf("compose smoke CI workflow is missing %q", want)
+		}
+	}
+	if strings.Count(string(workflow), "scripts/upgrade-rollback-smoke.sh") < 2 {
+		t.Error("compose smoke CI workflow must run scripts/upgrade-rollback-smoke.sh")
 	}
 }

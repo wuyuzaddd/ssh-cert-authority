@@ -406,14 +406,47 @@ and WAL are intentionally kept on local disk.
   `ca-admin enrollment-token issue`; do not reuse a token captured from logs
   (do not log it in the first place).
 
-## Minimal upgrade and rollback path
+## Upgrade and rollback
 
-This directory is a development/acceptance stack. For a code upgrade, check
-out the new CA commit, run `docker compose ... up -d --build` and re-run
-`scripts/compose-smoke.sh` against fresh volumes. Postgres migrations are
-forward-only; for this integration stack, rolling back to an older commit is
-supported by checking out the older commit, rebuilding, and using a fresh
-volume (`down -v`) unless an explicitly validated forward-compatible schema is
-required. Full production upgrade/backup/rollback procedures and data
-compatibility are documented by S13/T155 release documentation; this stack
-does not claim production upgrade safety.
+Operational details (PostgreSQL backup, same-schema image rollback limits,
+no automatic rollback, production sample, honest performance/manual-gate
+status) are documented in [`../../docs/deployment.md`](../../docs/deployment.md).
+The production non-secret configuration sample is
+[`../production/ca.env.example`](../production/ca.env.example); mock OpenBao
+and mock IdP remain development-only boundaries.
+
+- **Upgrade**: back up Postgres locally with `pg_dump` (0600 file, never on
+  NAS), check out the new CA commit with the pinned contract checkout, keep
+  local `postgres-data` and secret volumes, then:
+
+  ```bash
+  export SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center
+  docker compose -f compose.yaml up -d --build
+  scripts/compose-smoke.sh
+  scripts/upgrade-rollback-smoke.sh
+  ```
+
+  Postgres migrations are forward-only and idempotent; startup applies them
+  before serving. Preserve audit-chain rows, entitlements, revocations and
+  device identities.
+- **Rollback**: there is no automatic rollback of migrations. Same-schema
+  image rollback retags/recreates the previous CA image on the existing
+  volumes and verifies `/readyz`, device mTLS, bundle/KRL and audit-chain
+  head. For a schema-incompatible upgrade, restore the pre-upgrade backup
+  into a fresh Postgres volume before starting the previous image (this
+  discards post-backup changes by design). Never mix volumes from different
+  runs; reset with `down -v`.
+
+`scripts/upgrade-rollback-smoke.sh` verifies the Compose-compatible path on an
+isolated project: zero-deploy + enrollment, backup, image rebuild/recreate
+preserving device/bundle/KRL/audit state, a post-upgrade audit event checked
+with offline `ca-audit-verify`/`ca-audit-export -action verify`, previous-image
+rollback preserving state, and restoring the backup into a scratch database.
+It does not verify arbitrary schema downgrade or production KMS/HSM key swap,
+and does not claim production upgrade safety.
+
+**Release status (honest):** performance baseline is NOT met (T154 CI-scale
+failed thresholds; T151 changed the issuance hot path; full profile pending
+T156); production KMS/HSM auto key swap remains an operator follow-up; real
+target-host sshd and real CA+client BreakGlass manual gates are not executed
+by Compose/CI; macOS remains deferred/manual.
