@@ -132,7 +132,7 @@ func TestMockOpenBaoPublishesSSHPublicKeyAndPersistsKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(srv.publicKey, again.publicKey) {
+	if !bytes.Equal(srv.defaultKey().publicKey, again.defaultKey().publicKey) {
 		t.Fatal("mock OpenBao key was not persisted in its local data dir")
 	}
 
@@ -145,11 +145,125 @@ func TestMockOpenBaoPublishesSSHPublicKeyAndPersistsKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse ca.pub: %v", err)
 	}
-	want, err := ssh.NewPublicKey(srv.publicKey)
+	want, err := ssh.NewPublicKey(srv.defaultKey().publicKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(pub.Marshal(), want.Marshal()) {
 		t.Fatal("published SSH public key does not match mock signing key")
+	}
+}
+
+func TestMockOpenBaoNamedDevKeysAreIndependentAndPersisted(t *testing.T) {
+	dir := t.TempDir()
+	srv, err := newMockOpenBao(config{token: "test-token", keyName: "ca", dataDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := testHandler(srv)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/dev/keys/ca-rotation", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthenticated create derived key status = %d, want 403", rec.Code)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/dev/keys/ca-rotation", nil)
+	req.Header.Set("X-Vault-Token", "test-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create derived key status = %d: %s", rec.Code, rec.Body.String())
+	}
+	derivedPubText := rec.Body.String()
+	derivedPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(derivedPubText))
+	if err != nil {
+		t.Fatalf("parse derived public key: %v", err)
+	}
+	if bytes.Equal(derivedPub.Marshal(), func() []byte {
+		pub, _ := ssh.NewPublicKey(srv.defaultKey().publicKey)
+		return pub.Marshal()
+	}()) {
+		t.Fatal("derived key unexpectedly equals the default key")
+	}
+
+	// Sign with the derived named key and verify against its published key.
+	signBody, _ := json.Marshal(map[string]any{
+		"input":          base64.StdEncoding.EncodeToString([]byte("rotation challenge")),
+		"hash_algorithm": "none",
+		"key_version":    1,
+	})
+	req = httptest.NewRequest(http.MethodPost, "/v1/transit/sign/ca-rotation", bytes.NewReader(signBody))
+	req.Header.Set("X-Vault-Token", "test-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("derived sign status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var signResp struct {
+		Data struct {
+			Signature string `json:"signature"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &signResp); err != nil {
+		t.Fatal(err)
+	}
+	sigEncoded, ok := strings.CutPrefix(signResp.Data.Signature, "vault:v1:")
+	if !ok {
+		t.Fatalf("signature prefix missing: %q", signResp.Data.Signature)
+	}
+	sig, err := base64.StdEncoding.DecodeString(sigEncoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPub := derivedPub.(ssh.CryptoPublicKey).CryptoPublicKey().(ed25519.PublicKey)
+	if !ed25519.Verify(edPub, []byte("rotation challenge"), sig) {
+		t.Fatal("derived key signature did not verify")
+	}
+
+	// A restarted mock loads the persisted derived key from the data dir.
+	again, err := newMockOpenBao(config{token: "test-token", keyName: "ca", dataDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	testHandler(again).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dev/keys/ca-rotation", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("restarted derived key status = %d: %s", rec.Code, rec.Body.String())
+	}
+	restartedPub, _, _, _, err := ssh.ParseAuthorizedKey(rec.Body.Bytes())
+	if err != nil || !bytes.Equal(restartedPub.Marshal(), derivedPub.Marshal()) {
+		t.Fatalf("restarted derived key mismatch: err=%v body=%q", err, rec.Body.String())
+	}
+	_ = derivedPubText
+
+	// Unknown keys fail closed; invalid names are rejected.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/transit/keys/missing", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("missing key without token status = %d, want 403", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/v1/transit/keys/missing", nil)
+	req.Header.Set("X-Vault-Token", "test-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing named key status = %d, want 404", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/dev/keys/bad.name", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthenticated dev key create status = %d, want 403", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/dev/keys/bad.name", nil)
+	req.Header.Set("X-Vault-Token", "test-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dot is allowed in key name, status = %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dev/keys/absent", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("absent dev key status = %d, want 404", rec.Code)
 	}
 }

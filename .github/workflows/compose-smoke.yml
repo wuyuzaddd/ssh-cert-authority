@@ -12,6 +12,8 @@ on:
       - "scripts/audit-export-e2e.sh"
       - "scripts/compose-e2e.sh"
       - "scripts/compose_e2e.py"
+      - "scripts/trust-lifecycle-e2e.sh"
+      - "scripts/trust_lifecycle_e2e.py"
       - "scripts/check_contract_pin.py"
       - ".dockerignore"
       - ".github/workflows/compose-smoke.yml"
@@ -57,5 +59,9 @@ jobs:
         run: scripts/compose-e2e.sh
       - name: Compose core E2E repeatability (second fresh deployment)
         run: scripts/compose-e2e.sh
+      - name: Compose trust-lifecycle E2E (revocation, KRL, CA rotation/rollback)
+        run: scripts/trust-lifecycle-e2e.sh
+      - name: Compose trust-lifecycle E2E repeatability (second fresh deployment)
+        run: scripts/trust-lifecycle-e2e.sh
       - name: Compose audit export and offline verifier E2E
         run: scripts/audit-export-e2e.sh

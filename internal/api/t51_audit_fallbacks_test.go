@@ -50,6 +50,19 @@ func TestCertificateIssuedAuditDerivesLegacyFingerprint(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 	store := memory.New()
+	if err := store.CreateDevice(ctx, &domain.Device{
+		UUID:            initiatorUUIDT46,
+		Hostname:        "win-alice-01",
+		Platform:        domain.PlatformWindows,
+		ClientType:      domain.ClientTypeWindowsGUI,
+		ApprovalCapable: true,
+		SubjectUUID:     subjectUUIDT46,
+		Revision:        1,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	svc := domain.NewService(store, domain.DefaultConfig()).WithClock(func() time.Time { return now })
 
 	req := t51LegacyRequest(t51LegacyPublicKey)
@@ -97,6 +110,19 @@ func TestCertificateIssuedAuditFailsClosedOnUnparseableLegacyKey(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 12, 12, 30, 0, 0, time.UTC)
 	store := memory.New()
+	if err := store.CreateDevice(ctx, &domain.Device{
+		UUID:            initiatorUUIDT46,
+		Hostname:        "win-alice-01",
+		Platform:        domain.PlatformWindows,
+		ClientType:      domain.ClientTypeWindowsGUI,
+		ApprovalCapable: true,
+		SubjectUUID:     subjectUUIDT46,
+		Revision:        1,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	svc := domain.NewService(store, domain.DefaultConfig()).WithClock(func() time.Time { return now })
 
 	created, _, err := svc.CreateRequest(ctx, t51LegacyRequest("not-a-public-key"), "t51-bad-create", "t51-bad-hash")

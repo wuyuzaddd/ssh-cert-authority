@@ -110,11 +110,89 @@ func TestComposeCoreE2EFilesAndPolicyRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(workflow), "scripts/compose-e2e.sh") {
-		t.Fatal("compose CI workflow must run scripts/compose-e2e.sh without a skip gate")
+	for _, want := range []string{
+		"scripts/compose-e2e.sh", "scripts/compose_e2e.py",
+		"scripts/trust-lifecycle-e2e.sh", "scripts/trust_lifecycle_e2e.py",
+	} {
+		if !strings.Contains(string(workflow), want) {
+			t.Fatalf("compose CI workflow must reference %s", want)
+		}
 	}
-	if !strings.Contains(string(workflow), "scripts/compose_e2e.py") {
-		t.Fatal("compose CI workflow path filters must include scripts/compose_e2e.py")
+	if strings.Count(string(workflow), "scripts/trust-lifecycle-e2e.sh") < 3 {
+		// One path filter plus the normal and repeatability steps.
+		t.Fatal("compose CI workflow must run scripts/trust-lifecycle-e2e.sh twice")
+	}
+}
+
+func TestComposeT151TrustLifecycleAssets(t *testing.T) {
+	for _, name := range []string{"trust-lifecycle-e2e.sh", "trust_lifecycle_e2e.py"} {
+		path := filepath.Join("..", "..", "scripts", name)
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("missing T151 trust lifecycle E2E asset %s: %v", name, err)
+		}
+		if strings.HasSuffix(name, ".sh") && info.Mode().Perm()&0o111 == 0 {
+			t.Fatalf("%s is not executable", path)
+		}
+	}
+	policyDoc := parseComposePolicy(t, "policy-trust-lifecycle.yaml")
+	if policyDoc.BreakGlassAllowed == nil || !*policyDoc.BreakGlassAllowed {
+		t.Fatal("policy-trust-lifecycle.yaml must enable break_glass_allowed for cache-clear E2E")
+	}
+	sshdConfig, err := os.ReadFile("target-sshd/sshd_config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(sshdConfig), "RevokedKeys /etc/ssh/revoked_keys") {
+		t.Fatal("target sshd_config must configure RevokedKeys for the KRL rejection E2E")
+	}
+	entrypoint, err := os.ReadFile("target-sshd/entrypoint.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(entrypoint), "ssh-keygen -q -k -f /etc/ssh/revoked_keys") {
+		t.Fatal("target sshd entrypoint must initialize a valid empty KRL when none was synced")
+	}
+	dockerfile, err := os.ReadFile("Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(dockerfile), "policy-trust-lifecycle.yaml /etc/sshca/policy-trust-lifecycle.yaml") {
+		t.Fatal("compose CA image must include policy-trust-lifecycle.yaml")
+	}
+	composeRaw, err := os.ReadFile("../../compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"SSHCA_SIGNER_KEY_ID: ${SSHCA_COMPOSE_SIGNER_KEY_ID:-compose-dev-ca}",
+		"SSHCA_OPENBAO_KEY_NAME: ${SSHCA_COMPOSE_OPENBAO_KEY_NAME:-ca}",
+		"SSHCA_EXPIRY_INTERVAL_SECONDS: ${SSHCA_COMPOSE_EXPIRY_INTERVAL_SECONDS:-15}",
+		"SSHCA_CLEANUP_INTERVAL_SECONDS: ${SSHCA_COMPOSE_CLEANUP_INTERVAL_SECONDS:-3600}",
+		"SSHCA_REQUEST_RETENTION_SECONDS: ${SSHCA_COMPOSE_REQUEST_RETENTION_SECONDS:-86400}",
+	} {
+		if !strings.Contains(string(composeRaw), want) {
+			t.Fatalf("compose.yaml CA service must allow signer-switch override %q", want)
+		}
+	}
+	script, err := os.ReadFile(filepath.Join("..", "..", "scripts", "trust_lifecycle_e2e.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"SSHCA_COMPOSE_SIGNER_KEY_ID",
+		"SSHCA_COMPOSE_OPENBAO_KEY_NAME",
+		"assert_target_revoked_log",
+		"revoked by file /etc/ssh/revoked_keys",
+		"REVOKED -> REVOKED",
+		"grace_period_ends_at",
+		"--emergency",
+		"scenario_cleanup_retention_purge_race",
+		"REQUEST_EXPIRED",
+	} {
+		if !strings.Contains(string(script), want) {
+			t.Fatalf("trust_lifecycle_e2e.py missing %q", want)
+		}
 	}
 }
 

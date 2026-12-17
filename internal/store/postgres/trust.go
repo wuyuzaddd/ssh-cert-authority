@@ -13,8 +13,10 @@ import (
 )
 
 // trustAdvisoryLockKey is a fixed application-wide lock namespace for CA key,
-// bundle and KRL mutations. The numeric value is arbitrary but must never be
-// reused by another advisory-lock user.
+// bundle and KRL mutations, shared with the ca-service signing-key guard so a
+// deprecate/revoke cannot commit between its check and signer call. The
+// numeric value is arbitrary but must never be reused by another
+// advisory-lock user.
 const trustAdvisoryLockKey = int64(0x53534843) // "SSHC"
 
 func (b *baseRepo) LockTrust(ctx context.Context) error {

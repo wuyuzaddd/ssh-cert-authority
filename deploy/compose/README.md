@@ -13,11 +13,11 @@ its own credentials (details below).
 |---|---|---|---|
 | `ca-init` | `cmd/ca-dev-init` (compose target `dev-init`) | Generates runtime-only secrets, dev TLS server cert/key and dev device-CA cert/key into separate least-privilege local volumes | One-shot dev setup; never committed |
 | `postgres` | `postgres:16-alpine` | Real CA state store with embedded migrations applied by `ca-bootstrap` / `ca-service` | Data and WAL live in the local `postgres-data` Docker volume, never on NAS/SMB; mounts only `postgres-secret` |
-| `mock-openbao` | `cmd/ca-mock-openbao` | Mock of the minimal OpenBao Transit API (`GET /v1/transit/keys/{name}`, `POST /v1/transit/sign/{name}`, `X-Vault-Token`, plus `/dev/ca.pub`) | Development-only mock KMS; holds a local Ed25519 dev key in `openbao-data` and mounts only `openbao-token` |
+| `mock-openbao` | `cmd/ca-mock-openbao` | Mock of the minimal OpenBao Transit API (`GET /v1/transit/keys/{name}`, `POST /v1/transit/sign/{name}`, `X-Vault-Token`, plus development-only `/dev/ca.pub` and `/dev/keys/{name}`; state-mutating `POST /dev/keys/{name}` also requires the existing dev token) | Development-only mock KMS; holds a local Ed25519 dev key in `openbao-data` and mounts only `openbao-token` |
 | `mock-idp` | `cmd/ca-mock-idp` | Mock IdP/CMDB attribute endpoint `POST /v1/attributes` returning `idp_groups`, `cmdb_groups`, `values` for the CA policy adapter | Development-only mock IdP; fixed groups, never returns an authorization decision and never replaces policy; mounts only `idp-token` |
 | `ca-bootstrap` | `compose target ca` | Waits for the mock OpenBao public key, publishes it to `ca-trust`, runs `ca-migrate`, imports the public key with `ca-admin key add` (exit code `3` means the key id is already registered, making restarts on the same volumes idempotent; conflicting key material fails the smoke) | One-shot bootstrap; mounts only `postgres-secret` and public `ca-trust`; no CA private material |
 | `ca` | real `cmd/ca-service` from this repo | Real CA process over HTTPS/TLS 1.3, real device mTLS issuance path, real `openbao-transit` signer HTTP path and real policy evaluation | Dev signer boundary is the mock OpenBao service; no production KMS claim |
-| `target-sshd` | Alpine OpenSSH (`target-sshd.Dockerfile`) | Linux Target sshd that trusts the CA public key via `TrustedUserCAKeys /trust/ca.pub`, user `smoke` unlocked for certificate-only login, no authorized_keys | Development target; no user passwords/keys are configured |
+| `target-sshd` | Alpine OpenSSH (`target-sshd.Dockerfile`) | Linux Target sshd that trusts the CA public key via `TrustedUserCAKeys /trust/ca.pub`, checks `RevokedKeys /etc/ssh/revoked_keys` (initialized to a valid empty KRL; the T151 E2E syncs the CA KRL into it), user `smoke` unlocked for certificate-only login, no authorized_keys | Development target; no user passwords/keys are configured |
 | `hop-sshd` (profile `e2e`) | Same Alpine OpenSSH image with `image: sshca-compose-hop-sshd:local` | TCP-only ProxyJump TransportHop sshd trusting the CA public key; used only by the core E2E `e2e` profile; holds no Target certificate | Development hop; started only with `--profile e2e` |
 
 The CA service is reached on `127.0.0.1:${SSHCA_COMPOSE_CA_PORT:-8443}` with the
@@ -161,6 +161,68 @@ twice by CI with fixed ports (`SSHCA_COMPOSE_HOP_SSH_PORT` included). See
 platform coverage matrix (Linux client CI, Windows x64/arm64 bwssh CI,
 deferred macOS, and separate manual target-host/BreakGlass gates).
 
+### Trust lifecycle E2E (revocation, KRL and CA key rotation/rollback)
+
+```bash
+scripts/trust-lifecycle-e2e.sh
+```
+
+The T151 script starts a fresh isolated compose project with
+`SSHCA_COMPOSE_POLICY_FILE=/etc/sshca/policy-trust-lifecycle.yaml` (same
+topology; enables `break_glass_allowed` for a real cache certificate) and runs
+an explicit trust-lifecycle drill:
+
+- **Device revocation:** issue a standard certificate and a BreakGlass cache
+  certificate for a GUI device, leave pending requests, and race four
+  pre-approved requests plus real `POST /v1/certificates` standard-renewal and
+  `BREAK_GLASS_CACHE` renewal workers against `POST /v1/devices/{uuid}/revoke`;
+  then assert the revoked device's mTLS/token are rejected, pending issuance
+  fails closed (`FAILED`, no certificate), the BreakGlass cache is cleared
+  (entitlement revoke reports zero newly revoked cache certs), every committed
+  serial is queued/revoked exactly once in audit, `DEVICE_REVOKED` appears in
+  the device event stream, and same-key replay/new-key repeat are no-ops. A
+  cleanup/retention/purge race restarts the CA with short worker intervals and
+  races a second revoked device against background expiry/tombstoning of an
+  aged pending request (polled as `410 REQUEST_EXPIRED`); the real-Postgres
+  renewal/BreakGlass/expiry-retention-purge transaction race is covered by the
+  T151 integration tests.
+- **KRL:** check `ETag`/`X-KRL-Version`/`X-KRL-Generated-At`, conditional `304`,
+  wrong-ETag `200`, changed KRL after revocation, `ssh-keygen -Q` parsing and
+  real Target sshd connection rejection of the revoked certificate after the
+  KRL is installed at `/etc/ssh/revoked_keys` and sshd reloads (the certificate
+  still works before sync; sshd must log the exact substantive phrase
+  `Authentication key ... revoked by file /etc/ssh/revoked_keys` and a valid
+  observer certificate still works after sync).
+- **CA public-key rotation/rollback:** through the external `ca-admin` CLI and
+  HTTP bundle/KRL endpoints, execute aborted-candidate rollback, phase 1
+  parallel trust with a real second mock OpenBao development key, short-grace
+  rejection, phase 2 deprecation with an unelapsed `max_ttl + skew` grace,
+  production premature-contraction refusal (`ErrCAKeyGraceActive`;
+  `--emergency --dry-run` plan accepted, actual emergency covered by unit/CLI
+  tests), then a local Postgres fixture ages only `grace_period_ends_at` for
+  deterministic phase 3/4 contraction; last-ACTIVE/state-transition/rollback
+  refusals, ETag/`bundle_version` monotonicity, KRL stability and Target
+  trust-set overlap/contraction are asserted. The CA is then recreated with the
+  new ACTIVE signer via `SSHCA_COMPOSE_SIGNER_KEY_ID`/`SSHCA_COMPOSE_OPENBAO_KEY_NAME`
+  (both are compose overrides on the `ca` service); the old DEPRECATED and then
+  REVOKED signer configurations fail `/readyz` and issuance closed, while the
+  new ACTIVE signer issues a certificate verified by `ca_key_id` and OpenSSH
+  `Signing CA:` fingerprint; the signer guard serializes check+sign with
+  `ca-admin` deprecate/revoke on the shared trust advisory lock. Target sshd
+  trust convergence/contraction is an operator check on artifacts derived from
+  the HTTP bundle because the frozen v1.5 contract has no client
+  bundle-watermark report API; production KMS/HSM automatic key swap remains an
+  operator follow-up in `TODO.md`. T151 does not claim the contract performance
+  baseline is met; §5 rerun/cite remains a mandatory T156 release gate.
+
+Target sshd configures `RevokedKeys /etc/ssh/revoked_keys` and its entrypoint
+initializes a valid empty KRL before any sync, so initial logins work and a
+synced KRL immediately fences revoked serials. Like the other scripts it cleans
+up its isolated project/volumes and temporary keys on success/failure/interrupt,
+fails closed on missing host tools/contract pin, and is run twice by CI with
+fixed isolated ports. See [`E2E-COVERAGE.md`](E2E-COVERAGE.md) for the assertion
+matrix and client/CI boundaries.
+
 ### Audit hash-chain, WORM export and offline verifier E2E
 
 ```bash
@@ -208,6 +270,18 @@ zero-to-deploy smoke.
 - `policy-single-device.yaml`: explicit `single_device_mode: true` policy used
   by the E2E script via `SSHCA_COMPOSE_POLICY_FILE` to verify the audited
   `SINGLE_DEVICE_EXCEPTION` with `required_approvals=1`.
+- `policy-trust-lifecycle.yaml`: T151 acceptance policy (same target groups,
+  `break_glass_allowed: true`) used by `scripts/trust-lifecycle-e2e.sh` to
+  exercise real BreakGlass cache issuance and device-revocation clearance.
+- Compose CA service environment overrides for E2E:
+  `SSHCA_COMPOSE_SIGNER_KEY_ID` / `SSHCA_COMPOSE_OPENBAO_KEY_NAME` select the
+  configured signer key id and mock OpenBao named key when the E2E recreates
+  the CA container on the new ACTIVE key (defaults: `compose-dev-ca` / `ca`);
+  `SSHCA_COMPOSE_EXPIRY_INTERVAL_SECONDS` /
+  `SSHCA_COMPOSE_CLEANUP_INTERVAL_SECONDS` /
+  `SSHCA_COMPOSE_REQUEST_RETENTION_SECONDS` speed up the background
+  expiry/retention workers for the cleanup race (defaults match the CA service
+  defaults: 15s / 3600s / 86400s).
 - Runtime-only generated files live in separate least-privilege local Docker
   volumes (never committed, never in the repository):
   - `ca-secrets` (mounted read-only at `/run/sshca` only by `ca`):

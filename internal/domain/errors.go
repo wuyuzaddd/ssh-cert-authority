@@ -44,13 +44,17 @@ var (
 	ErrForbidden                = errors.New("forbidden")
 
 	// S6 trust bundle / CA key lifecycle / KRL.
-	ErrCAKeyNotFound           = errors.New("CA key not found")
-	ErrCAKeyExists             = errors.New("CA key already exists")
-	ErrCAKeyFingerprintExists  = errors.New("CA key fingerprint already exists")
-	ErrCAKeyInvalid            = errors.New("invalid CA key")
-	ErrCAKeyLastActive         = errors.New("last ACTIVE CA key cannot be removed")
-	ErrCAKeyStateTransition    = errors.New("invalid CA key state transition")
-	ErrCAKeyGraceTooShort      = errors.New("CA key grace period is too short")
+	ErrCAKeyNotFound          = errors.New("CA key not found")
+	ErrCAKeyExists            = errors.New("CA key already exists")
+	ErrCAKeyFingerprintExists = errors.New("CA key fingerprint already exists")
+	ErrCAKeyInvalid           = errors.New("invalid CA key")
+	ErrCAKeyLastActive        = errors.New("last ACTIVE CA key cannot be removed")
+	ErrCAKeyStateTransition   = errors.New("invalid CA key state transition")
+	ErrCAKeyGraceTooShort     = errors.New("CA key grace period is too short")
+	// ErrCAKeyGraceActive fails closed when an operator tries to contract a
+	// DEPRECATED CA key before its grace_period_ends_at unless an explicit
+	// emergency revocation is requested.
+	ErrCAKeyGraceActive        = errors.New("DEPRECATED CA key cannot be revoked before grace_period_ends_at")
 	ErrCAKeyReplacementInvalid = errors.New("invalid CA key replacement")
 	ErrNoActiveCAKey           = errors.New("bundle requires at least one ACTIVE CA key")
 	ErrTooManyCAKeys           = errors.New("bundle supports at most 16 CA keys")
@@ -70,6 +74,12 @@ var (
 	// longer holds at commit time (revocation, device revocation, expired
 	// window or a certificate crossing entitlement.NotAfter).
 	ErrBreakGlassAuthorizationChanged = errors.New("break-glass authorization changed before commit")
+	// ErrIssuanceDeviceRevoked is returned after MarkIssued commits the
+	// terminal FAILED state because the initiating device was revoked before
+	// the certificate could be committed. It is serialized with device
+	// revocation on the same device authority lock as the revocation-to-KRL
+	// queueing path.
+	ErrIssuanceDeviceRevoked = errors.New("device revoked before certificate issuance commit")
 
 	// S7 audit ingestion and WORM export.
 	ErrAuditBatchTooLarge         = errors.New("audit batch exceeds 500 events")

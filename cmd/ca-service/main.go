@@ -21,6 +21,7 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/policy"
 	"github.com/cloudtools/ssh-cert-authority/internal/signer"
 	"github.com/cloudtools/ssh-cert-authority/internal/store/postgres"
+	"github.com/cloudtools/ssh-cert-authority/internal/trustguard"
 	"github.com/cloudtools/ssh-cert-authority/internal/worm"
 )
 
@@ -240,6 +241,8 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	keyGuard := trustguard.New(store, caSigner, cfg.SignerKeyID)
+	guardedIssuer := trustguard.NewIssuer(issuer, keyGuard)
 
 	sourceIPResolver, err := api.NewSourceIPResolver(cfg.TrustedProxyCIDRs, cfg.VPNCIDRs)
 	if err != nil {
@@ -264,6 +267,9 @@ func run(logger *slog.Logger) error {
 	handler := api.NewHandlerWithProbes(api.Probes{
 		Database: store.Ping,
 		Signer: func(ctx context.Context) error {
+			if err := keyGuard.Check(ctx); err != nil {
+				return err
+			}
 			return signer.ProbeSigning(ctx, caSigner)
 		},
 	}, logger, api.DeviceOptions{
@@ -274,7 +280,7 @@ func run(logger *slog.Logger) error {
 		Requests:   svc,
 		Devices:    deviceSvc,
 		Policy:     policyProvider,
-		Issuer:     issuer,
+		Issuer:     guardedIssuer,
 		BreakGlass: breakGlassSvc,
 		ApproverAuth: func(token, mtlsFingerprint string) (api.ApproverPrincipal, error) {
 			claims, err := tokenManager.VerifyApproverToken(token, mtlsFingerprint)
