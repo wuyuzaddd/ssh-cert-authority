@@ -417,33 +417,47 @@ and mock IdP remain development-only boundaries.
 
 - **Upgrade**: back up Postgres locally with `pg_dump` (0600 file, never on
   NAS), check out the new CA commit with the pinned contract checkout, keep
-  local `postgres-data` and secret volumes, then:
+  local `postgres-data` and secret volumes, then (same `$PROJECT` as the
+  running stack):
 
   ```bash
   export SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center
-  docker compose -f compose.yaml up -d --build
-  scripts/compose-smoke.sh
-  scripts/upgrade-rollback-smoke.sh
+  export PROJECT=sshca-demo
+  docker compose -p "$PROJECT" -f compose.yaml up -d --build
   ```
 
   Postgres migrations are forward-only and idempotent; startup applies them
   before serving. Preserve audit-chain rows, entitlements, revocations and
-  device identities.
+  device identities. `scripts/compose-smoke.sh` and
+  `scripts/upgrade-rollback-smoke.sh` run isolated fresh projects/volumes/ports
+  and **do not validate the upgraded live stack**. After upgrading the live
+  stack, verify it directly: `/healthz`=`ok` and `/readyz`=`ready`, authenticated
+  mTLS bundle/KRL reads using the existing enrolled device files, the latest
+  `schema_migrations` version and device/`audit_chain` head in Postgres, and a
+  live `ca-audit-export -action export` + `-action verify` inside the CA
+  container (exact commands in [`../../docs/deployment.md`](../../docs/deployment.md)
+  §4 Upgrade step 3).
 - **Rollback**: there is no automatic rollback of migrations. Same-schema
-  image rollback retags/recreates the previous CA image on the existing
-  volumes and verifies `/readyz`, device mTLS, bundle/KRL and audit-chain
-  head. For a schema-incompatible upgrade, restore the pre-upgrade backup
-  into a fresh Postgres volume before starting the previous image (this
-  discards post-backup changes by design). Never mix volumes from different
-  runs; reset with `down -v`.
+  image rollback runs a genuinely previous image on the existing volumes only
+  when its schema is compatible and verifies `/readyz`, device mTLS,
+  bundle/KRL and audit-chain head. For a schema-incompatible upgrade, restore
+  the pre-upgrade backup into a fresh Postgres volume before starting the
+  previous image (this discards post-backup changes by design). Never mix
+  volumes from different runs; reset with `down -v`.
 
 `scripts/upgrade-rollback-smoke.sh` verifies the Compose-compatible path on an
-isolated project: zero-deploy + enrollment, backup, image rebuild/recreate
-preserving device/bundle/KRL/audit state, a post-upgrade audit event checked
-with offline `ca-audit-verify`/`ca-audit-export -action verify`, previous-image
-rollback preserving state, and restoring the backup into a scratch database.
-It does not verify arbitrary schema downgrade or production KMS/HSM key swap,
-and does not claim production upgrade safety.
+isolated fresh project (per-run unique image tags/ports/volumes, cleanup on
+success/failure/interrupt): zero-deploy + enrollment, a deterministic
+previous-schema fixture (latest migration 0018 omitted so schema is at 0017),
+pre-upgrade `pg_dump` backup (DSN passed via a temporary 0600 mounted file, not
+host args/inspect env), the current image applying the real forward migration
+0018 while preserving device/bundle/KRL/audit state, pre/post-upgrade audit
+events verified offline with `ca-audit-verify`/`ca-audit-export -action verify`,
+scratch restore of the backup, and live restore/restart rollback back to the
+pre-upgrade state. No previous v1.0.0 release image exists yet, so it does not
+rebuild/retag an identical image as a "previous" release and does not verify
+arbitrary schema downgrade, previous-binary same-schema rollback, or production
+KMS/HSM key swap; it does not claim production upgrade safety.
 
 **Release status (honest):** performance baseline is NOT met (T154 CI-scale
 failed thresholds; T151 changed the issuance hot path; full profile pending

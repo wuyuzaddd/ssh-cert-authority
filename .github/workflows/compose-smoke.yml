@@ -66,5 +66,5 @@ jobs:
         run: scripts/trust-lifecycle-e2e.sh
       - name: Compose audit export and offline verifier E2E
         run: scripts/audit-export-e2e.sh
-      - name: Compose upgrade and rollback smoke (backup, image swap, audit chain)
+      - name: Compose upgrade and rollback smoke (previous-schema migration, backup restore, audit chain)
         run: scripts/upgrade-rollback-smoke.sh

@@ -96,22 +96,29 @@ From the CA repository root with the pinned contract checkout available:
 
 ```bash
 export SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center   # if not ../sshCA-center
-docker compose -f compose.yaml up -d --build
+export PROJECT=sshca-demo      # explicit project name for every later command
+docker compose -p "$PROJECT" -f compose.yaml up -d --build
 ```
 
-`ca-init` generates runtime secrets and dev certificates, `postgres`,
-`mock-openbao` and `mock-idp` become healthy, one-shot `ca-bootstrap` waits for
-the mock OpenBao public key, publishes `/trust/ca.pub`, runs `ca-migrate`,
-imports the public key via `ca-admin key add`, then `ca` starts and Target
-`sshd` trusts the CA public key (`TrustedUserCAKeys`) plus `RevokedKeys`.
+If you omit `-p`/`COMPOSE_PROJECT_NAME`, Compose derives the project name from
+the current directory basename (lowercased/sanitized, e.g.
+`ssh-cert-authority`); all later commands must run in the same directory or
+pass that same `-p` name or they operate on a different container/volume set.
+`ca-init` (image command `ca-dev-init`) generates runtime secrets and dev
+certificates, `postgres`, `mock-openbao` and `mock-idp` become healthy,
+one-shot `ca-bootstrap` waits for the mock OpenBao public key, publishes
+`/trust/ca.pub`, runs `ca-migrate`, imports the public key via
+`ca-admin key add`, then `ca` starts and Target `sshd` trusts the CA public key
+(`TrustedUserCAKeys`) plus `RevokedKeys`.
 
 ```bash
-docker compose -p <project> -f compose.yaml cp ca:/run/sshca/server-ca.pem ./server-ca.pem
+docker compose -p "$PROJECT" -f compose.yaml cp \
+  ca:/run/sshca/server-ca.pem ./server-ca.pem
 chmod 600 ./server-ca.pem
 curl --cacert ./server-ca.pem https://127.0.0.1:8443/healthz   # ok
 curl --cacert ./server-ca.pem https://127.0.0.1:8443/readyz    # ready
 
-docker compose -p <project> -f compose.yaml run --rm --no-deps -T ca \
+docker compose -p "$PROJECT" -f compose.yaml run --rm --no-deps -T ca \
   ca-admin enrollment-token issue \
     --device-uuid 22222222-2222-4222-8222-222222222222 \
     --client-type LINUX_HEADLESS \
@@ -124,8 +131,10 @@ Use the printed `token:` once in `Authorization: Bearer <token>` with
 `POST /v1/devices/enroll` (CSR + `Idempotency-Key`), then use the returned
 device mTLS certificate + bearer token for `/v1/ca/public-keys`,
 `/v1/revocations/krl`, certificates, approvals, break-glass and audit
-endpoints. Full request/approval/issuance, rotation, revocation/KRL and
-BreakGlass examples are in `deploy/compose/README.md` and `CA-SERVICE.md`.
+endpoints. Full executable curl/approval/rotation/TrustedUserCAKeys+RevokedKeys
+examples are in the cross-component guide
+`wuyuzaddd/ssh-ca-center` `docs/zero-to-deploy.md`; `deploy/compose/README.md`
+and `CA-SERVICE.md` describe the exact API/scripted flows.
 
 Automated zero-to-deploy validation (isolated project/ports/volumes,
 readiness, mock boundaries, enrollment, mTLS bundle ETag/304, KRL, Target sshd
@@ -134,6 +143,12 @@ trust key, security negatives, log redaction scan, cleanup; CI runs it twice):
 ```bash
 scripts/compose-smoke.sh
 ```
+
+Automated E2E scripts are isolated stacks too: `scripts/compose-e2e.sh`
+(approval/decision/issuance/certificate install/real sshd login),
+`scripts/trust-lifecycle-e2e.sh` (revocation/KRL/CA key rotation/rollback) and
+`scripts/audit-export-e2e.sh` (audit export/offline verify). None of them
+touches or validates a manually running stack.
 
 ## 4. Upgrade and rollback
 
@@ -151,13 +166,11 @@ scripts/compose-smoke.sh
    ```
 
 2. Update the CA repository (and contract pin/copies when the contract tag
-   changes), rebuild and recreate the CA on the existing Postgres volumes:
+   changes), rebuild and recreate the CA on the existing Postgres volumes
+   (same `$PROJECT`/directory as before):
 
    ```bash
-   docker compose -f compose.yaml up -d --build
-   # wait for /healthz=ok and /readyz=ready, then smoke:
-   scripts/compose-smoke.sh
-   scripts/upgrade-rollback-smoke.sh
+   docker compose -p "$PROJECT" -f compose.yaml up -d --build
    ```
 
    Embedded migrations (`ca-migrate`, also run at CA startup) are
@@ -165,6 +178,45 @@ scripts/compose-smoke.sh
    rewrite published audit-chain rows, BreakGlass entitlements or KRL/revocation
    state during upgrade. Runtime-only dev secrets/certs remain in their
    volumes; production secrets/certs/KMS tokens stay externally managed.
+
+3. **Verify the upgraded live stack explicitly.** `scripts/compose-smoke.sh`
+   and `scripts/upgrade-rollback-smoke.sh` always create isolated fresh
+   projects/volumes/ports; they do **not** validate or prove your upgraded
+   live stack. Run these checks against the upgraded `$PROJECT` (use the
+   existing device mTLS files and `server-ca.pem` from zero-to-deploy):
+
+   ```bash
+   # health/ready fail-closed probes
+   curl -fsS --cacert ./server-ca.pem https://127.0.0.1:8443/healthz; echo
+   curl -fsS --cacert ./server-ca.pem https://127.0.0.1:8443/readyz; echo
+
+   # bundle/KRL through the existing enrolled device mTLS + bearer token
+   curl -sS --cacert ./server-ca.pem --cert ./device-cert.pem --key ./device-key.pem \
+     -o ./bundle-after.json -H @./device-auth \
+     https://127.0.0.1:8443/v1/ca/public-keys
+   curl -sS --cacert ./server-ca.pem --cert ./device-cert.pem --key ./device-key.pem \
+     -o ./krl-after.bin -H @./device-auth \
+     https://127.0.0.1:8443/v1/revocations/krl
+   ssh-keygen -Q -l -f ./krl-after.bin
+
+   # schema migration + state/audit-chain head (read-only)
+   docker compose -p "$PROJECT" -f compose.yaml exec -T postgres sh -c \
+     'export PGPASSWORD="$(cat /run/sshca-postgres/postgres-password)";
+      psql -U sshca -d sshca -tAc "
+        SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 3;
+        SELECT count(*) FROM devices;
+        SELECT last_seq || '\'' '\'' || last_hash FROM audit_chain WHERE id=1;"'
+
+   # export + independently verify the audit chain inside the running CA container
+   docker compose -p "$PROJECT" -f compose.yaml exec -T ca sh -c \
+     'd="$(mktemp -d)"; ca-audit-export -action export -dir "$d" -limit 1000 &&
+      ca-audit-export -action verify -dir "$d"; rc=$?; rm -rf "$d"; exit $rc'
+   ```
+
+   Confirm `/readyz` is `ready`, bundle/KRL are valid and unchanged unless a
+   rotation/revocation was intended, the schema migration version is the
+   expected new version, device/state counts are intact and the audit export
+   verifies.
 
 ### Rollback
 
@@ -190,15 +242,36 @@ volumes. Rollback is an operator procedure with explicit limits:
   ```
 
 The T155 `scripts/upgrade-rollback-smoke.sh` executes and verifies the
-repeatable part of this path against the real Compose stack: fresh zero-deploy
-and enrollment, PostgreSQL `pg_dump` backup, CA image rebuild/recreate on the
-same data volumes preserving device/bundle/KRL/audit state, new audit event
-after upgrade with independent offline `ca-audit-verify`/`ca-audit-export
--action verify` chain verification, previous-image retag/rollback preserving
-state, and restore of the backup into a scratch database with matching
-device/audit-chain state. It does **not** claim verification of arbitrary
-schema downgrade or production KMS/HSM key swap; production migration rollback
-still requires the backup/restore procedure above.
+repeatable part of this path against an **isolated fresh** Compose stack
+(per-run project, network, volumes, ports and unique image tags). It does not validate your upgraded live stack. It verifies:
+
+- deterministic previous-schema fixture: after enrollment/audit setup it
+  stops the CA, verifies the schema is at the latest migration
+  (`0018_s13_enrollment_token_created_by.sql`), removes that migration's
+  schema change and `schema_migrations` record so the database is exactly at
+  the previous boundary (`0017_s12_audit_projection_v3.sql`) while preserving
+  device/bundle/KRL/audit state; this is an explicit schema fixture, **not** a
+  previous release binary;
+- PostgreSQL `pg_dump` backup (0600; the DSN is passed via a temporary 0600
+  mounted file, never host CLI args or `docker inspect` env) taken at the
+  pre-upgrade schema/state;
+- upgrade: the current CA image starts on the existing volumes and applies the
+  real forward migration 0018; state/device/bundle/KRL/audit-chain head stay
+  identical, pre- and post-upgrade audit events are exported and independently
+  verified offline with `ca-audit-export -action verify`/`ca-audit-verify`;
+- rollback: the backup is restored into a scratch database (asserting
+  pre-upgrade schema 0017 + matching device/audit-chain state) and then into
+  the live isolated database with the current CA restarted (re-applying the
+  forward migration), verifying state/audit-chain match the pre-upgrade
+  snapshot; post-upgrade events are discarded by the restore by design.
+
+No previous v1.0.0 release image/binary exists yet, so the smoke deliberately
+does **not** rebuild/retag an identical image as a "previous" image or claim
+same-schema previous-binary rollback, arbitrary schema downgrade, or
+production KMS/HSM key swap. Real image rollback to a genuinely earlier
+release follows the same backup/restore + schema-compatibility procedure
+above once such an artifact exists; production migration rollback still
+requires the backup/restore procedure.
 
 ## 5. Performance baseline and manual acceptance gates (honest status)
 
@@ -253,7 +326,9 @@ still requires the backup/restore procedure above.
 - Core/trust/audit E2E: `scripts/compose-e2e.sh`,
   `scripts/trust-lifecycle-e2e.sh`, `scripts/audit-export-e2e.sh`.
 - Upgrade/rollback smoke: `scripts/upgrade-rollback-smoke.sh` (also in
-  `.github/workflows/compose-smoke.yml`).
+  `.github/workflows/compose-smoke.yml`; isolated fresh stack with deterministic
+  previous-schema fixture 0017 -> real forward migration 0018 + backup restore;
+  does not validate an existing upgraded stack).
 - Contract pin: `python3 scripts/check_contract_pin.py --contract-dir "$SSHCA_CONTRACT_DIR"`.
 - CI runs on GitHub Actions with fixed isolated loopback ports; local runs use
   the CPU-bounded wrapper and never commit generated secrets, keys, DB dumps

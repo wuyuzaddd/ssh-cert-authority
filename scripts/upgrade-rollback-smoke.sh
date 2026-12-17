@@ -1,26 +1,39 @@
 #!/usr/bin/env bash
 # S13/T155 upgrade and rollback smoke for the Compose integration stack.
 #
-# What it verifies on an isolated fresh compose project:
+# What it verifies on an isolated fresh compose project (its own ports,
+# volumes, networks and per-run image tags):
 #   1. zero-to-deploy start, readiness, enrollment and a real CA-originated
 #      REQUEST_RECEIVED audit event via POST /v1/certificates;
-#   2. local Postgres pg_dump backup (0600, never on NAS/in repo);
-#   3. "upgrade": rebuild/recreate the CA on the existing Postgres/secret
-#      volumes preserving device identity, bundle/KRL and audit-chain head,
-#      then create a second audit event and independently verify the exported
-#      chain offline with ca-audit-verify / ca-audit-export -action verify;
-#   4. "rollback": retag/recreate the previous CA image on the same volumes and
-#      verify state/audit-chain head remain intact and the old image runs;
-#   5. restore the pre-upgrade dump into a scratch database and compare
-#      device count + audit-chain head with the pre-upgrade snapshot.
+#   2. deterministic previous-schema fixture: stop the CA, verify the schema is
+#      at the latest embedded migration (0018), then remove that migration's
+#      schema change/record so the database is exactly at the previous schema
+#      boundary (0017) while existing data (device, bundle, KRL, audit chain)
+#      stays intact. This is an explicit schema fixture, NOT a claim that a
+#      previous CA binary was built/run;
+#   3. upgrade: pre-upgrade pg_dump backup (0600, never on NAS/in repo), then
+#      start the current CA image on the existing volumes so its real forward
+#      migration (0018) runs; verify migration application plus
+#      device/bundle/KRL/audit-chain preservation, create a post-upgrade audit
+#      event and independently verify the exported chain offline with
+#      ca-audit-verify / ca-audit-export -action verify;
+#   4. rollback: restore the pre-upgrade dump into a scratch database (pre-
+#      upgrade schema/data check) and then into the live database, restart the
+#      current CA image (re-applying forward migration) and verify state/audit
+#      chain match the pre-upgrade snapshot; post-upgrade events are discarded
+#      by the restore by design.
 #
-# It intentionally does NOT claim verification of arbitrary schema downgrade
-# or production KMS/HSM key swap. Same-schema image rollback + backup/restore
-# only; docs/deployment.md documents the limits (no automatic rollback).
+# Limits (also in docs/deployment.md and deploy/compose/README.md): no previous
+# v1.0.0 release image/binary exists yet, so this smoke does not rebuild/retag
+# an identical image as a "previous" release or claim same-schema previous-image
+# rollback, arbitrary schema downgrade, or production KMS/HSM key swap.
 #
-# All generated keys/tokens/exports/backups stay in a 0700 temporary directory
-# removed on exit; no token or DB dump is printed. The isolated project,
-# volumes and previous image tag are removed unless SSHCA_COMPOSE_KEEP=1.
+# Credentials: the Postgres DSN is never placed in host CLI arguments or docker
+# inspect env; it is written to a 0600 temp file, mounted read-only for the
+# one-shot audit export and removed after. The temp directory also holds
+# generated keys/tokens/exports/backups and is 0700, removed on exit. The
+# isolated project, volumes, networks and per-run image tags are removed unless
+# SSHCA_COMPOSE_KEEP=1.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -87,11 +100,30 @@ export SSHCA_COMPOSE_CA_PORT SSHCA_COMPOSE_PG_PORT SSHCA_COMPOSE_OPENBAO_PORT \
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/sshca-upgrade-rollback.XXXXXX")"
 chmod 700 "$TMP"
-mkdir -p "$TMP/export"
-chmod 700 "$TMP/export"
+
+# Per-run unique image tags so concurrent runs never mutate/overwrite a shared
+# global :local/:previous image. The override only changes image names; all
+# other compose settings come from compose.yaml.
+IMAGE_PREFIX="$(printf '%s' "sshca-$PROJECT" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9._-' '-')"
+IMAGE_PREFIX="${IMAGE_PREFIX%-}"
+cat > "$TMP/compose.images.yaml" <<EOF
+services:
+  ca-init:
+    image: ${IMAGE_PREFIX}-ca-init:local
+  mock-openbao:
+    image: ${IMAGE_PREFIX}-mock-openbao:local
+  mock-idp:
+    image: ${IMAGE_PREFIX}-mock-idp:local
+  ca-bootstrap:
+    image: ${IMAGE_PREFIX}-ca:local
+  ca:
+    image: ${IMAGE_PREFIX}-ca:local
+  target-sshd:
+    image: ${IMAGE_PREFIX}-target-sshd:local
+EOF
 
 compose() {
-  docker compose -p "$PROJECT" -f "$COMPOSE_FILE" "$@"
+  docker compose -p "$PROJECT" -f "$COMPOSE_FILE" -f "$TMP/compose.images.yaml" "$@"
 }
 
 fail() {
@@ -101,11 +133,13 @@ fail() {
 
 cleanup_stack() {
   if [ "${SSHCA_COMPOSE_KEEP:-0}" = "1" ]; then
-    echo "upgrade-rollback smoke: SSHCA_COMPOSE_KEEP=1, keeping project $PROJECT" >&2
+    echo "upgrade-rollback smoke: SSHCA_COMPOSE_KEEP=1, keeping project $PROJECT and its images" >&2
     return 0
   fi
   compose down -v --remove-orphans >/dev/null 2>&1 || true
-  docker image rm sshca-compose-ca:previous >/dev/null 2>&1 || true
+  for name in ca-init mock-openbao mock-idp ca target-sshd; do
+    docker image rm "${IMAGE_PREFIX}-${name}:local" >/dev/null 2>&1 || true
+  done
 }
 
 dump_diagnostics() {
@@ -268,7 +302,7 @@ db_value() {
   local sql="$1" db="${2:-sshca}"
   compose exec -T -e "SQL=$sql" -e "DB=$db" postgres sh -c '
     export PGPASSWORD="$(cat /run/sshca-postgres/postgres-password)"
-    psql -U sshca -d "$DB" -tAc "$SQL"
+    psql -v ON_ERROR_STOP=1 -U sshca -d "$DB" -tAc "$SQL"
   ' | tr -d '\r' | sed '/^[[:space:]]*$/d' | head -n 1
 }
 
@@ -332,18 +366,31 @@ assert_state_preserved() {
 
 export_audit() {
   local label="$1"
-  local db_password dsn
+  local db_password dsn export_dir dsn_file
+  export_dir="$TMP/export-$label"
+  mkdir -p "$export_dir"
+  chmod 700 "$export_dir"
   db_password="$(compose exec -T postgres sh -c 'cat /run/sshca-postgres/postgres-password' | tr -d '\r\n')" ||
     fail "unable to read Postgres password for audit export"
   [ -n "$db_password" ] || fail "empty Postgres password for audit export"
   dsn="postgres://sshca:${db_password}@postgres:5432/sshca?sslmode=disable"
   unset db_password
-  compose run --rm --no-deps -T --user "$(id -u):$(id -g)" \
-    -e "SSHCA_DATABASE_URL=$dsn" --volume "$TMP/export:/export" \
-    ca ca-audit-export -action export -dir /export -limit 1000 \
-    > "$TMP/export-$label.txt" ||
-    fail "ca-audit-export failed ($label)"
+  # Never put the DSN on host argv or in compose environment: mount it as a
+  # 0600 file read inside the container by a minimal entrypoint, then delete.
+  dsn_file="$TMP/audit-dsn-$label"
+  ( umask 077; printf '%s' "$dsn" > "$dsn_file" )
+  chmod 600 "$dsn_file"
   unset dsn
+  if ! compose run --rm --no-deps -T --user "$(id -u):$(id -g)" \
+    --entrypoint /bin/sh \
+    --volume "$export_dir:/export" \
+    --volume "$dsn_file:/run/sshca-audit-dsn:ro" \
+    ca -c 'export SSHCA_DATABASE_URL="$(cat /run/sshca-audit-dsn)"; exec ca-audit-export -action export -dir /export -limit 1000' \
+    > "$TMP/export-$label.txt"; then
+    rm -f "$dsn_file"
+    fail "ca-audit-export failed ($label)"
+  fi
+  rm -f "$dsn_file"
   grep -Eq 'exported=[1-9][0-9]* failed=0' "$TMP/export-$label.txt" ||
     fail "ca-audit-export did not export pending events with failed=0 ($label)"
 }
@@ -360,29 +407,36 @@ verify_audit_dir() {
   printf '%s' "$head_hash" | grep -Eq '^[0-9a-f]{64}$' || fail "invalid audit chain head hash ($label)"
   printf '%s' "$head_seq" | grep -Eq '^[0-9]+$' || fail "invalid audit chain head seq ($label)"
 
-  if ! python3 - "$TMP/export/manifest.jsonl" "$TMP/final-meta-$label.txt" <<'PY'
+  if ! python3 - "$TMP/export-$label/manifest.jsonl" "$TMP/final-meta-$label.txt" "$TMP/first-meta-$label.txt" <<'PY'
 import json
 import sys
 entries = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
 assert entries, "export manifest is empty"
+first = entries[0]
 last = entries[-1]
 with open(sys.argv[2], "w", encoding="utf-8") as f:
     f.write("%s %d %s\n" % (last["file_name"], last["start_seq"], last["prev_record_hash"]))
+with open(sys.argv[3], "w", encoding="utf-8") as f:
+    f.write("%d %s\n" % (first["start_seq"], first["prev_record_hash"]))
 PY
   then
     fail "unable to read export manifest ($label)"
   fi
   read -r final_file final_start_seq final_start_hash < "$TMP/final-meta-$label.txt"
-  compose run --rm --no-deps -T --volume "$TMP/export:/export" \
+  read -r first_start_seq first_start_hash < "$TMP/first-meta-$label.txt"
+  compose run --rm --no-deps -T --user "$(id -u):$(id -g)" \
+    --entrypoint /bin/sh --volume "$TMP/export-$label:/export" \
     -e "FINAL_FILE=$final_file" \
     -e "FINAL_START_SEQ=$final_start_seq" \
     -e "FINAL_START_HASH=$final_start_hash" \
+    -e "FIRST_START_SEQ=$first_start_seq" \
+    -e "FIRST_START_HASH=$first_start_hash" \
     -e "HEAD_SEQ=$head_seq" \
     -e "HEAD_HASH=$head_hash" \
-    ca sh -c '
+    ca -c '
       set -eu
       ca-audit-export -action verify -dir /export \
-        -start-seq 1 -start-hash 0000000000000000000000000000000000000000000000000000000000000000 \
+        -start-seq "$FIRST_START_SEQ" -start-hash "$FIRST_START_HASH" \
         -expect-head-seq "$HEAD_SEQ" -expect-head-hash "$HEAD_HASH"
       ca-audit-verify -input "/export/$FINAL_FILE" \
         -start-seq "$FINAL_START_SEQ" -start-hash "$FINAL_START_HASH" \
@@ -390,12 +444,33 @@ PY
     ' >/dev/null || fail "offline audit chain verification failed ($label)"
 }
 
-# --- pre-upgrade state, real audit event, backup ---------------------------
+# --- pre-upgrade state and real audit event --------------------------------
 create_audit_request pre
 capture_state pre
-export_audit pre
-verify_audit_dir pre
 
+# --- deterministic previous-schema fixture (schema at 0017, latest 0018 omitted)
+latest_before_fixture="$(db_value "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1")"
+[ "$latest_before_fixture" = "0018_s13_enrollment_token_created_by.sql" ] ||
+  fail "unexpected latest migration before fixture: $latest_before_fixture"
+fixture_version="0018_s13_enrollment_token_created_by.sql"
+compose stop ca >/dev/null || fail "unable to stop ca before previous-schema fixture"
+db_value "
+  BEGIN;
+  ALTER TABLE enrollment_tokens DROP COLUMN IF EXISTS created_by;
+  DELETE FROM schema_migrations WHERE version = '0018_s13_enrollment_token_created_by.sql';
+  COMMIT;
+  SELECT 'ok';
+" >/dev/null || fail "unable to apply previous-schema fixture"
+fixture_latest="$(db_value "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1")"
+[ "$fixture_latest" = "0017_s12_audit_projection_v3.sql" ] ||
+  fail "previous-schema fixture latest migration is $fixture_latest, want 0017_s12_audit_projection_v3.sql"
+fixture_column="$(db_value "SELECT count(*) FROM information_schema.columns WHERE table_name='enrollment_tokens' AND column_name='created_by'")"
+[ "$fixture_column" = "0" ] ||
+  fail "previous-schema fixture still has enrollment_tokens.created_by column"
+[ "$(db_value "SELECT last_seq || ' ' || last_hash FROM audit_chain WHERE id=1")" = "$(cat "$TMP/pre-chain.txt")" ] ||
+  fail "previous-schema fixture changed the audit-chain head"
+
+# --- pre-upgrade pg_dump backup (previous schema + state) -------------------
 compose exec -T postgres sh -c '
   export PGPASSWORD="$(cat /run/sshca-postgres/postgres-password)"
   pg_dump -U sshca -d sshca
@@ -403,42 +478,32 @@ compose exec -T postgres sh -c '
 chmod 600 "$TMP/pre-upgrade.sql"
 [ -s "$TMP/pre-upgrade.sql" ] || fail "pg_dump backup is empty"
 
-previous_image_id="$(docker image inspect -f '{{.Id}}' sshca-compose-ca:local)" ||
-  fail "unable to inspect built CA image"
-docker tag sshca-compose-ca:local sshca-compose-ca:previous ||
-  fail "unable to tag previous CA image"
-
-# --- upgrade: rebuild/recreate CA on existing volumes ----------------------
-compose build ca
-compose up -d --no-build
-compose up -d --force-recreate --no-deps ca
+# --- upgrade: current image applies the real forward migration 0018 --------
+compose up -d --no-build --force-recreate --no-deps ca
 wait_ready /healthz ok || fail "CA /healthz failed after upgrade"
 wait_ready /readyz ready || fail "CA /readyz failed after upgrade"
+latest_after_upgrade="$(db_value "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1")"
+[ "$latest_after_upgrade" = "$fixture_version" ] ||
+  fail "forward migration did not apply $fixture_version (got $latest_after_upgrade)"
+migrated_column="$(db_value "SELECT count(*) FROM information_schema.columns WHERE table_name='enrollment_tokens' AND column_name='created_by'")"
+[ "$migrated_column" = "1" ] ||
+  fail "forward migration $fixture_version did not restore enrollment_tokens.created_by"
 capture_state post-upgrade
 assert_state_preserved pre post-upgrade
 
+# Verify the pre-upgrade real audit event and chain after the forward migration.
+export_audit pre
+verify_audit_dir pre
+
 create_audit_request post
 capture_state post-event
-export_audit post
+export_audit post-event
 verify_audit_dir post-event
 
-# --- rollback: previous CA image on the same schema-compatible state -------
-docker tag sshca-compose-ca:previous sshca-compose-ca:local ||
-  fail "unable to retag previous CA image for rollback"
-compose up -d --no-build --force-recreate --no-deps ca
-wait_ready /healthz ok || fail "CA /healthz failed after rollback"
-wait_ready /readyz ready || fail "CA /readyz failed after rollback"
-rollback_image_id="$(docker image inspect -f '{{.Id}}' sshca-compose-ca:local)" ||
-  fail "unable to inspect rolled-back CA image"
-[ "$rollback_image_id" = "$previous_image_id" ] ||
-  fail "rollback CA image id $rollback_image_id != previous $previous_image_id"
-capture_state post-rollback
-assert_state_preserved post-event post-rollback
-
-# --- backup restore into a scratch database --------------------------------
+# --- backup restore into a scratch database (previous schema/data) ----------
 compose exec -T postgres sh -c '
   export PGPASSWORD="$(cat /run/sshca-postgres/postgres-password)"
-  dropdb -U sshca --if-exists sshca_restore
+  dropdb -U sshca --if-exists --force sshca_restore
   createdb -U sshca sshca_restore
 ' || fail "unable to create scratch restore database"
 compose exec -T postgres sh -c '
@@ -449,15 +514,46 @@ compose exec -T postgres sh -c '
 restored_chain="$(db_value "SELECT last_seq || ' ' || last_hash FROM audit_chain WHERE id=1" sshca_restore)"
 restored_devices="$(db_value "SELECT count(*) FROM devices" sshca_restore)"
 restored_events="$(db_value "SELECT count(*) FROM audit_events" sshca_restore)"
+restored_latest="$(db_value "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1" sshca_restore)"
+restored_column="$(db_value "SELECT count(*) FROM information_schema.columns WHERE table_name='enrollment_tokens' AND column_name='created_by'" sshca_restore)"
 pre_chain="$(cat "$TMP/pre-chain.txt")"
 pre_devices="$(cat "$TMP/pre-devices.txt")"
 pre_events="$(cat "$TMP/pre-audit-events.txt")"
 [ "$restored_chain" = "$pre_chain" ] || fail "restored audit chain head differs from pre-upgrade backup"
 [ "$restored_devices" = "$pre_devices" ] || fail "restored device count differs from pre-upgrade backup"
 [ "$restored_events" = "$pre_events" ] || fail "restored audit event count differs from pre-upgrade backup"
+[ "$restored_latest" = "0017_s12_audit_projection_v3.sql" ] ||
+  fail "restored backup schema boundary is $restored_latest, want 0017_s12_audit_projection_v3.sql"
+[ "$restored_column" = "0" ] || fail "restored backup unexpectedly has migration 0018 column"
 compose exec -T postgres sh -c '
   export PGPASSWORD="$(cat /run/sshca-postgres/postgres-password)"
-  dropdb -U sshca sshca_restore
+  dropdb -U sshca --if-exists --force sshca_restore
 ' || fail "unable to drop scratch restore database"
+
+# --- rollback: restore pre-upgrade backup into live DB and restart CA ------
+# No prior v1.0.0 binary exists to test a previous-image rollback; this proves
+# the documented backup/restore rollback path restores pre-upgrade state and the
+# current image can start/migrate it forward again (post-upgrade events are
+# discarded by the restore by design).
+compose stop ca >/dev/null || fail "unable to stop ca before rollback restore"
+compose exec -T postgres sh -c '
+  export PGPASSWORD="$(cat /run/sshca-postgres/postgres-password)"
+  dropdb -U sshca --if-exists --force sshca
+  createdb -U sshca sshca
+' || fail "unable to recreate live database for rollback restore"
+compose exec -T postgres sh -c '
+  export PGPASSWORD="$(cat /run/sshca-postgres/postgres-password)"
+  psql -v ON_ERROR_STOP=1 -q -U sshca -d sshca
+' < "$TMP/pre-upgrade.sql" || fail "restore of pre-upgrade backup into live DB failed"
+compose up -d --no-build --force-recreate --no-deps ca
+wait_ready /healthz ok || fail "CA /healthz failed after rollback restore"
+wait_ready /readyz ready || fail "CA /readyz failed after rollback restore"
+rollback_latest="$(db_value "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1")"
+[ "$rollback_latest" = "$fixture_version" ] ||
+  fail "rollback restart did not apply forward migration $fixture_version (got $rollback_latest)"
+capture_state rollback
+assert_state_preserved pre rollback
+export_audit rollback
+verify_audit_dir rollback
 
 echo "upgrade-rollback smoke checks complete"

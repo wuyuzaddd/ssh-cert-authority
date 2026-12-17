@@ -314,8 +314,12 @@ func TestT155ReleaseDeploymentDocsSamplesAndUpgradeSmoke(t *testing.T) {
 		"pg_dump",
 		"scripts/compose-smoke.sh",
 		"scripts/upgrade-rollback-smoke.sh",
+		"scripts/compose-e2e.sh",
 		"ca-admin enrollment-token issue",
 		"down -v",
+		"isolated fresh",
+		"does not validate",
+		"deterministic previous-schema fixture",
 		"Performance baseline: NOT met",
 		"T156",
 		"真实目标机 sshd",
@@ -385,21 +389,35 @@ func TestT155ReleaseDeploymentDocsSamplesAndUpgradeSmoke(t *testing.T) {
 		"ca-audit-export",
 		"ca-audit-verify",
 		"down -v",
+		"previous-schema fixture",
+		"0018_s13_enrollment_token_created_by.sql",
+		"schema_migrations",
+		"compose.images.yaml",
+		"IMAGE_PREFIX",
+		"/run/sshca-audit-dsn",
+		"dropdb -U sshca --if-exists --force sshca_restore",
 	} {
 		if !strings.Contains(string(scriptData), want) {
 			t.Errorf("upgrade-rollback-smoke.sh is missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"sshca-compose-ca:previous",
+		"docker tag sshca-compose-ca:local",
+		"-e \"SSHCA_DATABASE_URL=$dsn\"",
+	} {
+		if strings.Contains(string(scriptData), forbidden) {
+			t.Errorf("upgrade-rollback-smoke.sh must not contain %q", forbidden)
 		}
 	}
 	workflow, err := os.ReadFile("../../.github/workflows/compose-smoke.yml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"scripts/upgrade-rollback-smoke.sh", "scripts/upgrade-rollback-smoke.sh"} {
-		if !strings.Contains(string(workflow), want) {
-			t.Errorf("compose smoke CI workflow is missing %q", want)
-		}
+	if !strings.Contains(string(workflow), "scripts/upgrade-rollback-smoke.sh") {
+		t.Error("compose smoke CI workflow is missing scripts/upgrade-rollback-smoke.sh")
 	}
-	if strings.Count(string(workflow), "scripts/upgrade-rollback-smoke.sh") < 2 {
-		t.Error("compose smoke CI workflow must run scripts/upgrade-rollback-smoke.sh")
+	if strings.Contains(string(workflow), "image swap") {
+		t.Error("compose smoke CI workflow still describes the upgrade smoke as an image swap")
 	}
 }
