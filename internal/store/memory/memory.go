@@ -8,6 +8,7 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -375,37 +376,97 @@ func (s *Store) PutIdempotency(_ context.Context, rec *domain.IdempotencyRecord)
 
 func (s *Store) AppendAudit(_ context.Context, e audit.Event) error {
 	defer s.lock()()
-	if _, err := audit.NormalizeProjectionVersion(e.ProjectionVersion); err != nil {
-		return err
+	return s.appendAuditLocked([]audit.Event{e})
+}
+
+// FindExistingAuditEvents is the in-memory bulk dedup lookup mirroring the
+// Postgres hot-row/tombstone query. Keys use audit.UUIDValueKey so uppercase and
+// lowercase spellings of one UUID resolve identically.
+func (s *Store) FindExistingAuditEvents(_ context.Context, eventIDs []string) (map[string]struct{}, map[string]struct{}, error) {
+	defer s.lock()()
+	hot := make(map[string]struct{})
+	tombstoned := make(map[string]struct{})
+	if len(eventIDs) == 0 {
+		return hot, tombstoned, nil
 	}
-	// Match Postgres: validate the caller's explicit version, then force every
-	// new row to the current projection. Historical rows keep their stored
-	// version only when read/backfilled/exported.
-	e.ProjectionVersion = audit.ProjectionVersionCurrent
-	projected, err := audit.ProjectEvent(e)
-	if err != nil {
-		return err
+	wanted := make(map[string]struct{}, len(eventIDs))
+	for _, eventID := range eventIDs {
+		wanted[audit.UUIDValueKey(eventID)] = struct{}{}
 	}
+	for i := range s.state.events {
+		key := audit.UUIDValueKey(s.state.events[i].EventID)
+		if _, ok := wanted[key]; ok {
+			hot[key] = struct{}{}
+		}
+	}
+	for key := range s.state.auditTombstones {
+		if _, ok := wanted[key]; ok {
+			tombstoned[key] = struct{}{}
+		}
+	}
+	return hot, tombstoned, nil
+}
+
+// AppendAuditBatch appends a contiguous sequence of events to the in-memory
+// chain in one transaction. All events are projected and hashed before any
+// state mutation so an error leaves the chain untouched; when called directly
+// (outside WithTx) the batch is wrapped in a transaction for rollback parity
+// with Postgres.
+func (s *Store) AppendAuditBatch(ctx context.Context, events []audit.Event) error {
+	if !s.inTx {
+		return s.WithTx(ctx, func(repo domain.Repository) error {
+			bulk, ok := repo.(interface {
+				AppendAuditBatch(context.Context, []audit.Event) error
+			})
+			if !ok {
+				return errors.New("memory: transaction repository does not support bulk audit append")
+			}
+			return bulk.AppendAuditBatch(ctx, events)
+		})
+	}
+	defer s.lock()()
+	return s.appendAuditLocked(events)
+}
+
+func (s *Store) appendAuditLocked(events []audit.Event) error {
+	processed := make([]audit.Event, 0, len(events))
 	prev := s.state.chainLastHash
 	if prev == "" {
 		prev = audit.GenesisHash
 	}
-	hash, err := audit.RecordHash(projected, prev)
-	if err != nil {
-		return err
+	lastSeq := s.state.chainLastSeq
+	for _, e := range events {
+		if _, err := audit.NormalizeProjectionVersion(e.ProjectionVersion); err != nil {
+			return err
+		}
+		// Match Postgres: validate the caller's explicit version, then force
+		// every new row to the current projection. Historical rows keep their
+		// stored version only when read/backfilled/exported.
+		e.ProjectionVersion = audit.ProjectionVersionCurrent
+		projected, err := audit.ProjectEvent(e)
+		if err != nil {
+			return err
+		}
+		hash, err := audit.RecordHash(projected, prev)
+		if err != nil {
+			return err
+		}
+		lastSeq++
+		e.ChainSeq = lastSeq
+		e.PrevRecordHash = prev
+		e.RecordHash = hash
+		if e.Source == "" {
+			e.Source = "CA"
+		}
+		if e.OutboxState == "" {
+			e.OutboxState = "PENDING"
+		}
+		prev = hash
+		processed = append(processed, e)
 	}
-	e.ChainSeq = s.state.chainLastSeq + 1
-	e.PrevRecordHash = prev
-	e.RecordHash = hash
-	if e.Source == "" {
-		e.Source = "CA"
-	}
-	if e.OutboxState == "" {
-		e.OutboxState = "PENDING"
-	}
-	s.state.events = append(s.state.events, e)
-	s.state.chainLastSeq = e.ChainSeq
-	s.state.chainLastHash = hash
+	s.state.events = append(s.state.events, processed...)
+	s.state.chainLastSeq = lastSeq
+	s.state.chainLastHash = prev
 	return nil
 }
 

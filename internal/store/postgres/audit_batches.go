@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
@@ -118,6 +120,178 @@ func (b *baseRepo) GetAuditEvent(ctx context.Context, eventID string) (*audit.Ev
 		}
 	}
 	return &event, batch, nil
+}
+
+// FindExistingAuditEvents resolves event_id existence for a whole audit batch
+// in one round trip, separating hot audit rows from purge tombstones. It is the
+// bulk form used by AuditService.IngestBatch; per-event lookups remain for
+// repository implementations without this capability.
+func (b *baseRepo) FindExistingAuditEvents(ctx context.Context, eventIDs []string) (map[string]struct{}, map[string]struct{}, error) {
+	hot := make(map[string]struct{})
+	tombstoned := make(map[string]struct{})
+	if len(eventIDs) == 0 {
+		return hot, tombstoned, nil
+	}
+	rows, err := b.q.Query(ctx, `
+		SELECT event_id::text, 'HOT'
+		FROM audit_events
+		WHERE event_id = ANY($1::uuid[])
+		UNION ALL
+		SELECT event_id::text, 'TOMBSTONE'
+		FROM audit_event_tombstones
+		WHERE event_id = ANY($1::uuid[])`, eventIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("find existing audit events: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			eventID string
+			source  string
+		)
+		if err := rows.Scan(&eventID, &source); err != nil {
+			return nil, nil, fmt.Errorf("scan existing audit event: %w", err)
+		}
+		key := audit.UUIDValueKey(eventID)
+		switch source {
+		case "HOT":
+			hot[key] = struct{}{}
+		case "TOMBSTONE":
+			tombstoned[key] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("find existing audit events: %w", err)
+	}
+	return hot, tombstoned, nil
+}
+
+// AppendAuditBatch appends a contiguous batch of events in one chain-head
+// critical section. Direct calls on Store outside a transaction are wrapped in
+// one so an error never leaves a partial batch; calls inside WithTx reuse it.
+func (s *Store) AppendAuditBatch(ctx context.Context, events []audit.Event) error {
+	if s.baseRepo.inTx {
+		return s.baseRepo.appendAuditBatch(ctx, events)
+	}
+	return s.WithTx(ctx, func(repo domain.Repository) error {
+		bulk, ok := repo.(interface {
+			AppendAuditBatch(context.Context, []audit.Event) error
+		})
+		if !ok {
+			return errors.New("postgres: transaction repository does not support bulk audit append")
+		}
+		return bulk.AppendAuditBatch(ctx, events)
+	})
+}
+
+func (b *baseRepo) AppendAuditBatch(ctx context.Context, events []audit.Event) error {
+	return b.appendAuditBatch(ctx, events)
+}
+
+type preparedAuditEvent struct {
+	event audit.Event
+	seq   int64
+	prev  string
+	hash  string
+}
+
+// appendAuditBatch takes the audit_chain row lock once, projects and hashes the
+// accepted events sequentially in wire order using the exact per-event formula,
+// inserts the rows in bulk, and advances the chain head once. The whole batch
+// remains one transaction with the caller's receipt/batch row, so any unique
+// conflict or storage error rolls everything back with no fork.
+func (b *baseRepo) appendAuditBatch(ctx context.Context, events []audit.Event) error {
+	if len(events) == 0 {
+		return nil
+	}
+	if _, err := b.q.Exec(ctx, `
+		INSERT INTO audit_chain (id, last_seq, last_hash)
+		VALUES (1, 0, $1)
+		ON CONFLICT (id) DO NOTHING`, audit.GenesisHash); err != nil {
+		return fmt.Errorf("initialize audit chain: %w", err)
+	}
+
+	var (
+		lastSeq  int64
+		lastHash string
+	)
+	if err := b.q.QueryRow(ctx, `
+		SELECT last_seq, last_hash FROM audit_chain WHERE id = 1 FOR UPDATE`).
+		Scan(&lastSeq, &lastHash); err != nil {
+		return fmt.Errorf("lock audit chain head: %w", err)
+	}
+
+	prepared := make([]preparedAuditEvent, len(events))
+	for i, event := range events {
+		if _, err := audit.NormalizeProjectionVersion(event.ProjectionVersion); err != nil {
+			return err
+		}
+		// Every new row is written with the current projection, regardless of
+		// the caller's zero-value in-memory field. Historical rows keep their
+		// stored version when read/backfilled/exported.
+		event.ProjectionVersion = audit.ProjectionVersionCurrent
+		projected, err := audit.ProjectEvent(event)
+		if err != nil {
+			return err
+		}
+		recordHash, err := audit.RecordHash(projected, lastHash)
+		if err != nil {
+			return err
+		}
+		lastSeq++
+		prepared[i] = preparedAuditEvent{event: event, seq: lastSeq, prev: lastHash, hash: recordHash}
+		lastHash = recordHash
+	}
+
+	// One multi-row INSERT per 500 events keeps parameter count well below the
+	// protocol limit while staying inside the caller's transaction.
+	const chunkSize = 500
+	for start := 0; start < len(prepared); start += chunkSize {
+		end := start + chunkSize
+		if end > len(prepared) {
+			end = len(prepared)
+		}
+		var sql strings.Builder
+		sql.WriteString(`INSERT INTO audit_events
+			(event_id, schema_version, request_id, event_type, event_time, recorded_at,
+			 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id, source,
+			 projection_version)
+			VALUES `)
+		args := make([]any, 0, (end-start)*13)
+		for i := start; i < end; i++ {
+			if i > start {
+				sql.WriteString(",")
+			}
+			base := len(args)
+			fmt.Fprintf(&sql,
+				"($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,'PENDING',$%d,$%d,$%d)",
+				base+1, base+2, base+3, base+4, base+5, base+6, base+7,
+				base+8, base+9, base+10, base+11, base+12, base+13)
+			entry := prepared[i]
+			event := entry.event
+			args = append(args,
+				event.EventID, event.SchemaVersion, event.RequestID, string(event.EventType),
+				event.EventTime, event.RecordedAt, event.Payload, entry.seq, entry.prev, entry.hash,
+				nullableText(event.BatchID), auditSource(event.Source), event.ProjectionVersion)
+		}
+		if _, err := b.q.Exec(ctx, sql.String(), args...); err != nil {
+			// Two devices can pass the S7 pre-flight event_id check concurrently.
+			// The loser hits the primary key, which is an event_id conflict (422),
+			// not an internal error. The caller's transaction rolls back, so no
+			// batch receipt or partial event survives.
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "audit_events_pkey" {
+				return domain.ErrAuditEventConflict
+			}
+			return fmt.Errorf("append audit outbox: %w", err)
+		}
+	}
+	if _, err := b.q.Exec(ctx, `
+		UPDATE audit_chain SET last_seq = $1, last_hash = $2, updated_at = now() WHERE id = 1`,
+		lastSeq, lastHash); err != nil {
+		return fmt.Errorf("advance audit chain head: %w", err)
+	}
+	return nil
 }
 
 // auditEventColumns selects the persisted audit_events columns the exporter and
