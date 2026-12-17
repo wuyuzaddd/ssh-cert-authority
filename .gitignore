@@ -30,3 +30,7 @@ ssh-cert-authority
 loadtest-evidence/
 loadtest-report/
 .loadtest-work/
+
+# Python bytecode
+__pycache__/
+*.pyc

@@ -58,8 +58,13 @@ loopback only.
 From the CA repository root:
 
 ```bash
-docker compose -f compose.yaml up -d --build
+export PROJECT=sshca-demo      # explicit project name for every later command
+docker compose -p "$PROJECT" -f compose.yaml up -d --build
 ```
+
+All later manual `docker compose` commands in this document pass the same
+`-p "$PROJECT"` (define it again with `export PROJECT=sshca-demo` in a fresh
+shell), so they operate on the same containers and volumes.
 
 This starts `ca-init` (one-shot), Postgres, mock OpenBao, mock IdP, then
 `ca-bootstrap` (one-shot) and finally the CA, and publishes the Target sshd
@@ -68,7 +73,7 @@ stack:
 
 ```bash
 # Copy the runtime dev TLS CA certificate out of the container.
-docker compose -p <project> -f compose.yaml \
+docker compose -p "$PROJECT" -f compose.yaml \
   cp ca:/run/sshca/server-ca.pem ./server-ca.pem
 
 curl --cacert ./server-ca.pem https://127.0.0.1:8443/healthz   # ok
@@ -86,7 +91,7 @@ The frozen contract has no HTTP enrollment-token endpoint. Use the T147
 `ca-admin` bootstrap CLI inside the running stack:
 
 ```bash
-docker compose -p <project> -f compose.yaml \
+docker compose -p "$PROJECT" -f compose.yaml \
   run --rm --no-deps -T ca \
   ca-admin enrollment-token issue \
     --device-uuid 22222222-2222-4222-8222-222222222222 \
@@ -315,7 +320,8 @@ zero-to-deploy smoke.
 ## Cleanup
 
 ```bash
-docker compose -p <project> -f compose.yaml \
+export PROJECT=sshca-demo   # same project name as the stack being removed
+docker compose -p "$PROJECT" -f compose.yaml \
   down -v --remove-orphans
 ```
 
@@ -406,14 +412,61 @@ and WAL are intentionally kept on local disk.
   `ca-admin enrollment-token issue`; do not reuse a token captured from logs
   (do not log it in the first place).
 
-## Minimal upgrade and rollback path
+## Upgrade and rollback
 
-This directory is a development/acceptance stack. For a code upgrade, check
-out the new CA commit, run `docker compose ... up -d --build` and re-run
-`scripts/compose-smoke.sh` against fresh volumes. Postgres migrations are
-forward-only; for this integration stack, rolling back to an older commit is
-supported by checking out the older commit, rebuilding, and using a fresh
-volume (`down -v`) unless an explicitly validated forward-compatible schema is
-required. Full production upgrade/backup/rollback procedures and data
-compatibility are documented by S13/T155 release documentation; this stack
-does not claim production upgrade safety.
+Operational details (PostgreSQL backup, same-schema image rollback limits,
+no automatic rollback, production sample, honest performance/manual-gate
+status) are documented in [`../../docs/deployment.md`](../../docs/deployment.md).
+The production non-secret configuration sample is
+[`../production/ca.env.example`](../production/ca.env.example); mock OpenBao
+and mock IdP remain development-only boundaries.
+
+- **Upgrade**: back up Postgres locally with `pg_dump` (0600 file, never on
+  NAS), check out the new CA commit with the pinned contract checkout, keep
+  local `postgres-data` and secret volumes, then (same `$PROJECT` as the
+  running stack):
+
+  ```bash
+  export SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center
+  export PROJECT=sshca-demo
+  docker compose -p "$PROJECT" -f compose.yaml up -d --build
+  ```
+
+  Postgres migrations are forward-only and idempotent; startup applies them
+  before serving. Preserve audit-chain rows, entitlements, revocations and
+  device identities. `scripts/compose-smoke.sh` and
+  `scripts/upgrade-rollback-smoke.sh` run isolated fresh projects/volumes/ports
+  and **do not validate the upgraded live stack**. After upgrading the live
+  stack, verify it directly: `/healthz`=`ok` and `/readyz`=`ready`, authenticated
+  mTLS bundle/KRL reads using the existing enrolled device files, the latest
+  `schema_migrations` version and device/`audit_chain` head in Postgres, and a
+  live `ca-audit-export -action export` + `-action verify` inside the CA
+  container (exact commands in [`../../docs/deployment.md`](../../docs/deployment.md)
+  §4 Upgrade step 3).
+- **Rollback**: there is no automatic rollback of migrations. Same-schema
+  image rollback runs a genuinely previous image on the existing volumes only
+  when its schema is compatible and verifies `/readyz`, device mTLS,
+  bundle/KRL and audit-chain head. For a schema-incompatible upgrade, restore
+  the pre-upgrade backup into a fresh Postgres volume before starting the
+  previous image (this discards post-backup changes by design). Never mix
+  volumes from different runs; reset with `down -v`.
+
+`scripts/upgrade-rollback-smoke.sh` verifies the Compose-compatible path on an
+isolated fresh project (per-run unique image tags/ports/volumes, cleanup on
+success/failure/interrupt): zero-deploy + enrollment, a deterministic
+previous-schema fixture (latest migration 0018 omitted so schema is at 0017),
+pre-upgrade `pg_dump` backup (DSN passed via a temporary 0600 mounted file, not
+host args/inspect env), the current image applying the real forward migration
+0018 while preserving device/bundle/KRL/audit state, pre/post-upgrade audit
+events verified offline with `ca-audit-verify`/`ca-audit-export -action verify`,
+scratch restore of the backup, and live restore/restart rollback back to the
+pre-upgrade state. No previous v1.0.0 release image exists yet, so it does not
+rebuild/retag an identical image as a "previous" release and does not verify
+arbitrary schema downgrade, previous-binary same-schema rollback, or production
+KMS/HSM key swap; it does not claim production upgrade safety.
+
+**Release status (honest):** performance baseline is NOT met (T154 CI-scale
+failed thresholds; T151 changed the issuance hot path; full profile pending
+T156); production KMS/HSM auto key swap remains an operator follow-up; real
+target-host sshd and real CA+client BreakGlass manual gates are not executed
+by Compose/CI; macOS remains deferred/manual.
