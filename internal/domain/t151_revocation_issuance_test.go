@@ -139,13 +139,13 @@ func TestT151StandardIssuanceAndDeviceRevokeRaceNeverLeavesUnrevokedCertificate(
 		t151SeedDevice(t, store, deviceUUID, now)
 		approved := t151ApprovedStandardRequest(t, requests, now, deviceUUID, fmt.Sprintf("%02d", iteration))
 		serial := fmt.Sprintf("%d", 15200+iteration)
+		markCert := t151StandardCertificate(t, approved.ID, serial, now.Add(5*time.Minute))
 
 		start := make(chan struct{})
 		markErrCh := make(chan error, 1)
 		go func() {
 			<-start
-			markErrCh <- requests.MarkIssued(context.Background(), approved.ID, approved.Revision,
-				t151StandardCertificate(t, approved.ID, serial, now.Add(5*time.Minute)))
+			markErrCh <- requests.MarkIssued(context.Background(), approved.ID, approved.Revision, markCert)
 		}()
 		revokeErrCh := make(chan error, 1)
 		go func() {
@@ -240,13 +240,13 @@ func TestT151RenewalIssuanceAndDeviceRevokeRaceNeverLeavesUnrevokedCertificate(t
 		}
 		renewal := t151ApprovedStandardRequest(t, requests, now, deviceUUID, fmt.Sprintf("renew-next-%02d", iteration))
 		renewalSerial := fmt.Sprintf("%d", 15301+iteration*2)
+		renewalCert := t151StandardCertificate(t, renewal.ID, renewalSerial, now.Add(5*time.Minute))
 
 		start := make(chan struct{})
 		markErrCh := make(chan error, 1)
 		go func() {
 			<-start
-			markErrCh <- requests.MarkIssued(context.Background(), renewal.ID, renewal.Revision,
-				t151StandardCertificate(t, renewal.ID, renewalSerial, now.Add(5*time.Minute)))
+			markErrCh <- requests.MarkIssued(context.Background(), renewal.ID, renewal.Revision, renewalCert)
 		}()
 		revokeErrCh := make(chan error, 1)
 		go func() {

@@ -148,6 +148,7 @@ func TestIntegrationT151StandardIssuanceAndDeviceRevokeRace(t *testing.T) {
 			t.Fatalf("iteration %d create: %v", iteration, err)
 		}
 		serial := fmt.Sprintf("%d", 15200+iteration)
+		markCert := t151IntegrationCertificate(t, req.ID, serial, now.Add(5*time.Minute))
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		var markErr, revokeErr error
@@ -155,8 +156,7 @@ func TestIntegrationT151StandardIssuanceAndDeviceRevokeRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			markErr = requests.MarkIssued(ctx, req.ID, req.Revision,
-				t151IntegrationCertificate(t, req.ID, serial, now.Add(5*time.Minute)))
+			markErr = requests.MarkIssued(ctx, req.ID, req.Revision, markCert)
 		}()
 		go func() {
 			defer wg.Done()
@@ -359,6 +359,8 @@ func TestIntegrationT151RenewalBreakGlassAndCleanupRace(t *testing.T) {
 			t.Fatalf("iteration %d create cleanup pending: %v", iteration, err)
 		}
 
+		renewalCert := t151IntegrationCertificate(t, renewalReq.ID, renewalSerial, now.Add(5*time.Minute))
+		bgRenewalCert := t151IntegrationBreakGlassCertificate(t, bgRenewalReq.ID, ent.EntitlementID, bgRenewalSerial, now.Add(6*time.Hour))
 		var (
 			markErr, bgErr, revokeErr, expireErr, purgeErr error
 			expired, purged                                int
@@ -369,14 +371,12 @@ func TestIntegrationT151RenewalBreakGlassAndCleanupRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			markErr = requests.MarkIssued(ctx, renewalReq.ID, renewalReq.Revision,
-				t151IntegrationCertificate(t, renewalReq.ID, renewalSerial, now.Add(5*time.Minute)))
+			markErr = requests.MarkIssued(ctx, renewalReq.ID, renewalReq.Revision, renewalCert)
 		}()
 		go func() {
 			defer wg.Done()
 			<-start
-			bgErr = requests.MarkIssued(ctx, bgRenewalReq.ID, bgRenewalReq.Revision,
-				t151IntegrationBreakGlassCertificate(t, bgRenewalReq.ID, ent.EntitlementID, bgRenewalSerial, now.Add(6*time.Hour)))
+			bgErr = requests.MarkIssued(ctx, bgRenewalReq.ID, bgRenewalReq.Revision, bgRenewalCert)
 		}()
 		go func() {
 			defer wg.Done()
