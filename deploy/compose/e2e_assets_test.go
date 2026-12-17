@@ -183,6 +183,8 @@ func TestComposeT151TrustLifecycleAssets(t *testing.T) {
 		"SSHCA_COMPOSE_SIGNER_KEY_ID",
 		"SSHCA_COMPOSE_OPENBAO_KEY_NAME",
 		"assert_target_revoked_log",
+		"revoked by file /etc/ssh/revoked_keys",
+		"REVOKED -> REVOKED",
 		"grace_period_ends_at",
 		"--emergency",
 		"scenario_cleanup_retention_purge_race",

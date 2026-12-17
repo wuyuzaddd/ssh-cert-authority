@@ -4,7 +4,9 @@
 // It is NOT a production KMS: it keeps development Ed25519 keys in a local
 // container volume and exposes the public key(s) for the compose bootstrap and
 // Target sshd. Named dev keys are created through POST /dev/keys/{name} so the
-// trust-lifecycle rotation drill can sign with a real second development key.
+// trust-lifecycle rotation drill can sign with a real second development key;
+// that state-mutating dev endpoint requires the existing mock OpenBao token
+// (X-Vault-Token) to avoid unauthenticated key creation on the dev port.
 // The real CA signing boundary (openbao-transit HTTP, token auth, signature
 // encoding and /readyz signing probe) is exercised unchanged.
 package main
@@ -225,7 +227,7 @@ func (s *mockOpenBao) handler(logger *log.Logger) http.Handler {
 	mux.HandleFunc("GET /dev/keys/{name}", func(w http.ResponseWriter, r *http.Request) {
 		s.handleNamedSSHPublicKey(w, r.PathValue("name"))
 	})
-	mux.HandleFunc("POST /dev/keys/{name}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /dev/keys/{name}", s.requireToken(func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
 		if !devKeyNamePattern.MatchString(name) {
 			devhttp.WriteJSON(w, http.StatusBadRequest, map[string]any{"errors": []string{"invalid dev key name"}})
@@ -238,7 +240,7 @@ func (s *mockOpenBao) handler(logger *log.Logger) http.Handler {
 		}
 		logger.Printf("dev key %q ready (created=%t; development only)", name, created)
 		writeSSHPublicKey(w, key.publicKey, name+"-dev-ca")
-	})
+	}))
 	mux.HandleFunc("GET /v1/transit/keys/{name}", s.requireToken(s.handleKey))
 	mux.HandleFunc("POST /v1/transit/sign/{name}", s.requireToken(s.handleSign))
 	return devhttp.LogRequests(mux, logger)

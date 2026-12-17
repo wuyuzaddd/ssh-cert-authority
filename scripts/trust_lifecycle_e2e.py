@@ -227,10 +227,17 @@ class TrustLifecycleHarness(Harness):
 
     def openbao_create_dev_key(self, name: str) -> str:
         """Create/load a named dev key in the mock OpenBao via its dev endpoint."""
+        token_proc = self.runner.run(
+            "exec", "-T", "mock-openbao", "cat", "/run/sshca-openbao/openbao-token",
+        )
+        token = (token_proc.stdout or "").strip()
+        if not token:
+            fail("mock OpenBao dev token file is empty")
+        self.register_secret(token)
         port = int(os.environ["SSHCA_COMPOSE_OPENBAO_PORT"])
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
         try:
-            conn.request("POST", f"/dev/keys/{name}")
+            conn.request("POST", f"/dev/keys/{name}", headers={"X-Vault-Token": token})
             resp = conn.getresponse()
             raw = resp.read()
         finally:
@@ -380,11 +387,19 @@ class TrustLifecycleHarness(Harness):
     def assert_target_revoked_log(self, what: str):
         logs_proc = self.runner.run("logs", "--no-color", "--tail=200", "target-sshd")
         log_text = (logs_proc.stdout or "") + (logs_proc.stderr or "")
-        revoked_lines = [line for line in log_text.splitlines() if "revoked" in line.lower()]
+        phrase = re.compile(
+            r"\bAuthentication key\b.*\brevoked by file /etc/ssh/revoked_keys\b"
+        )
+        revoked_lines = []
+        for line in log_text.splitlines():
+            normalized = re.sub(r"\s+", " ", line).strip()
+            if phrase.search(normalized):
+                revoked_lines.append(normalized)
         if not revoked_lines:
-            fail(f"{what}: Target sshd logs did not record a revoked-key refusal: "
-                 f"{log_text[-500:]}")
-        log(f"Target sshd revoked-key refusal evidence: {revoked_lines[-1].strip()}")
+            fail(f"{what}: Target sshd logs did not record the exact revoked-key "
+                 f"refusal phrase 'Authentication key ... revoked by file "
+                 f"/etc/ssh/revoked_keys': {log_text[-800:]}")
+        log(f"Target sshd revoked-key refusal evidence: {revoked_lines[-1]}")
 
     # ---------------------------------------------------------------- HTTP ----
     def fetch_bundle(self, device: Device, *, if_none_match: str | None = None,
@@ -1280,6 +1295,16 @@ class TrustLifecycleHarness(Harness):
             fail(f"REVOKED -> DEPRECATED unexpectedly succeeded: rc={proc.returncode} "
                  f"{proc.stderr}{proc.stdout}")
         self.assert_bundle_unchanged(observer, current_etag, "after rejected state transition")
+        # Negative: duplicate/repeated revoke of a REVOKED key fails closed.
+        proc = self.ca_admin(
+            "key", "revoke", "--key-id", ABORTED_CA_KEY_ID,
+            "--reason", "duplicate revoke must fail", "--actor", "t151-drill",
+            expect_success=False,
+        )
+        if proc.returncode == 0 or "REVOKED -> REVOKED" not in (proc.stderr + proc.stdout):
+            fail(f"duplicate REVOKED revoke unexpectedly succeeded: rc={proc.returncode} "
+                 f"{proc.stderr}{proc.stdout}")
+        self.assert_bundle_unchanged(observer, current_etag, "after rejected duplicate revoke")
 
         # Phase 1: parallel trust — old ACTIVE + new ACTIVE. The new key is a
         # real second mock OpenBao development signing key so the CA can later

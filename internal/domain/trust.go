@@ -240,6 +240,47 @@ func ValidateCAKeyID(keyID string) error {
 	return nil
 }
 
+// ResolveCAKeyGracePeriod applies the DEPRECATED grace floor
+// deprecated_at + max TTL + clock skew and validates an explicit grace end.
+// Both TrustService and the admin dry-run planner call this so their grace
+// gate cannot drift.
+func ResolveCAKeyGracePeriod(cfg TrustConfig, deprecatedAt, requestedGrace time.Time) (time.Time, error) {
+	cfg = cfg.normalize()
+	deprecatedAt = deprecatedAt.UTC()
+	floor := deprecatedAt.Add(cfg.MaxTTL).Add(cfg.ClockSkew)
+	grace := requestedGrace.UTC()
+	if requestedGrace.IsZero() {
+		grace = floor
+	}
+	if grace.Before(floor) {
+		return time.Time{}, fmt.Errorf("%w: grace_period_ends_at %s is before %s",
+			ErrCAKeyGraceTooShort, grace.Format(time.RFC3339), floor.Format(time.RFC3339))
+	}
+	return grace, nil
+}
+
+// ValidateCAKeyRevocation enforces the CA-key revocation invariants shared by
+// TrustService and the admin dry-run planner: valid transition, at least one
+// remaining ACTIVE key, and the DEPRECATED grace gate unless emergency is set.
+func ValidateCAKeyRevocation(key *CAKey, keys []*CAKey, now time.Time, emergency bool) error {
+	if !key.CanTransitionTo(CAKeyRevoked) {
+		return fmt.Errorf("%w: %s -> REVOKED", ErrCAKeyStateTransition, key.Status)
+	}
+	if key.Status == CAKeyActive && countActive(keys) <= 1 {
+		return fmt.Errorf("%w: cannot revoke the last ACTIVE key", ErrCAKeyLastActive)
+	}
+	if key.Status == CAKeyDeprecated && !emergency {
+		if key.GracePeriodEndsAt == nil {
+			return fmt.Errorf("%w: DEPRECATED key has no grace_period_ends_at", ErrCAKeyGraceActive)
+		}
+		if now.Before(*key.GracePeriodEndsAt) {
+			return fmt.Errorf("%w: grace_period_ends_at %s", ErrCAKeyGraceActive,
+				key.GracePeriodEndsAt.UTC().Format(time.RFC3339))
+		}
+	}
+	return nil
+}
+
 // NormalizeCAPublicKey validates the public half of a CA key and returns the
 // inferred OpenSSH algorithm, the canonical authorized-key line and its SHA256
 // fingerprint. It rejects private key material: callers pass an OpenSSH public
@@ -365,13 +406,9 @@ func (s *TrustService) DeprecateCAKey(ctx context.Context, in DeprecateCAKeyInpu
 		if replacement.Status != CAKeyActive {
 			return fmt.Errorf("%w: replacement %q is %s, want ACTIVE", ErrCAKeyReplacementInvalid, replacement.KeyID, replacement.Status)
 		}
-		floor := deprecatedAt.Add(s.cfg.MaxTTL).Add(s.cfg.ClockSkew)
-		grace := in.GracePeriodEndsAt.UTC()
-		if in.GracePeriodEndsAt.IsZero() {
-			grace = floor
-		}
-		if grace.Before(floor) {
-			return fmt.Errorf("%w: grace_period_ends_at %s is before %s", ErrCAKeyGraceTooShort, grace.Format(time.RFC3339), floor.Format(time.RFC3339))
+		grace, err := ResolveCAKeyGracePeriod(s.cfg, deprecatedAt, in.GracePeriodEndsAt)
+		if err != nil {
+			return err
 		}
 		key.Status = CAKeyDeprecated
 		key.DeprecatedAt = &deprecatedAt
@@ -426,21 +463,14 @@ func (s *TrustService) RevokeCAKey(ctx context.Context, in RevokeCAKeyInput) (*C
 		if err != nil {
 			return err
 		}
-		if !key.CanTransitionTo(CAKeyRevoked) {
-			return fmt.Errorf("%w: %s -> REVOKED", ErrCAKeyStateTransition, key.Status)
+		if err := ValidateCAKeyRevocation(key, keys, now, in.Emergency); err != nil {
+			return err
 		}
-		if key.Status == CAKeyActive && countActive(keys) <= 1 {
-			return fmt.Errorf("%w: cannot revoke the last ACTIVE key", ErrCAKeyLastActive)
-		}
-		if key.Status == CAKeyDeprecated && !in.Emergency {
-			if key.GracePeriodEndsAt == nil {
-				return fmt.Errorf("%w: DEPRECATED key has no grace_period_ends_at", ErrCAKeyGraceActive)
-			}
-			if now.Before(*key.GracePeriodEndsAt) {
-				return fmt.Errorf("%w: grace_period_ends_at %s", ErrCAKeyGraceActive,
-					key.GracePeriodEndsAt.UTC().Format(time.RFC3339))
-			}
-		}
+		// Record only an emergency override that actually bypassed an active
+		// DEPRECATED grace period; a flag passed for an ACTIVE key is not an
+		// emergency revocation.
+		emergencyOverride := in.Emergency && key.Status == CAKeyDeprecated &&
+			(key.GracePeriodEndsAt == nil || now.Before(*key.GracePeriodEndsAt))
 		key.Status = CAKeyRevoked
 		key.RevokedAt = &revokedAt
 		key.RevocationReason = in.Reason
@@ -452,7 +482,7 @@ func (s *TrustService) RevokeCAKey(ctx context.Context, in RevokeCAKeyInput) (*C
 			return err
 		}
 		if err := s.appendTrustEvent(ctx, repo, TrustEventCAKeyRevoked, bundle.Version, key.KeyID, in.Actor, in.Reason, map[string]any{
-			"emergency": in.Emergency,
+			"emergency": emergencyOverride,
 		}); err != nil {
 			return err
 		}

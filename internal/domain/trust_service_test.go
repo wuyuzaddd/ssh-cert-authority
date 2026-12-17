@@ -329,6 +329,63 @@ func TestTrustServiceEmergencyRevocationOverridesGraceGate(t *testing.T) {
 	}
 }
 
+func TestTrustServiceEmergencyFlagRecordedOnlyForActualOverride(t *testing.T) {
+	h := newTrustHarness(t)
+	h.addKey(t, "ca-active-01", "ca-active-01")
+	h.addKey(t, "ca-active-02", "ca-active-02")
+
+	// Emergency is not applicable to an ACTIVE-key revoke, so the trust event
+	// must not record emergency=true even if the caller passed the flag.
+	if _, err := h.svc.RevokeCAKey(t.Context(), domain.RevokeCAKeyInput{
+		KeyID: "ca-active-01", Reason: "compromise", Actor: "test-admin", Emergency: true,
+	}); err != nil {
+		t.Fatalf("revoke ACTIVE key: %v", err)
+	}
+	events, err := h.svc.ListTrustEvents(t.Context(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var activeRevoke *domain.TrustEvent
+	for i := range events {
+		if events[i].Kind == domain.TrustEventCAKeyRevoked && events[i].KeyID == "ca-active-01" {
+			activeRevoke = &events[i]
+		}
+	}
+	if activeRevoke == nil || activeRevoke.Details["emergency"] != false {
+		t.Fatalf("ACTIVE key revoke event recorded emergency incorrectly: %+v", activeRevoke)
+	}
+
+	// A DEPRECATED key revoked before grace with Emergency=true is an actual
+	// emergency override and must record true.
+	h.addKey(t, "ca-active-03", "ca-active-03")
+	grace := h.now.Add(trustMaxTTL + trustClockSkew)
+	if _, err := h.svc.DeprecateCAKey(t.Context(), domain.DeprecateCAKeyInput{
+		KeyID: "ca-active-02", ReplacedByKeyID: "ca-active-03",
+		DeprecatedAt: h.now, GracePeriodEndsAt: grace,
+		Actor: "test-admin", Reason: "rotation",
+	}); err != nil {
+		t.Fatalf("deprecate: %v", err)
+	}
+	if _, err := h.svc.RevokeCAKey(t.Context(), domain.RevokeCAKeyInput{
+		KeyID: "ca-active-02", Reason: "emergency compromise", Actor: "test-admin", Emergency: true,
+	}); err != nil {
+		t.Fatalf("emergency revoke: %v", err)
+	}
+	events, err = h.svc.ListTrustEvents(t.Context(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var emergencyRevoke *domain.TrustEvent
+	for i := range events {
+		if events[i].Kind == domain.TrustEventCAKeyRevoked && events[i].KeyID == "ca-active-02" {
+			emergencyRevoke = &events[i]
+		}
+	}
+	if emergencyRevoke == nil || emergencyRevoke.Details["emergency"] != true {
+		t.Fatalf("emergency override revoke event = %+v", emergencyRevoke)
+	}
+}
+
 func TestTrustServiceGraceAndReplacementValidation(t *testing.T) {
 	h := newTrustHarness(t)
 	h.addKey(t, "ca-2026-01", "ca-2026-01")

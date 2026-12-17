@@ -383,6 +383,34 @@ func (s *Service) LookupCreateRequestIdempotency(ctx context.Context, idempotenc
 	return &stored, true, nil
 }
 
+type markIssuedAuthFailure string
+
+const (
+	markIssuedAuthDevice     markIssuedAuthFailure = "device"
+	markIssuedAuthBreakGlass markIssuedAuthFailure = "break_glass"
+)
+
+// commitMarkIssuedAuthFailure commits the terminal FAILED state and
+// ISSUANCE_FAILED audit event for an authorization that no longer holds at
+// MarkIssued commit time. It writes no certificate, cache row or
+// CERTIFICATE_ISSUED event.
+func (s *Service) commitMarkIssuedAuthFailure(ctx context.Context, repo Repository, req *Request, now time.Time, expectedRevision int64, message string) error {
+	failure := Failure{
+		Code:      "INTERNAL_ERROR",
+		Message:   message,
+		Retryable: false,
+	}
+	if err := req.MarkFailed(now, expectedRevision, failure); err != nil {
+		return err
+	}
+	if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
+		return err
+	}
+	return s.emit(ctx, repo, req, audit.EventTypeIssuanceFailed, now, Actor{}, map[string]any{
+		"failure_code": failure.Code,
+	})
+}
+
 // MarkIssued records a successful signing result. Every purpose acquires the
 // per-device authority lock, reloads the request and revalidates the initiator
 // device before committing. For BREAK_GLASS_CACHE it also locks the
@@ -396,8 +424,7 @@ func (s *Service) LookupCreateRequestIdempotency(ctx context.Context, idempotenc
 // cache insert conflict still roll back so an APPROVED request can be retried.
 func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevision int64, certificateJSON []byte) error {
 	now := s.clock().UTC()
-	authorizationFailed := false
-	authorizationFailure := ""
+	authFailure := markIssuedAuthFailure("")
 	err := s.repo.WithTx(ctx, func(repo Repository) error {
 		req, err := repo.GetRequest(ctx, requestID)
 		if err != nil {
@@ -433,24 +460,11 @@ func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevi
 			}
 			if deviceErr != nil || device == nil || device.Revoked() ||
 				!strings.EqualFold(device.UUID, req.Audit.InitiatorUUID) {
-				failure := Failure{
-					Code:      "INTERNAL_ERROR",
-					Message:   ErrIssuanceDeviceRevoked.Error(),
-					Retryable: false,
-				}
-				if err := req.MarkFailed(now, expectedRevision, failure); err != nil {
+				if err := s.commitMarkIssuedAuthFailure(ctx, repo, req, now, expectedRevision,
+					ErrIssuanceDeviceRevoked.Error()); err != nil {
 					return err
 				}
-				if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
-					return err
-				}
-				if err := s.emit(ctx, repo, req, audit.EventTypeIssuanceFailed, now, Actor{}, map[string]any{
-					"failure_code": failure.Code,
-				}); err != nil {
-					return err
-				}
-				authorizationFailed = true
-				authorizationFailure = "device"
+				authFailure = markIssuedAuthDevice
 				return nil
 			}
 			if err := req.MarkIssued(now, expectedRevision, certificateJSON); err != nil {
@@ -496,24 +510,11 @@ func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevi
 		}
 		cacheEntry, validationErr := validateBreakGlassMarkIssued(ctx, repo, req, certificateJSON, now)
 		if validationErr != nil {
-			failure := Failure{
-				Code:      "INTERNAL_ERROR",
-				Message:   ErrBreakGlassAuthorizationChanged.Error(),
-				Retryable: false,
-			}
-			if err := req.MarkFailed(now, expectedRevision, failure); err != nil {
+			if err := s.commitMarkIssuedAuthFailure(ctx, repo, req, now, expectedRevision,
+				ErrBreakGlassAuthorizationChanged.Error()); err != nil {
 				return err
 			}
-			if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
-				return err
-			}
-			if err := s.emit(ctx, repo, req, audit.EventTypeIssuanceFailed, now, Actor{}, map[string]any{
-				"failure_code": failure.Code,
-			}); err != nil {
-				return err
-			}
-			authorizationFailed = true
-			authorizationFailure = "break_glass"
+			authFailure = markIssuedAuthBreakGlass
 			return nil
 		}
 		if err := req.MarkIssued(now, expectedRevision, certificateJSON); err != nil {
@@ -535,13 +536,14 @@ func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevi
 	if err != nil {
 		return err
 	}
-	if authorizationFailed {
-		if authorizationFailure == "break_glass" {
-			return ErrBreakGlassAuthorizationChanged
-		}
+	switch authFailure {
+	case markIssuedAuthBreakGlass:
+		return ErrBreakGlassAuthorizationChanged
+	case markIssuedAuthDevice:
 		return ErrIssuanceDeviceRevoked
+	default:
+		return nil
 	}
-	return nil
 }
 
 // validateBreakGlassMarkIssued rechecks the full BreakGlass cache issuance

@@ -13,7 +13,7 @@ its own credentials (details below).
 |---|---|---|---|
 | `ca-init` | `cmd/ca-dev-init` (compose target `dev-init`) | Generates runtime-only secrets, dev TLS server cert/key and dev device-CA cert/key into separate least-privilege local volumes | One-shot dev setup; never committed |
 | `postgres` | `postgres:16-alpine` | Real CA state store with embedded migrations applied by `ca-bootstrap` / `ca-service` | Data and WAL live in the local `postgres-data` Docker volume, never on NAS/SMB; mounts only `postgres-secret` |
-| `mock-openbao` | `cmd/ca-mock-openbao` | Mock of the minimal OpenBao Transit API (`GET /v1/transit/keys/{name}`, `POST /v1/transit/sign/{name}`, `X-Vault-Token`, plus `/dev/ca.pub`) | Development-only mock KMS; holds a local Ed25519 dev key in `openbao-data` and mounts only `openbao-token` |
+| `mock-openbao` | `cmd/ca-mock-openbao` | Mock of the minimal OpenBao Transit API (`GET /v1/transit/keys/{name}`, `POST /v1/transit/sign/{name}`, `X-Vault-Token`, plus development-only `/dev/ca.pub` and `/dev/keys/{name}`; state-mutating `POST /dev/keys/{name}` also requires the existing dev token) | Development-only mock KMS; holds a local Ed25519 dev key in `openbao-data` and mounts only `openbao-token` |
 | `mock-idp` | `cmd/ca-mock-idp` | Mock IdP/CMDB attribute endpoint `POST /v1/attributes` returning `idp_groups`, `cmdb_groups`, `values` for the CA policy adapter | Development-only mock IdP; fixed groups, never returns an authorization decision and never replaces policy; mounts only `idp-token` |
 | `ca-bootstrap` | `compose target ca` | Waits for the mock OpenBao public key, publishes it to `ca-trust`, runs `ca-migrate`, imports the public key with `ca-admin key add` (exit code `3` means the key id is already registered, making restarts on the same volumes idempotent; conflicting key material fails the smoke) | One-shot bootstrap; mounts only `postgres-secret` and public `ca-trust`; no CA private material |
 | `ca` | real `cmd/ca-service` from this repo | Real CA process over HTTPS/TLS 1.3, real device mTLS issuance path, real `openbao-transit` signer HTTP path and real policy evaluation | Dev signer boundary is the mock OpenBao service; no production KMS claim |
@@ -190,7 +190,8 @@ an explicit trust-lifecycle drill:
   wrong-ETag `200`, changed KRL after revocation, `ssh-keygen -Q` parsing and
   real Target sshd connection rejection of the revoked certificate after the
   KRL is installed at `/etc/ssh/revoked_keys` and sshd reloads (the certificate
-  still works before sync; sshd must log the revoked-key refusal and a valid
+  still works before sync; sshd must log the exact substantive phrase
+  `Authentication key ... revoked by file /etc/ssh/revoked_keys` and a valid
   observer certificate still works after sync).
 - **CA public-key rotation/rollback:** through the external `ca-admin` CLI and
   HTTP bundle/KRL endpoints, execute aborted-candidate rollback, phase 1
@@ -206,10 +207,13 @@ an explicit trust-lifecycle drill:
   (both are compose overrides on the `ca` service); the old DEPRECATED and then
   REVOKED signer configurations fail `/readyz` and issuance closed, while the
   new ACTIVE signer issues a certificate verified by `ca_key_id` and OpenSSH
-  `Signing CA:` fingerprint. Target sshd trust convergence/contraction is an
-  operator check on artifacts derived from the HTTP bundle because the frozen
-  v1.5 contract has no client bundle-watermark report API; production KMS/HSM
-  automatic key swap remains an operator follow-up in `TODO.md`.
+  `Signing CA:` fingerprint; the signer guard serializes check+sign with
+  `ca-admin` deprecate/revoke on the shared trust advisory lock. Target sshd
+  trust convergence/contraction is an operator check on artifacts derived from
+  the HTTP bundle because the frozen v1.5 contract has no client
+  bundle-watermark report API; production KMS/HSM automatic key swap remains an
+  operator follow-up in `TODO.md`. T151 does not claim the contract performance
+  baseline is met; §5 rerun/cite remains a mandatory T156 release gate.
 
 Target sshd configures `RevokedKeys /etc/ssh/revoked_keys` and its entrypoint
 initializes a valid empty KRL before any sync, so initial logins work and a

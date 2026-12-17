@@ -305,13 +305,9 @@ func (s *Service) previewDeprecate(ctx context.Context, req DeprecateKeyRequest,
 	}
 	cfg := s.trust.Config()
 	floor := deprecatedAt.Add(cfg.MaxTTL).Add(cfg.ClockSkew)
-	grace := req.GracePeriodEndsAt.UTC()
-	if req.GracePeriodEndsAt.IsZero() {
-		grace = floor
-	}
-	if grace.Before(floor) {
-		return nil, nil, 0, fmt.Errorf("%w: grace_period_ends_at %s is before %s",
-			domain.ErrCAKeyGraceTooShort, grace.Format(time.RFC3339), floor.Format(time.RFC3339))
+	grace, err := domain.ResolveCAKeyGracePeriod(cfg, deprecatedAt, req.GracePeriodEndsAt)
+	if err != nil {
+		return nil, nil, 0, err
 	}
 	planned := *key
 	planned.Status = domain.CAKeyDeprecated
@@ -393,25 +389,13 @@ func (s *Service) previewRevoke(ctx context.Context, req RevokeKeyRequest, now t
 	if err != nil {
 		return nil, "", nil, 0, err
 	}
-	if !key.CanTransitionTo(domain.CAKeyRevoked) {
-		return nil, "", nil, 0, fmt.Errorf("%w: %s -> REVOKED", domain.ErrCAKeyStateTransition, key.Status)
+	if err := domain.ValidateCAKeyRevocation(key, keys, now, req.Emergency); err != nil {
+		return nil, "", nil, 0, err
 	}
 	fromStatus := key.Status
 	activeAfter := countActive(keys)
 	if key.Status == domain.CAKeyActive {
 		activeAfter--
-		if activeAfter <= 0 {
-			return nil, "", nil, 0, fmt.Errorf("%w: cannot revoke the last ACTIVE key", domain.ErrCAKeyLastActive)
-		}
-	}
-	if key.Status == domain.CAKeyDeprecated && !req.Emergency {
-		if key.GracePeriodEndsAt == nil {
-			return nil, "", nil, 0, fmt.Errorf("%w: DEPRECATED key has no grace_period_ends_at", domain.ErrCAKeyGraceActive)
-		}
-		if now.Before(*key.GracePeriodEndsAt) {
-			return nil, "", nil, 0, fmt.Errorf("%w: grace_period_ends_at %s", domain.ErrCAKeyGraceActive,
-				key.GracePeriodEndsAt.UTC().Format(time.RFC3339))
-		}
 	}
 	planned := *key
 	planned.Status = domain.CAKeyRevoked
@@ -423,9 +407,11 @@ func (s *Service) previewRevoke(ctx context.Context, req RevokeKeyRequest, now t
 	}
 	graceCheck := Check{Name: "grace period elapsed", Detail: "not applicable to an ACTIVE key"}
 	if key.Status == domain.CAKeyDeprecated {
-		if req.Emergency {
+		emergencyOverride := req.Emergency &&
+			(key.GracePeriodEndsAt == nil || now.Before(*key.GracePeriodEndsAt))
+		if emergencyOverride {
 			graceCheck.Detail = "explicit emergency override"
-		} else {
+		} else if key.GracePeriodEndsAt != nil {
 			graceCheck.Detail = fmt.Sprintf("now >= %s", key.GracePeriodEndsAt.UTC().Format(time.RFC3339))
 		}
 	}

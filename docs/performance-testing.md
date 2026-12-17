@@ -174,13 +174,17 @@ leaves a non-zero exit status, a report with `findings` and bounded
   deliberate correctness/fail-closed change with no wire/error-code change,
   but it adds transaction lock/query work to the `POST /v1/certificates`
   signing/issue path measured by `docs/performance-baseline.md` §2.1 (30%
-  issuance weight) and is a performance-sensitive change under §5. The
-  historical T154 smoke/CI-scale reports below and any not-yet-rerun full
-  profile predate this T151 change; they must not be cited as evidence for the
-  T151 code. A fresh CI-scale run and the required release full-profile run
-  must be executed on the merged code (T156/reference environment) before any
-  capacity claim; the baseline is still NOT met and no T151-only performance
-  pass is claimed here.
+  issuance weight) and is a performance-sensitive change under §5. T151 also
+  wraps the signer-key guard check plus the signer call in a trust-advisory-
+  lock transaction so CA-key deprecate/revoke cannot commit between check and
+  sign; this adds trust-lock/transaction work to the issuance/signer path.
+  **T151 explicitly does NOT satisfy the contract baseline §5 rerun/cite
+  requirement.** The historical T154 smoke/CI-scale reports below and any
+  not-yet-rerun full profile predate this T151 change; they must not be cited
+  as evidence for the T151 code. A fresh CI-scale run and the required release
+  full-profile run must be executed on the merged final code (mandatory release
+  gate in T156 / reference environment) before any capacity claim; the
+  baseline is still NOT met and no T151-only performance pass is claimed here.
 
 ## Commands
 

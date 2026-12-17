@@ -15,6 +15,10 @@ import (
 
 // LockDeviceAuthority serializes device revocation with standard/BreakGlass
 // issuance and other device-authority mutations for the same device UUID.
+// The "break_glass_device" scope prefix is retained for compatibility with
+// existing advisory lock keys (same lock domain as pre-T134/T151 callers);
+// renaming it would split the lock namespace, so the legacy name is
+// intentional even though it now guards general device authority.
 func (b *baseRepo) LockDeviceAuthority(ctx context.Context, deviceUUID string) error {
 	return b.lockAdvisory(ctx, "break_glass_device", strings.ToLower(deviceUUID))
 }

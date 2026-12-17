@@ -180,10 +180,16 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       convergence/contraction check, KRL safety, and a real two-key mock
       OpenBao signer switch proving old DEPRECATED/REVOKED signer fail-closed
       readiness/issuance and new ACTIVE signer issuance with CA key-id/
-      fingerprint verification. Standard `MarkIssued` now locks/revalidates the
-      initiating device on the per-device authority lock and fails closed
-      terminally (`FAILED INTERNAL_ERROR`/`ISSUANCE_FAILED`, no certificate)
-      when the device is missing/revoked first. No wire contract change.
+      fingerprint verification, with check+sign serialized against trust
+      mutations on the same trust advisory lock. Standard `MarkIssued` now
+      locks/revalidates the initiating device on the per-device authority lock
+      and fails closed terminally (`FAILED INTERNAL_ERROR`/`ISSUANCE_FAILED`,
+      no certificate) when the device is missing/revoked first. No wire
+      contract change. **Performance gate:** T151 does NOT satisfy the contract
+      `docs/performance-baseline.md` §5 rerun/cite requirement; the historical
+      T154 evidence predates T151 and remains NOT met, and a fresh CI-scale run
+      plus the release full-profile rerun on merged final code is a mandatory
+      release gate in T156 before any capacity/performance claim.
       (2026-12-16/17 T151)
 - [x] **Compose integration stack and zero-to-deploy smoke (S13/T148)** —
       root `compose.yaml` + `deploy/compose/` start Postgres, the real CA

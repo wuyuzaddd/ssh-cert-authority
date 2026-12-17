@@ -164,6 +164,13 @@ func TestMockOpenBaoNamedDevKeysAreIndependentAndPersisted(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/dev/keys/ca-rotation", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthenticated create derived key status = %d, want 403", rec.Code)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/dev/keys/ca-rotation", nil)
+	req.Header.Set("X-Vault-Token", "test-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("create derived key status = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -185,7 +192,7 @@ func TestMockOpenBaoNamedDevKeysAreIndependentAndPersisted(t *testing.T) {
 		"hash_algorithm": "none",
 		"key_version":    1,
 	})
-	req := httptest.NewRequest(http.MethodPost, "/v1/transit/sign/ca-rotation", bytes.NewReader(signBody))
+	req = httptest.NewRequest(http.MethodPost, "/v1/transit/sign/ca-rotation", bytes.NewReader(signBody))
 	req.Header.Set("X-Vault-Token", "test-token")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -244,6 +251,13 @@ func TestMockOpenBaoNamedDevKeysAreIndependentAndPersisted(t *testing.T) {
 	}
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/dev/keys/bad.name", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthenticated dev key create status = %d, want 403", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/dev/keys/bad.name", nil)
+	req.Header.Set("X-Vault-Token", "test-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("dot is allowed in key name, status = %d", rec.Code)
 	}

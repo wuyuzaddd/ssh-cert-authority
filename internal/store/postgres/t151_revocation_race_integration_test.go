@@ -24,7 +24,8 @@ func t151IntegrationRequest(deviceUUID, subjectUUID, account string) *domain.Req
 	return req
 }
 
-func t151IntegrationCertificate(requestID, serial string, validBefore time.Time) []byte {
+func t151IntegrationCertificate(t *testing.T, requestID, serial string, validBefore time.Time) []byte {
+	t.Helper()
 	raw, err := json.Marshal(map[string]any{
 		"certificate":        "ssh-ed25519-cert-v01@openssh.com AAAA",
 		"ca_key_id":          "ca-151",
@@ -38,7 +39,7 @@ func t151IntegrationCertificate(requestID, serial string, validBefore time.Time)
 		"issued_at":          validBefore.Add(-time.Hour).Format(time.RFC3339),
 	})
 	if err != nil {
-		panic(err)
+		t.Fatalf("marshal T151 certificate fixture: %v", err)
 	}
 	return raw
 }
@@ -91,7 +92,7 @@ func TestIntegrationT151StandardIssuanceAndDeviceRevokeRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := requests.MarkIssued(ctx, issuedRequest.ID, issuedRequest.Revision,
-		t151IntegrationCertificate(issuedRequest.ID, "15001", now.Add(5*time.Minute))); err != nil {
+		t151IntegrationCertificate(t, issuedRequest.ID, "15001", now.Add(5*time.Minute))); err != nil {
 		t.Fatalf("mark issued before revoke: %v", err)
 	}
 	result, _, err := devices.Revoke(ctx, issuedDevice, domain.RevokeInput{
@@ -121,7 +122,7 @@ func TestIntegrationT151StandardIssuanceAndDeviceRevokeRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = requests.MarkIssued(ctx, blockedRequest.ID, blockedRequest.Revision,
-		t151IntegrationCertificate(blockedRequest.ID, "15002", now.Add(5*time.Minute)))
+		t151IntegrationCertificate(t, blockedRequest.ID, "15002", now.Add(5*time.Minute)))
 	if !errors.Is(err, domain.ErrIssuanceDeviceRevoked) {
 		t.Fatalf("post-revoke MarkIssued error = %v, want ErrIssuanceDeviceRevoked", err)
 	}
@@ -155,7 +156,7 @@ func TestIntegrationT151StandardIssuanceAndDeviceRevokeRace(t *testing.T) {
 			defer wg.Done()
 			<-start
 			markErr = requests.MarkIssued(ctx, req.ID, req.Revision,
-				t151IntegrationCertificate(req.ID, serial, now.Add(5*time.Minute)))
+				t151IntegrationCertificate(t, req.ID, serial, now.Add(5*time.Minute)))
 		}()
 		go func() {
 			defer wg.Done()
@@ -225,7 +226,8 @@ func TestIntegrationT151StandardIssuanceAndDeviceRevokeRace(t *testing.T) {
 	}
 }
 
-func t151IntegrationBreakGlassCertificate(requestID, entitlementID, serial string, validBefore time.Time) []byte {
+func t151IntegrationBreakGlassCertificate(t *testing.T, requestID, entitlementID, serial string, validBefore time.Time) []byte {
+	t.Helper()
 	raw, err := json.Marshal(map[string]any{
 		"certificate":                "ssh-ed25519-cert-v01@openssh.com AAAA",
 		"ca_key_id":                  "ca-151",
@@ -241,7 +243,7 @@ func t151IntegrationBreakGlassCertificate(requestID, entitlementID, serial strin
 		"issued_at":                  validBefore.Add(-time.Hour).Format(time.RFC3339),
 	})
 	if err != nil {
-		panic(err)
+		t.Fatalf("marshal T151 BreakGlass certificate fixture: %v", err)
 	}
 	return raw
 }
@@ -320,7 +322,7 @@ func TestIntegrationT151RenewalBreakGlassAndCleanupRace(t *testing.T) {
 		}
 		initialSerial := fmt.Sprintf("%d", 15400+iteration*4)
 		if err := requests.MarkIssued(ctx, initialReq.ID, initialReq.Revision,
-			t151IntegrationCertificate(initialReq.ID, initialSerial, now.Add(5*time.Minute))); err != nil {
+			t151IntegrationCertificate(t, initialReq.ID, initialSerial, now.Add(5*time.Minute))); err != nil {
 			t.Fatalf("iteration %d initial issuance: %v", iteration, err)
 		}
 		renewalReq, _, err := requests.CreateRequest(ctx,
@@ -339,7 +341,7 @@ func TestIntegrationT151RenewalBreakGlassAndCleanupRace(t *testing.T) {
 		}
 		bgInitialSerial := fmt.Sprintf("%d", 15402+iteration*4)
 		if err := requests.MarkIssued(ctx, bgInitialReq.ID, bgInitialReq.Revision,
-			t151IntegrationBreakGlassCertificate(bgInitialReq.ID, ent.EntitlementID, bgInitialSerial, now.Add(6*time.Hour))); err != nil {
+			t151IntegrationBreakGlassCertificate(t, bgInitialReq.ID, ent.EntitlementID, bgInitialSerial, now.Add(6*time.Hour))); err != nil {
 			t.Fatalf("iteration %d bg initial issuance: %v", iteration, err)
 		}
 		bgRenewalReq, _, err := requests.CreateRequest(ctx,
@@ -368,13 +370,13 @@ func TestIntegrationT151RenewalBreakGlassAndCleanupRace(t *testing.T) {
 			defer wg.Done()
 			<-start
 			markErr = requests.MarkIssued(ctx, renewalReq.ID, renewalReq.Revision,
-				t151IntegrationCertificate(renewalReq.ID, renewalSerial, now.Add(5*time.Minute)))
+				t151IntegrationCertificate(t, renewalReq.ID, renewalSerial, now.Add(5*time.Minute)))
 		}()
 		go func() {
 			defer wg.Done()
 			<-start
 			bgErr = requests.MarkIssued(ctx, bgRenewalReq.ID, bgRenewalReq.Revision,
-				t151IntegrationBreakGlassCertificate(bgRenewalReq.ID, ent.EntitlementID, bgRenewalSerial, now.Add(6*time.Hour)))
+				t151IntegrationBreakGlassCertificate(t, bgRenewalReq.ID, ent.EntitlementID, bgRenewalSerial, now.Add(6*time.Hour)))
 		}()
 		go func() {
 			defer wg.Done()
@@ -490,7 +492,9 @@ func TestIntegrationT151RenewalBreakGlassAndCleanupRace(t *testing.T) {
 		if _, err := expireDue.ExpireDue(ctx, 100); err != nil {
 			t.Fatal(err)
 		}
-		_, _ = purge.PurgeExpired(ctx, 24*time.Hour, 100)
+		if _, err := purge.PurgeExpired(ctx, 24*time.Hour, 100); err != nil {
+			t.Fatalf("iteration %d deterministic purge: %v", iteration, err)
+		}
 		var status string
 		var purgedAt *time.Time
 		if err := store.Pool().QueryRow(ctx,

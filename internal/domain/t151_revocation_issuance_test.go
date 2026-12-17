@@ -32,7 +32,8 @@ func t151SeedDevice(t *testing.T, store *memory.Store, deviceUUID string, now ti
 	return device
 }
 
-func t151StandardCertificate(requestID, serial string, validBefore time.Time) []byte {
+func t151StandardCertificate(t *testing.T, requestID, serial string, validBefore time.Time) []byte {
+	t.Helper()
 	raw, err := json.Marshal(map[string]any{
 		"certificate":        "ssh-ed25519-cert-v01@openssh.com AAAA",
 		"ca_key_id":          "ca-2026-01",
@@ -46,7 +47,7 @@ func t151StandardCertificate(requestID, serial string, validBefore time.Time) []
 		"issued_at":          validBefore.Add(-time.Hour).Format(time.RFC3339),
 	})
 	if err != nil {
-		panic(err)
+		t.Fatalf("marshal T151 certificate fixture: %v", err)
 	}
 	return raw
 }
@@ -90,7 +91,7 @@ func TestT151StandardIssuanceAfterDeviceRevocationFailsClosed(t *testing.T) {
 	}
 
 	err := requests.MarkIssued(context.Background(), approved.ID, approved.Revision,
-		t151StandardCertificate(approved.ID, "15101", now.Add(5*time.Minute)))
+		t151StandardCertificate(t, approved.ID, "15101", now.Add(5*time.Minute)))
 	if err == nil {
 		t.Fatal("MarkIssued succeeded for a revoked initiator device")
 	}
@@ -144,7 +145,7 @@ func TestT151StandardIssuanceAndDeviceRevokeRaceNeverLeavesUnrevokedCertificate(
 		go func() {
 			<-start
 			markErrCh <- requests.MarkIssued(context.Background(), approved.ID, approved.Revision,
-				t151StandardCertificate(approved.ID, serial, now.Add(5*time.Minute)))
+				t151StandardCertificate(t, approved.ID, serial, now.Add(5*time.Minute)))
 		}()
 		revokeErrCh := make(chan error, 1)
 		go func() {
@@ -199,7 +200,7 @@ func TestT151StandardIssuanceMissingDeviceFailsClosed(t *testing.T) {
 	approved := t151ApprovedStandardRequest(t, requests, now, initiatorUUID, "missing-device")
 
 	err := requests.MarkIssued(context.Background(), approved.ID, approved.Revision,
-		t151StandardCertificate(approved.ID, "15102", now.Add(5*time.Minute)))
+		t151StandardCertificate(t, approved.ID, "15102", now.Add(5*time.Minute)))
 	if !errors.Is(err, domain.ErrIssuanceDeviceRevoked) {
 		t.Fatalf("MarkIssued missing device error = %v, want ErrIssuanceDeviceRevoked", err)
 	}
@@ -234,7 +235,7 @@ func TestT151RenewalIssuanceAndDeviceRevokeRaceNeverLeavesUnrevokedCertificate(t
 		initial := t151ApprovedStandardRequest(t, requests, now, deviceUUID, fmt.Sprintf("renew-initial-%02d", iteration))
 		initialSerial := fmt.Sprintf("%d", 15300+iteration*2)
 		if err := requests.MarkIssued(context.Background(), initial.ID, initial.Revision,
-			t151StandardCertificate(initial.ID, initialSerial, now.Add(5*time.Minute))); err != nil {
+			t151StandardCertificate(t, initial.ID, initialSerial, now.Add(5*time.Minute))); err != nil {
 			t.Fatalf("iteration %d initial issuance: %v", iteration, err)
 		}
 		renewal := t151ApprovedStandardRequest(t, requests, now, deviceUUID, fmt.Sprintf("renew-next-%02d", iteration))
@@ -245,7 +246,7 @@ func TestT151RenewalIssuanceAndDeviceRevokeRaceNeverLeavesUnrevokedCertificate(t
 		go func() {
 			<-start
 			markErrCh <- requests.MarkIssued(context.Background(), renewal.ID, renewal.Revision,
-				t151StandardCertificate(renewal.ID, renewalSerial, now.Add(5*time.Minute)))
+				t151StandardCertificate(t, renewal.ID, renewalSerial, now.Add(5*time.Minute)))
 		}()
 		revokeErrCh := make(chan error, 1)
 		go func() {

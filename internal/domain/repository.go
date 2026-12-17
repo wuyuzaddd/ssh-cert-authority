@@ -155,7 +155,11 @@ type Repository interface {
 	// ------------------------------------------------------------- trust ---
 	// S6 CA key lifecycle, monotonic bundle/KRL versions and the internal
 	// trust audit stream. LockTrust serializes these operations inside the
-	// current transaction (Postgres advisory lock; memory global mutex).
+	// current transaction (Postgres advisory lock; memory global mutex). The
+	// ca-service signing-key guard also holds LockTrust across its ACTIVE/
+	// fingerprint check and signer call. Trust transactions take only the
+	// trust lock; issuance takes device/entitlement locks later in MarkIssued,
+	// so there is no trust-vs-device lock nesting or deadlock.
 
 	LockTrust(ctx context.Context) error
 	NextBundleVersion(ctx context.Context) (int64, error)

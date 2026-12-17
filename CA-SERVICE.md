@@ -154,6 +154,21 @@ through the same out-of-band operator path.
   performance deviation is recorded in `docs/performance-testing.md` against
   `contract-v1.5.1` `docs/performance-baseline.md` and requires the baseline
   rerun before a performance claim.
+- The configured signer-key guard (`internal/trustguard`, wired in
+  `cmd/ca-service`) checks that the configured key is registered `ACTIVE` with
+  matching public key material in `ca_keys` both for `/readyz` and before every
+  issuer call. Issuance performs the guard check and signer call inside one
+  transaction holding the same trust advisory lock (`LockTrust`) as
+  `TrustService` CA-key mutations, so a concurrent deprecate/revoke either
+  commits first (the next check fails closed) or waits for the in-flight sign
+  to finish before committing; the sign transaction takes only the trust lock,
+  while `MarkIssued` takes device/entitlement locks separately, so there is no
+  lock-order inversion. This adds trust-lock/transaction work to the issuance
+  hot path as well; T151 explicitly does **not** satisfy the contract
+  `docs/performance-baseline.md` §5 rerun/cite gate. The historical T154
+  reports predate T151, the baseline remains NOT met, and fresh CI-scale plus
+  release full-profile runs on the merged code are a mandatory release gate in
+  T156 before any performance claim.
 
 Device-management audit events (`DEVICE_ENROLLED`, `DEVICE_REVOKED`,
 `APPROVAL_CAPABILITY_REVOKED`) are stored in `device_events`, not in the frozen
@@ -833,10 +848,15 @@ post-grace contraction. The mock OpenBao holds two development keys so the CA
 is actually switched between signer keys via compose overrides: the configured
 old DEPRECATED/REVOKED signer fails `/readyz` and issuance closed, and the new
 ACTIVE signer signs a certificate verified by `ca_key_id` and OpenSSH
-`Signing CA:` fingerprint. Target trust convergence/contraction is an operator
-check on bundle-derived artifacts (no client bundle-watermark report API
-exists in the frozen contract); production KMS/HSM automatic key swap remains
-an external operator follow-up (see `TODO.md`).
+`Signing CA:` fingerprint; the guard serializes check+sign with the trust
+advisory lock used by `ca-admin` deprecate/revoke. Target sshd revocation-log
+evidence is asserted against the exact `Authentication key ... revoked by file
+/etc/ssh/revoked_keys` phrase (whitespace-tolerant). Target trust
+convergence/contraction is an operator check on bundle-derived artifacts (no
+client bundle-watermark report API exists in the frozen contract); production
+KMS/HSM automatic key swap remains an external operator follow-up (see
+`TODO.md`). T151 does not claim the contract performance baseline is met; §5
+rerun/cite is a mandatory T156 release gate.
 
 ## Tests
 
@@ -873,11 +893,12 @@ SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disa
 # (uses local temp directories; requires Docker and the pinned contract checkout).
 SSHCA_CONTRACT_DIR=../sshCA-center scripts/audit-export-e2e.sh
 
-# S13/T151: device revocation/issuance race (domain + real Postgres) and
-# compose trust-lifecycle E2E (revocation, KRL/sshd, rotation/rollback).
-go test ./internal/domain -run 'T151' -count=1 -v
+# S13/T151: device revocation/issuance race, signer-key guard serialization
+# (domain + real Postgres), and compose trust-lifecycle E2E (revocation,
+# KRL/sshd, rotation/rollback).
+go test ./internal/trustguard ./internal/domain -run 'Guard|T151' -count=1 -v
 SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
-  go test -race ./internal/domain ./internal/store/postgres -run 'T151' -count=3 -v
+  go test -race ./internal/trustguard ./internal/domain ./internal/store/postgres -run 'T151|Guard' -count=3 -v
 SSHCA_CONTRACT_DIR=../sshCA-center scripts/trust-lifecycle-e2e.sh
 
 # S13/T152: security negative/fail-closed suite, redaction and exposure checks.
