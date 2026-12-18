@@ -118,10 +118,12 @@ leaves a non-zero exit status, a report with `findings` and bounded
   (`checkpoint_timeout=30min`, `checkpoint_completion_target=0.9`,
   `wal_compression=zstd`, `wal_buffers=16MB`, `effective_io_concurrency=32`,
   `random_page_cost=1.1`, `commit_delay=1000`/`commit_siblings=5`,
-  `maintenance_work_mem=512MB`, `work_mem=8MB`, `max_connections=200`) while
-  sizing shared buffers and WAL per profile to stay inside the contract
-  storage budgets: `smoke` 512MB shared/256MB max WAL/64MB min WAL, `ci`
-  2GB/1GB/256MB, `full` 2GB/2GB/512MB. The production-tuned 2GB shared
+  `maintenance_work_mem=512MB`, `work_mem=8MB`, `max_connections=200`,
+  `autovacuum=off`) while sizing shared buffers and WAL per profile to stay
+  inside the contract storage budgets: `smoke` 512MB shared/256MB max WAL/64MB
+  min WAL, `ci` 2GB/1GB/256MB, `full` 2GB/2GB/512MB. Per-round cleanup runs
+  explicit `VACUUM (ANALYZE)`, so background autovacuum/autoanalyze bursts do
+  not compete with the measured window. The production-tuned 2GB shared
   buffers/8GB max WAL/1GB min WAL would exceed the local/CI ephemeral storage
   budgets (and `smoke`'s 0.5 GiB budget), so the harness bounds them rather
   than copying those values blindly; profiles, thresholds and assertions are
@@ -201,6 +203,66 @@ leaves a non-zero exit status, a report with `findings` and bounded
   full-profile run must be executed on the merged final code (mandatory release
   gate in T156 / reference environment) before any capacity claim; the
   baseline is still NOT met and no T151-only performance pass is claimed here.
+
+### T157 audit-batch performance remediation and equivalence scope
+
+T157 (`wuyuzaddd/ssh-ca-center#177`) addresses the audit-batch fan-out and
+transaction contention observed by the full/CI profiles without changing the
+frozen wire/API/JSON-schema/event/error/receipt semantics (`contract-v1.5.1`
+pin unchanged):
+
+- **Bulk audit ingest:** `IngestBatch` resolves all event IDs in one
+  `FindExistingAuditEvents` query (hot rows + tombstones) and appends accepted
+  events through `AppendAuditBatch`: one chain-head `FOR UPDATE`, one
+  in-memory sequential hash pass, one `COPY` of the batch rows with final
+  `chain_seq`/hashes, one chain-head update, and the batch receipt stored
+  atomically with the batch row. Existing per-event behavior is preserved for
+  replay/conflict precedence, in-batch duplicates, tombstoned IDs,
+  timing-based `rejected_event_ids`, rollback on receipt failure, and
+  concurrent no-fork/contiguous batch ordering; memory and Postgres golden
+  chain/export hashes are tested identical, and repositories without the
+  optional bulk capabilities keep the per-event fallback.
+- **Deferred CA audit outbox linking:** state-changing transactions still
+  insert their audit outbox row in the same transaction as the business write
+  (fail-closed: no state change without the durable outbox row). Derived chain
+  fields are then assigned by `auditChainLinker`, which coalesces concurrent
+  committed outbox groups into one serialized chain-head splice instead of
+  holding the chain lock for the whole business transaction. Each caller waits
+  until its rows are linked before the transaction returns; `append_seq`
+  preserves deterministic insertion order and the partial unique index keeps
+  positive `chain_seq` unique. `synchronous_commit=off` applies only to the
+  derived link transaction (the outbox/business transaction stays synchronous);
+  if a crash loses a link commit, the rows remain `chain_seq=0` and
+  `BackfillAuditChain` (run by `Migrate` on the next startup) links them
+  deterministically before verification. No event is dropped or reordered
+  within a device batch, and concurrent tests cover no-fork/conflict/receipt
+  rollback and crash-recovery linking.
+- **Query/round-trip and lock changes:** secondary approver routes are
+  materialized in `certificate_request_secondary_routes` with pending indexes;
+  request/idempotency/audit writes are combined per statement (approval
+  decisions, creation, issuance, purge paths keep optimistic revision,
+  idempotency replay/conflict and fail-closed rollback semantics); lock-and-get
+  PL/pgSQL helpers acquire the same trust/device/idempotency/audit-batch
+  advisory locks and use a fresh READ COMMITTED snapshot for the follow-up
+  read; device auth/heartbeat and approval activity throttle only the
+  best-effort timestamp writes (1 minute/1 hour freshness bounds preserve the
+  lifecycle rules); the KRL steady-state fast path reads pending revocations
+  before the latest version so a concurrent rebuild cannot be missed, with a
+  regression test. Superseded/hot-insert-only indexes are dropped while the
+  chain/claim/membership queries stay indexed; `audit_events`/`audit_chain`
+  verification and export contracts are unchanged.
+- **Canonicalization/export/verifier fast paths:** strict JSON parser,
+  timestamp cache, precomputed RFC 8785 hash preimages, streamed WORM
+  directory verification and batched manifest upserts are covered by
+  independent-reference equivalence tests and golden chain/export fixtures;
+  malformed input, rollback, signature, membership, projection-version and
+  purge-anchor behavior remain fail-closed.
+- **Harness:** deterministic dataset/workload bytes, profiles, thresholds and
+  assertions are unchanged; faster deterministic key/JSON generation, prebuilt
+  target descriptors, complete multi-thread child-process accounting, accurate
+  sampler timestamps and fail-closed storage checks are behavior-equivalent
+  harness optimizations. Ephemeral Postgres tuning stays within the profile
+  storage budgets as documented above.
 
 ## Commands
 

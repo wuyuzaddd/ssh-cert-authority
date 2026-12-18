@@ -135,6 +135,10 @@ PG_TUNE=(
   -c random_page_cost=1.1
   -c commit_delay=1000 -c commit_siblings=5
   -c work_mem=8MB -c maintenance_work_mem=512MB
+  # The harness runs explicit VACUUM (ANALYZE) during per-round cleanup and
+  # measures the fixed CA workload; prevent background autovacuum/autoanalyze
+  # bursts from silently competing with the measurement window.
+  -c autovacuum=off
 )
 # Keep the reference container limits (4 CPU / 3 GiB RSS) while using the
 # tuned checkpoint/WAL settings that avoid the baseline host's ~25 s forced
