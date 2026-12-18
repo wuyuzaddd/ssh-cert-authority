@@ -128,8 +128,10 @@ leaves a non-zero exit status, a report with `findings` and bounded
   budgets (and `smoke`'s 0.5 GiB budget), so the harness bounds them rather
   than copying those values blindly; profiles, thresholds and assertions are
   unchanged.
-  Locally on 12+ CPUs `taskset` splits CA/harness/mocks across the reference
-  cores; in CI (and on smaller hosts) both mock services are still pinned to
+  Locally on 12+ CPUs `taskset` splits CA (4), mocks (1), harness (2) and
+  Postgres (4) across the reference cores (with the 4-CPU cgroup quota also
+  applied to Postgres so a CFS quota period cannot burst above 4 cores between
+  samples); in CI (and on smaller hosts) both mock services are still pinned to
   **one shared allowed CPU** with `taskset` when available, and each mock has
   `GOMAXPROCS=1`/`GOMEMLIMIT=192MiB` (combined 384MiB soft target). The sampler
   monitors both mock PIDs as one `mocks` component and asserts combined peak

@@ -424,10 +424,21 @@ func directorySize(root string) (uint64, error) {
 	var total uint64
 	err := walkDirFunc(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			// A directory being removed/replaced between ReadDir and WalkDir
+			// is a real sampling failure. A single child file renaming away
+			// mid-walk (the WORM exporter writes a temp file then atomically
+			// renames it while the sampler runs) is not a missing directory;
+			// skip only that vanished child and keep all other errors closed.
+			if path != root && errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
 			return fmt.Errorf("walk %s: %w", path, walkErr)
 		}
 		info, err := entry.Info()
 		if err != nil {
+			if path != root && errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return fmt.Errorf("stat %s: %w", path, err)
 		}
 		if !info.IsDir() && info.Size() > 0 {
@@ -443,12 +454,15 @@ func directorySize(root string) (uint64, error) {
 
 func (s *ResourceSampler) sampleMonitor(monitor *componentMonitor) {
 	monitor.samples++
-	mode, cpuValue, rss, oom, restarted := sampleComponent(monitor)
-	// Capture the timestamp after reading the CPU counters. Elapsed CPU time is
-	// measured between reads, not between ticker invocations: a slow /proc walk
-	// or cgroup read must not make a full-interval delta look like a shorter
-	// interval (which would over-report cores).
-	now := time.Now()
+	mode, cpuValue, rss, oom, restarted, readAt := sampleComponent(monitor)
+	// Timestamp the CPU counter read itself, not the ticker schedule or the
+	// later memory/OOM reads: a slow /proc walk or extra file read must not
+	// make a full-interval CPU delta look like a shorter interval (which would
+	// over-report cores).
+	now := readAt
+	if now.IsZero() {
+		now = time.Now()
+	}
 	if rss > monitor.peakRSS {
 		monitor.peakRSS = rss
 	}
@@ -484,7 +498,7 @@ func cpuUnitsPerSecond(mode string) float64 {
 	return 100 // Linux USER_HZ CLK_TCK
 }
 
-func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss uint64, oom bool, restarted bool) {
+func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss uint64, oom bool, restarted bool, readAt time.Time) {
 	pids := monitor.spec.PIDs
 	if monitor.spec.Self || len(pids) == 0 {
 		pids = []int{os.Getpid()}
@@ -500,7 +514,7 @@ func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss ui
 		alive = append(alive, pid)
 	}
 	if len(alive) == 0 {
-		return "", 0, 0, false, restarted
+		return "", 0, 0, false, restarted, time.Time{}
 	}
 	if monitor.cgroupPath == "" {
 		cpath := readDockerCgroupPath(alive[0])
@@ -510,6 +524,7 @@ func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss ui
 	}
 	if monitor.cgroupPath != "" {
 		if usage, ok := readCgroupCPU(monitor.cgroupPath); ok {
+			readAt = time.Now()
 			mem := readCgroupMemory(monitor.cgroupPath)
 			oomKills, hasOOM := readCgroupOOM(monitor.cgroupPath)
 			if hasOOM {
@@ -524,14 +539,15 @@ func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss ui
 				// keep direct update too
 				monitor.peakRSS = mem
 			}
-			return "cgroup", usage, mem, oom, restarted
+			return "cgroup", usage, mem, oom, restarted, readAt
 		}
 	}
 	ticks, rssSum, ok := collectProcTree(alive)
+	readAt = time.Now()
 	if !ok && len(alive) == 0 {
-		return "", 0, 0, false, true
+		return "", 0, 0, false, true, readAt
 	}
-	return "proc", ticks, rssSum, false, restarted
+	return "proc", ticks, rssSum, false, restarted, readAt
 }
 
 func readDockerCgroupPath(pid int) string {

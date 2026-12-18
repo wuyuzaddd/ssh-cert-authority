@@ -346,6 +346,12 @@ if command -v taskset >/dev/null 2>&1; then
     CA_PREFIX=(taskset -c "$(cpus_slice 0 4)")
     MOCK_PREFIX=(taskset -c "$(cpus_slice 4 1)")
     HARNESS_PREFIX=(taskset -c "$(cpus_slice 5 2)")
+    # Enforce the 4-CPU Postgres budget as at most 4 cores at every instant:
+    # CFS quota alone can burst over 4 cores inside a sub-second sampling
+    # window. Reserve four dedicated cores for Postgres, matching the
+    # reference component split (CA 4 + mocks 1 + harness 2 + PG 4 + 1 OS).
+    PG_CPU_ARGS+=(--cpuset-cpus "$(cpus_slice 7 4)")
+    log "Postgres pinned to dedicated CPUs $(cpus_slice 7 4) with 4-CPU quota"
   else
     # CI runs without the local CA/harness affinity split, but both mock
     # services still share one allowed CPU so their combined CPU budget (1 core)

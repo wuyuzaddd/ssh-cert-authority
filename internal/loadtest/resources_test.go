@@ -379,3 +379,31 @@ func TestResourceSamplerUsesContainerPostgresDataAndFailsClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestDirectorySizeIgnoresVanishedExportChildButFailsRoot(t *testing.T) {
+	dir := t.TempDir()
+	originalWalk := walkDirFunc
+	t.Cleanup(func() { walkDirFunc = originalWalk })
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootEntry := fs.FileInfoToDirEntry(info)
+	walkDirFunc = func(root string, fn fs.WalkDirFunc) error {
+		if err := fn(root, rootEntry, nil); err != nil {
+			return err
+		}
+		// Simulates the WORM exporter's temp file being renamed between the
+		// directory read and the child lstat.
+		return fn(filepath.Join(root, ".audit-export-tmp"), nil, os.ErrNotExist)
+	}
+	if _, err := directorySize(dir); err != nil {
+		t.Fatalf("vanished export child should be ignored, got %v", err)
+	}
+	walkDirFunc = func(root string, fn fs.WalkDirFunc) error {
+		return fn(root, nil, os.ErrNotExist)
+	}
+	if _, err := directorySize(dir); err == nil {
+		t.Fatal("missing sampled root must still fail closed")
+	}
+}
