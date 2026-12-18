@@ -346,43 +346,14 @@ if command -v taskset >/dev/null 2>&1; then
     CA_PREFIX=(taskset -c "$(cpus_slice 0 4)")
     MOCK_PREFIX=(taskset -c "$(cpus_slice 4 1)")
     HARNESS_PREFIX=(taskset -c "$(cpus_slice 5 2)")
-    # Enforce the 4-CPU Postgres budget as at most 4 cores at every instant:
-    # CFS quota alone can burst over 4 cores inside a sub-second sampling
-    # window. Reserve four dedicated logical CPUs for Postgres from the cores
-    # left after CA/mocks/harness, preferring distinct physical threads when
-    # the host exposes SMT siblings (otherwise 4 logical CPUs still cap peak
-    # CPU at four cores).
-    PG_CPUS="$(python3 - "$CPUS_OUT" <<'PY'
-import sys
-cpus = [int(x) for x in sys.argv[1].split()]
-assigned = set(cpus[:7])  # CA 4, mock 1, harness 2
-remaining = [c for c in cpus if c not in assigned]
-def sibling_key(cpu):
-    try:
-        with open(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list") as f:
-            return f.read().strip()
-    except OSError:
-        return str(cpu)
-chosen, seen = [], set()
-for cpu in remaining:
-    if len(chosen) >= 4:
-        break
-    key = sibling_key(cpu)
-    if key not in seen:
-        chosen.append(cpu)
-        seen.add(key)
-for cpu in remaining:
-    if len(chosen) >= 4:
-        break
-    if cpu not in chosen:
-        chosen.append(cpu)
-print(",".join(str(c) for c in chosen[:4]))
-PY
-)"
-    if [ -n "$PG_CPUS" ]; then
-      PG_CPU_ARGS+=(--cpuset-cpus "$PG_CPUS")
-      log "Postgres pinned to dedicated CPUs $PG_CPUS with 4-CPU quota"
-    fi
+    # On the 12+ CPU host, enforce the 4-CPU Postgres budget over a 1 ms CFS
+    # quota period instead of the default 100 ms period: a 100 ms period allows
+    # sub-second bursts above 4 cores inside the 500 ms resource sample (the
+    # sampler reported >4 cores for a container capped at 4). A 3.98-core
+    # quota over 1 ms bounds any 500 ms sample below 4.0 while letting the
+    # kernel schedule Postgres across the available physical cores.
+    PG_CPU_ARGS=(--cpu-period=1000 --cpu-quota=3980)
+    log "Postgres CPU quota period=1ms quota=3.98 cores (bounded <=4 core samples)"
   else
     # CI runs without the local CA/harness affinity split, but both mock
     # services still share one allowed CPU so their combined CPU budget (1 core)
