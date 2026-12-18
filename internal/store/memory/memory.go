@@ -350,6 +350,10 @@ func (s *Store) CreateApproval(_ context.Context, a *domain.Approval) error {
 	return nil
 }
 
+func (s *Store) LockAndGetIdempotency(ctx context.Context, scope, key string) (*domain.IdempotencyRecord, error) {
+	return s.GetIdempotency(ctx, scope, key)
+}
+
 func (s *Store) LockIdempotency(context.Context, string, string) error { return nil }
 
 func (s *Store) GetIdempotency(_ context.Context, scope, key string) (*domain.IdempotencyRecord, error) {
@@ -436,18 +440,23 @@ func (s *Store) appendAuditLocked(events []audit.Event) error {
 	}
 	lastSeq := s.state.chainLastSeq
 	for _, e := range events {
-		if _, err := audit.NormalizeProjectionVersion(e.ProjectionVersion); err != nil {
+		version, err := audit.NormalizeProjectionVersion(e.ProjectionVersion)
+		if err != nil {
 			return err
 		}
 		// Match Postgres: validate the caller's explicit version, then force
 		// every new row to the current projection. Historical rows keep their
 		// stored version only when read/backfilled/exported.
 		e.ProjectionVersion = audit.ProjectionVersionCurrent
-		projected, err := audit.ProjectEvent(e)
-		if err != nil {
-			return err
+		prepared := e.PreparedProjection
+		if prepared == nil || version != audit.ProjectionVersionCurrent {
+			prepared, err = audit.PrepareEvent(e)
+			if err != nil {
+				return err
+			}
 		}
-		hash, err := audit.RecordHash(projected, prev)
+		e.PreparedProjection = nil
+		hash, err := prepared.RecordHash(prev)
 		if err != nil {
 			return err
 		}

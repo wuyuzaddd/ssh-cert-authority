@@ -3,12 +3,12 @@ package loadtest
 import (
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"math"
-	"strings"
+	"strconv"
 	"time"
-
-	"golang.org/x/crypto/ssh"
 )
 
 // WorkloadLayout assigns distinct device identities to the load roles so that
@@ -225,13 +225,35 @@ func PollRequestSpec(ds *Dataset, layout WorkloadLayout, nonce []byte, j int, no
 // UniqueSSHPublicKey derives a deterministic valid ssh-ed25519 authorized key
 // and its SHA256 fingerprint for request index k.
 func UniqueSSHPublicKey(namespace string, k int) (string, string, error) {
-	seed := sha256.Sum256([]byte(fmt.Sprintf("sshca-loadtest-user-key:%s:%d", namespace, k)))
+	blob := uniqueEd25519SSHBlob(namespace, k)
+	sum := sha256.Sum256(blob)
+	pub := "ssh-ed25519 " + base64.StdEncoding.EncodeToString(blob)
+	fingerprint := "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
+	return pub, fingerprint, nil
+}
+
+// uniqueEd25519SSHAuthorized returns only the authorized_key line for the
+// deterministic ed25519 key, skipping the fingerprint computation used by
+// one-shot dataset seeding. The bytes are identical to UniqueSSHPublicKey.
+func uniqueEd25519SSHAuthorized(namespace string, k int) string {
+	blob := uniqueEd25519SSHBlob(namespace, k)
+	return "ssh-ed25519 " + base64.StdEncoding.EncodeToString(blob)
+}
+
+func uniqueEd25519SSHBlob(namespace string, k int) []byte {
+	var keyBuf [96]byte
+	buf := append(keyBuf[:0], "sshca-loadtest-user-key:"...)
+	buf = append(buf, namespace...)
+	buf = append(buf, ':')
+	buf = strconv.AppendInt(buf, int64(k), 10)
+	seed := sha256.Sum256(buf)
 	pub := ed25519.NewKeyFromSeed(seed[:]).Public().(ed25519.PublicKey)
-	sshPub, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		return "", "", err
-	}
-	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))), ssh.FingerprintSHA256(sshPub), nil
+	var blob [51]byte
+	binary.BigEndian.PutUint32(blob[0:4], 11)
+	copy(blob[4:15], "ssh-ed25519")
+	binary.BigEndian.PutUint32(blob[15:19], 32)
+	copy(blob[19:], pub)
+	return blob[:]
 }
 
 func loadIP(netByte int, n int) string {

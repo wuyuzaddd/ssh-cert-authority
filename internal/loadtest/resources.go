@@ -154,7 +154,7 @@ func (s *ResourceSampler) Start(parent context.Context) error {
 	s.done = make(chan struct{})
 	s.sampleStorage()
 	for _, monitor := range s.monitors {
-		s.sampleMonitor(monitor, time.Now())
+		s.sampleMonitor(monitor)
 	}
 	go func() {
 		defer close(s.done)
@@ -166,10 +166,10 @@ func (s *ResourceSampler) Start(parent context.Context) error {
 			case <-s.ctx.Done():
 				return
 			case <-ticker.C:
-				now := time.Now()
 				for _, monitor := range s.monitors {
-					s.sampleMonitor(monitor, now)
+					s.sampleMonitor(monitor)
 				}
+				now := time.Now()
 				if now.Sub(lastStorage) >= s.storageEvery {
 					s.sampleStorage()
 					lastStorage = now
@@ -195,7 +195,7 @@ func (s *ResourceSampler) Stop() *ResourceMetrics {
 		<-s.done
 	}
 	for _, monitor := range s.monitors {
-		s.sampleMonitor(monitor, time.Now())
+		s.sampleMonitor(monitor)
 	}
 	s.sampleStorage()
 	s.stopped = true
@@ -424,10 +424,16 @@ func directorySize(root string) (uint64, error) {
 	var total uint64
 	err := walkDirFunc(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if path != root && errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
 			return fmt.Errorf("walk %s: %w", path, walkErr)
 		}
 		info, err := entry.Info()
 		if err != nil {
+			if path != root && errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return fmt.Errorf("stat %s: %w", path, err)
 		}
 		if !info.IsDir() && info.Size() > 0 {
@@ -441,9 +447,14 @@ func directorySize(root string) (uint64, error) {
 	return total, nil
 }
 
-func (s *ResourceSampler) sampleMonitor(monitor *componentMonitor, now time.Time) {
+func (s *ResourceSampler) sampleMonitor(monitor *componentMonitor) {
 	monitor.samples++
-	mode, cpuValue, rss, oom, restarted := sampleComponent(monitor, now)
+	mode, cpuValue, rss, oom, restarted := sampleComponent(monitor)
+	// Capture the timestamp after reading the CPU counters. Elapsed CPU time is
+	// measured between reads, not between ticker invocations: a slow /proc walk
+	// or cgroup read must not make a full-interval delta look like a shorter
+	// interval (which would over-report cores).
+	now := time.Now()
 	if rss > monitor.peakRSS {
 		monitor.peakRSS = rss
 	}
@@ -479,7 +490,7 @@ func cpuUnitsPerSecond(mode string) float64 {
 	return 100 // Linux USER_HZ CLK_TCK
 }
 
-func sampleComponent(monitor *componentMonitor, now time.Time) (mode string, cpu uint64, rss uint64, oom bool, restarted bool) {
+func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss uint64, oom bool, restarted bool) {
 	pids := monitor.spec.PIDs
 	if monitor.spec.Self || len(pids) == 0 {
 		pids = []int{os.Getpid()}
@@ -622,47 +633,38 @@ type procInfo struct {
 }
 
 func collectProcTree(roots []int) (uint64, uint64, bool) {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return 0, 0, false
-	}
-	procs := make(map[int]procInfo)
-	children := make(map[int][]int)
-	for _, entry := range entries {
-		if !entry.IsDir() {
+	var totalTicks, totalRSS uint64
+	visited := make(map[int]bool)
+	queue := append([]int(nil), roots...)
+	anyAlive := false
+	for len(queue) > 0 {
+		pid := queue[0]
+		queue = queue[1:]
+		if pid <= 0 || visited[pid] {
 			continue
 		}
-		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || pid <= 0 {
-			continue
-		}
+		visited[pid] = true
 		info, ok := readProcInfo(pid)
 		if !ok {
 			continue
 		}
-		procs[pid] = info
-		children[info.ppid] = append(children[info.ppid], pid)
-	}
-	var totalTicks, totalRSS uint64
-	visited := make(map[int]bool)
-	var walk func(pid int)
-	walk = func(pid int) {
-		if visited[pid] {
-			return
+		anyAlive = true
+		totalTicks += info.ticks
+		totalRSS += info.rss
+		// /proc/<pid>/task/<pid>/children avoids scanning every host process
+		// on each 500ms sample (and keeps the CPU read timestamps tight).
+		childrenData, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/children", pid, pid))
+		if err != nil {
+			continue
 		}
-		visited[pid] = true
-		if info, ok := procs[pid]; ok {
-			totalTicks += info.ticks
-			totalRSS += info.rss
-		}
-		for _, child := range children[pid] {
-			walk(child)
+		for _, field := range strings.Fields(string(childrenData)) {
+			child, err := strconv.Atoi(field)
+			if err == nil && child > 0 && !visited[child] {
+				queue = append(queue, child)
+			}
 		}
 	}
-	for _, root := range roots {
-		walk(root)
-	}
-	return totalTicks, totalRSS, len(visited) > 0
+	return totalTicks, totalRSS, anyAlive
 }
 
 func readProcInfo(pid int) (procInfo, bool) {

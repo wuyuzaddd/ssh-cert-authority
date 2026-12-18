@@ -59,10 +59,19 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 	err := s.repo.WithTx(ctx, func(repo Repository) error {
 		// audit_batches.batch_id is a uuid column. Serialize on the UUID value so
 		// uppercase/lowercase spellings of one batch never take two locks.
-		if err := repo.LockIdempotency(ctx, "audit_batch", audit.UUIDValueKey(batch.BatchID)); err != nil {
-			return err
+		var (
+			existing *AuditBatch
+			err      error
+		)
+		if combined, ok := repo.(interface {
+			LockAndGetAuditBatch(context.Context, string) (*AuditBatch, error)
+		}); ok {
+			existing, err = combined.LockAndGetAuditBatch(ctx, batch.BatchID)
+		} else {
+			if err = repo.LockIdempotency(ctx, "audit_batch", audit.UUIDValueKey(batch.BatchID)); err == nil {
+				existing, err = repo.GetAuditBatch(ctx, batch.BatchID)
+			}
 		}
-		existing, err := repo.GetAuditBatch(ctx, batch.BatchID)
 		if err == nil {
 			// Only an exact canonical replay of the stored batch is 202. The
 			// wire body may use a different timestamp offset or property order;
@@ -93,6 +102,34 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 			return err
 		}
 
+		acceptedEvents := make([]audit.Event, 0, len(plan.accepted))
+		for _, event := range plan.accepted {
+			acceptedEvents = append(acceptedEvents, audit.Event{
+				EventID:            event.EventID,
+				SchemaVersion:      audit.SchemaVersion,
+				RequestID:          event.RequestID,
+				EventType:          event.EventType,
+				EventTime:          event.EventTime,
+				RecordedAt:         event.RecordedAt,
+				Payload:            event.Payload,
+				BatchID:            batch.BatchID,
+				Source:             "DEVICE",
+				PreparedProjection: event.Prepared,
+			})
+		}
+		receipt := AuditBatchReceipt{
+			BatchID:    batch.BatchID,
+			Accepted:   len(acceptedEvents),
+			Duplicates: 0,
+			Rejected:   plan.rejected,
+		}
+		if receipt.Rejected == nil {
+			receipt.Rejected = []AuditRejection{}
+		}
+		encoded, err := json.Marshal(receipt)
+		if err != nil {
+			return fmt.Errorf("encode audit batch receipt: %w", err)
+		}
 		signature, err := json.Marshal(batch.Signature)
 		if err != nil {
 			return fmt.Errorf("encode audit batch signature: %w", err)
@@ -103,34 +140,11 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 			BatchHash:      batch.BatchHash,
 			CanonicalBytes: batch.CanonicalBytes,
 			Signature:      signature,
-			Receipt:        []byte(`{}`),
+			Receipt:        encoded,
 			ReceivedAt:     s.now().UTC(),
 		}
 		if err := repo.CreateAuditBatch(ctx, record); err != nil {
 			return err
-		}
-
-		receipt := AuditBatchReceipt{
-			BatchID:    batch.BatchID,
-			Duplicates: 0,
-			Rejected:   plan.rejected,
-		}
-		if receipt.Rejected == nil {
-			receipt.Rejected = []AuditRejection{}
-		}
-		acceptedEvents := make([]audit.Event, 0, len(plan.accepted))
-		for _, event := range plan.accepted {
-			acceptedEvents = append(acceptedEvents, audit.Event{
-				EventID:       event.EventID,
-				SchemaVersion: audit.SchemaVersion,
-				RequestID:     event.RequestID,
-				EventType:     event.EventType,
-				EventTime:     event.EventTime,
-				RecordedAt:    event.RecordedAt,
-				Payload:       event.Payload,
-				BatchID:       batch.BatchID,
-				Source:        "DEVICE",
-			})
 		}
 		if bulk, ok := repo.(auditBatchAppendRepository); ok {
 			// One chain-head lock/read/update and one bulk insert per batch.
@@ -138,22 +152,12 @@ func (s *AuditService) IngestBatch(ctx context.Context, device *Device, batch *a
 			if err := bulk.AppendAuditBatch(ctx, acceptedEvents); err != nil {
 				return err
 			}
-			receipt.Accepted = len(acceptedEvents)
 		} else {
 			for _, event := range acceptedEvents {
 				if err := repo.AppendAudit(ctx, event); err != nil {
 					return err
 				}
-				receipt.Accepted++
 			}
-		}
-
-		encoded, err := json.Marshal(receipt)
-		if err != nil {
-			return fmt.Errorf("encode audit batch receipt: %w", err)
-		}
-		if err := repo.UpdateAuditBatchReceipt(ctx, batch.BatchID, encoded); err != nil {
-			return err
 		}
 		result = AuditIngestResult{Receipt: receipt}
 		return nil

@@ -146,7 +146,11 @@ func TestT157IngestBatchUsesSingleBulkLookupAndAppend(t *testing.T) {
 
 	// A canonical replay returns the stored receipt without any event lookup or
 	// chain append.
-	before := *counters
+	beforeFind := counters.findExisting.Load()
+	beforeAppendSet := counters.appendAuditSet.Load()
+	beforeAppend := counters.appendAudit.Load()
+	beforeGetEvent := counters.getEvent.Load()
+	beforeGetTombstone := counters.getTombstone.Load()
 	replay, err := service.IngestBatch(ctx, device, batch)
 	if err != nil {
 		t.Fatalf("replay: %v", err)
@@ -154,11 +158,11 @@ func TestT157IngestBatchUsesSingleBulkLookupAndAppend(t *testing.T) {
 	if !replay.Replayed || replay.Receipt.Accepted != 2 || len(replay.Receipt.Rejected) != 2 {
 		t.Fatalf("replay = %+v, want original receipt", replay)
 	}
-	if counters.findExisting.Load() != before.findExisting.Load() ||
-		counters.appendAuditSet.Load() != before.appendAuditSet.Load() ||
-		counters.appendAudit.Load() != before.appendAudit.Load() ||
-		counters.getEvent.Load() != before.getEvent.Load() ||
-		counters.getTombstone.Load() != before.getTombstone.Load() {
+	if counters.findExisting.Load() != beforeFind ||
+		counters.appendAuditSet.Load() != beforeAppendSet ||
+		counters.appendAudit.Load() != beforeAppend ||
+		counters.getEvent.Load() != beforeGetEvent ||
+		counters.getTombstone.Load() != beforeGetTombstone {
 		t.Fatalf("replay performed audit event work")
 	}
 }

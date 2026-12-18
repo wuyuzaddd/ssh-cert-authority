@@ -228,12 +228,22 @@ func (m *Manifest) Save(dir string) error {
 // directory lock. It is the only write path used by the exporter, so a manifest
 // rewrite never loses an entry recorded by a concurrent exporter or purge.
 func recordExportEntry(dir string, entry ManifestEntry) error {
+	return upsertExportEntries(dir, []ManifestEntry{entry})
+}
+
+func upsertExportEntries(dir string, entries []ManifestEntry) error {
 	return withExportDirLock(dir, func() error {
 		manifest, err := LoadManifest(dir)
 		if err != nil {
 			return err
 		}
-		if !manifest.Upsert(entry) {
+		changed := false
+		for _, entry := range entries {
+			if manifest.Upsert(entry) {
+				changed = true
+			}
+		}
+		if !changed {
 			return nil
 		}
 		return manifest.Save(dir)

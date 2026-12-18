@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 )
 
 // persistentIdempotencyExpiry keeps entitlement management idempotency records
@@ -30,6 +32,43 @@ func runPersistentIdempotent(ctx context.Context, repo Repository, now func() ti
 }
 
 func runIdempotentWithExpiry(ctx context.Context, repo Repository, now func() time.Time, expiresAt func(time.Time) time.Time, scope, key, requestHash string, fn func(Repository) (int, []byte, error)) (int, []byte, bool, error) {
+	return runIdempotentWithExpiryAndAudit(ctx, repo, now, expiresAt, scope, key, requestHash, fn, nil)
+}
+
+// lockAndGetIdempotency acquires the per-key serialization lock and reads any
+// stored record in the same transaction.
+func lockAndGetIdempotency(ctx context.Context, repo Repository, scope, key string) (*IdempotencyRecord, error) {
+	if combined, ok := repo.(interface {
+		LockAndGetIdempotency(context.Context, string, string) (*IdempotencyRecord, error)
+	}); ok {
+		return combined.LockAndGetIdempotency(ctx, scope, key)
+	}
+	if err := repo.LockIdempotency(ctx, scope, key); err != nil {
+		return nil, err
+	}
+	return repo.GetIdempotency(ctx, scope, key)
+}
+
+// readIdempotentReplay resolves an existing idempotency record after a
+// write-race or a validation/state error. It mirrors the generic path's replay
+// and hash-conflict checks. ErrNotFound means the key is genuinely new.
+func readIdempotentReplay(ctx context.Context, repo Repository, scope, key, requestHash string, statusCode *int, body *[]byte, replayed *bool) error {
+	existing, err := repo.GetIdempotency(ctx, scope, key)
+	if err != nil {
+		return err
+	}
+	if existing.RequestHash != requestHash {
+		return ErrIdempotencyConflict
+	}
+	*statusCode, *body, *replayed = existing.StatusCode, existing.Response, true
+	return nil
+}
+
+// runIdempotentWithExpiryAndAudit optionally runs audit as the last statement
+// in the transaction, after the idempotency row is persisted. That keeps the
+// serialized audit_chain row lock critical section to the chain append and
+// commit only.
+func runIdempotentWithExpiryAndAudit(ctx context.Context, repo Repository, now func() time.Time, expiresAt func(time.Time) time.Time, scope, key, requestHash string, fn func(Repository) (int, []byte, error), auditEvents func() ([]audit.Event, error)) (int, []byte, bool, error) {
 	if key == "" || requestHash == "" {
 		return 0, nil, false, ErrInvalidRequest
 	}
@@ -37,10 +76,7 @@ func runIdempotentWithExpiry(ctx context.Context, repo Repository, now func() ti
 	var body []byte
 	var replayed bool
 	err := repo.WithTx(ctx, func(repo Repository) error {
-		if err := repo.LockIdempotency(ctx, scope, key); err != nil {
-			return err
-		}
-		existing, err := repo.GetIdempotency(ctx, scope, key)
+		existing, err := lockAndGetIdempotency(ctx, repo, scope, key)
 		switch {
 		case err == nil:
 			if existing.RequestHash != requestHash {
@@ -68,8 +104,48 @@ func runIdempotentWithExpiry(ctx context.Context, repo Repository, now func() ti
 			CreatedAt:   at,
 			ExpiresAt:   expiresAt(at),
 		}
+		var events []audit.Event
+		if auditEvents != nil {
+			var err error
+			events, err = auditEvents()
+			if err != nil {
+				return err
+			}
+		}
+		if len(events) > 0 {
+			if combined, ok := repo.(interface {
+				PutIdempotencyAndAppendAudit(context.Context, *IdempotencyRecord, []audit.Event) (bool, error)
+			}); ok {
+				inserted, err := combined.PutIdempotencyAndAppendAudit(ctx, rec, events)
+				if err != nil {
+					return err
+				}
+				if inserted {
+					status, body, replayed = st, response, false
+					return nil
+				}
+				// The row already exists despite the caller holding the advisory
+				// lock (for example an older writer). Preserve PutIdempotency's
+				// conflict detection and append the audit events as before.
+				if err := repo.PutIdempotency(ctx, rec); err != nil {
+					return err
+				}
+				for _, event := range events {
+					if err := repo.AppendAudit(ctx, event); err != nil {
+						return err
+					}
+				}
+				status, body, replayed = st, response, false
+				return nil
+			}
+		}
 		if err := repo.PutIdempotency(ctx, rec); err != nil {
 			return err
+		}
+		for _, event := range events {
+			if err := repo.AppendAudit(ctx, event); err != nil {
+				return err
+			}
 		}
 		status, body, replayed = st, response, false
 		return nil

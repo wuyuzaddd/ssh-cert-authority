@@ -36,6 +36,7 @@ func OpenStore(ctx context.Context, dsn string) (*postgres.Store, error) {
 func ResetAllData(ctx context.Context, pool *pgxpool.Pool) error {
 	if _, err := pool.Exec(ctx, `TRUNCATE TABLE
 		approvals,
+		certificate_request_secondary_routes,
 		certificate_requests,
 		idempotency_keys,
 		audit_batches,
@@ -58,6 +59,7 @@ func ResetAllData(ctx context.Context, pool *pgxpool.Pool) error {
 func CleanupTransient(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 	tag, err := pool.Exec(ctx, `TRUNCATE TABLE
 		approvals,
+		certificate_request_secondary_routes,
 		certificate_requests,
 		idempotency_keys,
 		audit_batches,

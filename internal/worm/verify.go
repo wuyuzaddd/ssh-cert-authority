@@ -233,6 +233,108 @@ func loadOrDeriveManifest(dir string) (*Manifest, error) {
 	return manifest, nil
 }
 
+// VerifyDirectoryStreamFromWithKeys verifies every export file and the
+// cross-file manifest/chain order exactly like VerifyDirectoryFromWithKeys, but
+// streams one verified file to fn at a time instead of retaining every decoded
+// event record in memory. Large full-profile directories (millions of events)
+// can therefore be verified within a bounded RSS budget. fn must not retain
+// file buffers after returning.
+func VerifyDirectoryStreamFromWithKeys(dir string, lookup audit.DeviceKeyLookup, anchor audit.ChainAnchor, fn func(*VerifiedFile) error) (int, error) {
+	manifest, err := loadOrDeriveManifest(dir)
+	if err != nil {
+		return 0, err
+	}
+	if len(manifest.Entries) == 0 {
+		return 0, nil
+	}
+	if err := verifyManifestCoversDirectory(dir, manifest); err != nil {
+		return 0, err
+	}
+	anchor = anchor.Normalize()
+	seenBatch := make(map[string]int64, len(manifest.Entries))
+	var prevHeader *audit.ExportHeader
+	count := 0
+	for index, entry := range manifest.Entries {
+		path := filepath.Join(dir, entry.FileName)
+		file, err := verifyFileWithKeys(path, lookup)
+		if err != nil {
+			return count, err
+		}
+		if !strings.EqualFold(entry.SHA256, file.Checksum) {
+			return count, fmt.Errorf("manifest checksum for %s is %s, file is %s",
+				entry.FileName, entry.SHA256, file.Checksum)
+		}
+		if err := entry.MatchesHeader(file.Header); err != nil {
+			return count, err
+		}
+		header := file.Header
+		if index == 0 {
+			if header.PrevRecordHash != anchor.StartHash {
+				return count, &audit.Issue{
+					ChainSeq: header.StartSeq,
+					EventID:  "export-anchor",
+					Kind:     audit.BreakPrevHash,
+					Reason: fmt.Sprintf("first export file links to %s, want the purge anchor %s",
+						header.PrevRecordHash, anchor.StartHash),
+				}
+			}
+			if header.StartSeq != anchor.StartSeq {
+				return count, &audit.Issue{
+					ChainSeq: header.StartSeq,
+					EventID:  "export-anchor",
+					Kind:     audit.BreakSequence,
+					Reason: fmt.Sprintf("first export file starts at chain_seq %d, want the purge anchor %d",
+						header.StartSeq, anchor.StartSeq),
+				}
+			}
+		} else {
+			if header.StartSeq != prevHeader.EndSeq+1 {
+				return count, &audit.Issue{
+					Index:    index,
+					ChainSeq: header.StartSeq,
+					EventID:  "export-order",
+					Kind:     audit.BreakSequence,
+					Reason: fmt.Sprintf("file starts at chain_seq %d, want %d after the previous file",
+						header.StartSeq, prevHeader.EndSeq+1),
+				}
+			}
+			if header.PrevRecordHash != prevHeader.HeadHash {
+				return count, &audit.Issue{
+					Index:    index,
+					ChainSeq: header.StartSeq,
+					EventID:  "export-order",
+					Kind:     audit.BreakPrevHash,
+					Reason: fmt.Sprintf("file links to %s, want the previous head %s",
+						header.PrevRecordHash, prevHeader.HeadHash),
+				}
+			}
+		}
+		if header.BatchID != "" {
+			batchKey := audit.UUIDValueKey(header.BatchID)
+			if first, ok := seenBatch[batchKey]; ok {
+				return count, &audit.Issue{
+					Index:    index,
+					ChainSeq: header.StartSeq,
+					EventID:  header.BatchID,
+					Kind:     audit.BreakBatchCanonical,
+					Reason: fmt.Sprintf("batch %s is exported twice (chain_seq %d and %d)",
+						header.BatchID, first, header.StartSeq),
+				}
+			}
+			seenBatch[batchKey] = header.StartSeq
+		}
+		if fn != nil {
+			if err := fn(file); err != nil {
+				return count, err
+			}
+		}
+		headerCopy := header
+		prevHeader = &headerCopy
+		count++
+	}
+	return count, nil
+}
+
 // PurgeFiles removes WORM JSONL files older than retention. Deletion is only
 // allowed after the WORM retention window; the caller must pass the configured
 // seven-year cutoff. Removing a file also drops its manifest entry, so the

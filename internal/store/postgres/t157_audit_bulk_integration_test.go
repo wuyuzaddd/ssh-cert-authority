@@ -33,13 +33,13 @@ type t157Counters struct {
 
 type t157CountingRepo struct {
 	domain.Repository
-	counters          *t157Counters
-	failUpdateReceipt bool
+	counters        *t157Counters
+	failAfterAppend bool
 }
 
 func (r *t157CountingRepo) WithTx(ctx context.Context, fn func(domain.Repository) error) error {
 	return r.Repository.WithTx(ctx, func(inner domain.Repository) error {
-		return fn(&t157CountingRepo{Repository: inner, counters: r.counters, failUpdateReceipt: r.failUpdateReceipt})
+		return fn(&t157CountingRepo{Repository: inner, counters: r.counters, failAfterAppend: r.failAfterAppend})
 	})
 }
 
@@ -77,14 +77,17 @@ func (r *t157CountingRepo) AppendAuditBatch(ctx context.Context, events []audit.
 	if !ok {
 		return errors.New("underlying repository does not implement AppendAuditBatch")
 	}
-	return bulk.AppendAuditBatch(ctx, events)
+	if err := bulk.AppendAuditBatch(ctx, events); err != nil {
+		return err
+	}
+	if r.failAfterAppend {
+		return errors.New("injected failure after audit append")
+	}
+	return nil
 }
 
 func (r *t157CountingRepo) UpdateAuditBatchReceipt(ctx context.Context, batchID string, receipt []byte) error {
 	r.counters.updateReceipt.Add(1)
-	if r.failUpdateReceipt {
-		return errors.New("injected receipt update failure")
-	}
 	return r.Repository.UpdateAuditBatchReceipt(ctx, batchID, receipt)
 }
 
@@ -357,8 +360,8 @@ func TestIntegrationT157BulkIngest500EventsSingleLookupAndAppend(t *testing.T) {
 	if got := counters.appendAuditSet.Load(); got != 1 {
 		t.Fatalf("bulk append calls = %d, want 1", got)
 	}
-	if got := counters.updateReceipt.Load(); got != 1 {
-		t.Fatalf("receipt updates = %d, want 1", got)
+	if got := counters.updateReceipt.Load(); got != 0 {
+		t.Fatalf("separate receipt updates = %d, want 0 (receipt is stored atomically by CreateAuditBatch)", got)
 	}
 	stored := t157ReadEvents(t, store)
 	if len(stored) != 500 {
@@ -476,12 +479,12 @@ func TestIntegrationT157BulkIngestConcurrentBatchesNoForkAndAtomicConflicts(t *t
 		t.Fatalf("conflicting concurrent batches errA=%v errB=%v, want exactly one success", errA, errB)
 	}
 	loserErr := errA
-	loserBatchID := batchB.BatchID
-	loserUniqueID := newEventB["EventID"].(string)
+	loserBatchID := batchA.BatchID
+	loserUniqueID := newEventA["EventID"].(string)
 	if errB != nil {
 		loserErr = errB
-		loserBatchID = batchA.BatchID
-		loserUniqueID = newEventA["EventID"].(string)
+		loserBatchID = batchB.BatchID
+		loserUniqueID = newEventB["EventID"].(string)
 	}
 	if !errors.Is(loserErr, domain.ErrAuditEventConflict) {
 		t.Fatalf("loser err = %v, want ErrAuditEventConflict", loserErr)
@@ -606,14 +609,14 @@ func TestIntegrationT157BulkIngestTombstoneConflictAndReceiptFailureRollback(t *
 	}
 	t63RequireNoAuditWrite(t, store, ctx, tombstoneConflict.BatchID, 0, beforeSeq, beforeHash)
 
-	// A receipt update failure after the bulk insert rolls back the batch row,
-	// events and chain head.
+	// A failure after the bulk insert rolls back the batch row (including its
+	// final receipt), events and chain head atomically.
 	counters := &t157Counters{}
-	faulty := &t157CountingRepo{Repository: store, counters: counters, failUpdateReceipt: true}
+	faulty := &t157CountingRepo{Repository: store, counters: counters, failAfterAppend: true}
 	failBatch := t58ParseBatch(t, private, "b1570000-0000-4000-8000-000000002003",
 		[]map[string]any{t58Event(3, 300), t58Event(4, 300)})
 	if _, err := domain.NewAuditService(faulty).IngestBatch(ctx, device, failBatch); err == nil {
-		t.Fatal("IngestBatch succeeded despite receipt update failure")
+		t.Fatal("IngestBatch succeeded despite injected failure after audit append")
 	}
 	t63RequireNoAuditWrite(t, store, ctx, failBatch.BatchID, 0, beforeSeq, beforeHash)
 
@@ -622,7 +625,7 @@ func TestIntegrationT157BulkIngestTombstoneConflictAndReceiptFailureRollback(t *
 	if err != nil || ok.Receipt.Accepted != 2 {
 		t.Fatalf("retry result = %+v, %v", ok, err)
 	}
-	afterSeq, _ := t63ChainHead(t, store, ctx)
+	afterSeq, afterHash := t63ChainHead(t, store, ctx)
 	if afterSeq != beforeSeq+2 {
 		t.Fatalf("chain seq after retry = %d, want %d", afterSeq, beforeSeq+2)
 	}
@@ -630,8 +633,15 @@ func TestIntegrationT157BulkIngestTombstoneConflictAndReceiptFailureRollback(t *
 	if len(stored) != 2 {
 		t.Fatalf("stored events = %d, want 2", len(stored))
 	}
-	if issue := audit.VerifyChain(stored, audit.GenesisAnchor()); issue != nil {
-		t.Fatalf("VerifyChain: %v", issue)
+	// The earlier purge advanced the chain anchor past the tombstoned prefix.
+	var anchor audit.ChainAnchor
+	if err := store.Pool().QueryRow(ctx,
+		`SELECT start_seq, start_hash FROM audit_chain WHERE id = 1`).
+		Scan(&anchor.StartSeq, &anchor.StartHash); err != nil {
+		t.Fatal(err)
+	}
+	if issue := audit.VerifyChainHead(stored, anchor, audit.ChainHead{LastSeq: afterSeq, LastHash: afterHash}); issue != nil {
+		t.Fatalf("VerifyChainHead: %v", issue)
 	}
 
 	// Direct bulk append conflict also maps to ErrAuditEventConflict and rolls
@@ -661,5 +671,152 @@ func TestIntegrationT157BulkIngestTombstoneConflictAndReceiptFailureRollback(t *
 	}
 	if rollbackCount != 0 {
 		t.Fatalf("bulk append conflict left partial row: %d", rollbackCount)
+	}
+}
+
+// TestIntegrationT157BulkBatchStaysContiguousUnderConcurrentAppends pins the
+// deferred-link batch ordering invariant: concurrent single CA appends must
+// never interleave inside a signed device batch's chain sequence range, or the
+// batch exporter would refuse the partial/non-contiguous batch.
+func TestIntegrationT157BulkBatchStaysContiguousUnderConcurrentAppends(t *testing.T) {
+	store, _ := integrationStore(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	event := func(id string, requestID string) audit.Event {
+		return audit.Event{
+			EventID:       id,
+			SchemaVersion: audit.SchemaVersion,
+			RequestID:     requestID,
+			EventType:     audit.EventTypeRequestReceived,
+			EventTime:     base,
+			RecordedAt:    base,
+			Payload:       []byte(`{"Subject_UUID":"22222222-2222-4222-8222-222222222222","TTL_Seconds":300}`),
+			Source:        "CA",
+		}
+	}
+	const (
+		batchWorkers = 4
+		singleWorker = 8
+		perWorker    = 8
+		batchSize    = 20
+	)
+	start := make(chan struct{})
+	errs := make(chan error, batchWorkers*perWorker+singleWorker*perWorker)
+	var wg sync.WaitGroup
+	for w := 0; w < batchWorkers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			<-start
+			for j := 0; j < perWorker; j++ {
+				batchID := fmt.Sprintf("b1580000-0000-4000-8000-%012d", w*1000+j+1)
+				requestID := "11111111-1111-4111-8111-111111111111"
+				events := make([]audit.Event, batchSize)
+				for k := 0; k < batchSize; k++ {
+					id := fmt.Sprintf("e158%04d-0000-4000-8000-%012d", w*1000+j, k+1)
+					events[k] = event(id, requestID)
+					events[k].BatchID = batchID
+					events[k].Source = "DEVICE"
+				}
+				if err := store.AppendAuditBatch(ctx, events); err != nil {
+					errs <- fmt.Errorf("batch %s: %w", batchID, err)
+				}
+			}
+		}(w)
+	}
+	for w := 0; w < singleWorker; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			<-start
+			for j := 0; j < perWorker; j++ {
+				id := fmt.Sprintf("a158%04d-0000-4000-8000-%012d", w, j+1)
+				if err := store.AppendAudit(ctx, event(id, "11111111-1111-4111-8111-111111111111")); err != nil {
+					errs <- fmt.Errorf("single %s: %w", id, err)
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	rows, err := store.Pool().Query(ctx, `
+		SELECT batch_id::text, count(*), min(chain_seq), max(chain_seq)
+		FROM audit_events WHERE batch_id IS NOT NULL
+		GROUP BY batch_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	batches := 0
+	for rows.Next() {
+		var batchID string
+		var count int
+		var minSeq, maxSeq int64
+		if err := rows.Scan(&batchID, &count, &minSeq, &maxSeq); err != nil {
+			t.Fatal(err)
+		}
+		batches++
+		if count != batchSize || maxSeq-minSeq+1 != int64(batchSize) {
+			t.Fatalf("batch %s is not contiguous: count=%d seq=%d..%d", batchID, count, minSeq, maxSeq)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if batches != batchWorkers*perWorker {
+		t.Fatalf("batches = %d, want %d", batches, batchWorkers*perWorker)
+	}
+	stored := t157ReadEvents(t, store)
+	if len(stored) != batchWorkers*perWorker*batchSize+singleWorker*perWorker {
+		t.Fatalf("stored events = %d", len(stored))
+	}
+	if issue := audit.VerifyChain(stored, audit.GenesisAnchor()); issue != nil {
+		t.Fatalf("VerifyChain: %v", issue)
+	}
+}
+
+// TestIntegrationT157BackfillLinksUnlinkedOutboxRows covers crash recovery:
+// an outbox row committed without chain fields (chain_seq=0) is linked by the
+// startup backfill before verification, producing a valid single-row chain.
+func TestIntegrationT157BackfillLinksUnlinkedOutboxRows(t *testing.T) {
+	store, _ := integrationStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 18, 1, 2, 3, 0, time.UTC)
+	if _, err := store.Pool().Exec(ctx, `
+		INSERT INTO audit_events
+			(event_id, schema_version, request_id, event_type, event_time, recorded_at,
+			 payload, chain_seq, prev_record_hash, record_hash, outbox_state, source,
+			 projection_version)
+		VALUES ('c1570000-0000-4000-8000-000000000001','1.0',
+		        '71570000-0000-4000-8000-000000000001','REQUEST_RECEIVED',
+		        $1,$1,
+		        '{"Subject_UUID":"22222222-2222-4222-8222-222222222222","TTL_Seconds":300}',
+		        0,'','','PENDING','CA',3)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := postgres.BackfillAuditChain(ctx, store.Pool()); err != nil {
+		t.Fatalf("BackfillAuditChain: %v", err)
+	}
+	var unlinked int
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE chain_seq = 0`).Scan(&unlinked); err != nil {
+		t.Fatal(err)
+	}
+	if unlinked != 0 {
+		t.Fatalf("unlinked rows after backfill = %d", unlinked)
+	}
+	events := t157ReadEvents(t, store)
+	if len(events) != 1 || events[0].ChainSeq != 1 || events[0].PrevRecordHash != audit.GenesisHash || events[0].RecordHash == "" {
+		t.Fatalf("events after backfill = %+v", events)
+	}
+	if issue := audit.VerifyChain(events, audit.GenesisAnchor()); issue != nil {
+		t.Fatalf("VerifyChain: %v", issue)
+	}
+	seq, hash := t63ChainHead(t, store, ctx)
+	if seq != 1 || hash != events[0].RecordHash {
+		t.Fatalf("chain head = (%d,%s), want (1,%s)", seq, hash, events[0].RecordHash)
 	}
 }

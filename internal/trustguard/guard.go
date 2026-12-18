@@ -41,12 +41,21 @@ func (g *Guard) Check(ctx context.Context) error {
 func (g *Guard) checkRepository(ctx context.Context, repo domain.Repository) error {
 	key, err := repo.GetCAKey(ctx, g.keyID)
 	if err != nil {
-		if errors.Is(err, domain.ErrStorageUnavailable) {
-			return &signer.Error{Code: signer.CodeKMSUnavailable, Retryable: true, Err: err}
-		}
-		return &signer.Error{Code: signer.CodeSigningFailed, Retryable: false,
-			Err: fmt.Errorf("configured signer key %q is not registered: %w", g.keyID, err)}
+		return g.keyLookupError(err)
 	}
+	return g.checkKey(ctx, key)
+}
+
+func (g *Guard) keyLookupError(err error) error {
+	if errors.Is(err, domain.ErrStorageUnavailable) {
+		return &signer.Error{Code: signer.CodeKMSUnavailable, Retryable: true, Err: err}
+	}
+	return &signer.Error{Code: signer.CodeSigningFailed, Retryable: false,
+		Err: fmt.Errorf("configured signer key %q is not registered: %w", g.keyID, err)}
+}
+
+// checkKey validates the fetched CA key row against the configured signer.
+func (g *Guard) checkKey(ctx context.Context, key *domain.CAKey) error {
 	if key.Status != domain.CAKeyActive {
 		return &signer.Error{Code: signer.CodeSigningFailed, Retryable: false,
 			Err: fmt.Errorf("configured signer key %q is %s, not ACTIVE", g.keyID, key.Status)}
@@ -89,12 +98,30 @@ func (g *Issuer) Issue(ctx context.Context, req signer.IssueRequest) (*signer.Is
 		return nil, &signer.Error{Code: signer.CodeSigningFailed, Retryable: false, Err: errors.New("signing key guard is not configured")}
 	}
 	var issued *signer.IssuedCertificate
+	type lockAndGetCAKeyRepository interface {
+		LockTrustAndGetCAKey(context.Context, string) (*domain.CAKey, error)
+	}
 	err := g.guard.repo.WithTx(ctx, func(repo domain.Repository) error {
-		if err := repo.LockTrust(ctx); err != nil {
-			return &signer.Error{Code: signer.CodeInternal, Retryable: true,
-				Err: fmt.Errorf("lock trust for signing: %w", err)}
+		var (
+			key *domain.CAKey
+			err error
+		)
+		if combined, ok := repo.(lockAndGetCAKeyRepository); ok {
+			key, err = combined.LockTrustAndGetCAKey(ctx, g.guard.keyID)
+			if err != nil {
+				return g.guard.keyLookupError(err)
+			}
+		} else {
+			if err := repo.LockTrust(ctx); err != nil {
+				return &signer.Error{Code: signer.CodeInternal, Retryable: true,
+					Err: fmt.Errorf("lock trust for signing: %w", err)}
+			}
+			key, err = repo.GetCAKey(ctx, g.guard.keyID)
+			if err != nil {
+				return g.guard.keyLookupError(err)
+			}
 		}
-		if err := g.guard.checkRepository(ctx, repo); err != nil {
+		if err := g.guard.checkKey(ctx, key); err != nil {
 			return err
 		}
 		var issueErr error

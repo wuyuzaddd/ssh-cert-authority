@@ -69,6 +69,20 @@ func (b *baseRepo) CreateCAKey(ctx context.Context, key *domain.CAKey) error {
 	return nil
 }
 
+// LockTrustAndGetCAKey acquires the trust advisory lock and reads one CA key
+// in a single PL/pgSQL call with a fresh snapshot after the lock wait.
+func (b *baseRepo) LockTrustAndGetCAKey(ctx context.Context, keyID string) (*domain.CAKey, error) {
+	key, err := scanCAKey(b.q.QueryRow(ctx, `
+		SELECT key_id, algorithm, public_key, fingerprint_sha256, status,
+		       not_before, not_after, grace_period_ends_at, deprecated_at, revoked_at,
+		       revocation_reason, replaced_by_key_id, created_at
+		FROM sshca_lock_trust_and_get_ca_key($1)`, keyID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrCAKeyNotFound
+	}
+	return key, err
+}
+
 func (b *baseRepo) GetCAKey(ctx context.Context, keyID string) (*domain.CAKey, error) {
 	key, err := scanCAKey(b.q.QueryRow(ctx,
 		`SELECT `+caKeyColumns+` FROM ca_keys WHERE key_id = $1`, keyID))

@@ -12,22 +12,50 @@ import (
 const statusPollInterval = 250 * time.Millisecond
 
 func handleGetCertificate(w http.ResponseWriter, r *http.Request, opts CertificateOptions) {
-	device, ok := requireDevice(w, r, opts)
-	if !ok {
-		return
+	var (
+		device *domain.Device
+		req    *domain.Request
+	)
+	requestID := r.PathValue("request_id")
+	fastCombined := false
+	if loader, ok := opts.Devices.(DeviceRequestAuthenticator); ok && domain.IsUUID(requestID) {
+		token, fingerprint, ok := requireBearerMTLS(w, r, opts, "a device token is required")
+		if !ok {
+			return
+		}
+		var err error
+		device, req, err = loader.AuthenticateDeviceWithRequest(r.Context(), token, fingerprint, requestID)
+		if err != nil {
+			if device == nil {
+				writeDomainProblem(w, r, err, problemDevice)
+			} else {
+				writeDomainProblem(w, r, err, problemCertificate)
+			}
+			return
+		}
+		fastCombined = true
 	}
-	requestID, ok := requestIDFromPath(w, r)
-	if !ok {
-		return
+	if !fastCombined {
+		var ok bool
+		device, ok = requireDevice(w, r, opts)
+		if !ok {
+			return
+		}
+		requestID, ok = requestIDFromPath(w, r)
+		if !ok {
+			return
+		}
 	}
 	waitSeconds, ok := parseWaitSeconds(w, r)
 	if !ok {
 		return
 	}
-
-	req, ok := loadRequest(w, r, opts, requestID)
-	if !ok {
-		return
+	if !fastCombined {
+		var loaded bool
+		req, loaded = loadRequest(w, r, opts, requestID)
+		if !loaded {
+			return
+		}
 	}
 	if !requestVisibleToDevice(req, device.UUID) {
 		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", "request does not belong to the authenticated device")

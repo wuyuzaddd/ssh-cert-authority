@@ -1,12 +1,14 @@
 package audit
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -53,6 +55,9 @@ type ParsedEvent struct {
 	EventTime  time.Time
 	RecordedAt time.Time
 	Payload    []byte
+	// Prepared caches the projected hash preimage for this event so the
+	// Postgres bulk append does not decode and canonicalize the payload again.
+	Prepared *PreparedEvent
 }
 
 // ParsedBatch is a validated AuditEventBatch. CanonicalBytes is the exact RFC
@@ -94,7 +99,17 @@ var auditEventRequired = []string{
 // errors, matching the frozen contract's additionalProperties:false and
 // validateEventSchema.
 func ParseBatch(raw []byte) (*ParsedBatch, error) {
-	value, err := decodeCanonicalValue(raw)
+	if fast, ok := parseBatchFast(raw); ok {
+		return fast, nil
+	}
+	return parseBatchSlow(raw)
+}
+
+func parseBatchSlow(raw []byte) (*ParsedBatch, error) {
+	// Parse an owned copy so decoded strings can reference it without copying
+	// every key/value while remaining safe against caller buffer mutation.
+	owned := append([]byte(nil), raw...)
+	value, err := decodeCanonicalValueOwned(owned)
 	if err != nil {
 		return nil, invalid("", "invalid JSON body: %v", err)
 	}
@@ -138,22 +153,21 @@ func ParseBatch(raw []byte) (*ParsedBatch, error) {
 		return nil, invalid("events", "must contain between 1 and 500 events")
 	}
 
-	normalizedEvents := make([]any, 0, len(rawEvents))
 	events := make([]ParsedEvent, 0, len(rawEvents))
 	hasActivation := false
+	timestampCache := make(timestampParseCache, 4)
 	for index, rawEvent := range rawEvents {
 		eventMap, ok := rawEvent.(map[string]any)
 		if !ok {
 			return nil, invalid(fmt.Sprintf("events[%d]", index), "must be an object")
 		}
-		normalized, parsed, err := parseEvent(index, eventMap)
+		parsed, err := parseEvent(index, eventMap, timestampCache)
 		if err != nil {
 			return nil, err
 		}
 		if parsed.EventType == EventTypeBreakGlassActivation {
 			hasActivation = true
 		}
-		normalizedEvents = append(normalizedEvents, normalized)
 		events = append(events, parsed)
 	}
 	if hasActivation {
@@ -167,13 +181,7 @@ func ParseBatch(raw []byte) (*ParsedBatch, error) {
 		return nil, err
 	}
 
-	payload := map[string]any{
-		"batch_id":    batchID,
-		"device_uuid": deviceUUID,
-		"sent_at":     sentAtText,
-		"events":      normalizedEvents,
-	}
-	canonical, err := CanonicalizeValue(payload)
+	canonical, err := canonicalizeBatchPayload(batchID, deviceUUID, sentAtText, events)
 	if err != nil {
 		return nil, invalid("", "canonicalize batch: %v", err)
 	}
@@ -186,6 +194,114 @@ func ParseBatch(raw []byte) (*ParsedBatch, error) {
 		CanonicalBytes: canonical,
 		BatchHash:      SHA256Hex(canonical),
 	}, nil
+}
+
+// canonicalizeBatchPayload builds the canonical batch payload from the
+// already-canonical per-event payloads instead of re-walking every nested
+// event map. Top-level keys are fixed ASCII strings, so their RFC 8785 order is
+// batch_id, device_uuid, events, sent_at; each event payload is already the
+// canonical JSON produced by parseEvent.
+func canonicalizeBatchPayload(batchID, deviceUUID, sentAtText string, events []ParsedEvent) ([]byte, error) {
+	total := len(batchID) + len(deviceUUID) + len(sentAtText) + 96
+	for i := range events {
+		total += len(events[i].Payload) + 1
+	}
+	var buf bytes.Buffer
+	buf.Grow(total)
+	buf.WriteString(`{"batch_id":`)
+	writeCanonicalString(&buf, batchID)
+	buf.WriteString(`,"device_uuid":`)
+	writeCanonicalString(&buf, deviceUUID)
+	buf.WriteString(`,"events":[`)
+	for i := range events {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.Write(events[i].Payload)
+	}
+	buf.WriteString(`],"sent_at":`)
+	writeCanonicalString(&buf, sentAtText)
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
+// canonicalizeParsedEventPair writes the canonical signed event payload and
+// the projected chain-hash preimage in one sorted pass over the decoded map.
+func canonicalizeParsedEventPair(raw map[string]any, microEventTime, microRecordedAt string) ([]byte, []byte, error) {
+	keys := make([]string, 0, len(raw))
+	for key := range raw {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	payload := make([]byte, 0, len(keys)*32+256)
+	preimage := make([]byte, 0, len(keys)*32+256)
+	payload = append(payload, '{')
+	preimage = append(preimage, '{')
+	payloadWritten := 0
+	preimageWritten := 0
+	prevWritten := false
+	const prevKey = "Prev_Record_Hash"
+	for _, key := range keys {
+		if !prevWritten && key > prevKey {
+			if preimageWritten > 0 {
+				preimage = append(preimage, ',')
+			}
+			preimage = appendCanonicalString(preimage, prevKey)
+			preimage = append(preimage, ':')
+			preimage = appendCanonicalString(preimage, prevHashPlaceholder)
+			preimageWritten++
+			prevWritten = true
+		}
+		value := raw[key]
+		if payloadWritten > 0 {
+			payload = append(payload, ',')
+		}
+		payload = appendCanonicalString(payload, key)
+		payload = append(payload, ':')
+		var err error
+		payload, err = appendCanonicalValue(payload, value)
+		if err != nil {
+			return nil, nil, err
+		}
+		payloadWritten++
+
+		if key == "Record_Hash" {
+			continue
+		}
+		if preimageWritten > 0 {
+			preimage = append(preimage, ',')
+		}
+		preimage = appendCanonicalString(preimage, key)
+		preimage = append(preimage, ':')
+		if key == prevKey {
+			preimage = appendCanonicalString(preimage, prevHashPlaceholder)
+			preimageWritten++
+			prevWritten = true
+			continue
+		}
+		preimageValue := value
+		if key == "EventTime" {
+			preimageValue = microEventTime
+		} else if key == "RecordedAt" {
+			preimageValue = microRecordedAt
+		}
+		preimage, err = appendCanonicalValue(preimage, preimageValue)
+		if err != nil {
+			return nil, nil, err
+		}
+		preimageWritten++
+	}
+	if !prevWritten {
+		if preimageWritten > 0 {
+			preimage = append(preimage, ',')
+		}
+		preimage = appendCanonicalString(preimage, prevKey)
+		preimage = append(preimage, ':')
+		preimage = appendCanonicalString(preimage, prevHashPlaceholder)
+	}
+	payload = append(payload, '}')
+	preimage = append(preimage, '}')
+	return payload, preimage, nil
 }
 
 func parseBatchSignature(raw any) (BatchSignature, error) {
@@ -243,11 +359,12 @@ func parseBatchSignature(raw any) (BatchSignature, error) {
 }
 
 // parseEvent validates one AuditEvent against the frozen schema, normalizes its
-// timestamps and returns both the canonical payload and the indexed columns.
-func parseEvent(index int, raw map[string]any) (map[string]any, ParsedEvent, error) {
+// timestamps and returns the canonical payload, indexed columns and a reusable
+// projected preimage for the chain append.
+func parseEvent(index int, raw map[string]any, cache timestampParseCache) (ParsedEvent, error) {
 	prefix := fmt.Sprintf("events[%d]", index)
-	if err := validateEventSchema(prefix, raw); err != nil {
-		return nil, ParsedEvent{}, err
+	if err := validateEventSchemaCached(prefix, raw, cache); err != nil {
+		return ParsedEvent{}, err
 	}
 	eventType, _ := raw["EventType"].(string)
 	if eventType == string(EventTypeBreakGlassActivation) {
@@ -257,37 +374,45 @@ func parseEvent(index int, raw map[string]any) (map[string]any, ParsedEvent, err
 		// non-nanosecond fractional precision remain a whole-batch 400.
 		for _, key := range []string{"EventTime", "RecordedAt"} {
 			if err := validateRFC3339NanoTimestamp(prefix+"."+key, raw[key]); err != nil {
-				return nil, ParsedEvent{}, err
+				return ParsedEvent{}, err
 			}
 		}
 	}
-	// Timestamps are normalized to UTC RFC3339Nano before hashing. This is the
-	// T59 canonicalization rule; wire offsets/format variants are equivalent.
-	normalized, err := normalizeEventTimestamps(prefix, raw)
+	// Timestamps are normalized to UTC RFC3339Nano in place before hashing.
+	// This is the T59 canonicalization rule; wire offsets/format variants are
+	// equivalent. The decoded map is local to this ParseBatch call.
+	eventTime, recordedAt, err := normalizeEventTimestampsInPlace(prefix, raw, cache)
 	if err != nil {
-		return nil, ParsedEvent{}, err
-	}
-	eventTime, _, err := timestampValue(prefix+".EventTime", raw["EventTime"])
-	if err != nil {
-		return nil, ParsedEvent{}, err
-	}
-	recordedAt, _, err := timestampValue(prefix+".RecordedAt", raw["RecordedAt"])
-	if err != nil {
-		return nil, ParsedEvent{}, err
+		return ParsedEvent{}, err
 	}
 	eventID, _ := raw["EventID"].(string)
 	requestID, _ := raw["RequestID"].(string)
-	payload, err := CanonicalizeValue(normalized)
+	microEventTime := eventTime.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+	microRecordedAt := recordedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+	payload, preimage, err := canonicalizeParsedEventPair(raw, microEventTime, microRecordedAt)
 	if err != nil {
-		return nil, ParsedEvent{}, invalid(prefix, "canonicalize event: %v", err)
+		return ParsedEvent{}, invalid(prefix, "canonicalize event: %v", err)
 	}
-	return normalized, ParsedEvent{
+
+	// Normalize the decoded map to the projected event shape (the chain fields
+	// are added by the store, not part of the projected event).
+	delete(raw, "Record_Hash")
+	delete(raw, "Prev_Record_Hash")
+	raw["SchemaVersion"] = SchemaVersion
+	raw["EventID"] = eventID
+	raw["RequestID"] = requestID
+	raw["EventType"] = eventType
+	raw["EventTime"] = microEventTime
+	raw["RecordedAt"] = microRecordedAt
+	prepared := preparedFromParts(raw, preimage)
+	return ParsedEvent{
 		EventID:    eventID,
 		RequestID:  requestID,
 		EventType:  EventType(eventType),
 		EventTime:  eventTime,
 		RecordedAt: recordedAt,
 		Payload:    payload,
+		Prepared:   prepared,
 	}, nil
 }
 
@@ -296,6 +421,12 @@ func parseEvent(index int, raw map[string]any) (map[string]any, ParsedEvent, err
 // for a switch.
 type jsonNumber interface {
 	Int64() (int64, error)
+}
+
+var activationOnlyFields = []string{
+	"Break_Glass_Entitlement_ID", "Cached_Certificate_Serial", "Activation_Result",
+	"Activation_Mode", "Activation_Reason", "Failure_Reason", "Reauthenticated",
+	"Explicit_Confirmed", "Reauth_Method",
 }
 
 func validateEventConditionals(prefix string, raw map[string]any) error {
@@ -403,11 +534,6 @@ func validateEventConditionals(prefix string, raw map[string]any) error {
 	// v1.5.0 BreakGlass activation conditionals. Activation events must carry
 	// the BreakGlass-only fields and Request_Origin=BREAK_GLASS; every other
 	// event type must not carry them.
-	activationFields := []string{
-		"Break_Glass_Entitlement_ID", "Cached_Certificate_Serial", "Activation_Result",
-		"Activation_Mode", "Activation_Reason", "Failure_Reason", "Reauthenticated",
-		"Explicit_Confirmed", "Reauth_Method",
-	}
 	if raw["EventType"] == "BREAK_GLASS_ACTIVATION" {
 		if err := require("Certificate_Purpose", "Request_Origin", "Activation_Mode",
 			"Break_Glass_Entitlement_ID", "Cached_Certificate_Serial", "PublicKey_Fingerprint_SHA256",
@@ -427,7 +553,7 @@ func validateEventConditionals(prefix string, raw map[string]any) error {
 			return err
 		}
 	} else {
-		if err := forbid(activationFields...); err != nil {
+		if err := forbid(activationOnlyFields...); err != nil {
 			return err
 		}
 		if raw["Request_Origin"] == "BREAK_GLASS" {
@@ -504,17 +630,61 @@ func validateRFC3339NanoTimestamp(field string, value any) error {
 	return nil
 }
 
-func timestampValue(field string, value any) (time.Time, string, error) {
+type parsedTimestamp struct {
+	at         time.Time
+	normalized string
+	micro      string
+}
+
+// timestampParseCache memoizes identical timestamp strings within one batch.
+// A legal 250-event batch normally carries one or two distinct EventTime /
+// RecordedAt values, so this removes thousands of redundant time.Parse calls
+// without changing any validation or error behavior.
+type timestampParseCache map[string]parsedTimestamp
+
+func timestampValueCached(field string, value any, cache timestampParseCache) (time.Time, string, error) {
 	text, ok := value.(string)
 	if !ok {
 		return time.Time{}, "", invalid(field, "must be a timestamp string")
+	}
+	if cache != nil {
+		if parsed, ok := cache[text]; ok {
+			return parsed.at, parsed.normalized, nil
+		}
 	}
 	parsed, err := time.Parse(time.RFC3339Nano, text)
 	if err != nil {
 		return time.Time{}, "", invalid(field, "must be RFC3339Nano: %v", err)
 	}
-	normalized := parsed.UTC().Format(time.RFC3339Nano)
-	return parsed.UTC(), normalized, nil
+	at := parsed.UTC()
+	normalized := at.Format(time.RFC3339Nano)
+	if cache != nil {
+		cache[text] = parsedTimestamp{at: at, normalized: normalized, micro: at.Truncate(time.Microsecond).Format(time.RFC3339Nano)}
+	}
+	return at, normalized, nil
+}
+
+// timestampValuesCached returns both the canonical UTC RFC3339Nano timestamp
+// and its microsecond-truncated form used by projected audit records.
+func timestampValuesCached(field string, value any, cache timestampParseCache) (time.Time, string, string, error) {
+	at, normalized, err := timestampValueCached(field, value, cache)
+	if err != nil {
+		return time.Time{}, "", "", err
+	}
+	if cache != nil {
+		if entry, ok := cache[normalized]; ok {
+			return entry.at, entry.normalized, entry.micro, nil
+		}
+	}
+	micro := at.Truncate(time.Microsecond).Format(time.RFC3339Nano)
+	if cache != nil {
+		cache[normalized] = parsedTimestamp{at: at, normalized: normalized, micro: micro}
+	}
+	return at, normalized, micro, nil
+}
+
+func timestampValue(field string, value any) (time.Time, string, error) {
+	return timestampValueCached(field, value, nil)
 }
 
 // VerifyBatchSignature checks that the batch hash and detached signature were

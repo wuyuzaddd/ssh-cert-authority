@@ -341,7 +341,7 @@ docker run -d --name "$PG_NAME" \
   --env-file "$WORK/pg.env" \
   --mount "type=bind,source=$WORK/postgres-data,target=/var/lib/postgresql/data" \
   postgres:16-alpine \
-  -c max_connections=200 -c shared_buffers=512MB -c effective_cache_size=2GB \
+  -c shared_preload_libraries=pg_stat_statements -c max_connections=200 -c shared_buffers=512MB -c effective_cache_size=2GB \
   -c work_mem=8MB -c maintenance_work_mem=128MB -c max_wal_size=256MB \
   -c min_wal_size=64MB -c checkpoint_completion_target=0.9 -c wal_compression=on \
   >/dev/null
