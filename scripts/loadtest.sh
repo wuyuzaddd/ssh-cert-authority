@@ -348,10 +348,41 @@ if command -v taskset >/dev/null 2>&1; then
     HARNESS_PREFIX=(taskset -c "$(cpus_slice 5 2)")
     # Enforce the 4-CPU Postgres budget as at most 4 cores at every instant:
     # CFS quota alone can burst over 4 cores inside a sub-second sampling
-    # window. Reserve four dedicated cores for Postgres, matching the
-    # reference component split (CA 4 + mocks 1 + harness 2 + PG 4 + 1 OS).
-    PG_CPU_ARGS+=(--cpuset-cpus "$(cpus_slice 7 4)")
-    log "Postgres pinned to dedicated CPUs $(cpus_slice 7 4) with 4-CPU quota"
+    # window. Reserve four dedicated logical CPUs for Postgres from the cores
+    # left after CA/mocks/harness, preferring distinct physical threads when
+    # the host exposes SMT siblings (otherwise 4 logical CPUs still cap peak
+    # CPU at four cores).
+    PG_CPUS="$(python3 - "$CPUS_OUT" <<'PY'
+import sys
+cpus = [int(x) for x in sys.argv[1].split()]
+assigned = set(cpus[:7])  # CA 4, mock 1, harness 2
+remaining = [c for c in cpus if c not in assigned]
+def sibling_key(cpu):
+    try:
+        with open(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list") as f:
+            return f.read().strip()
+    except OSError:
+        return str(cpu)
+chosen, seen = [], set()
+for cpu in remaining:
+    if len(chosen) >= 4:
+        break
+    key = sibling_key(cpu)
+    if key not in seen:
+        chosen.append(cpu)
+        seen.add(key)
+for cpu in remaining:
+    if len(chosen) >= 4:
+        break
+    if cpu not in chosen:
+        chosen.append(cpu)
+print(",".join(str(c) for c in chosen[:4]))
+PY
+)"
+    if [ -n "$PG_CPUS" ]; then
+      PG_CPU_ARGS+=(--cpuset-cpus "$PG_CPUS")
+      log "Postgres pinned to dedicated CPUs $PG_CPUS with 4-CPU quota"
+    fi
   else
     # CI runs without the local CA/harness affinity split, but both mock
     # services still share one allowed CPU so their combined CPU budget (1 core)
