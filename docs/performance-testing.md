@@ -116,7 +116,8 @@ leaves a non-zero exit status, a report with `findings` and bounded
   the ephemeral Postgres container with the reference container limits and
   tuned checkpoint/WAL settings derived from production tuning
   (`checkpoint_timeout=30min`, `checkpoint_completion_target=0.9`,
-  `wal_compression=zstd`, `wal_buffers=16MB`, `effective_io_concurrency=32`,
+  `wal_compression=lz4` for lower CPU on the local ZFS harness host instead of
+  production `zstd`, `wal_buffers=16MB`, `effective_io_concurrency=32`,
   `random_page_cost=1.1`, `commit_delay=1000`/`commit_siblings=5`,
   `maintenance_work_mem=512MB`, `work_mem=8MB`, `max_connections=200`,
   `autovacuum=off`) while sizing shared buffers and WAL per profile to stay

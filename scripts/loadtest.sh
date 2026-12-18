@@ -128,7 +128,10 @@ chmod 700 "$BIN_DIR"
 PG_NAME="sshca-loadtest-pg-$$"
 PG_TUNE=(
   -c max_connections=200
-  -c wal_compression=zstd
+  # The local host stores PGDATA on ZFS where CPU is part of the Postgres
+  # container budget; lz4 keeps full-page WAL compression cheap while still
+  # bounding CI/full storage within their contract budgets.
+  -c wal_compression=lz4
   -c checkpoint_completion_target=0.9
   -c checkpoint_timeout=30min
   -c effective_io_concurrency=32
