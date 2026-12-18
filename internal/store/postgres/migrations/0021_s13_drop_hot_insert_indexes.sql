@@ -5,4 +5,3 @@
 -- (which also prevented HOT updates when a row became PUBLISHED).
 DROP INDEX IF EXISTS idempotency_keys_expiry_idx;
 DROP INDEX IF EXISTS certificate_requests_expiry_idx;
-DROP INDEX IF EXISTS audit_events_worm_due_idx;

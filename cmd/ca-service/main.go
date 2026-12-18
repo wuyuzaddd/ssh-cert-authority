@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -39,7 +38,6 @@ func main() {
 }
 
 func run(logger *slog.Logger) error {
-	go func() { _ = http.ListenAndServe("127.0.0.1:6061", nil) }()
 	cfg, err := config.Load()
 	if err != nil {
 		return err

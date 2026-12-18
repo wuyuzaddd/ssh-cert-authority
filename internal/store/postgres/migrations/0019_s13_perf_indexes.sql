@@ -53,26 +53,11 @@ CREATE INDEX IF NOT EXISTS certificate_requests_pending_approver_idx
     WHERE status = 'PENDING'
       AND approver_device_uuid IS NOT NULL;
 
--- The routed approver array usually repeats the primary device already served
--- by the btree branch. Subtract that primary before indexing so the GIN branch
--- only holds genuine secondary routes and the primary-only workload yields no
--- postings; COALESCE keeps legacy rows whose primary device is NULL searchable.
-CREATE INDEX IF NOT EXISTS certificate_requests_pending_approvers_gin_idx
-    ON certificate_requests USING gin (
-        (COALESCE(approver_device_uuids - approver_device_uuid::text, approver_device_uuids))
-    )
-    WHERE status = 'PENDING';
-
--- The WORM exporter claims due rows in chain order. Covering PENDING and
--- FAILED linked rows in one partial index keeps the claim scan O(1) even while
--- a full-profile round leaves hundreds of thousands of pending rows. The two
--- older partial indexes were superseded by this one and only add per-row
--- insert cost on the audit hot path; the S1 outbox/request indexes are also
--- unused by current queries and multiply audit insert cost.
+-- Removal of superseded or per-row-costly indexes on the audit/outbox hot
+-- path. The S1 outbox/request indexes and the older WORM partial indexes are
+-- unused by current queries (the WORM exporter claims via chain_seq order plus
+-- a monotonic cursor, and 0021 drops the intermediate due index).
 DROP INDEX IF EXISTS audit_events_worm_pending_idx;
 DROP INDEX IF EXISTS audit_events_worm_retry_idx;
 DROP INDEX IF EXISTS audit_events_outbox_idx;
 DROP INDEX IF EXISTS audit_events_request_idx;
-CREATE INDEX IF NOT EXISTS audit_events_worm_due_idx
-    ON audit_events (chain_seq)
-    WHERE outbox_state IN ('PENDING', 'FAILED') AND chain_seq > 0;

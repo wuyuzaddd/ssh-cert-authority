@@ -126,6 +126,35 @@ BIN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sshca-loadtest-bin.XXXXXX")"
 chmod 700 "$BIN_DIR"
 
 PG_NAME="sshca-loadtest-pg-$$"
+PG_TUNE=(
+  -c max_connections=200
+  -c wal_compression=zstd
+  -c checkpoint_completion_target=0.9
+  -c checkpoint_timeout=30min
+  -c effective_io_concurrency=32
+  -c random_page_cost=1.1
+  -c commit_delay=1000 -c commit_siblings=5
+  -c work_mem=8MB -c maintenance_work_mem=512MB
+)
+# Keep the reference container limits (4 CPU / 3 GiB RSS) while using the
+# tuned checkpoint/WAL settings that avoid the baseline host's ~25 s forced
+# checkpoints. Shared buffers and WAL sizing stay within each profile's
+# contract storage budget (smoke <=0.5GiB, CI <=2GiB, full <=4GiB); max_wal_size
+# is bounded by the budget rather than the production 8GiB value.
+case "$PROFILE" in
+  smoke)
+    PG_TUNE+=(-c shared_buffers=512MB -c effective_cache_size=2GB -c wal_buffers=16MB \
+      -c max_wal_size=256MB -c min_wal_size=64MB)
+    ;;
+  ci)
+    PG_TUNE+=(-c shared_buffers=1GB -c effective_cache_size=3GB -c wal_buffers=16MB \
+      -c max_wal_size=1GB -c min_wal_size=256MB)
+    ;;
+  full)
+    PG_TUNE+=(-c shared_buffers=2GB -c effective_cache_size=6GB -c wal_buffers=16MB \
+      -c max_wal_size=2GB -c min_wal_size=512MB)
+    ;;
+esac
 PG_STARTED=0
 PG_REMOVED=1
 CA_PID=""
@@ -341,9 +370,7 @@ docker run -d --name "$PG_NAME" \
   --env-file "$WORK/pg.env" \
   --mount "type=bind,source=$WORK/postgres-data,target=/var/lib/postgresql/data" \
   postgres:16-alpine \
-  -c shared_preload_libraries=pg_stat_statements -c max_connections=200 -c shared_buffers=512MB -c effective_cache_size=2GB \
-  -c work_mem=8MB -c maintenance_work_mem=128MB -c max_wal_size=256MB \
-  -c min_wal_size=64MB -c checkpoint_completion_target=0.9 -c wal_compression=on \
+  "${PG_TUNE[@]}" \
   >/dev/null
 PG_STARTED=1
 deadline=$((SECONDS + 60))

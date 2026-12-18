@@ -631,21 +631,24 @@ func (s *TrustService) GetKRL(ctx context.Context) (*KRLVersion, error) {
 func (s *TrustService) getKRL(ctx context.Context, actor, reason string) (*KRLVersion, error) {
 	now := s.clock().UTC()
 	// Fast path for the steady state (a persisted KRL and no unassigned
-	// revocations): both are immutable/read-only observations, so GET does not
-	// need a transaction or the trust advisory lock. If a revocation commits
-	// concurrently, either observation order is linearizable: seeing the
-	// pending row enters the locked rebuild path, seeing none returns the KRL
-	// current at that point.
-	if latest, err := s.repo.GetLatestKRLVersion(ctx); err == nil {
-		pending, pendingErr := s.repo.ListPendingRevocations(ctx, 1)
-		if pendingErr != nil {
-			return nil, pendingErr
-		}
-		if len(pending) == 0 {
+	// revocations): both reads are immutable observations, so GET does not
+	// need a transaction or the trust advisory lock. Read pending revocations
+	// before the latest version: a revocation and its KRL rebuild commit
+	// atomically (clearing pending), so observing no pending first and then the
+	// latest version cannot miss a committed rebuild. If a pending row is
+	// observed, enter the locked rebuild path.
+	pending, pendingErr := s.repo.ListPendingRevocations(ctx, 1)
+	if pendingErr != nil {
+		return nil, pendingErr
+	}
+	if len(pending) == 0 {
+		latest, getErr := s.repo.GetLatestKRLVersion(ctx)
+		if getErr == nil {
 			return latest, nil
 		}
-	} else if !errors.Is(err, ErrNotFound) {
-		return nil, err
+		if !errors.Is(getErr, ErrNotFound) {
+			return nil, getErr
+		}
 	}
 	var out *KRLVersion
 	err := s.repo.WithTx(ctx, func(repo Repository) error {

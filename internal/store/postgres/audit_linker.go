@@ -151,10 +151,6 @@ func (s *Store) linkUnlinkedAuditBatch(ctx context.Context) (map[string]struct{}
 		if err != nil {
 			return nil, wrapStorageError(err)
 		}
-		if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = off`); err != nil {
-			_ = tx.Rollback(ctx)
-			return nil, wrapStorageError(err)
-		}
 		b := &baseRepo{q: unavailableQuerier{q: tx}, inTx: true}
 		// Fetch and project the pending rows before taking the chain-head row
 		// lock. The lock is then held only for the final hash splice and UPDATE.
