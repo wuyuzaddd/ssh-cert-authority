@@ -736,6 +736,7 @@ service refuses to start without them. Environment variables:
 | Variable | Default |
 |---|---|
 | `SSHCA_LISTEN_ADDR` | `127.0.0.1:8443` |
+| `SSHCA_DATABASE_MAX_CONNS` | `64` (1–200; bounded Postgres connection pool) |
 | `SSHCA_DEFAULT_TTL_SECONDS` | `300` |
 | `SSHCA_MAX_TTL_SECONDS` | `3600` |
 | `SSHCA_BREAK_GLASS_MAX_TTL_SECONDS` | `604800` |

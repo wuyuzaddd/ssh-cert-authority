@@ -424,16 +424,10 @@ func directorySize(root string) (uint64, error) {
 	var total uint64
 	err := walkDirFunc(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			if path != root && errors.Is(walkErr, os.ErrNotExist) {
-				return nil
-			}
 			return fmt.Errorf("walk %s: %w", path, walkErr)
 		}
 		info, err := entry.Info()
 		if err != nil {
-			if path != root && errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
 			return fmt.Errorf("stat %s: %w", path, err)
 		}
 		if !info.IsDir() && info.Size() > 0 {
@@ -651,16 +645,27 @@ func collectProcTree(roots []int) (uint64, uint64, bool) {
 		anyAlive = true
 		totalTicks += info.ticks
 		totalRSS += info.rss
-		// /proc/<pid>/task/<pid>/children avoids scanning every host process
-		// on each 500ms sample (and keeps the CPU read timestamps tight).
-		childrenData, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/children", pid, pid))
+		// Read the children of every thread in the thread group: os/exec may
+		// fork from a non-leader Go runtime thread, so only the leader's
+		// children file would miss spawned helpers. Scanning task entries is
+		// still bounded to the monitored process tree instead of all /proc.
+		threads, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
 		if err != nil {
 			continue
 		}
-		for _, field := range strings.Fields(string(childrenData)) {
-			child, err := strconv.Atoi(field)
-			if err == nil && child > 0 && !visited[child] {
-				queue = append(queue, child)
+		for _, thread := range threads {
+			if !thread.IsDir() {
+				continue
+			}
+			childrenData, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/children", pid, thread.Name()))
+			if err != nil {
+				continue
+			}
+			for _, field := range strings.Fields(string(childrenData)) {
+				child, err := strconv.Atoi(field)
+				if err == nil && child > 0 && !visited[child] {
+					queue = append(queue, child)
+				}
 			}
 		}
 	}

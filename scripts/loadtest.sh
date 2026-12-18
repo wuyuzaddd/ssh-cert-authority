@@ -147,7 +147,7 @@ case "$PROFILE" in
       -c max_wal_size=256MB -c min_wal_size=64MB)
     ;;
   ci)
-    PG_TUNE+=(-c shared_buffers=1GB -c effective_cache_size=3GB -c wal_buffers=16MB \
+    PG_TUNE+=(-c shared_buffers=2GB -c effective_cache_size=4GB -c wal_buffers=16MB \
       -c max_wal_size=1GB -c min_wal_size=256MB)
     ;;
   full)
