@@ -116,15 +116,17 @@ leaves a non-zero exit status, a report with `findings` and bounded
   the ephemeral Postgres container with the reference container limits and
   tuned checkpoint/WAL settings derived from production tuning
   (`checkpoint_timeout=30min`, `checkpoint_completion_target=0.9`,
-  `wal_compression=lz4` for lower CPU on the local ZFS harness host instead of
-  production `zstd`, `wal_buffers=16MB`, `effective_io_concurrency=32`,
+  `wal_compression=zstd`, `wal_buffers=16MB`, `effective_io_concurrency=32`,
   `random_page_cost=1.1`, `commit_delay=1000`/`commit_siblings=5`,
   `maintenance_work_mem=512MB`, `work_mem=8MB`, `max_connections=200`,
   `autovacuum=off`) while sizing shared buffers and WAL per profile to stay
   inside the contract storage budgets: `smoke` 512MB shared/256MB max WAL/64MB
-  min WAL, `ci` 2GB/1GB/256MB, `full` 2GB/2GB/512MB. Per-round cleanup runs
-  explicit `VACUUM (ANALYZE)`, so background autovacuum/autoanalyze bursts do
-  not compete with the measured window. The production-tuned 2GB shared
+  min WAL, `ci` 2GB/1GB/256MB, `full` 2GB/2GB/512MB. Because background
+  autovacuum/autoanalyze bursts do not compete with the measured window,
+  per-round cleanup runs explicit `VACUUM (ANALYZE)` and the harness runs an
+  explicit `ANALYZE` after each round's dataset/pending seed (before resource
+  sampling and workload start) so planner statistics are fresh and
+  deterministic. The production-tuned 2GB shared
   buffers/8GB max WAL/1GB min WAL would exceed the local/CI ephemeral storage
   budgets (and `smoke`'s 0.5 GiB budget), so the harness bounds them rather
   than copying those values blindly; profiles, thresholds and assertions are

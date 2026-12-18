@@ -219,6 +219,9 @@ func runOneRound(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, ds 
 		return fail("SEED_ERROR", fmt.Errorf("seed pending requests: %w", err))
 	}
 	rr.Seed.PendingSeedSeconds = time.Since(pendingStart).Seconds()
+	if err := AnalyzeLoadTables(ctx, pool); err != nil {
+		return fail("SEED_ERROR", fmt.Errorf("analyze loadtest tables: %w", err))
+	}
 
 	sampler := NewResourceSampler(spec, components, cfg.Storage)
 	if err := sampler.Start(ctx); err != nil {
