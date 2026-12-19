@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -83,10 +84,11 @@ const (
 
 // PhaseResourceMetrics records sampled peaks in one resource phase.
 type PhaseResourceMetrics struct {
-	Samples         int     `json:"samples"`
-	PeakRSSBytes    uint64  `json:"peak_rss_bytes"`
-	PeakCPUCores    float64 `json:"peak_cpu_cores"`
-	RawPeakCPUCores float64 `json:"raw_peak_cpu_cores"`
+	Samples                  int     `json:"samples"`
+	PeakRSSBytes             uint64  `json:"peak_rss_bytes"`
+	PeakCPUCores             float64 `json:"peak_cpu_cores"`
+	RawPeakCPUCores          float64 `json:"raw_peak_cpu_cores"`
+	RawPeakCPUToleranceCores float64 `json:"raw_peak_cpu_tolerance_cores,omitempty"`
 }
 
 // ResourceWindow records which wall-clock window governs the component
@@ -357,33 +359,33 @@ func (s *ResourceSampler) result() *ResourceMetrics {
 		}
 		for phase, list := range cpuSamples {
 			pr := phases[phase]
-			raw := computeRawPeakCPU(list, resourceMinCPUWindow)
-			display, anomaly := clampPeakCPU(raw, monitor.physicalCap)
+			raw, tolerance := computeRawPeakCPUWithTolerance(list, resourceMinCPUWindow)
+			display, anomaly := clampPeakCPUWithTolerance(raw, tolerance, monitor.physicalCap)
 			pr.RawPeakCPUCores = raw
+			pr.RawPeakCPUToleranceCores = tolerance
 			pr.PeakCPUCores = display
 			phases[phase] = pr
 			if anomaly {
-				anomalies = append(anomalies, fmt.Sprintf("%s phase %s raw CPU %.3f cores exceeds physical affinity/online cap %.3f cores (clamped display %.3f; budget evaluation uses raw)",
-					monitor.name, phase, raw, monitor.physicalCap, display))
+				anomalies = append(anomalies, fmt.Sprintf("%s phase %s raw CPU %.3f cores exceeds physical affinity/online cap %.3f cores beyond %.3f-core counter resolution (clamped display %.3f; budget evaluation uses raw)",
+					monitor.name, phase, raw, monitor.physicalCap, tolerance, display))
 			}
-		}
-		if monitor.cgroupMemoryPeak > fullRoundPeakRSS {
-			fullRoundPeakRSS = monitor.cgroupMemoryPeak
 		}
 		measure := phases[ResourcePhaseMeasure]
 		metrics.Components = append(metrics.Components, ComponentResource{
-			Name:                  monitor.name,
-			PeakRSSBytes:          measure.PeakRSSBytes,
-			MaxRSSBytes:           monitor.maxRSS,
-			PeakCPUCores:          measure.PeakCPUCores,
-			RawPeakCPUCores:       measure.RawPeakCPUCores,
-			MaxCPUCores:           monitor.maxCPU,
-			FullRoundPeakRSSBytes: fullRoundPeakRSS,
-			OOM:                   monitor.oom,
-			Restarted:             monitor.restarted,
-			Samples:               len(monitor.samples),
-			MeasurementSamples:    measure.Samples,
-			Phases:                phases,
+			Name:                      monitor.name,
+			PeakRSSBytes:              measure.PeakRSSBytes,
+			MaxRSSBytes:               monitor.maxRSS,
+			PeakCPUCores:              measure.PeakCPUCores,
+			RawPeakCPUCores:           measure.RawPeakCPUCores,
+			RawPeakCPUToleranceCores:  measure.RawPeakCPUToleranceCores,
+			MaxCPUCores:               monitor.maxCPU,
+			FullRoundPeakRSSBytes:     fullRoundPeakRSS,
+			CumulativeMemoryPeakBytes: monitor.cgroupMemoryPeak,
+			OOM:                       monitor.oom,
+			Restarted:                 monitor.restarted,
+			Samples:                   len(monitor.samples),
+			MeasurementSamples:        measure.Samples,
+			Phases:                    phases,
 		})
 	}
 	storage := s.storageMetrics
@@ -421,8 +423,9 @@ func EvaluateResourceBudgets(profile BenchmarkProfile, metrics *ResourceMetrics)
 			// not populate the raw field.
 			rawCPU = component.PeakCPUCores
 		}
-		if component.MaxCPUCores > 0 && rawCPU > component.MaxCPUCores+0.001 {
-			violations = append(violations, fmt.Sprintf("%s measurement-window raw peak CPU %.3f cores exceeds budget %.3f", component.Name, rawCPU, component.MaxCPUCores))
+		if component.MaxCPUCores > 0 && rawCPU > component.MaxCPUCores+component.RawPeakCPUToleranceCores+1e-9 {
+			violations = append(violations, fmt.Sprintf("%s measurement-window raw peak CPU %.3f cores exceeds budget %.3f (counter resolution tolerance %.3f)",
+				component.Name, rawCPU, component.MaxCPUCores, component.RawPeakCPUToleranceCores))
 		}
 	}
 	if len(metrics.Anomalies) > 0 {
@@ -667,19 +670,35 @@ func cpuUnitsPerSecond(mode string) float64 {
 	}
 }
 
-// computeRawPeakCPU derives the raw CPU peak from cumulative counter samples
-// using only intervals at least minWindow long. Consecutive short intervals
-// (ticker catch-up, a stalled sampler, or CPU read timestamping jitter) can
-// therefore never produce a physically impossible peak. No capability or
-// quota clamping is applied here: budget evaluation must see the raw value.
-func computeRawPeakCPU(samples []resourceSample, minWindow time.Duration) float64 {
-	if len(samples) < 2 {
+// counterResolutionToleranceCores returns the maximum over-report caused by
+// cumulative counter quantization over an elapsed interval. proc_ns (schedstat)
+// and cgroup usage_usec have sub-microsecond resolution; proc (USER_HZ jiffies)
+// is tick-quantized (10ms on Linux) so one tick over a >=1s window can appear
+// as +0.01 cores at an exact budget/cap boundary. The raw peak is never
+// reduced; this resolution tolerance is reported and applied only when
+// deciding whether a raw boundary value is a real budget/cap overrun.
+func counterResolutionToleranceCores(mode string, elapsed time.Duration) float64 {
+	if elapsed <= 0 {
 		return 0
+	}
+	return 1.0 / (cpuUnitsPerSecond(mode) * elapsed.Seconds())
+}
+
+// computeRawPeakCPUWithTolerance derives the raw CPU peak from cumulative
+// counter samples using only intervals at least minWindow long, plus the
+// quantization tolerance of the winning interval. Consecutive short intervals
+// (ticker catch-up, a stalled sampler, or CPU read timestamping jitter) can
+// never produce a physically impossible peak. No capability or quota clamping
+// is applied to the raw value.
+func computeRawPeakCPUWithTolerance(samples []resourceSample, minWindow time.Duration) (raw, tolerance float64) {
+	if len(samples) < 2 {
+		return 0, 0
 	}
 	if minWindow <= 0 {
 		minWindow = resourceMinCPUWindow
 	}
 	best := 0.0
+	bestTol := 0.0
 	for j := 1; j < len(samples); j++ {
 		sj := samples[j]
 		if sj.mode == "" || sj.at.IsZero() {
@@ -698,30 +717,46 @@ func computeRawPeakCPU(samples []resourceSample, minWindow time.Duration) float6
 				break
 			}
 			rate := float64(sj.cpu-si.cpu) / (elapsed.Seconds() * cpuUnitsPerSecond(sj.mode))
-			if rate > best {
+			tol := counterResolutionToleranceCores(sj.mode, elapsed)
+			if rate > best || (rate == best && tol > bestTol) {
 				best = rate
+				bestTol = tol
 			}
 		}
 	}
 	if best < 0 {
 		best = 0
 	}
-	return best
+	return best, bestTol
 }
 
-// clampPeakCPU clamps only the display value to the true physical process
-// affinity/online CPU cap (never to a cgroup CFS quota that can be exceeded
-// over sub-second windows). If the raw value exceeds the physical cap it is
-// reported as a sampling anomaly instead of silently disappearing; raw peak
-// remains authoritative for budget evaluation.
-func clampPeakCPU(raw, physicalCap float64) (display float64, anomaly bool) {
+func computeRawPeakCPU(samples []resourceSample, minWindow time.Duration) float64 {
+	raw, _ := computeRawPeakCPUWithTolerance(samples, minWindow)
+	return raw
+}
+
+// clampPeakCPUWithTolerance clamps only the display value to the true
+// physical process affinity/online CPU cap (never to a cgroup CFS quota that
+// can be exceeded over sub-second windows). A raw value above the cap beyond
+// the counter quantization tolerance is flagged as a sampling anomaly; a
+// boundary value within one counter resolution unit is displayed at the cap
+// without losing the raw value or tolerance.
+func clampPeakCPUWithTolerance(raw, tolerance, physicalCap float64) (display float64, anomaly bool) {
 	if raw < 0 {
 		raw = 0
 	}
 	if physicalCap > 0 && raw > physicalCap {
-		return physicalCap, true
+		if raw > physicalCap+tolerance+1e-9 {
+			return physicalCap, true
+		}
+		return physicalCap, false
 	}
 	return raw, false
+}
+
+// clampPeakCPU is the zero-tolerance display clamp helper used by unit tests.
+func clampPeakCPU(raw, physicalCap float64) (display float64, anomaly bool) {
+	return clampPeakCPUWithTolerance(raw, 0, physicalCap)
 }
 
 // computePeakCPU returns the display CPU peak (raw clamped only to the true
@@ -950,11 +985,10 @@ type procInfo struct {
 	rss   uint64
 }
 
-func collectProcTree(roots []int) (cpu uint64, mode string, rssTotal uint64, ok bool, readAt time.Time) {
-	// Discover the process tree first (including children forked from any
-	// runtime thread), without reading CPU counters. The potentially slow
-	// /proc task/children scan must not widen or skew the counter-read
-	// timestamp window.
+// discoverProcTree walks the process tree roots including children forked from
+// any runtime thread. It performs only directory/stat discovery (no CPU
+// counters) so the caller can anchor CPU counter reads tightly afterwards.
+func discoverProcTree(roots []int) []int {
 	visited := make(map[int]bool)
 	queue := append([]int(nil), roots...)
 	var pids []int
@@ -989,33 +1023,102 @@ func collectProcTree(roots []int) (cpu uint64, mode string, rssTotal uint64, ok 
 			}
 		}
 	}
+	sort.Ints(pids)
+	return pids
+}
+
+type procThreadRef struct {
+	pid int
+	tid string
+}
+
+func collectProcTree(roots []int) (cpu uint64, mode string, rssTotal uint64, ok bool, readAt time.Time) {
+	pids := discoverProcTree(roots)
 	if len(pids) == 0 {
 		return 0, "", 0, false, time.Time{}
 	}
-	// Read the process-wide /proc/<pid>/stat aggregate counters back-to-back
-	// between two monotonic timestamps; the midpoint is the counter read
-	// instant. utime+stime covers all threads in one file (no per-thread read
-	// skew), and with the >=1s rolling window its 10ms jiffy quantization
-	// cannot manufacture impossible multi-core peaks. Raw values stay
-	// unclamped for budget evaluation.
-	before := time.Now()
-	var totalTicks, totalRSS uint64
-	anyAlive := false
+	// RSS and thread-directory discovery happen before the CPU counter read so
+	// they cannot widen the timestamp window.
 	for _, pid := range pids {
-		info, alive := readProcInfo(pid)
-		if !alive {
+		if statm, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", pid)); err == nil {
+			parts := strings.Fields(string(statm))
+			if len(parts) >= 2 {
+				if pages, err := strconv.ParseUint(parts[1], 10, 64); err == nil {
+					rssTotal += pages * uint64(os.Getpagesize())
+				}
+			}
+		}
+	}
+	var threads []procThreadRef
+	for _, pid := range pids {
+		entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
+		if err != nil {
 			continue
 		}
-		anyAlive = true
-		totalTicks += info.ticks
-		totalRSS += info.rss
+		for _, entry := range entries {
+			if entry.IsDir() {
+				threads = append(threads, procThreadRef{pid: pid, tid: entry.Name()})
+			}
+		}
+	}
+	sort.Slice(threads, func(i, j int) bool {
+		if threads[i].pid != threads[j].pid {
+			return threads[i].pid < threads[j].pid
+		}
+		return threads[i].tid < threads[j].tid
+	})
+	// Read high-resolution cumulative schedstat runtime (nanoseconds) across
+	// all threads back-to-back. The timestamp is the midpoint of just this
+	// counter read (tree/RSS/thread scanning excluded), and deterministic
+	// sorted thread order keeps per-thread read offsets aligned across samples
+	// so thread-scan skew cannot manufacture impossible peaks.
+	before := time.Now()
+	var totalNanos uint64
+	readCount := 0
+	for _, ref := range threads {
+		if nanos, threadOK := readTaskCPUNs(ref.pid, ref.tid); threadOK {
+			totalNanos += nanos
+			readCount++
+		}
 	}
 	after := time.Now()
+	readAt = before.Add(after.Sub(before) / 2)
+	if readCount > 0 {
+		return totalNanos, "proc_ns", rssTotal, true, readAt
+	}
+	// Fallback only if schedstat is unavailable: process-wide jiffy counters,
+	// with their tick-resolution tolerance accounted for in evaluation.
+	before = time.Now()
+	var totalTicks uint64
+	anyAlive := false
+	for _, pid := range pids {
+		if info, alive := readProcInfo(pid); alive {
+			anyAlive = true
+			totalTicks += info.ticks
+		}
+	}
+	after = time.Now()
 	readAt = before.Add(after.Sub(before) / 2)
 	if !anyAlive {
 		return 0, "", 0, false, readAt
 	}
-	return totalTicks, "proc", totalRSS, true, readAt
+	return totalTicks, "proc", rssTotal, true, readAt
+}
+
+func readTaskCPUNs(pid int, tid string) (uint64, bool) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/schedstat", pid, tid))
+	if err != nil {
+		return 0, false
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return 0, false
+	}
+	nanos, err := strconv.ParseUint(fields[0], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return nanos, true
 }
 
 func readProcInfo(pid int) (procInfo, bool) {

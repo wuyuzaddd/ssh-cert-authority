@@ -197,19 +197,21 @@ type ResourceMetrics struct {
 // values used for budgets; Phases carries warmup/post_window/export_verify/
 // cleanup peaks separately.
 type ComponentResource struct {
-	Name                  string                          `json:"name"`
-	PID                   int                             `json:"pid,omitempty"`
-	PeakRSSBytes          uint64                          `json:"peak_rss_bytes"`
-	MaxRSSBytes           uint64                          `json:"max_rss_bytes"`
-	PeakCPUCores          float64                         `json:"peak_cpu_cores"`
-	RawPeakCPUCores       float64                         `json:"raw_peak_cpu_cores"`
-	MaxCPUCores           float64                         `json:"max_cpu_cores"`
-	FullRoundPeakRSSBytes uint64                          `json:"full_round_peak_rss_bytes,omitempty"`
-	OOM                   bool                            `json:"oom"`
-	Restarted             bool                            `json:"restarted"`
-	Samples               int                             `json:"samples"`
-	MeasurementSamples    int                             `json:"measurement_samples"`
-	Phases                map[string]PhaseResourceMetrics `json:"phases,omitempty"`
+	Name                      string                          `json:"name"`
+	PID                       int                             `json:"pid,omitempty"`
+	PeakRSSBytes              uint64                          `json:"peak_rss_bytes"`
+	MaxRSSBytes               uint64                          `json:"max_rss_bytes"`
+	PeakCPUCores              float64                         `json:"peak_cpu_cores"`
+	RawPeakCPUCores           float64                         `json:"raw_peak_cpu_cores"`
+	RawPeakCPUToleranceCores  float64                         `json:"raw_peak_cpu_tolerance_cores,omitempty"`
+	MaxCPUCores               float64                         `json:"max_cpu_cores"`
+	FullRoundPeakRSSBytes     uint64                          `json:"full_round_peak_rss_bytes,omitempty"`
+	CumulativeMemoryPeakBytes uint64                          `json:"cumulative_memory_peak_bytes,omitempty"`
+	OOM                       bool                            `json:"oom"`
+	Restarted                 bool                            `json:"restarted"`
+	Samples                   int                             `json:"samples"`
+	MeasurementSamples        int                             `json:"measurement_samples"`
+	Phases                    map[string]PhaseResourceMetrics `json:"phases,omitempty"`
 }
 
 // StorageMetrics records local disk usage during the run. Sampling errors and

@@ -174,9 +174,16 @@ and post-window unexpected 5xx responses still fail the round.
   `RESOURCE_SAMPLING_ANOMALY`, while budget evaluation always uses the raw
   value (so raw 4.2 cores against a 4-core budget fails even if display is
   clamped to 4.0). Cgroup RSS samples use `memory.current` for each sample and
-  phase; kernel cumulative `memory.peak` is tracked separately as
-  `full_round_peak_rss_bytes` for full-round context only and never leaks
-  warmup/previous-round/export peaks into measurement or phase peaks.
+  phase; `full_round_peak_rss_bytes` is the per-round peak of those
+  `memory.current` samples (warmup + measure + post-window/export/cleanup),
+  while kernel cumulative/container-lifetime `memory.peak` is tracked
+  separately as `cumulative_memory_peak_bytes` for full-round context only and
+  never leaks warmup/previous-round/export peaks into measurement or phase
+  peaks or the per-round peak. Counter-resolution tolerance
+  (`raw_peak_cpu_tolerance_cores`) accounts for quantization at an exact
+  budget/cap boundary (e.g. one 10ms USER_HZ tick over 1s = +0.01 cores) while
+  preserving the raw peak; high-resolution schedstat/usage_usec sampling has
+  only nanosecond/microsecond tolerance.
   `resources.window` states the measurement window scope
   (`warmup end → measure end`); each component's `peak_rss_bytes`/
   `raw_peak_cpu_cores`/`peak_cpu_cores`/`measurement_samples` are the
@@ -654,10 +661,12 @@ without failing the round, and some docs still carried pre-T160 caveats.
 Fixes are in commits `94e07a1` and `55b29b7` (on top of `e6ffe60`):
 
 - Cgroup RSS phase samples now read `memory.current`; kernel cumulative
-  `memory.peak` is tracked only as `full_round_peak_rss_bytes` for full-round
-  context. Regression uses fake cgroup files with `memory.peak` > every phase
-  `memory.current` and verifies warmup/measure/export/cleanup phase isolation
-  and measurement-window budget behavior.
+  `memory.peak` is tracked separately as `cumulative_memory_peak_bytes`
+  (container-lifetime), while `full_round_peak_rss_bytes` is the per-round
+  peak of `memory.current` samples. Regression uses fake cgroup files with
+  `memory.peak` > every phase `memory.current` and verifies
+  warmup/measure/export/cleanup phase isolation and measurement-window budget
+  behavior.
 - `raw_peak_cpu_cores` is preserved per phase and component; display
   `peak_cpu_cores` clamps only to the physical affinity/online CPU cap, and
   raw values above that cap produce `resources.sampling_anomalies` plus the
@@ -670,10 +679,14 @@ Fixes are in commits `94e07a1` and `55b29b7` (on top of `e6ffe60`):
   `CONTEXT_CANCELLED`/`SCHEDULER_INCOMPLETE`; `Evaluate` checks
   `offered == scheduled + unscheduled`, `completed == sent + dispatch_timeout`,
   and total `scheduled == completed`.
-- CPU sampling now reads process-wide `/proc/<pid>/stat` utime+stime after
-  process-tree discovery so the counter timestamp is anchored to the atomic
-  read and is not widened by slow thread/children scans (avoids per-thread
-  read-skew impossible peaks on race-instrumented tests).
+- CPU sampling restores high-resolution per-thread schedstat (nanoseconds)
+  after process-tree discovery and RSS/thread enumeration, with a tight
+  midpoint timestamp around just the sorted counter reads so thread-scan read
+  skew cannot reproduce the old impossible-peak artifact; USER_HZ jiffy
+  fallback reports its tick-resolution tolerance. Tests cover tick-quantized
+  boundary samples (4.01 cores pass at a 4-core budget, 4.02 fails), high-res
+  boundary samples, multi-process/multi-thread accounting, and the prior
+  anchored-window artifact regression.
 - Report `schema_version` bumped to **1.1** (additive over 1.0; 1.0 readers
   keep existing fields). Pre-T160 caveats in `docs/deployment.md`,
   `docs/performance-testing.md` and `CA-SERVICE.md` were corrected to say
@@ -690,7 +703,10 @@ no `SCHEDULER_INCOMPLETE` finding. Earlier baseline probes against `ad4f7a4`
 failure-sample starvation (`50/50` warmup), `scheduler_queue_full` drops
 (50 samples) and sampler 23.38/12-core overreport. Pass-after targeted tests
 and the end-to-end warmup-audit-failure real-CA/WORM test are green
-(`/tmp/opencode/t160-pass-after.log` plus review/test logs).
+(review logs `/tmp/opencode/t160-review3-full-test.log`,
+`/tmp/opencode/t160-review3-race-loadtest.log`,
+`/tmp/opencode/t160-final-agent-test.log`, plus rereview logs generated on the
+final merged commit).
 
 Validation at `55b29b7`:
 

@@ -7,8 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -666,8 +668,11 @@ func TestCgroupMemoryCurrentPerPhaseAndPeakTrackedSeparately(t *testing.T) {
 	if got.PeakRSSBytes != measureRSS {
 		t.Fatalf("measurement-window RSS peak = %d, want memory.current %d (kernel memory.peak %d must not leak)", got.PeakRSSBytes, measureRSS, kernelPeak)
 	}
-	if got.FullRoundPeakRSSBytes != kernelPeak {
-		t.Fatalf("full-round peak RSS = %d, want separate memory.peak %d", got.FullRoundPeakRSSBytes, kernelPeak)
+	if got.FullRoundPeakRSSBytes != cleanupRSS {
+		t.Fatalf("per-round full-round peak RSS = %d, want max memory.current sample %d", got.FullRoundPeakRSSBytes, cleanupRSS)
+	}
+	if got.CumulativeMemoryPeakBytes != kernelPeak {
+		t.Fatalf("cumulative container-lifetime memory peak = %d, want separate kernel memory.peak %d", got.CumulativeMemoryPeakBytes, kernelPeak)
 	}
 	wantPhase := map[string]uint64{
 		ResourcePhaseWarmup:  warmupRSS,
@@ -840,5 +845,126 @@ func TestRawCPUPreservedBudgetAndPhysicalCapAnomaly(t *testing.T) {
 	}
 	if !foundAnomaly {
 		t.Fatalf("Evaluate missing RESOURCE_SAMPLING_ANOMALY: %+v", Evaluate(profile, m))
+	}
+}
+
+func TestTickQuantizedBoundaryToleranceAndHighResolutionAccounting(t *testing.T) {
+	t0 := time.Unix(0, 0)
+	// USER_HZ tick quantization: 401 ticks over 1s is at most 4.01 cores
+	// (quantization tolerance 0.01), so at a 4-core budget/cap it is a valid
+	// boundary sample and must not falsely fail or flag an anomaly.
+	tickSamples := []resourceSample{
+		{at: t0, cpu: 0, mode: "proc"},
+		{at: t0.Add(time.Second), cpu: 401, mode: "proc"},
+	}
+	raw, tol := computeRawPeakCPUWithTolerance(tickSamples, time.Second)
+	if raw < 4.009 || raw > 4.011 {
+		t.Fatalf("tick raw peak = %v, want 4.01", raw)
+	}
+	if tol < 0.0099 || tol > 0.0101 {
+		t.Fatalf("tick tolerance = %v, want 0.01", tol)
+	}
+	display, anomaly := clampPeakCPUWithTolerance(raw, tol, 4)
+	if display != 4 || anomaly {
+		t.Fatalf("tick boundary clamp = %v/%v, want display 4, anomaly false", display, anomaly)
+	}
+	profile, _ := ProfileSpec("smoke")
+	profile.Budgets.HarnessCPUCores = 4
+	m := &ResourceMetrics{}
+	for _, name := range []string{"postgres", "ca", "mocks", "harness"} {
+		comp := ComponentResource{Name: name, PeakRSSBytes: 1, MaxRSSBytes: 1 << 30, PeakCPUCores: 0.5, RawPeakCPUCores: 0.5, MaxCPUCores: 2}
+		if name == "harness" {
+			comp.MaxCPUCores = 4
+			comp.PeakCPUCores = display
+			comp.RawPeakCPUCores = raw
+			comp.RawPeakCPUToleranceCores = tol
+		}
+		m.Components = append(m.Components, comp)
+	}
+	m.Storage = &StorageMetrics{FreeBytes: 10 << 30, FreeBytesValid: true}
+	EvaluateResourceBudgets(profile, m)
+	if !m.Passed {
+		t.Fatalf("tick-quantized boundary 4.01/4 falsely failed: %v", m.Violations)
+	}
+
+	// Two ticks over the quantized boundary (4.02 cores) is a real overrun.
+	over := []resourceSample{
+		{at: t0, cpu: 0, mode: "proc"},
+		{at: t0.Add(time.Second), cpu: 402, mode: "proc"},
+	}
+	rawOver, tolOver := computeRawPeakCPUWithTolerance(over, time.Second)
+	if rawOver < 4.019 || rawOver > 4.021 || tolOver < 0.0099 || tolOver > 0.0101 {
+		t.Fatalf("over tick raw/tol = %v/%v, want 4.02/0.01", rawOver, tolOver)
+	}
+	if display, anomaly := clampPeakCPUWithTolerance(rawOver, tolOver, 4); display != 4 || !anomaly {
+		t.Fatalf("over tick clamp = %v/%v, want 4/true", display, anomaly)
+	}
+	m.Components[3].PeakCPUCores = 4
+	m.Components[3].RawPeakCPUCores = rawOver
+	m.Components[3].RawPeakCPUToleranceCores = tolOver
+	EvaluateResourceBudgets(profile, m)
+	if m.Passed {
+		t.Fatalf("raw 4.02 over 4-core budget passed: %v", m.Violations)
+	}
+
+	// High-resolution schedstat samples at exactly 4 cores over 1s stay <=4
+	// with only nanosecond-scale resolution tolerance.
+	nsSamples := []resourceSample{
+		{at: t0, cpu: 0, mode: "proc_ns"},
+		{at: t0.Add(time.Second), cpu: 4_000_000_000, mode: "proc_ns"},
+	}
+	rawNS, tolNS := computeRawPeakCPUWithTolerance(nsSamples, time.Second)
+	if rawNS != 4 || tolNS > 1e-6 {
+		t.Fatalf("ns boundary raw/tol = %v/%v, want 4/<=1e-6", rawNS, tolNS)
+	}
+	if display, anomaly := clampPeakCPUWithTolerance(rawNS, tolNS, 4); display != 4 || anomaly {
+		t.Fatalf("ns boundary clamp = %v/%v", display, anomaly)
+	}
+
+	// Multi-process/multi-thread collection: discover real child processes and
+	// read per-thread schedstat in ns mode; total CPU must advance across a
+	// busy multi-thread interval.
+	child1 := sleepComponentSpec(t, "mocks")
+	child2 := sleepComponentSpec(t, "mocks")
+	pids := discoverProcTree([]int{os.Getpid()})
+	found := map[int]bool{}
+	for _, pid := range pids {
+		found[pid] = true
+	}
+	for _, want := range []int{os.Getpid(), child1.PIDs[0], child2.PIDs[0]} {
+		if !found[want] {
+			t.Fatalf("discoverProcTree missing pid %d in %v", want, pids)
+		}
+	}
+	cpu1, mode, rss, ok, at1 := collectProcTree([]int{os.Getpid()})
+	if !ok || mode != "proc_ns" || at1.IsZero() || rss == 0 {
+		t.Fatalf("collectProcTree self = mode=%q rss=%d ok=%v at=%v, want proc_ns multicore sample", mode, rss, ok, at1)
+	}
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for i := 0; i < runtime.NumCPU(); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			x := uint64(1)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					for j := 0; j < 100000; j++ {
+						x = x*6364136223846793005 + 1442695040888963407
+					}
+				}
+			}
+		}()
+	}
+	time.Sleep(60 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+	time.Sleep(5 * time.Millisecond)
+	cpu2, mode2, _, ok2, _ := collectProcTree([]int{os.Getpid()})
+	if !ok2 || mode2 != "proc_ns" || cpu2 <= cpu1 {
+		t.Fatalf("multi-thread CPU did not advance in proc_ns mode: %d -> %d mode=%q", cpu1, cpu2, mode2)
 	}
 }

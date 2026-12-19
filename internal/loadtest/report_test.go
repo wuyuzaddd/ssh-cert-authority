@@ -164,7 +164,7 @@ func TestReportJSONIncludesFlowErrorsAuditPhasesAndResourceWindow(t *testing.T) 
 		t.Fatalf("resource window/latency basis missing: %s", raw)
 	}
 	summary := FormatSummary(report)
-	for _, want := range []string{"flow ", "error_count ", "audit_measurement", "audit_warmup", "measure_rss=", "export_verify"} {
+	for _, want := range []string{"flow ", "unscheduled=", "error_count ", "audit_measurement", "audit_warmup", "measure_rss=", "export_verify"} {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("summary missing %q:\n%s", want, summary)
 		}

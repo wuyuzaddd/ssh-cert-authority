@@ -356,8 +356,8 @@ func FormatSummary(report *Report) string {
 			if flow.Offered == 0 && flow.Scheduled == 0 && flow.Completed == 0 {
 				continue
 			}
-			fmt.Fprintf(&b, "  flow %s [%s] offered=%d scheduled=%d sent=%d completed=%d legal=%d failed=%d timeout=%d dispatch_timeout=%d dropped=%d lag_max=%.2fms\n",
-				flow.Endpoint, flow.Phase, flow.Offered, flow.Scheduled, flow.Sent, flow.Completed,
+			fmt.Fprintf(&b, "  flow %s [%s] offered=%d scheduled=%d unscheduled=%d sent=%d completed=%d legal=%d failed=%d timeout=%d dispatch_timeout=%d dropped=%d lag_max=%.2fms\n",
+				flow.Endpoint, flow.Phase, flow.Offered, flow.Scheduled, flow.Unscheduled, flow.Sent, flow.Completed,
 				flow.Legal, flow.Failed, flow.Timeout, flow.DispatchTimeout, flow.Dropped, flow.DispatchLagMaxMS)
 		}
 		for _, ec := range m.ErrorCounts {
@@ -382,8 +382,8 @@ func FormatSummary(report *Report) string {
 				fmt.Fprintf(&b, "    sampling_anomalies=%v\n", m.Resources.Anomalies)
 			}
 			for _, c := range m.Resources.Components {
-				fmt.Fprintf(&b, "    %s measure_rss=%dB/%dB full_round_peak_rss=%dB measure_cpu=%.2f raw_cpu=%.2f/%.2f cores samples=%d/%d oom=%v restarted=%v\n",
-					c.Name, c.PeakRSSBytes, c.MaxRSSBytes, c.FullRoundPeakRSSBytes, c.PeakCPUCores, c.RawPeakCPUCores, c.MaxCPUCores, c.MeasurementSamples, c.Samples, c.OOM, c.Restarted)
+				fmt.Fprintf(&b, "    %s measure_rss=%dB/%dB full_round_peak_rss=%dB cumulative_memory_peak=%dB measure_cpu=%.2f raw_cpu=%.2f(+/-%.3f)/%.2f cores samples=%d/%d oom=%v restarted=%v\n",
+					c.Name, c.PeakRSSBytes, c.MaxRSSBytes, c.FullRoundPeakRSSBytes, c.CumulativeMemoryPeakBytes, c.PeakCPUCores, c.RawPeakCPUCores, c.RawPeakCPUToleranceCores, c.MaxCPUCores, c.MeasurementSamples, c.Samples, c.OOM, c.Restarted)
 				for _, phase := range []string{ResourcePhaseWarmup, ResourcePhasePostWindow, ResourcePhaseExport, ResourcePhaseCleanup} {
 					if p, ok := c.Phases[phase]; ok && p.Samples > 0 {
 						fmt.Fprintf(&b, "      %s samples=%d rss=%dB cpu=%.2f raw_cpu=%.2f cores\n", phase, p.Samples, p.PeakRSSBytes, p.PeakCPUCores, p.RawPeakCPUCores)

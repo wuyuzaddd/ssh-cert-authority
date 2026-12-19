@@ -288,8 +288,9 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   warmup audit leakage, failure aggregation/sample bounds, audit accounting/
   report JSON. Review fixes (`94e07a1`, `55b29b7`) also use `memory.current`
   for cgroup per-phase RSS with cumulative `memory.peak` only as separate
-  `full_round_peak_rss_bytes`, preserve `raw_peak_cpu_cores` for budget
-  evaluation and `RESOURCE_SAMPLING_ANOMALY` above physical affinity cap,
+  `full_round_peak_rss_bytes` (per-round) and `cumulative_memory_peak_bytes`
+  (container-lifetime), preserve `raw_peak_cpu_cores` for budget evaluation
+  and `RESOURCE_SAMPLING_ANOMALY` above physical affinity cap,
   fail closed on scheduler cancellation (`unscheduled`/`context_cancelled`,
   `CONTEXT_CANCELLED`/`SCHEDULER_INCOMPLETE` flow reconciliation), read
   process-wide `/proc/<pid>/stat` after tree discovery to avoid read-skew CPU
@@ -318,7 +319,10 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   fail-open; pass-after targeted/E2E tests green (logs
   `/tmp/opencode/t160-fail-before.log`,
   `/tmp/opencode/t160-review-fail-before.log`,
-  `/tmp/opencode/t160-pass-after.log`).
+  `/tmp/opencode/t160-review3-full-test.log`,
+  `/tmp/opencode/t160-review3-race-loadtest.log`,
+  `/tmp/opencode/t160-final-agent-test.log`; rereview logs cited in
+  docs/performance-testing.md).
   (2026-12-19 T160)
 - [ ] **Audit batch performance remediation (S13-fix-1 / T157)** —
   Implemented bulk audit ingest/outbox-link/query-canonicalization/harness
