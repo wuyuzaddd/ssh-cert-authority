@@ -10,6 +10,13 @@ import (
 
 func (s *Store) LockTrust(context.Context) error { return nil }
 
+// LockTrustAndGetCAKey mirrors the Postgres shared trust-lock-and-read helper.
+// The in-memory Store's WithTx already holds a global mutex for the whole
+// transaction, so no additional advisory lock mode is needed.
+func (s *Store) LockTrustAndGetCAKey(ctx context.Context, keyID string) (*domain.CAKey, error) {
+	return s.GetCAKey(ctx, keyID)
+}
+
 func (s *Store) NextBundleVersion(context.Context) (int64, error) {
 	defer s.lock()()
 	s.state.nextBundleVersion++

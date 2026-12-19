@@ -12,10 +12,16 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 )
 
-// trustAdvisoryLockKey is a fixed application-wide lock namespace for CA key,
-// bundle and KRL mutations, shared with the ca-service signing-key guard so a
-// deprecate/revoke cannot commit between its check and signer call. The
-// numeric value is arbitrary but must never be reused by another
+// trustAdvisoryLockKey is a fixed application-wide lock namespace shared by
+// CA key/bundle/KRL/trust mutations and the ca-service signing-key guard. CA
+// key/bundle/KRL mutation transactions take the exclusive
+// pg_advisory_xact_lock in LockTrust; ordinary issuance takes the shared
+// pg_advisory_xact_lock_shared on the same key inside
+// sshca_lock_trust_and_get_ca_key (migration 0024). Shared issuance
+// transactions can therefore overlap, while an exclusive deprecate/revoke/
+// rotation waits for all in-flight signers to commit or roll back and blocks
+// new issuance until it commits; the next issuance then reads the new key
+// state. The numeric value is arbitrary but must never be reused by another
 // advisory-lock user.
 const trustAdvisoryLockKey = int64(0x53534843) // "SSHC"
 
@@ -69,8 +75,11 @@ func (b *baseRepo) CreateCAKey(ctx context.Context, key *domain.CAKey) error {
 	return nil
 }
 
-// LockTrustAndGetCAKey acquires the trust advisory lock and reads one CA key
-// in a single PL/pgSQL call with a fresh snapshot after the lock wait.
+// LockTrustAndGetCAKey acquires the shared trust advisory transaction lock
+// and reads one CA key in a single PL/pgSQL call with a fresh snapshot after
+// the lock wait. The shared lock is held until the transaction commits or
+// rolls back, blocking exclusive LockTrust mutations for the duration of key
+// validation and the signer call while allowing concurrent issuance.
 func (b *baseRepo) LockTrustAndGetCAKey(ctx context.Context, keyID string) (*domain.CAKey, error) {
 	key, err := scanCAKey(b.q.QueryRow(ctx, `
 		SELECT key_id, algorithm, public_key, fingerprint_sha256, status,
