@@ -639,9 +639,7 @@ func TestIntegrationT162ExportAndPurgeWaitForUnlinkedRows(t *testing.T) {
 		}
 		t162WaitAuditChainLinked(t, store)
 		now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
-		if _, err := store.Pool().Exec(ctx, `
-			UPDATE audit_events SET outbox_state='PUBLISHED', published_at=$1
-			WHERE event_id=$2`, now.Add(-2*time.Hour), first.EventID); err != nil {
+		if err := store.MarkAuditExportPublished(ctx, []string{first.EventID}, now.Add(-2*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 		second := t57PostgresEvent(906)

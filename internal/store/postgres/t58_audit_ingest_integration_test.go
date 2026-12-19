@@ -15,6 +15,7 @@ import (
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
+	"github.com/cloudtools/ssh-cert-authority/internal/store/postgres"
 	"github.com/cloudtools/ssh-cert-authority/internal/worm"
 )
 
@@ -56,15 +57,22 @@ func TestIntegrationAuditBatchIngestIdempotencyAndExport(t *testing.T) {
 	}
 
 	var (
-		storedHash   string
-		canonical    []byte
-		signatureAlg string
-		receiptRaw   []byte
+		storedHash       string
+		legacyCanonical  []byte
+		compactCanonical []byte
+		canonicalEnc     int16
+		signatureAlg     string
+		receiptRaw       []byte
 	)
 	if err := store.Pool().QueryRow(ctx, `
-		SELECT batch_hash, canonical_bytes, signature->>'algorithm', receipt
+		SELECT batch_hash, canonical_bytes, canonical_compact, canonical_encoding,
+		       signature->>'algorithm', receipt
 		FROM audit_batches WHERE batch_id = $1`, batch.BatchID).
-		Scan(&storedHash, &canonical, &signatureAlg, &receiptRaw); err != nil {
+		Scan(&storedHash, &legacyCanonical, &compactCanonical, &canonicalEnc, &signatureAlg, &receiptRaw); err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := postgres.DecodeStoredAuditCanonical(canonicalEnc, compactCanonical, legacyCanonical)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if storedHash != batch.BatchHash || string(canonical) != string(batch.CanonicalBytes) {
@@ -172,8 +180,11 @@ func TestIntegrationAuditBatchIngestIdempotencyAndExport(t *testing.T) {
 			len(files[0].Records), header.EventCount)
 	}
 	if err := store.Pool().QueryRow(ctx, `
-		SELECT count(*) FROM audit_events
-		WHERE outbox_state = 'PUBLISHED' AND published_at IS NOT NULL`).Scan(&count); err != nil {
+		SELECT count(*) FROM audit_events e
+		WHERE `+t163LogicalStateSQL("e")+` = 'PUBLISHED'
+		  AND EXISTS (SELECT 1 FROM audit_export_ranges r
+		              WHERE r.start_seq <= e.chain_seq AND r.end_seq >= e.chain_seq
+		                AND r.published_at IS NOT NULL)`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	if count != 2 {

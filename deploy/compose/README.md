@@ -454,26 +454,31 @@ and mock IdP remain development-only boundaries.
 `scripts/upgrade-rollback-smoke.sh` verifies the Compose-compatible path on an
 isolated fresh project (per-run unique image tags/ports/volumes, cleanup on
 success/failure/interrupt): zero-deploy + enrollment, a deterministic
-previous-schema fixture (migrations 0019–0024 reverted so schema is at the
-previous release boundary 0018 while preserving data and a pending request),
+previous-schema fixture (migrations 0019–0026 reverted after `ca-admin
+storage-legacy` converts compact rows back to legacy columns, so schema is at
+the previous release boundary 0018 while preserving data and a pending request),
 pre-upgrade `pg_dump` backup (DSN passed via a temporary 0600 mounted file, not
 host args/inspect env), the current image applying the real forward migrations
-0019–0024 (including `append_seq`, secondary-route backfill and the T161 shared issuance trust lock function) while preserving
-device/bundle/KRL/audit state, pre/post-upgrade audit events verified offline
-with `ca-audit-verify`/`ca-audit-export -action verify`, scratch restore of the
-backup, and live restore/restart rollback back to the pre-upgrade state. No
-previous v1.0.0 release image exists yet, so it does not rebuild/retag an
-identical image as a "previous" release and does not verify arbitrary schema
-downgrade, previous-binary same-schema rollback, or production KMS/HSM key
-swap; it does not claim production upgrade safety.
+0019–0026 (including `append_seq`, secondary-route backfill, the T161 shared
+issuance trust lock function and T163 compact storage/export-range backfill)
+while preserving device/bundle/KRL/audit state, pre/post-upgrade audit events
+verified offline with `ca-audit-verify`/`ca-audit-export -action verify`,
+scratch restore of the backup, and live restore/restart rollback back to the
+pre-upgrade state. No previous v1.0.0 release image exists yet, so it does not
+rebuild/retag an identical image as a "previous" release and does not verify
+arbitrary schema downgrade, previous-binary same-schema rollback, or production
+KMS/HSM key swap; it does not claim production upgrade safety.
 
 T162 (`wuyuzaddd/ssh-ca-center#182`, audit-chain linker decoupling) adds no
 migration: the existing `0019` `append_seq`/`append_pos` columns and partial
 unlinked index support the background linker, and crash-left unlinked rows are
 recovered by `Migrate`/`BackfillAuditChain` plus the linker startup pass.
-Migration `0025` is reserved and not created in this branch; current latest is
-T161's `0024`, and the upgrade smoke fixture/latest-migration assertions above
-remain accurate for the merged branch.
+T163 adds immutable migration `0026_s13_audit_storage_compaction.sql` (compact
+internal payload/response/canonical columns, drop `audit_events_batch_idx`,
+range-level export state in `audit_export_ranges`) with idempotent
+`BackfillAuditStorage`; migration `0025` stays reserved and is not created in
+this branch, and the upgrade smoke fixture/latest-migration assertions above
+track current latest `0026`.
 
 **Release status (honest):** performance baseline is NOT met (T154 CI-scale
 failed thresholds; T151 changed the issuance hot path; full profile pending

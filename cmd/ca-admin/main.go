@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/cloudtools/ssh-cert-authority/internal/admin"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 	"github.com/cloudtools/ssh-cert-authority/internal/store/postgres"
@@ -31,6 +33,9 @@ commands:
   krl generate    [--output FILE]
   krl export      --output FILE
   enrollment-token issue  provision a one-time enrollment token
+  storage-legacy          rewrite compact audit/idempotency storage back to the
+                          pre-0026 legacy columns (rollback/smoke fixture only;
+                          normal rollback is backup/restore)
 
 enrollment-token issue flags:
   --device-uuid UUID       device UUID bound to the token (required)
@@ -105,6 +110,8 @@ func runWithOpener(args []string, stdout, stderr io.Writer, opener repositoryOpe
 		change, output, err = parseKRL(rest[1:], common)
 	case "enrollment-token":
 		tokenResult, err = parseEnrollmentToken(rest[1:], common)
+	case "storage-legacy":
+		err = runStorageLegacy(rest[1:], common)
 	case "help", "-h", "--help":
 		root.Usage()
 		return 0
@@ -704,4 +711,51 @@ func printChange(w io.Writer, change *admin.Change, output string) {
 			fmt.Fprintf(w, "  [ok] %s: %s\n", check.Name, check.Detail)
 		}
 	}
+}
+
+func runStorageLegacy(args []string, common commonFlags) error {
+	fs := flag.NewFlagSet("storage-legacy", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	dsn := fs.String("database-url", common.databaseURL, "Postgres DSN")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("storage-legacy accepts no positional arguments")
+	}
+	dsnValue := *dsn
+	if dsnValue == "" {
+		dsnValue = os.Getenv("SSHCA_DATABASE_URL")
+	}
+	if dsnValue == "" {
+		return errors.New("database URL is required (--database-url or SSHCA_DATABASE_URL)")
+	}
+	ctx := context.Background()
+	// Conversion-only plain pool: do not call postgres.Open, which starts the
+	// background audit-chain linker (a dry-run must be side-effect free and
+	// conversion must not race linker writes).
+	pool, err := pgxpool.New(ctx, dsnValue)
+	if err != nil {
+		return fmt.Errorf("connect postgres for storage-legacy: %w", err)
+	}
+	defer pool.Close()
+	if err := pool.Ping(ctx); err != nil {
+		return fmt.Errorf("ping postgres for storage-legacy: %w", err)
+	}
+	if common.dryRun {
+		fmt.Fprintln(os.Stdout, "storage-legacy dry-run: no rows modified")
+		return nil
+	}
+	var unlinked int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE chain_seq = 0`).Scan(&unlinked); err != nil {
+		return fmt.Errorf("check unlinked audit rows before storage-legacy: %w", err)
+	}
+	if unlinked > 0 {
+		return fmt.Errorf("storage-legacy refuses conversion: %d unlinked audit row(s) present; run Migrate and let the linker drain first", unlinked)
+	}
+	if err := postgres.ConvertAuditStorageToLegacy(ctx, pool); err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stdout, "storage-legacy complete")
+	return nil
 }

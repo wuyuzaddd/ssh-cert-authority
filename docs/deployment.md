@@ -254,11 +254,14 @@ repeatable part of this path against an **isolated fresh** Compose stack
 
 - deterministic previous-schema fixture: after enrollment/audit setup it
   stops the CA, verifies the schema is at the latest migration
-  (`0024_s13_shared_trust_lock.sql`, which body-replaces the
-  `0023_s13_lock_and_get_issuance.sql` helper), removes the `0019`–`0024`
-  schema changes and `schema_migrations` records (audit
-  `append_seq`/`append_pos`, secondary-route table, lock-and-get functions and
-  dropped indexes) so the
+  (`0026_s13_audit_storage_compaction.sql`), runs
+  `ca-admin storage-legacy` (DSN via a temporary 0600 mounted file, never host
+  CLI args) to rewrite compact payload/response/batch rows back to the legacy
+  JSONB/bytea columns and copy export-range state back onto the per-row outbox
+  columns, then removes the `0019`–`0026` schema changes and
+  `schema_migrations` records (audit `append_seq`/`append_pos`,
+  secondary-route table, lock-and-get functions, `audit_export_ranges`,
+  compact payload/response/canonical columns and dropped indexes) so the
   database is exactly at the previous release boundary
   (`0018_s13_enrollment_token_created_by.sql`) while preserving
   device/bundle/KRL/audit state and the pending request used for
@@ -268,19 +271,23 @@ repeatable part of this path against an **isolated fresh** Compose stack
   mounted file, never host CLI args or `docker inspect` env) taken at the
   pre-upgrade schema/state;
 - upgrade: the current CA image starts on the existing volumes and applies the
-  real forward migrations `0019`–`0024` (including `append_seq` backfill for
+  real forward migrations `0019`–`0026` (including `append_seq` backfill for
   existing audit rows, `certificate_request_secondary_routes` backfill for the
-  pending request, the `0022`/`0023` lock-and-get functions, and `0024`'s
-  body-only replacement of `sshca_lock_trust_and_get_ca_key` to the shared
-  issuance trust lock while `LockTrust` keeps the exclusive mutation lock);
-  state/device/
+  pending request, the `0022`/`0023` lock-and-get functions
+  (`0023_s13_lock_and_get_issuance.sql`), `0024`'s
+  (`0024_s13_shared_trust_lock.sql`) body-only replacement of
+  `sshca_lock_trust_and_get_ca_key` to the shared
+  issuance trust lock while `LockTrust` keeps the exclusive mutation lock, and
+  `0026`'s compact payload/response/canonical storage plus
+  `audit_export_ranges` backfill from legacy outbox rows followed by the
+  idempotent `BackfillAuditStorage` pass); state/device/
   bundle/KRL/audit-chain head stay identical, pre- and post-upgrade audit
   events are exported and independently verified offline with
   `ca-audit-export -action verify`/`ca-audit-verify`;
 - rollback: the backup is restored into a scratch database (asserting
   pre-upgrade schema `0018` + matching device/audit-chain state) and then into
   the live isolated database with the current CA restarted (re-applying the
-  forward migrations `0019`–`0024`), verifying state/audit-chain match the
+  forward migrations `0019`–`0026`), verifying state/audit-chain match the
   pre-upgrade snapshot; post-upgrade events are discarded by the restore by
   design.
 
@@ -288,9 +295,14 @@ T162 (`wuyuzaddd/ssh-ca-center#182`, audit-chain linker decoupling) adds no
 migration: the existing `0019` `append_seq`/`append_pos` columns and partial
 unlinked index support the background linker, while unlinked rows left by a
 crash are recovered by `Migrate`/`BackfillAuditChain` and the linker startup
-pass. Migration `0025` is reserved for a future change and is not created in
-this branch; current latest is T161's immutable `0024`, and future migrations
-continue to sort after `0023`/`0024` without editing published migrations.
+pass. T163 (`wuyuzaddd/ssh-ca-center#183`) adds migration `0026`
+(`0026_s13_audit_storage_compaction.sql`) for compact internal payload/response/
+canonical batch storage, removal of `audit_events_batch_idx`, and range-level
+export state in `audit_export_ranges`. Migration `0025` remains reserved/unused;
+current latest is `0026`, and future migrations continue to sort after `0026`
+without editing published migrations. `ca-admin storage-legacy` is a
+data-downgrade helper used by the smoke fixture and documented as a last-resort
+pre-0026 data conversion; normal rollback remains backup/restore.
 
 No previous v1.0.0 release image/binary exists yet, so the smoke deliberately
 does **not** rebuild/retag an identical image as a "previous" image or claim
@@ -310,8 +322,13 @@ requires the backup/restore procedure.
   capacity pass exists (T160 `wuyuzaddd/ssh-ca-center#180` aligned the CA
   harness/runbook profiles with the contract-v1.5.2 staged table and
   measurement-correctness fixes; staged acceptance execution/reporting is
-  tracked by T164; S4 200k legacy stretch is non-blocking). Do not cite old
-  reports as a performance pass or claim capacity acceptance.
+  tracked by T164; S4 200k legacy stretch is non-blocking). T163
+  (`wuyuzaddd/ssh-ca-center#183`) added migration `0026` compact internal
+  payload/response storage and range-based export state; a direct 1.6M-event
+  `/data` measurement stayed at 3.657 GiB Postgres data+WAL (see
+  `docs/performance-testing.md` T163 evidence), while a single-round
+  `stage2-50k` harness run still failed capacity/latency assertions. Do not
+  cite old reports as a performance pass or claim capacity acceptance.
 - **Production KMS/HSM auto key swap** remains an operator follow-up (T151
   drills the trust metadata lifecycle and a mock OpenBao two-key switch; it
   does not automate production KMS/HSM key creation/rotation).

@@ -91,9 +91,32 @@ func TestIntegrationAuditChainDetectsTamperAndDeletion(t *testing.T) {
 	}
 
 	// Tamper with a stored payload; the chain hash must no longer match.
+	var (
+		tamperLegacy  []byte
+		tamperCompact []byte
+		tamperEnc     int16
+	)
+	if err := store.Pool().QueryRow(ctx, `
+		SELECT payload, payload_compact, payload_encoding
+		FROM audit_events WHERE chain_seq = 1`).
+		Scan(&tamperLegacy, &tamperCompact, &tamperEnc); err != nil {
+		t.Fatal(err)
+	}
+	tamperRaw, err := postgres.DecodeStoredAuditPayload(tamperEnc, tamperCompact, tamperLegacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := strings.Replace(string(tamperRaw), `"TTL_Seconds":300`, `"TTL_Seconds":301`, 1)
+	if tampered == string(tamperRaw) {
+		t.Fatalf("payload had no TTL_Seconds field to tamper: %s", tamperRaw)
+	}
+	tamperCompact, tamperEnc, err = postgres.EncodeStoredAuditPayload([]byte(tampered))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.Pool().Exec(ctx, `
-		UPDATE audit_events SET payload = payload || '{"TTL_Seconds":301}'::jsonb
-		WHERE chain_seq = 1`); err != nil {
+		UPDATE audit_events SET payload = NULL, payload_compact = $1, payload_encoding = $2
+		WHERE chain_seq = 1`, tamperCompact, tamperEnc); err != nil {
 		t.Fatal(err)
 	}
 	if issue := audit.VerifyChain(t57ReadEvents(t, store.Pool()), audit.GenesisAnchor()); issue == nil || issue.ChainSeq != 1 {
@@ -387,11 +410,30 @@ func t57PostgresEvent(n int) audit.Event {
 func t57ReadEvents(t *testing.T, pool *pgxpool.Pool) []audit.Event {
 	t.Helper()
 	t162WaitAuditChainLinkedPool(t, pool)
-	rows, err := pool.Query(context.Background(), `
+	var hasCompact bool
+	if err := pool.QueryRow(context.Background(), `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = current_schema()
+			  AND table_name = 'audit_events'
+			  AND column_name = 'payload_compact'
+		)`).Scan(&hasCompact); err != nil {
+		t.Fatal(err)
+	}
+	query := `
 		SELECT event_id, schema_version, request_id, event_type, event_time, recorded_at,
 		       payload, chain_seq, prev_record_hash, record_hash, projection_version
 		FROM audit_events
-		ORDER BY chain_seq`)
+		ORDER BY chain_seq`
+	if hasCompact {
+		query = `
+		SELECT event_id, schema_version, request_id, event_type, event_time, recorded_at,
+		       payload, payload_compact, payload_encoding, chain_seq, prev_record_hash,
+		       record_hash, projection_version
+		FROM audit_events
+		ORDER BY chain_seq`
+	}
+	rows, err := pool.Query(context.Background(), query)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,16 +441,30 @@ func t57ReadEvents(t *testing.T, pool *pgxpool.Pool) []audit.Event {
 
 	var out []audit.Event
 	for rows.Next() {
-		var (
-			event   audit.Event
-			payload []byte
-		)
-		if err := rows.Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
-			&event.EventTime, &event.RecordedAt, &payload, &event.ChainSeq,
-			&event.PrevRecordHash, &event.RecordHash, &event.ProjectionVersion); err != nil {
-			t.Fatal(err)
+		var event audit.Event
+		if hasCompact {
+			var (
+				legacyPayload   []byte
+				compactPayload  []byte
+				payloadEncoding int16
+			)
+			if err := rows.Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
+				&event.EventTime, &event.RecordedAt, &legacyPayload, &compactPayload, &payloadEncoding,
+				&event.ChainSeq, &event.PrevRecordHash, &event.RecordHash, &event.ProjectionVersion); err != nil {
+				t.Fatal(err)
+			}
+			decoded, err := postgres.DecodeStoredAuditPayload(payloadEncoding, compactPayload, legacyPayload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			event.Payload = decoded
+		} else {
+			if err := rows.Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
+				&event.EventTime, &event.RecordedAt, &event.Payload,
+				&event.ChainSeq, &event.PrevRecordHash, &event.RecordHash, &event.ProjectionVersion); err != nil {
+				t.Fatal(err)
+			}
 		}
-		event.Payload = payload
 		out = append(out, event)
 	}
 	if err := rows.Err(); err != nil {
@@ -432,7 +488,7 @@ func t57ReadHead(t *testing.T, pool *pgxpool.Pool) audit.ChainHead {
 func t57ResetChain(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	ctx := context.Background()
-	if _, err := pool.Exec(ctx, `TRUNCATE audit_events RESTART IDENTITY`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE audit_events, audit_export_ranges RESTART IDENTITY`); err != nil {
 		t.Fatalf("truncate audit_events: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `

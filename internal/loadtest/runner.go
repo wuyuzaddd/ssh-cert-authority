@@ -390,6 +390,7 @@ func cleanupAndMeasure(ctx context.Context, pool *pgxpool.Pool) *CleanupResult {
 	var leftover int64
 	if err := pool.QueryRow(ctx, `SELECT
 		(SELECT count(*) FROM audit_events) +
+		(SELECT count(*) FROM audit_export_ranges) +
 		(SELECT count(*) FROM audit_batches) +
 		(SELECT count(*) FROM certificate_requests) +
 		(SELECT count(*) FROM approvals) +
