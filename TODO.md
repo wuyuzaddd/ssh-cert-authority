@@ -220,8 +220,9 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   work/evidence default to the tuned local `/data` volume; CI uploads evidence
   artifacts; explicit off-volume paths are recorded in `report.notes`; no NAS
   fallback).
-  **Status: performance baseline NOT met — CI-scale FAIL, release full profile
-  not run.** Historical pre-review artifacts: smoke PASS at
+  **Status: performance baseline NOT met — historical CI-scale FAIL; T157 full
+  profile on `/data` FAIL 0/3 (see the T157 item below and
+  `docs/performance-testing.md`).** Historical pre-review artifacts: smoke PASS at
   `5c92cfa5b9ff5830e8d81ad6f6f9b55720dff917`
   (`/mnt/sshca-nas/tmp/sshca-s13/T154-smoke/report.json`, SHA-256
   `66baf908ed7e325b4e63cbfa598b6d7540f3a341b03e60010dc564f093d85ffd`);
@@ -250,9 +251,10 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   `b2ff8a0b6375ff30af6ad43190c7e83cc4e0a7b0924307e7dbcbbc1caef46fd2`: legal
   success 0.1658, HTTP throughput 40.23 req/s, audit 125 events/s, p95
   5,005 ms, audit accepted 29,750/68,750, export incomplete, harness peak CPU
-  2.354/2.0 cores, cleanup PASS). Release full profile has not been run and
-  remains pending T156/reference 12C/8G idle environment; do not claim the
-  performance baseline is met until a reviewed full profile passes.
+  2.354/2.0 cores, cleanup PASS). T154/T156 did not produce a passing release
+  full profile; the T157 full profile on `/data` later ran 3 rounds and FAILED
+  0/3 (see T157 below). Do not claim the performance baseline is met until a
+  reviewed full profile passes on an adequate reference environment.
   Contract docs-only errata (no wire/API/schema change; `contract-v1.5.1` tag
   not moved): `GET /v1/approvals/pending` is a 200 snapshot with no ETag/304
   semantics; baseline §2.1/§3/§4 and the harness assert 200-only and the
@@ -262,6 +264,28 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   archives sliced live logs with hashes, truncates/vacuums transient DB state
   and removes local staging, and shared runtime keys/logs are removed at run
   exit). (2026-12-16 T154)
+- [ ] **Audit batch performance remediation (S13-fix-1 / T157)** —
+  Implemented bulk audit ingest/outbox-link/query-canonicalization/harness
+  performance work on `fix/t157-s13-audit-batch-performance` with unchanged
+  wire/API/schema/event/error/receipt semantics, profile and thresholds, and
+  local harness data now defaults to the tuned `/data` volume (CI keeps runner
+  temp/artifact paths; explicit off-volume paths recorded in `report.notes`;
+  NAS auto-detection/fallback removed). Verified at commit
+  `37c663ab26186b8f07a000c73e041f890e91f3cd` on `/data`: full Go suite + race
+  targeted green, local smoke PASS (`smoke-20261219T022313Z`), CI-scale PASS
+  (`ci-20261219T022354Z`), and release full profile **FAIL 0/3**
+  (`full-20261219T023151Z`, `report.json` SHA-256
+  `b7128d2a85a5089af440369fe61881cbd8f9f786bf5abafcd0f0462ff9afee6b`):
+  legal success 0.808–0.830, HTTP throughput 804–826 req/s (target ≥990),
+  audit 4,848–4,993 events/s, interactive p95 2.28–2.48 s, audit p95 2.06–2.24 s,
+  timed-out audit requests missing 2.5k–19k events/batches, Postgres data+WAL
+  7.64–7.74 GB (budget 4 GiB), resource budget violations, and ZFS checkpoints
+  taking 445–618 s per ~1.1 GB during each 15–39-minute export/verify phase.
+  Cleanup passed all rounds (0 leftovers, workdir/container removed). Blocker:
+  mutation-path starvation on `audit_chain`/outbox-linker under 5k events/s
+  against the fixed 4-CPU CA/Postgres budgets plus storage budget/checkpoint
+  behavior on ZFS `/data` vs reference ext4 SSD; full baseline remains NOT met.
+  (2026-12-19 T157)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define

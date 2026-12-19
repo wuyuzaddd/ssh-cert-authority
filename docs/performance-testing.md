@@ -410,11 +410,85 @@ required before changing the baseline.
 
 ### Current evidence status (honest, not a release baseline claim)
 
-**The performance baseline is NOT met:** historical T154/T156 artifacts below
-were archived on the S13 NAS (`/mnt/sshca-nas/tmp/sshca-s13/`, now unmounted),
-after which local runs moved to the tuned `/data/sshca-loadtest/evidence/`
-volume; hashes are SHA-256 of each `report.json` (unless stated otherwise).
-T157 evidence on `/data` is recorded below as runs complete.
+**The performance baseline is NOT met.** Historical T154/T156 artifacts below
+were archived on the S13 NAS (`/mnt/sshca-nas/tmp/sshca-s13/`, now unmounted);
+current local runs store evidence under `/data/sshca-loadtest/evidence/`
+(tuned local volume; hashes are SHA-256 unless stated otherwise).
+
+#### T157 remediation evidence on `/data` (commit `37c663ab26186b8f07a000c73e041f890e91f3cd`)
+
+Host: 12 vCPU (allowed `0-7,9-12`), 8192 MiB RAM, swap 0, `meets_reference=true`;
+storage: `/data` is the 40 GiB ZFS tuned local volume (`rpool/apps/subvol-131-disk-0`),
+not the baseline reference ext4 local SSD; recorded as a storage-environment
+deviation without changing profiles, budgets or thresholds. Local non-CI
+defaults used `/data/sshca-loadtest/work/<profile>.XXXXXX` and
+`/data/sshca-loadtest/evidence/<profile>-<stamp>`.
+
+| Profile | Result | Evidence directory on `/data/sshca-loadtest/evidence/` | `report.json` SHA-256 | `summary.txt` SHA-256 | `round-1/archive.json` SHA-256 |
+|---|---|---|---|---|---|
+| `smoke` | **PASS** | `smoke-20261219T022313Z` | `e0b54366352207ae981248721e56d77882bd247b1539e785cbc455f013aebe3b` | `a5c681fbd96f3277d0be1288b3eb4411dff210a8285fddd59378c0603fb6520b` | `6c7394d49356c552adfe49d59200223576bf55e618c2a00135ed07c68af24ad1` |
+| `ci` | **PASS** | `ci-20261219T022354Z` | `4211f5def4103bbc3752bff14b0a70093a69247c859915ee08eea1bf14276f22` | `3e51af3fe694f61a05e4a8abfab6ad18d4d805d13fa3c3a1f8b54080a36cecac` | `c00a178b2e94218200b2c4360b3eb1c290e4cb6f1ed05027b9315a7fc315e54e` |
+| `full` (3 rounds) | **FAIL (0/3 rounds)** | `full-20261219T023151Z` | `b7128d2a85a5089af440369fe61881cbd8f9f786bf5abafcd0f0462ff9afee6b` | `3f9ec08c95454dba47aee73bedf54f7aba3e5e0225f87edae17bfe1987c36cb2` | `ae32f9812e0aeb40d1533fec7176731228389eadeeb2383a6372c9da145bd2b5` |
+
+- `smoke`: 750/750 legal, 0 5xx, interactive p50/p95/p99 1.56/23.92/27.49 ms,
+  audit p95/p99 10.95/11.84 ms, audit 2,000/2,000 accepted verified, resources
+  and cleanup PASS, `/data` temp 28,797 B, total local peak 66,609,858 B.
+- `ci`: 29,983 measured legal requests (18 legal post-window drained/excluded),
+  success 1.000000, throughput 249.86 req/s (target ≥247.50), audit 187,500
+  accepted unique verified (1,247.92 events/s, target ≥1,237.50), interactive
+  p50/p95/p99 10.56/169.45/399.56 ms, audit p95/p99 274.41/681.85 ms, ETag
+  304/200 8197/8197 and 4870/4870 with bundle-1→bundle-2 change PASS; resources
+  PASS (Postgres 3.99/4 cores, CA 2.39/4, harness 1.27/2, mocks 0.19/1; PG
+  data+WAL 1.62 GB/2 GiB, temp 959 KB/512 MiB, total 1.63 GB/2.5 GiB, free
+  42.4 GB), cleanup PASS.
+- **`full` FAIL 0/3 on tuned `/data`.** Each round measured 300 s at the fixed
+  1,000 req/s + 5,000 audit events/s profile; thresholds unchanged:
+  - R1: success 0.8297 (247,913/298,786 legal), 826.38 req/s, audit 4,993.33
+    events/s, interactive p95/p99 2,276/3,836 ms, audit p95/p99 2,061/2,892 ms,
+    audit accepted 1,797,500/1,800,000 (5 receipt errors, 2,500 events/5 batches
+    missing, export incomplete). Resources FAIL: reported CA peak 8.507/4,
+    harness 2.344/2, Postgres data+WAL 7.74 GB/4 GiB, total 7.75 GB/5 GiB.
+  - R2: success 0.8078 (241,321/298,727), 803.77 req/s, audit 4,882.82
+    events/s, interactive p95/p99 2,480/4,790 ms, audit p95/p99 2,239/3,877 ms,
+    accepted 1,793,500/1,800,000 (13 receipt errors, 6,000 events/12 batches
+    missing). Resources FAIL: PG 4.242/4, harness 2.121/2, storage 7.73 GB/4
+    GiB and 7.74 GB/5 GiB.
+  - R3: success 0.8225 (245,491/298,461), 818.30 req/s, audit 4,848.33
+    events/s, interactive p95/p99 2,430/4,161 ms, audit p95/p99 2,097/3,221 ms,
+    accepted 1,771,500/1,791,000 (57 receipt errors, 19,000 events/38 batches
+    missing). Resources FAIL: PG 5.510/4, CA 4.584/4, mocks 1.306/1, harness
+    2.871/2, storage 7.64 GB/4 GiB and 7.65 GB/5 GiB.
+  - Round report hashes: `round-1/report.json`
+    `ae32f9812e0aeb40d1533fec7176731228389eadeeb2383a6372c9da145bd2b5`,
+    `round-2/report.json`
+    `84e77aac43e4f3ae4149ec202e99fa7c0678e091b41a46a5da5329c0d2a2298a`,
+    `round-3/report.json`
+    `370cee800f20cd2a28bceb45f9e2f1ddd4b76711949576caa0cb61f7f6e99e4d`;
+    archives `round-1/archive.json`
+    `fd82628d69188691d36c779ec61424f632e379562354bd265454f04a4a52feb9`,
+    `round-2/archive.json`
+    `23db1ba83305aa9925071104708f773807c6e00f67cf5ea6ec08689ff62c2cb4`,
+    `round-3/archive.json`
+    `1bdf8653bb31df4e540908dd80f5c1e9e75b93f9802bfb320235a8418f4f92a7`.
+  - Failure pattern and residual blockers: all non-mutating GET endpoints
+    remained legal (p95 ~290–600 ms) while `POST /v1/certificates` (auto-sign
+    create) and `POST /v1/approvals/{id}/decision` timed out/canceled
+    (~5 s client deadline; status 0, no 5xx), producing `mark request
+    issued/failed: context canceled` and `scheduler_queue_full` warmup failures;
+    Postgres logs show transactions queued on `audit_chain ... FOR UPDATE` and
+    canceled during the audit-batch/outbox-link critical section. At 5,000
+    audit events/s the 4-CPU CA and 4-CPU Postgres budgets saturate (audit
+    batch requests p50 ~0.9 s), starving the serialized outbox chain linker that
+    mutation transactions wait on, so legal success/latency/throughput and audit
+    batch delivery fail. Separately, full-round Postgres data+WAL peaked
+    ~7.6–7.7 GB against the 4 GiB budget (after cleanup DB size drops to
+    ~90 MB) and `/data` ZFS checkpoints during each 15–38-minute export/verify
+    phase logged 445–618 s write time per ~1.1 GB, far outside the reference
+    ext4 SSD behavior. Cleanup passed every round (container/workdir removed,
+    0 leftover processes, local staging removed, vacuum/checkpoint, evidence
+    retained on `/data`); the full profile is **not** a baseline pass and the
+    performance baseline remains NOT met pending further CA/Postgres hot-path
+    and chain-contention remediation plus an adequate reference-storage run.
 
 Historical pre-review artifacts (superseded by the reviewed runs below; kept
 for traceability):
@@ -457,9 +531,10 @@ Post-review reviewed evidence on NAS:
   incomplete), harness peak CPU 2.354 cores over the 2.0-core budget, cleanup
   PASS. This is a threshold failure (the report records reference hardware
   with no hardware deviations); it is not a baseline pass.
-- Release full profile: **not run**; pending T156 and the idle reference
-  12C/8 GiB/no-swap environment (3 measured rounds). Do not claim the capacity
-  baseline is met until a reviewed full profile passes and is archived.
+- Historical release full-profile note: T154/T156 had not produced a passing
+  full profile; the T157 full profile above ran 3 rounds on `/data` and FAILED
+  0/3. Do not claim the capacity baseline is met until a reviewed full profile
+  passes on an adequate reference environment and is archived.
 
 ## Performance-sensitive rerun rule
 
