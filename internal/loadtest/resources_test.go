@@ -14,6 +14,19 @@ import (
 	"time"
 )
 
+func sleepComponentSpec(t *testing.T, name string) ComponentSpec {
+	t.Helper()
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+	return ComponentSpec{Name: name, PIDs: []int{cmd.Process.Pid}}
+}
+
 func TestParseComponentSpec(t *testing.T) {
 	spec, err := ParseComponentSpec("mocks=pid:123,456")
 	if err != nil {
@@ -40,7 +53,7 @@ func TestResourceSamplerMeasuresSelfAndStorage(t *testing.T) {
 	sampler := NewResourceSampler(profile, []ComponentSpec{
 		{Name: "postgres", Self: true},
 		{Name: "ca", Self: true},
-		{Name: "mocks", Self: true},
+		sleepComponentSpec(t, "mocks"),
 		{Name: "harness", Self: true},
 	}, StorageConfig{PostgresDataDir: dir, TempDirs: []string{dir}, FreeSpacePath: dir})
 	if err := sampler.Start(context.Background()); err != nil {
@@ -307,7 +320,7 @@ func TestResourceSamplerUsesContainerPostgresDataAndFailsClosed(t *testing.T) {
 	components := []ComponentSpec{
 		{Name: "postgres", Self: true},
 		{Name: "ca", Self: true},
-		{Name: "mocks", Self: true},
+		sleepComponentSpec(t, "mocks"),
 		{Name: "harness", Self: true},
 	}
 
@@ -544,7 +557,7 @@ func TestResourceSamplerBlockingStorageProbeDoesNotStallMonitorSampling(t *testi
 	dir := t.TempDir()
 	sampler := NewResourceSampler(profile, []ComponentSpec{
 		{Name: "postgres", Self: true}, {Name: "ca", Self: true},
-		{Name: "mocks", Self: true}, {Name: "harness", Self: true},
+		sleepComponentSpec(t, "mocks"), {Name: "harness", Self: true},
 	}, StorageConfig{PostgresDataContainer: "pg-test", FreeSpacePath: dir})
 	sampler.sampleEvery = 20 * time.Millisecond
 	sampler.storageEvery = 10 * time.Millisecond

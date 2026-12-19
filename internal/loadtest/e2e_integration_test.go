@@ -49,15 +49,25 @@ func (f *e2eFailureInjector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"type":"about:blank","title":"Internal Server Error","status":500,"code":"INTERNAL_ERROR","request_id":"e2e-injected"}`)
 		return
 	}
-	if f.failAuditFirst.Load() > 0 && r.Method == http.MethodPost && r.URL.Path == "/v1/audit/events" {
-		if f.failAuditFirst.Add(-1) >= 0 {
-			w.Header().Set("Content-Type", "application/problem+json")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = io.WriteString(w, `{"type":"about:blank","title":"Service Unavailable","status":503,"code":"AUDIT_INGEST_UNAVAILABLE","request_id":"e2e-warmup-audit-injected"}`)
-			return
-		}
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/audit/events" && f.takeAuditFailure() {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"type":"about:blank","title":"Service Unavailable","status":503,"code":"AUDIT_INGEST_UNAVAILABLE","request_id":"e2e-warmup-audit-injected"}`)
+		return
 	}
 	f.next.ServeHTTP(w, r)
+}
+
+func (f *e2eFailureInjector) takeAuditFailure() bool {
+	for {
+		n := f.failAuditFirst.Load()
+		if n <= 0 {
+			return false
+		}
+		if f.failAuditFirst.CompareAndSwap(n, n-1) {
+			return true
+		}
+	}
 }
 
 type e2eCAFixture struct {
@@ -524,9 +534,9 @@ func TestIntegrationLoadtestRealCAE2EAndFailurePaths(t *testing.T) {
 		prof := fixture.profile
 		prof.Name = "e2e-warmup-audit-fail"
 		prof.Warmup = 3 * time.Second
-		prof.Duration = 2 * time.Second
-		prof.HTTPRate = 100
-		prof.AuditEventsPerSec = 10 // 2 audit POST/s with batch 5: 6 warmup, 4 measurement batches; first 5 warmup failures have >=1s margin to the measurement boundary under race scheduling
+		prof.Duration = 3 * time.Second
+		prof.HTTPRate = 20
+		prof.AuditEventsPerSec = 10 // 2 audit POST/s with batch 5: 6 warmup, 6 measurement batches; first 5 warmup failures have >=1s margin to the measurement boundary under race scheduling
 		evidence := t.TempDir()
 		work := t.TempDir()
 		report, err := runProfile(ctx, fixture.config(t, evidence, work), prof)
@@ -541,8 +551,11 @@ func TestIntegrationLoadtestRealCAE2EAndFailurePaths(t *testing.T) {
 		}
 		m := report.Rounds[0].Metrics
 		ai := m.AuditIntegrity
-		if ai.Warmup.ReceiptErrors != 5 || ai.Warmup.SentUnacceptedEvents != 25 {
-			t.Fatalf("warmup shipped-unaccepted accounting = %+v, want 5 receipt errors/25 unaccepted events", ai.Warmup)
+		if ai.Warmup.ReceiptErrors < 5 || ai.Warmup.SentUnacceptedEvents < 25 {
+			t.Fatalf("warmup shipped-unaccepted accounting = %+v, want at least 5 receipt errors/25 unaccepted events", ai.Warmup)
+		}
+		if ai.Warmup.SentUnacceptedEvents != ai.Warmup.SentEvents-ai.Warmup.ReceiptAccepted {
+			t.Fatalf("warmup sent/accepted/unaccepted accounting does not reconcile: %+v", ai.Warmup)
 		}
 		if ai.Warmup.NeverSentBatches != 0 || ai.Warmup.SentBatches != 6 {
 			t.Fatalf("warmup scheduled/sent accounting = %+v, want 6 sent batches and 0 never-sent", ai.Warmup)

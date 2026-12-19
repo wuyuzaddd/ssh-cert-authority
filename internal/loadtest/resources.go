@@ -782,10 +782,7 @@ func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss ui
 			return "cgroup", usage, mem, oom, restarted, physicalCap, readAt
 		}
 	}
-	before := time.Now()
-	cpuValue, mode, rssSum, ok := collectProcTree(alive)
-	after := time.Now()
-	readAt = before.Add(after.Sub(before) / 2)
+	cpuValue, mode, rssSum, ok, readAt := collectProcTree(alive)
 	if !ok && len(alive) == 0 {
 		return "", 0, 0, false, true, physicalCap, readAt
 	}
@@ -953,12 +950,14 @@ type procInfo struct {
 	rss   uint64
 }
 
-func collectProcTree(roots []int) (cpu uint64, mode string, rssTotal uint64, ok bool) {
-	var totalTicks, totalNanos, totalRSS uint64
-	allNanos := true
+func collectProcTree(roots []int) (cpu uint64, mode string, rssTotal uint64, ok bool, readAt time.Time) {
+	// Discover the process tree first (including children forked from any
+	// runtime thread), without reading CPU counters. The potentially slow
+	// /proc task/children scan must not widen or skew the counter-read
+	// timestamp window.
 	visited := make(map[int]bool)
 	queue := append([]int(nil), roots...)
-	anyAlive := false
+	var pids []int
 	for len(queue) > 0 {
 		pid := queue[0]
 		queue = queue[1:]
@@ -966,22 +965,10 @@ func collectProcTree(roots []int) (cpu uint64, mode string, rssTotal uint64, ok 
 			continue
 		}
 		visited[pid] = true
-		info, ok := readProcInfo(pid)
-		if !ok {
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); err != nil {
 			continue
 		}
-		anyAlive = true
-		totalTicks += info.ticks
-		totalRSS += info.rss
-		if nanos, ok := readProcCPUNs(pid); ok {
-			totalNanos += nanos
-		} else {
-			allNanos = false
-		}
-		// Read the children of every thread in the thread group: os/exec may
-		// fork from a non-leader Go runtime thread, so only the leader's
-		// children file would miss spawned helpers. Scanning task entries is
-		// still bounded to the monitored process tree instead of all /proc.
+		pids = append(pids, pid)
 		threads, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
 		if err != nil {
 			continue
@@ -1002,50 +989,33 @@ func collectProcTree(roots []int) (cpu uint64, mode string, rssTotal uint64, ok 
 			}
 		}
 	}
+	if len(pids) == 0 {
+		return 0, "", 0, false, time.Time{}
+	}
+	// Read the process-wide /proc/<pid>/stat aggregate counters back-to-back
+	// between two monotonic timestamps; the midpoint is the counter read
+	// instant. utime+stime covers all threads in one file (no per-thread read
+	// skew), and with the >=1s rolling window its 10ms jiffy quantization
+	// cannot manufacture impossible multi-core peaks. Raw values stay
+	// unclamped for budget evaluation.
+	before := time.Now()
+	var totalTicks, totalRSS uint64
+	anyAlive := false
+	for _, pid := range pids {
+		info, alive := readProcInfo(pid)
+		if !alive {
+			continue
+		}
+		anyAlive = true
+		totalTicks += info.ticks
+		totalRSS += info.rss
+	}
+	after := time.Now()
+	readAt = before.Add(after.Sub(before) / 2)
 	if !anyAlive {
-		return 0, "", 0, false
+		return 0, "", 0, false, readAt
 	}
-	if allNanos {
-		return totalNanos, "proc_ns", totalRSS, true
-	}
-	return totalTicks, "proc", totalRSS, true
-}
-
-// readProcCPUNs sums the nanosecond scheduler runtime of every thread in one
-// process. /proc/<pid>/stat reports user+system time in 10 ms jiffies, which
-// can over-report a four-core or two-core component at a 500 ms sample by
-// ~1-2% at the budget boundary; schedstat is high-resolution and avoids that
-// quantization false positive.
-func readProcCPUNs(pid int) (uint64, bool) {
-	tasks, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
-	if err != nil || len(tasks) == 0 {
-		return 0, false
-	}
-	var total uint64
-	read := 0
-	for _, task := range tasks {
-		if !task.IsDir() {
-			continue
-		}
-		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/schedstat", pid, task.Name()))
-		if err != nil {
-			continue
-		}
-		fields := strings.Fields(string(data))
-		if len(fields) == 0 {
-			continue
-		}
-		nanos, err := strconv.ParseUint(fields[0], 10, 64)
-		if err != nil {
-			continue
-		}
-		total += nanos
-		read++
-	}
-	if read == 0 {
-		return 0, false
-	}
-	return total, true
+	return totalTicks, "proc", totalRSS, true, readAt
 }
 
 func readProcInfo(pid int) (procInfo, bool) {
