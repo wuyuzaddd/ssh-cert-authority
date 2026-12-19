@@ -583,6 +583,51 @@ contract-v1.5.2 staged-profile capacity pass. T160 smoke/stage0 evidence (on
 `/data`) and T164 staged acceptance (S0→S1→S2; S3 only after S2 + user
 confirmation) are tracked separately below/issue `wuyuzaddd/ssh-ca-center#180`.
 
+#### T160 harness/profile validation evidence on `/data` (commit `3cb77050390cddcc5c040d3d792a3b4ab48ea7c8`)
+
+Host: 12 vCPU, 8192 MiB RAM, swap 0, `meets_reference=true`; `/data` is the
+40 GiB ZFS tuned local volume (recorded environment/storage deviation; no
+thresholds/budgets relaxed). Work/evidence used the tuned local `/data`
+defaults; both runs finalized with `postgres_container_removed=true`,
+`workdir_removed=true`, `leftover_processes=0` and `/data` free reserve well
+above 2 GiB. Runs are at the T160 implementation commit listed above; the T157
+full/smoke/CI artifacts below predate T160 and are historical only.
+
+| Profile | Result | Evidence directory on `/data/sshca-loadtest/evidence/` | `report.json` SHA-256 | `summary.txt` SHA-256 | `round-1/archive.json` SHA-256 |
+|---|---|---|---|---|---|
+| `smoke` | **PASS** | `t160-smoke-20261219T080954Z` | `9ad1a7f89bbc46f9caf42b864b21ee8adfe80362dc4a143f54501389282c27e4` | `ee884b3f1ae086b98946ea81867ecca44c11a8046d94b1301e8feb72a3d37c66` | `398d439ab372f83320b8b0f840742a1a913031ba59145e109e7d17d135b48323` |
+| `stage0-5k` | **FAIL (latency findings only)** | `t160-stage0-5k-20261219T081047Z` | `f2ca071d40715eec83b133f7f772ffaeb22d16d648d73fa7cb47a5d1f181b7b0` | `e28e74df75959fd97f00ae072277352219e2c98afcd0509b5d513879a872539a` | `6a057a099d8fe24133b102e7585a05784262093ca3fb747d4eca96a6bd889d24` |
+
+- `smoke`: 750/750 legal, 0 5xx, interactive p50/p95/p99
+  6.66/87.48/145.93 ms, audit p95/p99 96.64/96.86 ms, audit 2,000/2,000
+  accepted verified; measurement accounting scheduled 30/1,500, sent 30/1,500,
+  accepted 1,500, never-sent 0, errors 0; warmup accounting separate
+  (10/500 accepted); ETag 304 201/201, 200 119/119 with bundle-1→bundle-2
+  change; `request_flow` all endpoints has `dropped=0`, no dispatch_timeout;
+  measurement-window resources passed (Postgres 0.94/4 cores 133 MiB/3 GiB,
+  CA 0.55/4 37 MiB/1.5 GiB, mocks 0.02/1 18 MiB/0.5 GiB, harness
+  0.28/2 53 MiB/1.5 GiB; warmup/export/cleanup peaks reported separately);
+  storage 66.6 MB/512 MiB peak, free 39.9 GB; cleanup PASS.
+- `stage0-5k` evidence (1 round, 30 s warmup / 120 s measure, 5k devices,
+  250 req/s target): legal success **1.000000** (29,975/29,975), 0 unexpected
+  5xx, throughput **249.79 req/s** (target ≥247.5), audit throughput
+  **1,250.00 events/s** (target ≥1,237.5), ETag/304 8,280/8,280 and
+  4,920/4,920 with bundle change, audit measurement 300 batches/150,000
+  events sent = accepted, 0 duplicate/rejected/receipt errors/never-sent,
+  export/WORM chain verified (740 files), cleanup PASS. **Findings:**
+  `LATENCY_INTERACTIVE_P95` (p95 276.63 ms >250), `LATENCY_INTERACTIVE_P99`
+  (p99 689.06 ms >500), `LATENCY_AUDIT_P95` (557.72 ms >500); audit p99
+  834.39 ms. No harness/scheduler artifact was observed: all error_counts
+  empty, `request_flow` dropped=0/dispatch_timeout=0 across endpoints,
+  dispatch lag avg ~1–2 ms (max under ~110 ms), 25 post-window completions
+  excluded; measurement-window resources passed (Postgres 3.93/4 cores 819 MiB/3 GiB, CA 2.18/4 108 MiB/1.5 GiB, mocks 0.17/1
+  26 MiB/0.5 GiB, harness 1.01/2 143 MiB/1.5 GiB; storage Postgres 1.41 GB/
+  4 GiB, temp 0.97 MB/1 GiB, total 1.41 GB/5 GiB, free 39.58 GB). This is a
+  genuine stage threshold FAIL on this branch/base commit (not a contract
+  staged acceptance pass); T164 stage acceptance remains pending, and the
+  remaining server/lock performance tickets and/or further remediation must be
+  evaluated before S0/S1/S2 can pass.
+
 #### T157 remediation evidence on `/data` (commit `37c663ab26186b8f07a000c73e041f890e91f3cd`)
 
 Host: 12 vCPU (allowed `0-7,9-12`), 8192 MiB RAM, swap 0, `meets_reference=true`;

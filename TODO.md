@@ -288,9 +288,22 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   warmup audit leakage, failure aggregation/sample bounds, audit accounting/
   report JSON. Verified locally: full `scripts/agent-test.sh ./...` with
   isolated Postgres, `scripts/agent-test.sh -race -count=5
-  ./internal/loadtest/...`, and `/data` smoke/stage0 evidence (see
-  docs/performance-testing.md T160 evidence section). Staged S0–S4/S2
-  acceptance remains T164; legacy 200k `full` is a non-blocking stretch.
+  ./internal/loadtest/...`, and `/data` evidence at commit
+  `3cb77050390cddcc5c040d3d792a3b4ab48ea7c8`:
+  `t160-smoke-20261219T080954Z` **PASS** (`report.json` SHA-256
+  `9ad1a7f89bbc46f9caf42b864b21ee8adfe80362dc4a143f54501389282c27e4`), and
+  `t160-stage0-5k-20261219T081047Z` **FAIL latency thresholds only**
+  (`report.json` SHA-256
+  `f2ca071d40715eec83b133f7f772ffaeb22d16d648d73fa7cb47a5d1f181b7b0`:
+  success 1.0, 0 5xx, 249.79 req/s, 1,250 events/s, audit 150k/150k verified,
+  resources/cleanup PASS, no dispatch_timeout/dropped; p95/p99 276.63/689.06
+  ms >250/500 and audit p95 557.72 ms >500; see docs/performance-testing.md
+  T160 evidence section). Staged S0–S4/S2 acceptance remains T164; legacy
+  200k `full` is a non-blocking stretch. Fail-before baseline `ad4f7a4` probes
+  failed profile stages/CI, warmup audit leakage, failure-sample starvation,
+  `scheduler_queue_full` drops (50 samples) and sampler 23.38/12-core
+  overreport; pass-after targeted tests green (logs
+  `/tmp/opencode/t160-fail-before.log` and `t160-pass-after.log`).
   (2026-12-19 T160)
 - [ ] **Audit batch performance remediation (S13-fix-1 / T157)** —
   Implemented bulk audit ingest/outbox-link/query-canonicalization/harness
