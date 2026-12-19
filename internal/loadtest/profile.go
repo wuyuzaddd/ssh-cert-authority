@@ -35,9 +35,9 @@ var Endpoints = []Endpoint{
 	EndpointAudit,
 }
 
-// BenchmarkProfile is the fixed profile definition modeled on
-// contract-v1.5.2 docs/performance-baseline.md (staged S0-S4 profile
-// alignment is tracked by T160).
+// BenchmarkProfile is the fixed profile definition mirrored from
+// contract-v1.5.2 docs/performance-baseline.md (staged S0-S4, CI 50k and
+// PR smoke profiles).
 type BenchmarkProfile struct {
 	Name              string
 	Devices           int
@@ -93,9 +93,8 @@ type Budgets struct {
 	FreeSpaceMinBytes    uint64
 }
 
-// ProfileSpec returns the fixed profile by name. The numeric values remain the
-// pre-T158 baseline set (staged S0-S4 alignment tracked by T160) and are
-// reported against contract-v1.5.2 docs/performance-baseline.md; they are not
+// ProfileSpec returns the fixed profile by name. The numeric values are
+// reported against contract-v1.5.2 docs/performance-baseline.md and are not
 // tunable.
 func ProfileSpec(name string) (BenchmarkProfile, error) {
 	baseThresholds := Thresholds{
@@ -133,6 +132,15 @@ func ProfileSpec(name string) (BenchmarkProfile, error) {
 		EndpointKRL:      4,
 		EndpointAudit:    1,
 	}
+	localBudgets := componentBudgets
+	localBudgets.PostgresDataMaxBytes = 4 << 30
+	localBudgets.TempMaxBytes = 1 << 30
+	localBudgets.LocalPeakBytes = 5 << 30
+
+	ciBudgets := componentBudgets
+	ciBudgets.PostgresDataMaxBytes = 2 << 30
+	ciBudgets.TempMaxBytes = 512 << 20
+
 	switch name {
 	case "smoke":
 		thresholds := baseThresholds
@@ -155,39 +163,46 @@ func ProfileSpec(name string) (BenchmarkProfile, error) {
 			BaselineDocument: "docs/performance-baseline.md",
 			BaselineContract: "contract-v1.5.2", Smoke: true,
 		}, nil
+	case "stage0-5k":
+		return stagedProfile("stage0-5k", 5000, 500, 250, 250, 1250, 30*time.Second, 120*time.Second, 1, baseThresholds, localBudgets, weights), nil
+	case "stage1-20k":
+		return stagedProfile("stage1-20k", 20000, 2000, 1000, 500, 2500, 30*time.Second, 120*time.Second, 1, baseThresholds, localBudgets, weights), nil
+	case "stage2-50k":
+		return stagedProfile("stage2-50k", 50000, 5000, 2500, 1000, 5000, 60*time.Second, 300*time.Second, 3, baseThresholds, localBudgets, weights), nil
+	case "stage3-100k":
+		return stagedProfile("stage3-100k", 100000, 10000, 5000, 1000, 5000, 60*time.Second, 300*time.Second, 3, baseThresholds, localBudgets, weights), nil
 	case "ci":
+		// Baseline §2.2: CI scale profile is 50k devices at 250 req/s and
+		// 1,250 audit events/s with batch size 500 (§4 thresholds unchanged).
 		thresholds := baseThresholds
 		thresholds.MinHTTPRate = 250 * 0.99
 		thresholds.MinAuditEventRate = 1250 * 0.99
-		b := componentBudgets
-		b.PostgresDataMaxBytes = 2 << 30
-		b.TempMaxBytes = 512 << 20
-		return BenchmarkProfile{
-			Name: "ci", Devices: 200000, Subjects: 20000, Targets: 10000,
-			HTTPRate: 250, Warmup: 30 * time.Second, Duration: 120 * time.Second,
-			Rounds: 1, AuditBatchSize: 250, AuditEventsPerSec: 1250,
-			Weights: weights, Thresholds: thresholds, Budgets: b,
-			BaselineDocument: "docs/performance-baseline.md",
-			BaselineContract: "contract-v1.5.2", Smoke: false,
-		}, nil
+		return stagedProfile("ci", 50000, 5000, 2500, 250, 1250, 30*time.Second, 120*time.Second, 1, thresholds, ciBudgets, weights), nil
 	case "full":
 		thresholds := baseThresholds
 		thresholds.MinHTTPRate = 1000 * 0.99
 		thresholds.MinAuditEventRate = 5000 * 0.99
-		b := componentBudgets
-		b.PostgresDataMaxBytes = 4 << 30
-		b.TempMaxBytes = 1 << 30
-		b.LocalPeakBytes = 5 << 30
-		return BenchmarkProfile{
-			Name: "full", Devices: 200000, Subjects: 20000, Targets: 10000,
-			HTTPRate: 1000, Warmup: 60 * time.Second, Duration: 300 * time.Second,
-			Rounds: 3, AuditBatchSize: 500, AuditEventsPerSec: 5000,
-			Weights: weights, Thresholds: thresholds, Budgets: b,
-			BaselineDocument: "docs/performance-baseline.md",
-			BaselineContract: "contract-v1.5.2", Smoke: false,
-		}, nil
+		return stagedProfile("full", 200000, 20000, 10000, 1000, 5000, 60*time.Second, 300*time.Second, 3, thresholds, localBudgets, weights), nil
 	default:
-		return BenchmarkProfile{}, fmt.Errorf("unknown load profile %q (want smoke, ci or full)", name)
+		return BenchmarkProfile{}, fmt.Errorf("unknown load profile %q (want smoke, stage0-5k, stage1-20k, stage2-50k, stage3-100k, ci or full)", name)
+	}
+}
+
+// stagedProfile builds one fixed S0-S4/CI/full profile entry. All staged
+// profiles use the fixed §2.1 endpoint weights and batch size 500 (smoke keeps
+// its §2.3 50-event batch); thresholds and budgets are owned by §4/§1.2.
+func stagedProfile(name string, devices, subjects, targets int, httpRate, auditRate float64,
+	warmup, duration time.Duration, rounds int, thresholds Thresholds, budgets Budgets,
+	weights map[Endpoint]float64) BenchmarkProfile {
+	thresholds.MinHTTPRate = httpRate * 0.99
+	thresholds.MinAuditEventRate = auditRate * 0.99
+	return BenchmarkProfile{
+		Name: name, Devices: devices, Subjects: subjects, Targets: targets,
+		HTTPRate: httpRate, Warmup: warmup, Duration: duration, Rounds: rounds,
+		AuditBatchSize: 500, AuditEventsPerSec: auditRate,
+		Weights: weights, Thresholds: thresholds, Budgets: budgets,
+		BaselineDocument: "docs/performance-baseline.md",
+		BaselineContract: "contract-v1.5.2",
 	}
 }
 

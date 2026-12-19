@@ -206,8 +206,9 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
 - [ ] **Load harness and performance acceptance (S13/T154)** —
   Implementation delivered: `cmd/ca-loadtest` + `internal/loadtest` +
   `scripts/loadtest.sh` drive the real CA over HTTPS/mTLS with deterministic
-  bulk seeding and the pre-T160 `smoke`/`ci`/`full` profiles (staged S0–S4/CI 50k
-  alignment pending T160; mixed workload, audit batches ≤500,
+  bulk seeding and the contract-v1.5.2 staged profiles (`smoke`,
+  `stage0-5k`, `stage1-20k`, `stage2-50k`, `stage3-100k`, CI 50k `ci`;
+  T160 aligned the profile table, mixed workload, audit batches ≤500,
   controlled bundle ETag change via external `ca-admin`, bundle/KRL/status
   conditional requests, pending 200 snapshot requests), streamed WORM export
   verification via the shared `worm.VerifyDirectoryFromWithKeys` verifier plus
@@ -215,15 +216,15 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   per-round WORM/report/sliced-log archives, local staging/transient cleanup,
   environment/hardware-deviation reporting, and external HTTP/mTLS E2E +
   failure-path tests. PR CI runs the lightweight smoke workflow on every PR and
-  the real CA E2E job; the CI workflow currently runs the pre-T160 200k
-  medium-load `ci` profile (staged 50k lands in T160);
+  the real CA E2E job; the CI workflow runs the contract §2.2 50k
+  medium-load `ci` profile;
   local/release runbook is `docs/performance-testing.md` (local non-CI
   work/evidence default to the tuned local `/data` volume; CI uploads evidence
   artifacts; explicit off-volume paths are recorded in `report.notes`; no NAS
-  fallback; Postgres/WAL local; staged S0–S4 alignment pending T160).
+  fallback; Postgres/WAL local; T160 measurement-correctness fixes in place).
   **Status: performance baseline NOT met — historical CI-scale FAIL; T157 full
-  profile on `/data` FAIL 0/3; contract-v1.5.2 staged S0–S4/S2 50k alignment is
-  pending T160/T164 (current harness profiles remain pre-T158).** Historical
+  profile on `/data` FAIL 0/3; staged S0–S4/S2 50k acceptance execution and
+  stage reports remain pending T164.** Historical
   pre-review artifacts: smoke PASS at
   `5c92cfa5b9ff5830e8d81ad6f6f9b55720dff917`
   (`/mnt/sshca-nas/tmp/sshca-s13/T154-smoke/report.json`, SHA-256
@@ -266,6 +267,31 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   archives sliced live logs with hashes, truncates/vacuums transient DB state
   and removes local staging, and shared runtime keys/logs are removed at run
   exit). (2026-12-16 T154)
+- [ ] **Staged harness profiles and measurement-correctness fixes (S13-fix-4 / T160)** —
+  Implemented on `fix/t160-harness-staged-profiles`: contract-v1.5.2 staged
+  profiles `stage0-5k`/`stage1-20k`/`stage2-50k`/`stage3-100k`, CI 50k
+  `ci` profile (250 req/s, 1,250 events/s, batch 500, PG ≤2 GiB/temp ≤0.5 GiB),
+  unchanged `smoke`/legacy `full`, explicit endpoint-rate arithmetic; CPU/RSS
+  sampler timestamps anchored to read instant with ≥1 s rolling cumulative
+  windows, detected affinity/cgroup cap clamp, measurement-window-only
+  component budgets with warmup/post-window/export/cleanup phase reporting and
+  storage probe decoupled into its own goroutine; open-loop scheduler with
+  `ceil(rate * MaxRequestTimeout) + 64` bounded per-endpoint slots and explicit
+  `dispatch_timeout` failure classification (no silent `scheduler_queue_full`
+  drops, `request_flow.dropped == 0`); machine-readable
+  endpoint×phase×error-class error counts and bounded per-endpoint+phase
+  failure samples; explicit latency denominator; measurement-only audit
+  integrity/export assertions with separate warmup/post-window accounting and
+  distinct never-sent dispatch timeouts vs sent-unaccepted batches (ledger add
+  before HTTP); docs/runbook updated. Regression tests cover profile table,
+  sampler artifact/cap, blocking-storage isolation, scheduler capacity/drops,
+  warmup audit leakage, failure aggregation/sample bounds, audit accounting/
+  report JSON. Verified locally: full `scripts/agent-test.sh ./...` with
+  isolated Postgres, `scripts/agent-test.sh -race -count=5
+  ./internal/loadtest/...`, and `/data` smoke/stage0 evidence (see
+  docs/performance-testing.md T160 evidence section). Staged S0–S4/S2
+  acceptance remains T164; legacy 200k `full` is a non-blocking stretch.
+  (2026-12-19 T160)
 - [ ] **Audit batch performance remediation (S13-fix-1 / T157)** —
   Implemented bulk audit ingest/outbox-link/query-canonicalization/harness
   performance work on `fix/t157-s13-audit-batch-performance` with unchanged

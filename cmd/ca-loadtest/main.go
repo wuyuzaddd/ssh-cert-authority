@@ -1,14 +1,14 @@
 // Command ca-loadtest is the repeatable S13/T154 CA load harness.
 //
 // It drives the real CA service over HTTPS+mTLS, prepares the deterministic
-// dataset for the selected profile (current pre-T158 profiles seed 200k
-// devices for ci/full; staged S0–S4/CI 50k alignment is tracked by T160),
-// applies the fixed mixed workload and audit throughput, verifies the exported
-// audit hash chain/batch signatures and writes a machine-readable pass/fail
-// report with diagnostics. Reports pin contract-v1.5.2 as BaselineContract but
-// are not a claim that the staged profiles are implemented yet. It is normally
-// invoked through scripts/loadtest.sh, which starts the local Postgres/mock/CA
-// services.
+// dataset for the selected fixed profile (smoke, stage0-5k, stage1-20k,
+// stage2-50k, stage3-100k, ci 50k or legacy full 200k stretch), applies the
+// fixed mixed workload and audit throughput, verifies the exported audit hash
+// chain/batch signatures for the measurement window and writes a
+// machine-readable pass/fail report with diagnostics. Reports pin
+// contract-v1.5.2 as BaselineContract; staged acceptance remains T164. It is
+// normally invoked through scripts/loadtest.sh, which starts the local
+// Postgres/mock/CA services.
 package main
 
 import (
@@ -62,7 +62,7 @@ func run(args []string) int {
 
 func runLoad(args []string) int {
 	fs := flag.NewFlagSet("ca-loadtest run", flag.ContinueOnError)
-	profile := fs.String("profile", "smoke", "fixed profile: smoke | ci | full")
+	profile := fs.String("profile", "smoke", "fixed profile: smoke | stage0-5k | stage1-20k | stage2-50k | stage3-100k | ci | full")
 	rounds := fs.Int("rounds", 0, "override profile round count (local short run only; not release evidence)")
 	databaseURL := fs.String("database-url", os.Getenv("SSHCA_DATABASE_URL"), "Postgres DSN")
 	caURL := fs.String("ca-url", "", "CA base URL (https://127.0.0.1:port)")

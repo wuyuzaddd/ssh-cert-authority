@@ -85,6 +85,7 @@ type roundEngine struct {
 	manager         *devicetoken.Manager
 	stageDir        string
 	windowEnd       time.Time
+	sampler         *ResourceSampler
 	// Test seams: production leaves these nil and uses executeRequest /
 	// startControlledETagChange. They let engine tests drive slow-drain and
 	// controlled-change failure paths without internal service calls.
@@ -238,6 +239,9 @@ func (e *roundEngine) execute(ctx context.Context, endpoint Endpoint, phase Phas
 	}
 	if obs.CompletedAt.IsZero() {
 		obs.CompletedAt = time.Now().UTC()
+	}
+	if !obs.Legal && obs.Error != "" && obs.ErrorClass == "" {
+		obs.ErrorClass = inferObservationErrorClass(obs)
 	}
 	return obs
 }
@@ -612,8 +616,33 @@ func (e *roundEngine) recordTrustSpecific(endpoint Endpoint, conditional bool) {
 }
 
 func (e *roundEngine) recordAudit(phase Phase, completedAt time.Time, auditObs AuditObservation) {
+	if auditObs.ScheduledPhase == "" {
+		auditObs.ScheduledPhase = phase
+	}
 	auditObs.Phase = ClassifyCompletion(phase, completedAt, e.windowEnd)
 	e.collector.RecordAudit(auditObs)
+}
+
+func (e *roundEngine) recordObservation(obs Observation) {
+	obs.Phase = ClassifyCompletion(obs.Phase, obs.CompletedAt, e.windowEnd)
+	if !obs.Legal && obs.Error != "" && obs.ErrorClass == "" {
+		obs.ErrorClass = inferObservationErrorClass(obs)
+	}
+	e.collector.Record(obs)
+}
+
+func (e *roundEngine) recordDispatchTimeout(endpoint Endpoint, phase Phase, scheduledAt, completed time.Time, detail string) {
+	obs := Observation{
+		Endpoint: endpoint, Phase: phase, Status: 0, Duration: 0,
+		Error: "dispatch_timeout: " + detail, ErrorClass: ErrorClassDispatchTimeout,
+		CompletedAt: completed,
+	}
+	// Never-sent: classify the failure in flow/error aggregation and audit
+	// reconciliation, but do not add to the audit ledger or latency samples.
+	e.recordObservation(obs)
+	if endpoint == EndpointAudit {
+		e.collector.RecordAuditNeverSent(phase, e.spec.AuditBatchSize)
+	}
 }
 
 func (e *roundEngine) auditRequest(ctx context.Context, phase Phase) Observation {
@@ -624,14 +653,17 @@ func (e *roundEngine) auditRequest(ctx context.Context, phase Phase) Observation
 	payload, err := e.auditBuilders[idx].Build(seq, e.spec.AuditBatchSize, time.Now().UTC())
 	if err != nil {
 		completed := time.Now().UTC()
-		obs := Observation{Endpoint: EndpointAudit, Phase: phase, Duration: time.Since(start), Error: "build batch: " + err.Error(), CompletedAt: completed}
-		e.recordAudit(phase, completed, AuditObservation{ReceiptOK: false, Error: obs.Error})
+		obs := Observation{Endpoint: EndpointAudit, Phase: phase, Duration: time.Since(start), Error: "build batch: " + err.Error(), ErrorClass: ErrorClassHarness, CompletedAt: completed}
+		e.recordAudit(phase, completed, AuditObservation{ScheduledPhase: phase, Error: obs.Error, ErrorClass: ErrorClassHarness})
 		return obs
 	}
-	if err := e.ledger.Add(payload); err != nil {
+	// Add to the exact sent-event ledger before the HTTP attempt. Never-sent
+	// dispatch-timeout batches never reach this point; sent-unaccepted batches
+	// stay in the ledger so loss is detected for the measurement phase.
+	if err := e.ledger.Add(payload, phase); err != nil {
 		completed := time.Now().UTC()
-		obs := Observation{Endpoint: EndpointAudit, Phase: phase, Duration: time.Since(start), Error: "ledger add: " + err.Error(), CompletedAt: completed}
-		e.recordAudit(phase, completed, AuditObservation{ReceiptOK: false, Error: obs.Error})
+		obs := Observation{Endpoint: EndpointAudit, Phase: phase, Duration: time.Since(start), Error: "ledger add: " + err.Error(), ErrorClass: ErrorClassHarness, CompletedAt: completed}
+		e.recordAudit(phase, completed, AuditObservation{ScheduledPhase: phase, Error: obs.Error, ErrorClass: ErrorClassHarness})
 		return obs
 	}
 	idem := "load-audit-" + payload.BatchID
@@ -639,10 +671,12 @@ func (e *roundEngine) auditRequest(ctx context.Context, phase Phase) Observation
 	duration := time.Since(start)
 	completed := time.Now().UTC()
 	obs := Observation{Endpoint: EndpointAudit, Phase: phase, Status: status, Duration: duration, CompletedAt: completed}
-	auditObs := AuditObservation{SentEvents: len(payload.EventIDs), ReceiptOK: false}
+	auditObs := AuditObservation{ScheduledPhase: phase, Status: status, SentEvents: len(payload.EventIDs), ReceiptOK: false}
 	if reqErr != nil {
 		obs.Error = reqErr.Error()
+		obs.ErrorClass = inferObservationErrorClass(obs)
 		auditObs.Error = obs.Error
+		auditObs.ErrorClass = obs.ErrorClass
 		e.recordAudit(phase, completed, auditObs)
 		return obs
 	}
@@ -665,11 +699,15 @@ func (e *roundEngine) auditRequest(ctx context.Context, phase Phase) Observation
 	} else {
 		obs.Error = fmt.Sprintf("audit expected 202 accepted=%d, got status=%d body=%s", len(payload.EventIDs), status, truncateBody(body))
 		if status == http.StatusAccepted {
+			obs.ErrorClass = ErrorClassAuditReceipt
 			auditObs.Accepted = int64(receipt.Accepted)
 			auditObs.Duplicates = int64(receipt.Duplicates)
 			auditObs.Rejected = len(receipt.Rejected)
+		} else {
+			obs.ErrorClass = ErrorClassHTTPStatus
 		}
 		auditObs.Error = obs.Error
+		auditObs.ErrorClass = obs.ErrorClass
 	}
 	e.recordAudit(phase, completed, auditObs)
 	return obs
@@ -704,23 +742,27 @@ func (e *roundEngine) startControlledETagChange(ctx context.Context, changeAt ti
 	return done
 }
 
-func workerCount(endpoint Endpoint, rate float64) int {
-	// Open-loop concurrency headroom: up to one second of arrival rate for
-	// interactive endpoints (twice the 500 ms p99 threshold) and 1.5 seconds
-	// for audit batches (500 ms p95 / 1 s p99). A healthy run keeps queues
-	// near empty; an unhealthy service saturates workers/queues and fails the
-	// latency/success assertions rather than silently throttling the offered
-	// rate.
-	factor := 1.0
-	if endpoint == EndpointAudit {
-		factor = 1.5
+// schedulerSlotHeadroom is the bounded capacity added beyond the number of
+// arrivals that can legitimately be in flight for MaxRequestTimeout. A healthy
+// service never exhausts slots; a stalled service surfaces explicit
+// dispatch_timeout failures once the genuinely bounded capacity is full.
+const schedulerSlotHeadroom = 64
+
+// dispatchCapacity is the number of concurrent dispatch slots per endpoint.
+// It covers every arrival that can be waiting/in flight within one client
+// timeout (ceil(rate * MaxRequestTimeout)) plus bounded headroom, so an
+// endpoint with latency near the timeout is never silently dropped by harness
+// queue capacity before its own deadline.
+func dispatchCapacity(rate float64, maxRequestTimeout time.Duration) int {
+	if rate <= 0 {
+		return 0
 	}
-	n := int(math.Ceil(rate * factor))
+	if maxRequestTimeout <= 0 {
+		maxRequestTimeout = 5 * time.Second
+	}
+	n := int(math.Ceil(rate*maxRequestTimeout.Seconds())) + schedulerSlotHeadroom
 	if n < 4 {
 		n = 4
-	}
-	if n > 512 {
-		n = 512
 	}
 	return n
 }
@@ -740,6 +782,44 @@ func waitUntil(ctx context.Context, target time.Time) bool {
 	}
 }
 
+// dispatchArrival tries to acquire one bounded execution slot for an arrival.
+// It keeps the open-loop scheduler non-blocking: each arrival waits only until
+// its own request deadline; if no slot is available by then it is recorded as
+// an explicit dispatch_timeout failure (never a silent scheduler drop).
+func (e *roundEngine) dispatchArrival(runCtx context.Context, endpoint Endpoint, phase Phase,
+	scheduledAt time.Time, maxTimeout time.Duration, sem chan struct{}) {
+	deadline := scheduledAt.Add(maxTimeout)
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case sem <- struct{}{}:
+	case <-timer.C:
+		e.recordDispatchTimeout(endpoint, phase, scheduledAt, time.Now().UTC(),
+			"dispatch capacity exhausted before request deadline")
+		return
+	case <-runCtx.Done():
+		completed := time.Now().UTC()
+		detail := "dispatch capacity exhausted before request deadline"
+		if completed.Before(deadline) {
+			detail = "run context canceled while waiting for dispatch slot: " + runCtx.Err().Error()
+		}
+		e.recordDispatchTimeout(endpoint, phase, scheduledAt, completed, detail)
+		return
+	}
+	defer func() { <-sem }()
+	now := time.Now().UTC()
+	if now.After(deadline) {
+		e.recordDispatchTimeout(endpoint, phase, scheduledAt, now,
+			"capacity slot acquired after request deadline")
+		return
+	}
+	e.collector.RecordDispatchLag(endpoint, phase, now.Sub(scheduledAt))
+	reqCtx, cancelReq := context.WithDeadline(runCtx, deadline)
+	defer cancelReq()
+	obs := e.execute(reqCtx, endpoint, phase)
+	e.recordObservation(obs)
+}
+
 // runWorkload executes the warmup and measured profile. It returns the actual
 // measured-window elapsed seconds (used as the throughput denominator) and the
 // wall seconds including post-window drain. Requests completing after the fixed
@@ -753,22 +833,20 @@ func (e *roundEngine) runWorkload(ctx context.Context) (float64, float64, error)
 	warmupEnd := t0.Add(e.spec.Warmup)
 	windowEnd := warmupEnd.Add(e.spec.Duration)
 	e.windowEnd = windowEnd
+	if e.sampler != nil {
+		e.sampler.SetMeasureWindow(warmupEnd, windowEnd)
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	changeDone := e.startControlledETagChange(runCtx, warmupEnd.Add(e.spec.Duration/2))
-
-	recordWithPhase := func(obs Observation) {
-		obs.Phase = ClassifyCompletion(obs.Phase, obs.CompletedAt, e.windowEnd)
-		e.collector.Record(obs)
-	}
-	recordAuditWithPhase := func(obs AuditObservation, completedAt time.Time) {
-		obs.Phase = ClassifyCompletion(obs.Phase, completedAt, e.windowEnd)
-		e.collector.RecordAudit(obs)
+	maxTimeout := e.spec.Thresholds.MaxRequestTimeout
+	if maxTimeout <= 0 {
+		maxTimeout = 5 * time.Second
 	}
 
 	var schedulerWG sync.WaitGroup
-	var workerWG sync.WaitGroup
+	var arrivalWG sync.WaitGroup
 	for _, endpoint := range Endpoints {
 		rate := rates[endpoint]
 		if rate <= 0 {
@@ -779,57 +857,39 @@ func (e *roundEngine) runWorkload(ctx context.Context) (float64, float64, error)
 		if measureCount < 1 {
 			measureCount = 1
 		}
-		workers := workerCount(endpoint, rate)
-		queue := make(chan Phase, maxInt(64, workers*2))
-		for i := 0; i < workers; i++ {
-			workerWG.Add(1)
-			go func(endpoint Endpoint, queue <-chan Phase) {
-				defer workerWG.Done()
-				for phase := range queue {
-					if runCtx.Err() != nil {
-						completed := time.Now().UTC()
-						obs := Observation{Endpoint: endpoint, Phase: phase, Error: "measurement_drain_timeout", CompletedAt: completed}
-						recordWithPhase(obs)
-						if endpoint == EndpointAudit {
-							recordAuditWithPhase(AuditObservation{Phase: phase, ReceiptOK: false, Error: obs.Error}, completed)
-						}
-						continue
-					}
-					obs := e.execute(runCtx, endpoint, phase)
-					recordWithPhase(obs)
-				}
-			}(endpoint, queue)
-		}
+		e.collector.RecordOffered(endpoint, PhaseWarmup, warmupCount)
+		e.collector.RecordOffered(endpoint, PhaseMeasure, measureCount)
+		slots := dispatchCapacity(rate, maxTimeout)
+		sem := make(chan struct{}, slots)
 		schedulerWG.Add(1)
-		go func(endpoint Endpoint, rate float64, warmupCount, measureCount int, queue chan Phase) {
+		go func(endpoint Endpoint, rate float64, warmupCount, measureCount int, sem chan struct{}) {
 			defer schedulerWG.Done()
-			defer close(queue)
-			dispatch := func(count int, start time.Time, phase Phase) bool {
+			schedulePhase := func(count int, start time.Time, phase Phase) bool {
 				for i := 0; i < count; i++ {
 					target := start.Add(time.Duration(float64(i) / rate * float64(time.Second)))
 					if !waitUntil(runCtx, target) {
 						return false
 					}
-					select {
-					case queue <- phase:
-					case <-runCtx.Done():
+					if runCtx.Err() != nil {
 						return false
-					default:
-						completed := time.Now().UTC()
-						obs := Observation{Endpoint: endpoint, Phase: phase, Error: "scheduler_queue_full", CompletedAt: completed}
-						recordWithPhase(obs)
-						if endpoint == EndpointAudit {
-							recordAuditWithPhase(AuditObservation{Phase: phase, ReceiptOK: false, Error: obs.Error}, completed)
-						}
 					}
+					e.collector.RecordScheduled(endpoint, phase)
+					if endpoint == EndpointAudit {
+						e.collector.RecordAuditScheduled(phase, e.spec.AuditBatchSize)
+					}
+					arrivalWG.Add(1)
+					go func(scheduledAt time.Time, phase Phase) {
+						defer arrivalWG.Done()
+						e.dispatchArrival(runCtx, endpoint, phase, scheduledAt, maxTimeout, sem)
+					}(target, phase)
 				}
 				return true
 			}
-			if !dispatch(warmupCount, t0, PhaseWarmup) {
+			if !schedulePhase(warmupCount, t0, PhaseWarmup) {
 				return
 			}
-			dispatch(measureCount, warmupEnd, PhaseMeasure)
-		}(endpoint, rate, warmupCount, measureCount, queue)
+			schedulePhase(measureCount, warmupEnd, PhaseMeasure)
+		}(endpoint, rate, warmupCount, measureCount, sem)
 	}
 	// Schedulers finish dispatching at the end of the nominal measured window.
 	// Actual elapsed time is measured from the nominal warmup end to the later
@@ -845,27 +905,27 @@ func (e *roundEngine) runWorkload(ctx context.Context) (float64, float64, error)
 	if actualSeconds <= 0 {
 		actualSeconds = durationSeconds
 	}
-	workersDone := make(chan struct{})
+	arrivalsDone := make(chan struct{})
 	go func() {
-		workerWG.Wait()
-		close(workersDone)
+		arrivalWG.Wait()
+		close(arrivalsDone)
 	}()
-	drainTimeout := e.spec.Thresholds.MaxRequestTimeout
-	if drainTimeout <= 0 {
-		drainTimeout = 5 * time.Second
-	}
+	drainTimeout := maxTimeout + 100*time.Millisecond
 	select {
-	case <-workersDone:
+	case <-arrivalsDone:
 	case <-time.After(drainTimeout):
-		e.collector.AddDiagnostic("measurement drain exceeded %s; canceling in-flight/queued requests", drainTimeout)
+		e.collector.AddDiagnostic("measurement drain exceeded %s; canceling in-flight/waiting requests", drainTimeout)
 		cancel()
-		<-workersDone
+		<-arrivalsDone
 	}
 	<-changeDone
 	wallEnd := time.Now().UTC()
 	wallSeconds := wallEnd.Sub(warmupEnd).Seconds()
 	if wallSeconds > durationSeconds+1.0 {
 		e.collector.AddDiagnostic("measurement requests drained %.3fs past the %.1fs window", wallSeconds-durationSeconds, durationSeconds)
+	}
+	if schedulerDone.After(windowEnd) {
+		e.collector.AddDiagnostic("fixed-rate scheduler finished %.3fs after the measurement window", schedulerDone.Sub(windowEnd).Seconds())
 	}
 	return actualSeconds, wallSeconds, nil
 }

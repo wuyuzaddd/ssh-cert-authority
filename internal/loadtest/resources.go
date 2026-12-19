@@ -65,25 +65,67 @@ type StorageConfig struct {
 	FreeSpacePath         string
 }
 
+// Resource sampling phases. Component CPU/RSS budgets are evaluated only for
+// the fixed measurement window (warmup end through measure end); warmup,
+// post-window drain, export/verify and cleanup are reported separately.
+const (
+	ResourcePhaseWarmup     = "warmup"
+	ResourcePhaseMeasure    = "measure"
+	ResourcePhasePostWindow = "post_window"
+	ResourcePhaseExport     = "export_verify"
+	ResourcePhaseCleanup    = "cleanup"
+
+	// resourceMinCPUWindow is the minimum cumulative counter interval used to
+	// derive a CPU peak. Short sampling ticks or scheduler stalls can never make
+	// a single delta appear as an impossible core count.
+	resourceMinCPUWindow = time.Second
+)
+
+// PhaseResourceMetrics records sampled peaks in one resource phase.
+type PhaseResourceMetrics struct {
+	Samples      int     `json:"samples"`
+	PeakRSSBytes uint64  `json:"peak_rss_bytes"`
+	PeakCPUCores float64 `json:"peak_cpu_cores"`
+}
+
+// ResourceWindow records which wall-clock window governs the component
+// CPU/RSS budget assertions; everything outside it is reported separately.
+type ResourceWindow struct {
+	BudgetScope         string    `json:"budget_scope"`
+	MeasureStartedAt    time.Time `json:"measure_started_at,omitempty"`
+	MeasureEndedAt      time.Time `json:"measure_ended_at,omitempty"`
+	MeasureSeconds      float64   `json:"measure_seconds,omitempty"`
+	MinCPUWindowSeconds float64   `json:"min_cpu_window_seconds"`
+}
+
+type resourceSample struct {
+	at        time.Time
+	phase     string
+	cpu       uint64
+	mode      string
+	rss       uint64
+	oom       bool
+	restarted bool
+}
+
 type componentMonitor struct {
-	name       string
-	spec       ComponentSpec
-	maxCPU     float64
-	maxRSS     uint64
-	peakRSS    uint64
-	peakCPU    float64
-	lastCPU    uint64 // ticks for proc, microseconds for cgroup
-	lastAt     time.Time
-	lastMode   string // "proc" or "cgroup"
-	cgroupPath string
-	cgroupOOM0 uint64
-	samples    int
-	oom        bool
-	restarted  bool
+	name         string
+	spec         ComponentSpec
+	maxCPU       float64
+	maxRSS       uint64
+	cgroupPath   string
+	cgroupOOM0   uint64
+	oom          bool
+	restarted    bool
+	totalSamples int
+	physicalCap  float64
+	samples      []resourceSample
 }
 
 // ResourceSampler samples /proc (or a Docker cgroup for containerized
-// Postgres) and local-disk usage while a round runs.
+// Postgres) and local-disk usage while a round runs. Monitor sampling and
+// blocking storage probes run in separate goroutines so a slow `docker exec du`
+// cannot stall CPU/RSS sampling or distort its interval.
 type ResourceSampler struct {
 	profile        BenchmarkProfile
 	monitors       []*componentMonitor
@@ -91,13 +133,16 @@ type ResourceSampler struct {
 	mu             sync.Mutex
 	ctx            context.Context
 	cancel         context.CancelFunc
-	done           chan struct{}
+	wg             sync.WaitGroup
 	started        bool
 	stopped        bool
 	storageMetrics StorageMetrics
 	storageErrors  []string
 	sampleEvery    time.Duration
 	storageEvery   time.Duration
+	phase          string
+	measureStart   time.Time
+	measureEnd     time.Time
 }
 
 // Test seams for failure-path sampling tests. Production uses the OS calls.
@@ -122,6 +167,7 @@ func NewResourceSampler(profile BenchmarkProfile, specs []ComponentSpec, storage
 		profile: profile, storage: storage,
 		ctx: context.Background(), cancel: func() {},
 		sampleEvery: 500 * time.Millisecond, storageEvery: 2 * time.Second,
+		phase: ResourcePhaseWarmup,
 	}
 	for _, spec := range specs {
 		monitor := &componentMonitor{name: spec.Name, spec: spec}
@@ -144,6 +190,46 @@ func NewResourceSampler(profile BenchmarkProfile, specs []ComponentSpec, storage
 	return s
 }
 
+// SetMeasureWindow sets the fixed measurement window (warmup end -> measure
+// end). Component budget peaks are computed only from samples in this window
+// when set; warmup/drain/export/cleanup are reported separately.
+func (s *ResourceSampler) SetMeasureWindow(start, end time.Time) {
+	s.mu.Lock()
+	s.measureStart = start
+	s.measureEnd = end
+	s.mu.Unlock()
+}
+
+// SetPhase marks a named post-measurement phase (export/verify or cleanup) so
+// those samples are reported separately from the measurement window.
+func (s *ResourceSampler) SetPhase(phase string) {
+	s.mu.Lock()
+	s.phase = phase
+	s.mu.Unlock()
+}
+
+func (s *ResourceSampler) currentPhase(at time.Time) string {
+	s.mu.Lock()
+	phase, start, end := s.phase, s.measureStart, s.measureEnd
+	s.mu.Unlock()
+	if phase == ResourcePhaseExport || phase == ResourcePhaseCleanup {
+		return phase
+	}
+	if start.IsZero() || end.IsZero() {
+		// Before the workload publishes its measurement window (or in
+		// sampler-only unit tests) samples are provisional warmup; result()
+		// maps them into the measurement bucket when no window was ever set.
+		return ResourcePhaseWarmup
+	}
+	if at.Before(start) {
+		return ResourcePhaseWarmup
+	}
+	if at.After(end) {
+		return ResourcePhasePostWindow
+	}
+	return ResourcePhaseMeasure
+}
+
 // Start begins periodic sampling. It is an error to start twice.
 func (s *ResourceSampler) Start(parent context.Context) error {
 	if s.started {
@@ -151,29 +237,32 @@ func (s *ResourceSampler) Start(parent context.Context) error {
 	}
 	s.started = true
 	s.ctx, s.cancel = context.WithCancel(parent)
-	s.done = make(chan struct{})
-	s.sampleStorage()
-	for _, monitor := range s.monitors {
-		s.sampleMonitor(monitor)
-	}
+	s.sampleAllMonitors()
+	s.wg.Add(2)
 	go func() {
-		defer close(s.done)
+		defer s.wg.Done()
 		ticker := time.NewTicker(s.sampleEvery)
 		defer ticker.Stop()
-		lastStorage := time.Now()
 		for {
 			select {
 			case <-s.ctx.Done():
 				return
 			case <-ticker.C:
-				for _, monitor := range s.monitors {
-					s.sampleMonitor(monitor)
-				}
-				now := time.Now()
-				if now.Sub(lastStorage) >= s.storageEvery {
-					s.sampleStorage()
-					lastStorage = now
-				}
+				s.sampleAllMonitors()
+			}
+		}
+	}()
+	go func() {
+		defer s.wg.Done()
+		s.sampleStorage(s.ctx)
+		ticker := time.NewTicker(s.storageEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-ticker.C:
+				s.sampleStorage(s.ctx)
 			}
 		}
 	}()
@@ -191,42 +280,104 @@ func (s *ResourceSampler) Stop() *ResourceMetrics {
 	if s.cancel != nil {
 		s.cancel()
 	}
-	if s.done != nil {
-		<-s.done
-	}
-	for _, monitor := range s.monitors {
-		s.sampleMonitor(monitor)
-	}
-	s.sampleStorage()
+	s.wg.Wait()
+	s.sampleAllMonitors()
+	s.sampleStorage(context.Background())
 	s.stopped = true
 	return s.result()
 }
 
+func (s *ResourceSampler) sampleAllMonitors() {
+	for _, monitor := range s.monitors {
+		s.sampleMonitor(monitor)
+	}
+}
+
 func (s *ResourceSampler) result() *ResourceMetrics {
 	metrics := &ResourceMetrics{Passed: true}
+	s.mu.Lock()
+	start, end := s.measureStart, s.measureEnd
+	s.mu.Unlock()
+	window := &ResourceWindow{
+		BudgetScope:         "component CPU/RSS budget assertions apply to the fixed measurement window (warmup end -> measure end); warmup/post_window/export_verify/cleanup are reported separately and are not used for component budget peaks; OOM/restart flags and storage cover the full round",
+		MinCPUWindowSeconds: resourceMinCPUWindow.Seconds(),
+	}
+	if !start.IsZero() && !end.IsZero() {
+		window.MeasureStartedAt = start.UTC()
+		window.MeasureEndedAt = end.UTC()
+		window.MeasureSeconds = end.Sub(start).Seconds()
+	}
+	metrics.Window = window
+
+	s.mu.Lock()
 	for _, monitor := range s.monitors {
+		phases := make(map[string]PhaseResourceMetrics)
+		cpuSamples := make(map[string][]resourceSample)
+		for _, sample := range monitor.samples {
+			phase := sample.phase
+			if start.IsZero() || end.IsZero() {
+				if phase != ResourcePhaseExport && phase != ResourcePhaseCleanup {
+					phase = ResourcePhaseMeasure
+				}
+			} else if phase != ResourcePhaseExport && phase != ResourcePhaseCleanup {
+				switch {
+				case sample.at.Before(start):
+					phase = ResourcePhaseWarmup
+				case sample.at.After(end):
+					phase = ResourcePhasePostWindow
+				default:
+					phase = ResourcePhaseMeasure
+				}
+			}
+			if phase == "" {
+				phase = ResourcePhaseMeasure
+			}
+			pr := phases[phase]
+			pr.Samples++
+			if sample.rss > pr.PeakRSSBytes {
+				pr.PeakRSSBytes = sample.rss
+			}
+			phases[phase] = pr
+			if sample.mode != "" {
+				cpuSamples[phase] = append(cpuSamples[phase], sample)
+			}
+			if sample.oom {
+				monitor.oom = true
+			}
+			if sample.restarted {
+				monitor.restarted = true
+			}
+		}
+		for phase, list := range cpuSamples {
+			pr := phases[phase]
+			pr.PeakCPUCores = computePeakCPU(list, resourceMinCPUWindow, monitor.physicalCap)
+			phases[phase] = pr
+		}
+		measure := phases[ResourcePhaseMeasure]
 		metrics.Components = append(metrics.Components, ComponentResource{
-			Name:         monitor.name,
-			PeakRSSBytes: monitor.peakRSS,
-			MaxRSSBytes:  monitor.maxRSS,
-			PeakCPUCores: monitor.peakCPU,
-			MaxCPUCores:  monitor.maxCPU,
-			OOM:          monitor.oom,
-			Restarted:    monitor.restarted,
-			Samples:      monitor.samples,
+			Name:               monitor.name,
+			PeakRSSBytes:       measure.PeakRSSBytes,
+			MaxRSSBytes:        monitor.maxRSS,
+			PeakCPUCores:       measure.PeakCPUCores,
+			MaxCPUCores:        monitor.maxCPU,
+			OOM:                monitor.oom,
+			Restarted:          monitor.restarted,
+			Samples:            len(monitor.samples),
+			MeasurementSamples: measure.Samples,
+			Phases:             phases,
 		})
 	}
-	s.mu.Lock()
 	storage := s.storageMetrics
 	storage.Errors = append([]string(nil), s.storageErrors...)
-	s.mu.Unlock()
 	metrics.Storage = &storage
+	s.mu.Unlock()
 	EvaluateResourceBudgets(s.profile, metrics)
 	return metrics
 }
 
 // EvaluateResourceBudgets applies the section 1.2 component/storage budgets
-// and sets Passed/Violations.
+// and sets Passed/Violations. Component peaks are the measurement-window
+// values; storage covers the full round.
 func EvaluateResourceBudgets(profile BenchmarkProfile, metrics *ResourceMetrics) {
 	if metrics == nil {
 		return
@@ -242,10 +393,10 @@ func EvaluateResourceBudgets(profile BenchmarkProfile, metrics *ResourceMetrics)
 			violations = append(violations, fmt.Sprintf("%s process restarted/disappeared", component.Name))
 		}
 		if component.MaxRSSBytes > 0 && component.PeakRSSBytes > component.MaxRSSBytes {
-			violations = append(violations, fmt.Sprintf("%s peak RSS %d bytes exceeds budget %d bytes", component.Name, component.PeakRSSBytes, component.MaxRSSBytes))
+			violations = append(violations, fmt.Sprintf("%s measurement-window peak RSS %d bytes exceeds budget %d bytes", component.Name, component.PeakRSSBytes, component.MaxRSSBytes))
 		}
 		if component.MaxCPUCores > 0 && component.PeakCPUCores > component.MaxCPUCores+0.001 {
-			violations = append(violations, fmt.Sprintf("%s peak CPU %.3f cores exceeds budget %.3f", component.Name, component.PeakCPUCores, component.MaxCPUCores))
+			violations = append(violations, fmt.Sprintf("%s measurement-window peak CPU %.3f cores exceeds budget %.3f", component.Name, component.PeakCPUCores, component.MaxCPUCores))
 		}
 	}
 	for _, name := range []string{"postgres", "ca", "mocks", "harness"} {
@@ -287,12 +438,12 @@ func EvaluateResourceBudgets(profile BenchmarkProfile, metrics *ResourceMetrics)
 	metrics.Passed = len(violations) == 0
 }
 
-func (s *ResourceSampler) sampleStorage() {
+func (s *ResourceSampler) sampleStorage(ctx context.Context) {
 	var pgBytes, tempBytes uint64
 	var errs []string
 	if s.storage.PostgresDataContainer != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		n, err := postgresContainerDataSize(ctx, s.storage.PostgresDataContainer)
+		opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		n, err := postgresContainerDataSize(opCtx, s.storage.PostgresDataContainer)
 		cancel()
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("postgres data container %s: %v", s.storage.PostgresDataContainer, err))
@@ -453,42 +604,27 @@ func directorySize(root string) (uint64, error) {
 }
 
 func (s *ResourceSampler) sampleMonitor(monitor *componentMonitor) {
-	monitor.samples++
-	mode, cpuValue, rss, oom, restarted, readAt := sampleComponent(monitor)
-	// Timestamp the CPU counter read itself, not the ticker schedule or the
-	// later memory/OOM reads: a slow /proc walk or extra file read must not
-	// make a full-interval CPU delta look like a shorter interval (which would
-	// over-report cores).
+	monitor.totalSamples++
+	mode, cpuValue, rss, oom, restarted, capCores, readAt := sampleComponent(monitor)
 	now := readAt
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if rss > monitor.peakRSS {
-		monitor.peakRSS = rss
+	if capCores > 0 {
+		monitor.physicalCap = capCores
 	}
+	phase := s.currentPhase(now)
+	s.mu.Lock()
+	monitor.samples = append(monitor.samples, resourceSample{
+		at: now, phase: phase, cpu: cpuValue, mode: mode, rss: rss, oom: oom, restarted: restarted,
+	})
 	if oom {
 		monitor.oom = true
 	}
 	if restarted {
 		monitor.restarted = true
 	}
-	if !monitor.lastAt.IsZero() && now.After(monitor.lastAt) && cpuValue >= monitor.lastCPU && mode == monitor.lastMode {
-		elapsed := now.Sub(monitor.lastAt)
-		// Ignore tiny final/start intervals: one 10 ms tick over a 1 ms
-		// sample would otherwise look like 10 cores and falsely exceed the
-		// component CPU budget.
-		if elapsed >= 100*time.Millisecond {
-			delta := float64(cpuValue-monitor.lastCPU) / (elapsed.Seconds() * cpuUnitsPerSecond(mode))
-			if delta > monitor.peakCPU {
-				monitor.peakCPU = delta
-			}
-		}
-	}
-	if mode == "proc" || mode == "proc_ns" || mode == "cgroup" {
-		monitor.lastMode = mode
-		monitor.lastCPU = cpuValue
-		monitor.lastAt = now
-	}
+	s.mu.Unlock()
 }
 
 func cpuUnitsPerSecond(mode string) float64 {
@@ -502,7 +638,53 @@ func cpuUnitsPerSecond(mode string) float64 {
 	}
 }
 
-func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss uint64, oom bool, restarted bool, readAt time.Time) {
+// computePeakCPU derives a CPU peak from cumulative counter samples using
+// only intervals at least minWindow long. Consecutive short intervals (ticker
+// catch-up, a stalled sampler, or CPU read timestamping jitter) can therefore
+// never produce a physically impossible peak; the true rate is accumulated
+// over the anchored long window. The result is clamped to the component's
+// detected affinity/cgroup physical cap when known.
+func computePeakCPU(samples []resourceSample, minWindow time.Duration, capCores float64) float64 {
+	if len(samples) < 2 {
+		return 0
+	}
+	if minWindow <= 0 {
+		minWindow = resourceMinCPUWindow
+	}
+	best := 0.0
+	for j := 1; j < len(samples); j++ {
+		sj := samples[j]
+		if sj.mode == "" || sj.at.IsZero() {
+			continue
+		}
+		for i := j - 1; i >= 0; i-- {
+			si := samples[i]
+			if si.mode != sj.mode || si.mode == "" || si.at.IsZero() {
+				break
+			}
+			elapsed := sj.at.Sub(si.at)
+			if elapsed < minWindow {
+				continue
+			}
+			if sj.cpu < si.cpu {
+				break
+			}
+			rate := float64(sj.cpu-si.cpu) / (elapsed.Seconds() * cpuUnitsPerSecond(sj.mode))
+			if rate > best {
+				best = rate
+			}
+		}
+	}
+	if capCores > 0 && best > capCores {
+		best = capCores
+	}
+	if best < 0 {
+		best = 0
+	}
+	return best
+}
+
+func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss uint64, oom bool, restarted bool, physicalCap float64, readAt time.Time) {
 	pids := monitor.spec.PIDs
 	if monitor.spec.Self || len(pids) == 0 {
 		pids = []int{os.Getpid()}
@@ -518,8 +700,9 @@ func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss ui
 		alive = append(alive, pid)
 	}
 	if len(alive) == 0 {
-		return "", 0, 0, false, restarted, time.Time{}
+		return "", 0, 0, false, restarted, 0, time.Time{}
 	}
+	physicalCap = componentPhysicalCPUCap(alive)
 	if monitor.cgroupPath == "" {
 		cpath := readDockerCgroupPath(alive[0])
 		if cpath != "" && pathExists(filepath.Join("/sys/fs/cgroup", cpath)) {
@@ -527,31 +710,101 @@ func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss ui
 		}
 	}
 	if monitor.cgroupPath != "" {
-		if usage, ok := readCgroupCPU(monitor.cgroupPath); ok {
-			readAt = time.Now()
+		before := time.Now()
+		usage, ok := readCgroupCPU(monitor.cgroupPath)
+		after := time.Now()
+		if ok {
+			readAt = before.Add(after.Sub(before) / 2)
+			if quotaCap := readCgroupCPUQuota(monitor.cgroupPath); quotaCap > 0 && (physicalCap <= 0 || quotaCap < physicalCap) {
+				physicalCap = quotaCap
+			}
 			mem := readCgroupMemory(monitor.cgroupPath)
 			oomKills, hasOOM := readCgroupOOM(monitor.cgroupPath)
 			if hasOOM {
-				if monitor.cgroupOOM0 == 0 && monitor.samples <= 1 {
+				if monitor.cgroupOOM0 == 0 && monitor.totalSamples <= 1 {
 					monitor.cgroupOOM0 = oomKills
 				}
 				if oomKills > monitor.cgroupOOM0 {
 					oom = true
 				}
 			}
-			if mem > monitor.peakRSS {
-				// keep direct update too
-				monitor.peakRSS = mem
-			}
-			return "cgroup", usage, mem, oom, restarted, readAt
+			return "cgroup", usage, mem, oom, restarted, physicalCap, readAt
 		}
 	}
+	before := time.Now()
 	cpuValue, mode, rssSum, ok := collectProcTree(alive)
-	readAt = time.Now()
+	after := time.Now()
+	readAt = before.Add(after.Sub(before) / 2)
 	if !ok && len(alive) == 0 {
-		return "", 0, 0, false, true, readAt
+		return "", 0, 0, false, true, physicalCap, readAt
 	}
-	return mode, cpuValue, rssSum, false, restarted, readAt
+	return mode, cpuValue, rssSum, false, restarted, physicalCap, readAt
+}
+
+// componentPhysicalCPUCap detects the process affinity union and any cgroup
+// CPU quota for the monitored PIDs. It is used only to clamp impossible
+// measurement artifacts; it does not replace the fixed profile budget.
+func componentPhysicalCPUCap(pids []int) float64 {
+	union := make(map[int]struct{})
+	for _, pid := range pids {
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if !strings.HasPrefix(line, "Cpus_allowed_list:") {
+				continue
+			}
+			value := strings.TrimSpace(strings.TrimPrefix(line, "Cpus_allowed_list:"))
+			for _, cpu := range parseCPUList(value) {
+				union[cpu] = struct{}{}
+			}
+		}
+	}
+	if len(union) == 0 {
+		return 0
+	}
+	return float64(len(union))
+}
+
+func parseCPUList(value string) []int {
+	var out []int
+	for _, part := range strings.Split(strings.TrimSpace(value), ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		lo, hi := part, part
+		if a, b, ok := strings.Cut(part, "-"); ok {
+			lo, hi = a, b
+		}
+		start, err1 := strconv.Atoi(lo)
+		end, err2 := strconv.Atoi(hi)
+		if err1 != nil || err2 != nil || start < 0 || end < start || end-start > 4096 {
+			continue
+		}
+		for cpu := start; cpu <= end; cpu++ {
+			out = append(out, cpu)
+		}
+	}
+	return out
+}
+
+func readCgroupCPUQuota(path string) float64 {
+	data, err := os.ReadFile(filepath.Join(path, "cpu.max"))
+	if err != nil {
+		return 0
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) < 2 || fields[0] == "max" {
+		return 0
+	}
+	quota, err1 := strconv.ParseUint(fields[0], 10, 64)
+	period, err2 := strconv.ParseUint(fields[1], 10, 64)
+	if err1 != nil || err2 != nil || period == 0 || quota == 0 {
+		return 0
+	}
+	return float64(quota) / float64(period)
 }
 
 func readDockerCgroupPath(pid int) string {

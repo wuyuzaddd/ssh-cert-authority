@@ -242,6 +242,7 @@ func runOneRound(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, ds 
 		return fail("HARNESS_SETUP_ERROR", err)
 	}
 	engine.stageDir = stageDir
+	engine.sampler = sampler
 	windowSeconds, wallSeconds, runErr := engine.runWorkload(ctx)
 	engine.closeClients()
 	if runErr != nil {
@@ -260,6 +261,7 @@ func runOneRound(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, ds 
 
 	// Export every pending audit row through the real WORM exporter and verify
 	// the streamed directory/batch signatures/membership/chain head.
+	sampler.SetPhase(ResourcePhaseExport)
 	wormDir := filepath.Join(cfg.EvidenceDir, fmt.Sprintf("round-%d", round), "worm")
 	rr.Artifacts.WormDirectory = filepath.Join(fmt.Sprintf("round-%d", round), "worm")
 	progress(cfg, "round %d: exporting and verifying audit events", round)
@@ -286,6 +288,7 @@ func runOneRound(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, ds 
 	}
 	metrics.AuditIntegrity = integrity
 
+	sampler.SetPhase(ResourcePhaseCleanup)
 	cleanup := cleanupAndMeasure(ctx, pool)
 	if err := removeRoundStage(stageDir, &stageRemoved); err != nil {
 		cleanup.Errors = append(cleanup.Errors, err.Error())
@@ -294,7 +297,6 @@ func runOneRound(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, ds 
 	}
 	cleanup.Passed = len(cleanup.Errors) == 0
 	metrics.Cleanup = cleanup
-	metrics.Resources = sampler.Stop()
 	logsDir, archivedLogs, logErr := archiveRoundLogs(cfg.EvidenceDir, round, cfg.LogFiles, logOffsets)
 	if logErr != nil {
 		cleanup.Errors = append(cleanup.Errors, fmt.Sprintf("archive round logs: %v", logErr))
@@ -303,6 +305,8 @@ func runOneRound(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, ds 
 		rr.Artifacts.LogsDirectory = logsDir
 		rr.Artifacts.LogFiles = archivedLogs
 	}
+	metrics.Resources = sampler.Stop()
+	appendFlowDiagnostics(metrics)
 
 	findings := Evaluate(spec, metrics)
 	if runErr != nil {
@@ -507,4 +511,25 @@ func archiveRoundLogs(evidenceDir string, round int, logFiles []string, offsets 
 // ReadEvidenceFile reads a report artifact for tests/tools.
 func ReadEvidenceFile(evidenceDir, name string) ([]byte, error) {
 	return os.ReadFile(filepath.Join(evidenceDir, name))
+}
+
+// appendFlowDiagnostics records machine-readable request-flow anomalies
+// (dispatch timeout, silent drops, dispatch lag, window overflow) in the
+// round diagnostics list.
+func appendFlowDiagnostics(metrics *RoundMetrics) {
+	if metrics == nil {
+		return
+	}
+	for _, flow := range metrics.Flow {
+		if flow.Dropped > 0 {
+			metrics.Diagnostics = append(metrics.Diagnostics, fmt.Sprintf("scheduler dropped %d requests for %s [%s]", flow.Dropped, flow.Endpoint, flow.Phase))
+		}
+		if flow.DispatchTimeout > 0 {
+			metrics.Diagnostics = append(metrics.Diagnostics, fmt.Sprintf("dispatch_timeout=%d for %s [%s]", flow.DispatchTimeout, flow.Endpoint, flow.Phase))
+		}
+		if flow.DispatchLagSamples > 0 && flow.DispatchLagMaxMS >= 1 {
+			metrics.Diagnostics = append(metrics.Diagnostics, fmt.Sprintf("dispatch lag %s [%s]: max=%.2fms avg=%.2fms samples=%d",
+				flow.Endpoint, flow.Phase, flow.DispatchLagMaxMS, flow.DispatchLagAvgMS, flow.DispatchLagSamples))
+		}
+	}
 }

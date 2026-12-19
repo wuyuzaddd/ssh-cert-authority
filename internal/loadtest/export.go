@@ -68,19 +68,38 @@ func hexNibble(c byte) (byte, bool) {
 	}
 }
 
+type auditLedgerEntry struct {
+	batchID string
+	phase   Phase
+	keys    []uuidKey
+}
+
 type auditLedger struct {
-	mu        sync.Mutex
-	eventKeys []uuidKey
-	batchIDs  map[string]struct{}
+	mu          sync.Mutex
+	entries     []auditLedgerEntry
+	keysByPhase map[Phase][]uuidKey
+	batches     map[string]Phase
 }
 
 func newAuditLedger() *auditLedger {
-	return &auditLedger{batchIDs: make(map[string]struct{})}
+	return &auditLedger{
+		keysByPhase: make(map[Phase][]uuidKey),
+		batches:     make(map[string]Phase),
+	}
 }
 
-func (l *auditLedger) Add(payload *AuditBatchPayload) error {
+// Add records the exact event IDs of a batch at the point the harness commits
+// to sending it (after build, before the HTTP attempt). A dispatch_timeout
+// never reaches Add (never-sent); a sent-but-unaccepted batch remains in the
+// ledger so loss is detected. phase is the scheduled phase; omitted defaults
+// to measurement for unit tests.
+func (l *auditLedger) Add(payload *AuditBatchPayload, phases ...Phase) error {
 	if payload == nil {
 		return fmt.Errorf("nil audit payload")
+	}
+	phase := PhaseMeasure
+	if len(phases) > 0 && phases[0] != "" {
+		phase = phases[0]
 	}
 	keys := make([]uuidKey, len(payload.EventIDs))
 	for i, id := range payload.EventIDs {
@@ -91,19 +110,41 @@ func (l *auditLedger) Add(payload *AuditBatchPayload) error {
 		keys[i] = key
 	}
 	l.mu.Lock()
-	l.eventKeys = append(l.eventKeys, keys...)
-	l.batchIDs[payload.BatchID] = struct{}{}
+	l.entries = append(l.entries, auditLedgerEntry{batchID: payload.BatchID, phase: phase, keys: keys})
+	l.keysByPhase[phase] = append(l.keysByPhase[phase], keys...)
+	l.batches[payload.BatchID] = phase
 	l.mu.Unlock()
 	return nil
 }
 
+// Snapshot returns all sent event keys and batch IDs across phases.
 func (l *auditLedger) Snapshot() ([]uuidKey, map[string]struct{}) {
+	keys, batches := l.SnapshotPhased()
+	var allKeys []uuidKey
+	allBatches := make(map[string]struct{})
+	for phase, phaseKeys := range keys {
+		_ = phase
+		allKeys = append(allKeys, phaseKeys...)
+	}
+	for batchID := range batches {
+		allBatches[batchID] = struct{}{}
+	}
+	return allKeys, allBatches
+}
+
+// SnapshotPhased returns sent keys grouped by scheduled phase and a
+// batchID->phase map so export verification can assert exact measurement
+// membership while treating warmup/post-window events as excluded.
+func (l *auditLedger) SnapshotPhased() (map[Phase][]uuidKey, map[string]Phase) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	keys := append([]uuidKey(nil), l.eventKeys...)
-	batches := make(map[string]struct{}, len(l.batchIDs))
-	for id := range l.batchIDs {
-		batches[id] = struct{}{}
+	keys := make(map[Phase][]uuidKey, len(l.keysByPhase))
+	for phase, phaseKeys := range l.keysByPhase {
+		keys[phase] = append([]uuidKey(nil), phaseKeys...)
+	}
+	batches := make(map[string]Phase, len(l.batches))
+	for id, phase := range l.batches {
+		batches[id] = phase
 	}
 	return keys, batches
 }
@@ -148,8 +189,10 @@ func ExportAllPending(ctx context.Context, store *postgres.Store, dir string) (i
 
 // VerifyRoundAudit streams the exported WORM directory through the shared
 // worm.VerifyDirectoryFromWithKeys verifier (sidecars/manifest/chain/batch
-// signatures and record hashes), then compares exported device-batch members
-// with the exact sent event/batch set and the database chain head.
+// signatures and record hashes), then asserts exact membership for the
+// measurement-phase sent events/batches only. Warmup and post-window events
+// accepted by the server are exported and chain-verified, but are reported in
+// their own phase accounting and never fail measurement integrity.
 func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledger *auditLedger,
 	lookup audit.DeviceKeyLookup, base *AuditIntegrity) *AuditIntegrity {
 	out := &AuditIntegrity{}
@@ -161,26 +204,54 @@ func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledge
 	addErr := func(format string, args ...any) {
 		out.Errors = append(out.Errors, fmt.Sprintf(format, args...))
 	}
-	sentKeys, sentBatches := ledger.Snapshot()
-	sentKeysSorted := append([]uuidKey(nil), sentKeys...)
-	sortUUIDKeys(sentKeysSorted)
-	sentUnique, sentDups := uniqueUUIDKeys(sentKeysSorted)
-	out.SentUnique = int64(sentUnique)
-	if sentDups > 0 {
-		addErr("sent event stream contains %d duplicate IDs", sentDups)
+	keysByPhase, batchPhase := ledger.SnapshotPhased()
+	var allSentKeys []uuidKey
+	measurementSet := make(map[uuidKey]struct{})
+	nonMeasurementSet := make(map[uuidKey]struct{})
+	measurementBatches := make(map[string]struct{})
+	for phase, keys := range keysByPhase {
+		allSentKeys = append(allSentKeys, keys...)
+		for _, key := range keys {
+			if phase == PhaseMeasure {
+				measurementSet[key] = struct{}{}
+			} else {
+				nonMeasurementSet[key] = struct{}{}
+			}
+		}
 	}
-	if base != nil && int64(len(sentKeys)) != base.SentEvents {
-		addErr("ledger directed event count %d != receipt sent total %d", len(sentKeys), base.SentEvents)
+	for batchID, phase := range batchPhase {
+		if phase == PhaseMeasure {
+			measurementBatches[batchID] = struct{}{}
+		}
+	}
+	allSentSorted := append([]uuidKey(nil), allSentKeys...)
+	sortUUIDKeys(allSentSorted)
+	allUnique, allDups := uniqueUUIDKeys(allSentSorted)
+	out.SentUnique = int64(allUnique)
+	if allDups > 0 {
+		addErr("sent event stream contains %d duplicate IDs", allDups)
+	}
+	if base != nil && int64(len(allSentKeys)) != base.SentEvents {
+		addErr("ledger directed event count %d != receipt sent total %d", len(allSentKeys), base.SentEvents)
+	}
+	measurementSorted := append([]uuidKey(nil), keysByPhase[PhaseMeasure]...)
+	sortUUIDKeys(measurementSorted)
+	measurementUnique, measurementSentDups := uniqueUUIDKeys(measurementSorted)
+	out.MeasurementSentUnique = int64(measurementUnique)
+	if measurementSentDups > 0 {
+		addErr("measurement sent event stream contains %d duplicate IDs", measurementSentDups)
 	}
 
 	var (
-		exportedDeviceKeys []uuidKey
-		exportedBatches    = make(map[string]struct{})
-		prevSeq            int64
-		prevHash           = audit.GenesisHash
-		totalFiles         int
-		deviceEvents       int
-		deviceBatches      int
+		exportedMeasureKeys []uuidKey
+		exportedBatches     = make(map[string]struct{})
+		unknownExtra        int64
+		nonMeasurementExp   int64
+		prevSeq             int64
+		prevHash            = audit.GenesisHash
+		totalFiles          int
+		deviceEvents        int
+		deviceBatches       int
 	)
 	verifiedFiles, err := worm.VerifyDirectoryStreamFromWithKeys(dir, lookup, audit.GenesisAnchor(), func(file *worm.VerifiedFile) error {
 		header := file.Header
@@ -189,7 +260,7 @@ func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledge
 		totalFiles++
 		if header.Source == audit.ExportSourceDevice {
 			deviceBatches++
-			if _, ok := sentBatches[header.BatchID]; !ok {
+			if _, ok := batchPhase[header.BatchID]; !ok {
 				addErr("export contains unsent batch %s", header.BatchID)
 			}
 			if _, duplicate := exportedBatches[header.BatchID]; duplicate {
@@ -213,8 +284,14 @@ func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledge
 					addErr("exported event ID invalid in %s: %v", filepath.Base(file.Path), parseErr)
 					continue
 				}
-				exportedDeviceKeys = append(exportedDeviceKeys, key)
 				deviceEvents++
+				if _, ok := measurementSet[key]; ok {
+					exportedMeasureKeys = append(exportedMeasureKeys, key)
+				} else if _, ok := nonMeasurementSet[key]; ok {
+					nonMeasurementExp++
+				} else {
+					unknownExtra++
+				}
 			}
 		}
 		return nil
@@ -224,36 +301,37 @@ func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledge
 		out.ExportVerified = false
 		return out
 	}
-	if len(sentKeys) > 0 && verifiedFiles == 0 {
-		addErr("sent %d audit events but export directory has no files", len(sentKeys))
+	if len(keysByPhase[PhaseMeasure]) > 0 && verifiedFiles == 0 {
+		addErr("sent %d measurement audit events but export directory has no files", len(keysByPhase[PhaseMeasure]))
 	}
-	for batchID := range sentBatches {
+	for batchID := range measurementBatches {
 		if _, ok := exportedBatches[batchID]; !ok {
-			addErr("sent batch %s missing from export", batchID)
+			addErr("measurement sent batch %s missing from export", batchID)
 		}
 	}
-	if len(exportedBatches) != len(sentBatches) {
-		addErr("exported device batches = %d, sent = %d", len(exportedBatches), len(sentBatches))
+	if len(exportedBatches) > len(batchPhase) {
+		addErr("exported device batches = %d, sent = %d", len(exportedBatches), len(batchPhase))
 	}
 
-	// Compare exported vs sent device event multiset.
-	sortUUIDKeys(exportedDeviceKeys)
-	_, exportedDups := uniqueUUIDKeys(exportedDeviceKeys)
-	missing, extra := compareUUIDKeySets(sentKeysSorted, exportedDeviceKeys)
+	sortUUIDKeys(exportedMeasureKeys)
+	_, exportedMeasureDups := uniqueUUIDKeys(exportedMeasureKeys)
+	missing, extra := compareUUIDKeySets(measurementSorted, exportedMeasureKeys)
 	out.ExportFiles = totalFiles
 	out.ExportDeviceBatches = deviceBatches
 	out.ExportDeviceEvents = int64(deviceEvents)
+	out.MeasurementExported = int64(len(exportedMeasureKeys))
+	out.NonMeasurementExported = nonMeasurementExp
 	out.Missing = int64(missing)
-	out.Extra = int64(extra)
-	out.Duplicates = int64(sentDups + exportedDups)
+	out.Extra = int64(extra) + unknownExtra
+	out.Duplicates = int64(measurementSentDups + exportedMeasureDups)
 	if missing > 0 {
-		addErr("export is missing %d accepted device events", missing)
+		addErr("export is missing %d accepted measurement device events", missing)
 	}
-	if extra > 0 {
-		addErr("export contains %d device events that were not sent", extra)
+	if out.Extra > 0 {
+		addErr("export contains %d device events that were not sent", out.Extra)
 	}
-	if exportedDups > 0 {
-		addErr("export contains %d duplicate device events", exportedDups)
+	if exportedMeasureDups > 0 {
+		addErr("export contains %d duplicate measurement device events", exportedMeasureDups)
 	}
 
 	var headSeq int64

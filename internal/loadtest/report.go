@@ -298,7 +298,7 @@ func FinalizeReport(evidenceDir string, cleanup RunnerCleanup) error {
 func FormatSummary(report *Report) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "T154 load harness report (profile=%s rounds=%d)\n", report.Profile.Name, len(report.Rounds))
-	fmt.Fprintf(&b, "commit=%s contract=%s baseline=%s\n", report.GitCommit, report.ContractTag, report.BaselineDocument)
+	fmt.Fprintf(&b, "commit=%s contract=%s baseline=%s baseline_contract=%s\n", report.GitCommit, report.ContractTag, report.BaselineDocument, report.BaselineContract)
 	fmt.Fprintf(&b, "host=%d vCPU (affinity=%d) %d MiB swap=%d MiB %s/%s kernel=%s ci=%v runner=%s image=%s\n",
 		report.Host.CPUCores, report.Host.AffinityCPUs, report.Host.MemoryMB, report.Host.SwapMB, report.Host.OS, report.Host.Arch,
 		report.Host.Kernel, report.Host.CI, report.Host.RunnerName, report.Host.RunnerImage)
@@ -319,14 +319,43 @@ func FormatSummary(report *Report) string {
 			m.ActualSeconds, m.ConfiguredSeconds, m.WallSeconds, m.PostWindow.Requests, m.PostWindow.Legal, m.PostWindow.Unexpected5xx)
 		fmt.Fprintf(&b, "  requests=%d legal=%d failed=%d 5xx=%d success=%.6f throughput=%.2f req/s\n",
 			m.TotalRequests, m.LegalRequests, m.FailedRequests, m.Unexpected5xx, m.SuccessRate, m.HTTPThroughput)
+		fmt.Fprintf(&b, "  warmup requests=%d legal=%d failed=%d 5xx=%d; post_window requests=%d legal=%d failed=%d 5xx=%d\n",
+			m.Warmup.Requests, m.Warmup.Legal, m.Warmup.Failed, m.Warmup.Unexpected5xx,
+			m.PostWindow.Requests, m.PostWindow.Legal, m.PostWindow.Failed, m.PostWindow.Unexpected5xx)
+		fmt.Fprintf(&b, "  latency_denominator=%s\n", m.LatencyBasis)
 		fmt.Fprintf(&b, "  interactive p50/p95/p99=%.2f/%.2f/%.2f ms; audit p95/p99=%.2f/%.2f ms\n",
 			m.InteractiveLatency.P50MS, m.InteractiveLatency.P95MS, m.InteractiveLatency.P99MS,
 			m.AuditLatency.P95MS, m.AuditLatency.P99MS)
 		if m.AuditIntegrity != nil {
+			ai := m.AuditIntegrity
 			fmt.Fprintf(&b, "  audit sent=%d accepted=%d unique=%d duplicates=%d rejected=%d events/s=%.2f export_verified=%v files=%d\n",
-				m.AuditIntegrity.SentEvents, m.AuditIntegrity.ReceiptAccepted, m.AuditIntegrity.SentUnique,
-				m.AuditIntegrity.ReceiptDuplicates, m.AuditIntegrity.ReceiptRejected, m.AuditEventsPerSec,
-				m.AuditIntegrity.ExportVerified, m.AuditIntegrity.ExportFiles)
+				ai.SentEvents, ai.ReceiptAccepted, ai.SentUnique,
+				ai.ReceiptDuplicates, ai.ReceiptRejected, m.AuditEventsPerSec,
+				ai.ExportVerified, ai.ExportFiles)
+			fmt.Fprintf(&b, "  audit_measurement scheduled=%d/%d never_sent=%d/%d sent=%d/%d accepted=%d dup=%d rejected=%d errors=%d unaccepted=%d exported=%d\n",
+				ai.Measurement.ScheduledBatches, ai.Measurement.ScheduledEvents, ai.Measurement.NeverSentBatches, ai.Measurement.NeverSentEvents,
+				ai.Measurement.SentBatches, ai.Measurement.SentEvents, ai.Measurement.ReceiptAccepted,
+				ai.Measurement.ReceiptDuplicates, ai.Measurement.ReceiptRejected, ai.Measurement.ReceiptErrors,
+				ai.Measurement.SentUnacceptedEvents, ai.MeasurementExported)
+			fmt.Fprintf(&b, "  audit_warmup scheduled=%d/%d never_sent=%d/%d sent=%d/%d accepted=%d dup=%d rejected=%d errors=%d unaccepted=%d\n",
+				ai.Warmup.ScheduledBatches, ai.Warmup.ScheduledEvents, ai.Warmup.NeverSentBatches, ai.Warmup.NeverSentEvents,
+				ai.Warmup.SentBatches, ai.Warmup.SentEvents, ai.Warmup.ReceiptAccepted,
+				ai.Warmup.ReceiptDuplicates, ai.Warmup.ReceiptRejected, ai.Warmup.ReceiptErrors, ai.Warmup.SentUnacceptedEvents)
+			fmt.Fprintf(&b, "  audit_post_window scheduled=%d/%d never_sent=%d/%d sent=%d/%d accepted=%d dup=%d rejected=%d errors=%d unaccepted=%d\n",
+				ai.PostWindow.ScheduledBatches, ai.PostWindow.ScheduledEvents, ai.PostWindow.NeverSentBatches, ai.PostWindow.NeverSentEvents,
+				ai.PostWindow.SentBatches, ai.PostWindow.SentEvents, ai.PostWindow.ReceiptAccepted,
+				ai.PostWindow.ReceiptDuplicates, ai.PostWindow.ReceiptRejected, ai.PostWindow.ReceiptErrors, ai.PostWindow.SentUnacceptedEvents)
+		}
+		for _, flow := range m.Flow {
+			if flow.Offered == 0 && flow.Scheduled == 0 && flow.Completed == 0 {
+				continue
+			}
+			fmt.Fprintf(&b, "  flow %s [%s] offered=%d scheduled=%d sent=%d completed=%d legal=%d failed=%d timeout=%d dispatch_timeout=%d dropped=%d lag_max=%.2fms\n",
+				flow.Endpoint, flow.Phase, flow.Offered, flow.Scheduled, flow.Sent, flow.Completed,
+				flow.Legal, flow.Failed, flow.Timeout, flow.DispatchTimeout, flow.Dropped, flow.DispatchLagMaxMS)
+		}
+		for _, ec := range m.ErrorCounts {
+			fmt.Fprintf(&b, "  error_count %s [%s] %s=%d\n", ec.Endpoint, ec.Phase, ec.ErrorClass, ec.Count)
 		}
 		if m.ETag != nil {
 			fmt.Fprintf(&b, "  etag 304=%d/%d 200=%d/%d violations=%d\n",
@@ -338,9 +367,19 @@ func FormatSummary(report *Report) string {
 		}
 		if m.Resources != nil {
 			fmt.Fprintf(&b, "  resources passed=%v\n", m.Resources.Passed)
+			if m.Resources.Window != nil {
+				fmt.Fprintf(&b, "    scope=%s measure_started=%s measure_ended=%s min_cpu_window=%.1fs\n",
+					m.Resources.Window.BudgetScope, m.Resources.Window.MeasureStartedAt.Format(time.RFC3339Nano),
+					m.Resources.Window.MeasureEndedAt.Format(time.RFC3339Nano), m.Resources.Window.MinCPUWindowSeconds)
+			}
 			for _, c := range m.Resources.Components {
-				fmt.Fprintf(&b, "    %s rss=%dB/%dB cpu=%.2f/%.2f cores oom=%v restarted=%v\n",
-					c.Name, c.PeakRSSBytes, c.MaxRSSBytes, c.PeakCPUCores, c.MaxCPUCores, c.OOM, c.Restarted)
+				fmt.Fprintf(&b, "    %s measure_rss=%dB/%dB measure_cpu=%.2f/%.2f cores samples=%d/%d oom=%v restarted=%v\n",
+					c.Name, c.PeakRSSBytes, c.MaxRSSBytes, c.PeakCPUCores, c.MaxCPUCores, c.MeasurementSamples, c.Samples, c.OOM, c.Restarted)
+				for _, phase := range []string{ResourcePhaseWarmup, ResourcePhasePostWindow, ResourcePhaseExport, ResourcePhaseCleanup} {
+					if p, ok := c.Phases[phase]; ok && p.Samples > 0 {
+						fmt.Fprintf(&b, "      %s samples=%d rss=%dB cpu=%.2f cores\n", phase, p.Samples, p.PeakRSSBytes, p.PeakCPUCores)
+					}
+				}
 			}
 			if m.Resources.Storage != nil {
 				st := m.Resources.Storage

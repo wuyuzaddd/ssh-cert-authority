@@ -54,7 +54,7 @@ func TestVerifyRoundAuditFailsClosedOnMissingOrCorruptExport(t *testing.T) {
 		t.Fatalf("missing export integrity = %+v, want 1 missing", out)
 	}
 	joined := strings.Join(out.Errors, "; ")
-	if !strings.Contains(joined, "no files") || !strings.Contains(joined, "missing 1 accepted device events") {
+	if !strings.Contains(joined, "no files") || !strings.Contains(joined, "missing 1 accepted measurement device events") {
 		t.Fatalf("missing export errors = %q", joined)
 	}
 

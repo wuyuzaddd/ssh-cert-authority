@@ -1,98 +1,163 @@
 package loadtest
 
 import (
+	"math"
 	"testing"
 	"time"
 )
 
-// These cases cover the pre-T160 profile set; staged S0-S4/CI 50k alignment
-// is tracked by T160 (wuyuzaddd/ssh-ca-center#180).
+// Every profile in internal/loadtest/profile.go mirrors the fixed T158
+// contract baseline (contract-v1.5.2 docs/performance-baseline.md): staged
+// S0-S4, CI 50k/batch 500, PR smoke and legacy 200k full stretch.
 func TestProfilesMatchContractBaseline(t *testing.T) {
-	cases := []struct {
-		name      string
-		devices   int
-		subjects  int
-		targets   int
-		rate      float64
-		warmup    time.Duration
-		duration  time.Duration
-		batch     int
-		auditRate float64
-		rounds    int
-	}{
-		{"smoke", 1000, 100, 100, 50, 5 * time.Second, 15 * time.Second, 50, 100, 1},
-		{"ci", 200000, 20000, 10000, 250, 30 * time.Second, 120 * time.Second, 250, 1250, 1},
-		{"full", 200000, 20000, 10000, 1000, 60 * time.Second, 300 * time.Second, 500, 5000, 3},
+	type tc struct {
+		name              string
+		devices, subjects int
+		targets           int
+		httpRate          float64
+		auditRate         float64
+		auditBatch        int
+		warmup, duration  time.Duration
+		rounds            int
+		minHTTP           float64
+		minAudit          float64
+		pgDataMax         uint64
+		tempMax           uint64
+		localPeakMax      uint64
+		freeMin           uint64
+		smoke             bool
+	}
+	cases := []tc{
+		{"smoke", 1000, 100, 100, 50, 100, 50, 5 * time.Second, 15 * time.Second, 1, 0, 0, 0, 0, 512 << 20, 0, true},
+		{"stage0-5k", 5000, 500, 250, 250, 1250, 500, 30 * time.Second, 120 * time.Second, 1, 247.5, 1237.5, 4 << 30, 1 << 30, 5 << 30, 2 << 30, false},
+		{"stage1-20k", 20000, 2000, 1000, 500, 2500, 500, 30 * time.Second, 120 * time.Second, 1, 495, 2475, 4 << 30, 1 << 30, 5 << 30, 2 << 30, false},
+		{"stage2-50k", 50000, 5000, 2500, 1000, 5000, 500, 60 * time.Second, 300 * time.Second, 3, 990, 4950, 4 << 30, 1 << 30, 5 << 30, 2 << 30, false},
+		{"stage3-100k", 100000, 10000, 5000, 1000, 5000, 500, 60 * time.Second, 300 * time.Second, 3, 990, 4950, 4 << 30, 1 << 30, 5 << 30, 2 << 30, false},
+		{"ci", 50000, 5000, 2500, 250, 1250, 500, 30 * time.Second, 120 * time.Second, 1, 247.5, 1237.5, 2 << 30, 512 << 20, 0, 2 << 30, false},
+		{"full", 200000, 20000, 10000, 1000, 5000, 500, 60 * time.Second, 300 * time.Second, 3, 990, 4950, 4 << 30, 1 << 30, 5 << 30, 2 << 30, false},
 	}
 	for _, tc := range cases {
-		spec, err := ProfileSpec(tc.name)
-		if err != nil {
-			t.Fatalf("ProfileSpec(%q): %v", tc.name, err)
-		}
-		if spec.Devices != tc.devices || spec.Subjects != tc.subjects || spec.Targets != tc.targets {
-			t.Errorf("%s dataset = %d/%d/%d, want %d/%d/%d", tc.name, spec.Devices, spec.Subjects, spec.Targets, tc.devices, tc.subjects, tc.targets)
-		}
-		if spec.HTTPRate != tc.rate || spec.Warmup != tc.warmup || spec.Duration != tc.duration {
-			t.Errorf("%s timing = rate %v warmup %v duration %v", tc.name, spec.HTTPRate, spec.Warmup, spec.Duration)
-		}
-		if spec.AuditBatchSize != tc.batch || spec.AuditEventsPerSec != tc.auditRate || spec.Rounds != tc.rounds {
-			t.Errorf("%s audit = batch %d events/s %v rounds %d", tc.name, spec.AuditBatchSize, spec.AuditEventsPerSec, spec.Rounds)
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := ProfileSpec(tc.name)
+			if err != nil {
+				t.Fatalf("ProfileSpec(%q): %v", tc.name, err)
+			}
+			if spec.Name != tc.name || spec.Devices != tc.devices || spec.Subjects != tc.subjects || spec.Targets != tc.targets {
+				t.Errorf("%s dataset = %s/%d/%d/%d, want %s/%d/%d/%d", tc.name, spec.Name, spec.Devices, spec.Subjects, spec.Targets, tc.name, tc.devices, tc.subjects, tc.targets)
+			}
+			if spec.HTTPRate != tc.httpRate || spec.Warmup != tc.warmup || spec.Duration != tc.duration || spec.Rounds != tc.rounds {
+				t.Errorf("%s timing = rate %v warmup %v duration %v rounds %d", tc.name, spec.HTTPRate, spec.Warmup, spec.Duration, spec.Rounds)
+			}
+			if spec.AuditBatchSize != tc.auditBatch || spec.AuditEventsPerSec != tc.auditRate {
+				t.Errorf("%s audit = batch %d events/s %v", tc.name, spec.AuditBatchSize, spec.AuditEventsPerSec)
+			}
+			if spec.Thresholds.MinHTTPRate != tc.minHTTP || spec.Thresholds.MinAuditEventRate != tc.minAudit {
+				t.Errorf("%s throughput thresholds = %v/%v, want %v/%v", tc.name, spec.Thresholds.MinHTTPRate, spec.Thresholds.MinAuditEventRate, tc.minHTTP, tc.minAudit)
+			}
+			th := spec.Thresholds
+			if !tc.smoke {
+				if th.MinSuccessRate != 0.999 || th.MaxUnexpected5xx != 0 ||
+					th.InteractiveP95MS != 250 || th.InteractiveP99MS != 500 ||
+					th.AuditP95MS != 500 || th.AuditP99MS != 1000 ||
+					!th.EnforceLatency || !th.RequireAuditExact || !th.Require304Correct ||
+					!th.RequireETagChange || !th.RequireResourceCap || !th.RequireClean || th.MaxRequestTimeout != 5*time.Second {
+					t.Errorf("%s thresholds = %+v", tc.name, th)
+				}
+			} else if th.EnforceLatency || th.RequireETagChange || th.MinHTTPRate != 0 || th.MinAuditEventRate != 0 {
+				t.Errorf("smoke thresholds = %+v", th)
+			}
+			b := spec.Budgets
+			if b.PostgresCPUCores != 4 || b.PostgresRSSBytes != 3<<30 ||
+				b.CACores != 4 || b.CARSSBytes != 3<<29 ||
+				b.MocksCPUCores != 1 || b.MocksRSSBytes != 512<<20 ||
+				b.HarnessCPUCores != 2 || b.HarnessRSSBytes != 3<<29 {
+				t.Errorf("%s component budgets = %+v", tc.name, b)
+			}
+			if b.PostgresDataMaxBytes != tc.pgDataMax || b.TempMaxBytes != tc.tempMax || b.LocalPeakBytes != tc.localPeakMax || b.FreeSpaceMinBytes != tc.freeMin {
+				t.Errorf("%s storage budgets = %+v, want pg=%d temp=%d peak=%d freeMin=%d", tc.name, b, tc.pgDataMax, tc.tempMax, tc.localPeakMax, tc.freeMin)
+			}
+			if spec.BaselineDocument != "docs/performance-baseline.md" || spec.BaselineContract != "contract-v1.5.2" {
+				t.Errorf("%s baseline = %q/%q", tc.name, spec.BaselineDocument, spec.BaselineContract)
+			}
+			if spec.Smoke != tc.smoke {
+				t.Errorf("%s smoke = %v, want %v", tc.name, spec.Smoke, tc.smoke)
+			}
+		})
+	}
+	if _, err := ProfileSpec("nope"); err == nil {
+		t.Error("unknown profile accepted")
+	}
+	for _, name := range []string{"stage4-200k", "stage"} {
+		if _, err := ProfileSpec(name); err == nil {
+			t.Errorf("unsupported profile %q accepted", name)
 		}
 	}
 }
 
 func TestEndpointRatesMatchFixedWeights(t *testing.T) {
-	full, _ := ProfileSpec("full")
-	rates := full.EndpointRates()
-	if got := rates[EndpointCreate]; got != 300 {
-		t.Errorf("full create rate = %v, want 300", got)
+	type rates struct {
+		name     string
+		audit    float64
+		create   float64
+		status   float64
+		pending  float64
+		decision float64
+		bundle   float64
+		krl      float64
 	}
-	if got := rates[EndpointStatus]; got != 300 {
-		t.Errorf("full status rate = %v, want 300", got)
+	cases := []rates{
+		{"smoke", 2, 14.545454545454545, 14.545454545454545, 7.2727272727272725, 4.848484848484849, 4.848484848484849, 1.9393939393939394},
+		{"stage0-5k", 2.5, 75, 75, 37.5, 25, 25, 10},
+		{"ci", 2.5, 75, 75, 37.5, 25, 25, 10},
+		{"stage1-20k", 5, 150, 150, 75, 50, 50, 20},
+		{"stage2-50k", 10, 300, 300, 150, 100, 100, 40},
+		{"stage3-100k", 10, 300, 300, 150, 100, 100, 40},
+		{"full", 10, 300, 300, 150, 100, 100, 40},
 	}
-	if got := rates[EndpointPending]; got != 150 {
-		t.Errorf("full pending rate = %v, want 150", got)
-	}
-	if got := rates[EndpointDecision]; got != 100 {
-		t.Errorf("full decision rate = %v, want 100", got)
-	}
-	if got := rates[EndpointBundle]; got != 100 {
-		t.Errorf("full bundle rate = %v, want 100", got)
-	}
-	if got := rates[EndpointKRL]; got != 40 {
-		t.Errorf("full KRL rate = %v, want 40", got)
-	}
-	if got := rates[EndpointAudit]; got != 10 {
-		t.Errorf("full audit batch rate = %v, want 10", got)
-	}
-
-	ci, _ := ProfileSpec("ci")
-	crates := ci.EndpointRates()
-	if crates[EndpointAudit] != 5 {
-		t.Errorf("ci audit batch rate = %v, want 5", crates[EndpointAudit])
-	}
-	sum := 0.0
-	for endpoint, rate := range crates {
-		sum += rate
-		if endpoint != EndpointAudit && rate <= 0 {
-			t.Errorf("ci rate for %s = %v", endpoint, rate)
-		}
-	}
-	if sum < 249.99 || sum > 250.01 {
-		t.Errorf("ci endpoint rates sum = %v, want 250", sum)
-	}
-
-	smoke, _ := ProfileSpec("smoke")
-	srates := smoke.EndpointRates()
-	if srates[EndpointAudit] != 2 {
-		t.Errorf("smoke audit batch rate = %v, want 2", srates[EndpointAudit])
-	}
-	sum = 0
-	for _, rate := range srates {
-		sum += rate
-	}
-	if sum < 49.99 || sum > 50.01 {
-		t.Errorf("smoke endpoint rates sum = %v, want 50", sum)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := ProfileSpec(tc.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := spec.EndpointRates()
+			want := map[Endpoint]float64{
+				EndpointAudit: tc.audit, EndpointCreate: tc.create, EndpointStatus: tc.status,
+				EndpointPending: tc.pending, EndpointDecision: tc.decision,
+				EndpointBundle: tc.bundle, EndpointKRL: tc.krl,
+			}
+			sum := 0.0
+			for endpoint, expected := range want {
+				got := r[endpoint]
+				if math.Abs(got-expected) > 1e-9 {
+					t.Errorf("rate[%s] = %v, want %v", endpoint, got, expected)
+				}
+				sum += got
+			}
+			if math.Abs(sum-spec.HTTPRate) > 1e-6 {
+				t.Errorf("rate sum = %v, want HTTPRate %v", sum, spec.HTTPRate)
+			}
+			// Explicit baseline §2.1 arithmetic: audit POST = events/batch,
+			// interactive = total - audit, six weights normalized over sum 99.
+			audit := spec.AuditEventsPerSec / float64(spec.AuditBatchSize)
+			interactive := spec.HTTPRate - audit
+			if math.Abs(r[EndpointAudit]-audit) > 1e-9 {
+				t.Errorf("audit rate = %v, want %v", r[EndpointAudit], audit)
+			}
+			var interactiveSum float64
+			for endpoint, weight := range spec.Weights {
+				if endpoint == EndpointAudit {
+					continue
+				}
+				interactiveSum += r[endpoint]
+				if math.Abs(r[endpoint]-interactive*weight/99) > 1e-9 {
+					t.Errorf("%s rate = %v, want %v (%v*%v/99)", endpoint, r[endpoint], interactive*weight/99, interactive, weight)
+				}
+			}
+			if math.Abs(interactiveSum-interactive) > 1e-6 {
+				t.Errorf("interactive sum = %v, want %v", interactiveSum, interactive)
+			}
+		})
 	}
 }
 
@@ -110,7 +175,7 @@ func TestThresholdsAndBudgetsFollowBaseline(t *testing.T) {
 	if full.Thresholds.MinHTTPRate != 990 || full.Thresholds.MinAuditEventRate != 4950 {
 		t.Errorf("throughput thresholds = %v/%v", full.Thresholds.MinHTTPRate, full.Thresholds.MinAuditEventRate)
 	}
-	if full.Thresholds.EnforceLatency != true {
+	if !full.Thresholds.EnforceLatency {
 		t.Error("full profile must enforce latency thresholds")
 	}
 	smoke, _ := ProfileSpec("smoke")
@@ -124,20 +189,11 @@ func TestThresholdsAndBudgetsFollowBaseline(t *testing.T) {
 	if smoke.Budgets.LocalPeakBytes != 512<<20 {
 		t.Errorf("smoke local peak budget = %d, want 512 MiB", smoke.Budgets.LocalPeakBytes)
 	}
-	if full.Budgets.PostgresRSSBytes != 3<<30 || full.Budgets.CARSSBytes != 3<<29 {
-		t.Errorf("full component RSS budgets = %+v", full.Budgets)
-	}
-	if full.Budgets.PostgresCPUCores != 4 || full.Budgets.CACores != 4 || full.Budgets.MocksCPUCores != 1 || full.Budgets.HarnessCPUCores != 2 {
-		t.Errorf("full CPU budgets = %+v", full.Budgets)
-	}
-	if full.Budgets.PostgresDataMaxBytes != 4<<30 || full.Budgets.TempMaxBytes != 1<<30 {
-		t.Errorf("full storage budgets = %+v", full.Budgets)
-	}
 	ci, _ := ProfileSpec("ci")
 	if ci.Budgets.PostgresDataMaxBytes != 2<<30 || ci.Budgets.TempMaxBytes != 512<<20 {
 		t.Errorf("ci storage budgets = %+v", ci.Budgets)
 	}
-	if _, err := ProfileSpec("nope"); err == nil {
-		t.Error("unknown profile accepted")
+	if ci.Devices != 50000 || ci.Subjects != 5000 || ci.Targets != 2500 || ci.AuditBatchSize != 500 {
+		t.Errorf("ci must be the 50k/batch500 contract §2.2 profile: %+v", ci)
 	}
 }

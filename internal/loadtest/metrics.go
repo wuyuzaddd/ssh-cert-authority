@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -21,6 +22,21 @@ const (
 	PhaseDrain Phase = "post_window"
 )
 
+// Machine-readable error classes used by failure aggregation. Every failed
+// request outcome is counted under exactly one class in
+// RoundMetrics.ErrorCounts and RoundMetrics.RequestFlow.
+const (
+	ErrorClassTimeout         = "timeout"
+	ErrorClassConnection      = "connection"
+	ErrorClassDispatchTimeout = "dispatch_timeout"
+	ErrorClassHTTPStatus      = "http_status"
+	ErrorClassAuditReceipt    = "audit_receipt"
+	ErrorClassValidation      = "validation"
+	ErrorClassHarness         = "harness_error"
+)
+
+var phaseOrder = []Phase{PhaseWarmup, PhaseMeasure, PhaseDrain}
+
 // Observation is one completed (or failed) external HTTP request.
 type Observation struct {
 	Endpoint      Endpoint
@@ -32,6 +48,7 @@ type Observation struct {
 	Got304        bool
 	Unexpected5xx bool
 	Error         string
+	ErrorClass    string
 	RequestID     string
 	// CompletedAt is the wall-clock completion time used to classify a request
 	// that finishes after the fixed measurement window as post-window drain.
@@ -40,13 +57,16 @@ type Observation struct {
 
 // AuditObservation is one POST /v1/audit/events receipt outcome.
 type AuditObservation struct {
-	Phase      Phase
-	SentEvents int
-	Accepted   int64
-	Duplicates int64
-	Rejected   int
-	ReceiptOK  bool
-	Error      string
+	Phase          Phase
+	ScheduledPhase Phase
+	Status         int
+	SentEvents     int
+	Accepted       int64
+	Duplicates     int64
+	Rejected       int
+	ReceiptOK      bool
+	Error          string
+	ErrorClass     string
 }
 
 // EndpointMetrics is the per-endpoint aggregate for the measured window.
@@ -69,8 +89,8 @@ type LatencyMetrics struct {
 	MaxMS float64 `json:"max_ms"`
 }
 
-// PhaseMetrics records warmup counts without mixing them into measurement
-// statistics.
+// PhaseMetrics records warmup/post-window counts without mixing them into
+// measurement statistics.
 type PhaseMetrics struct {
 	Requests      int            `json:"requests"`
 	Legal         int            `json:"legal"`
@@ -81,30 +101,59 @@ type PhaseMetrics struct {
 	AuditAccepted int64          `json:"audit_accepted"`
 }
 
+// AuditPhaseAccounting reconciles scheduled, never-sent (dispatch timeout)
+// and sent/receipt outcomes for one audit phase. Sent is incremented only when
+// the batch was actually sent (ledger added before the HTTP attempt); a
+// dispatch timeout before execution increments NeverSent and is never added to
+// the ledger, so scheduled = sent + never_sent (+ pre-send build errors
+// counted in receipt errors).
+type AuditPhaseAccounting struct {
+	ScheduledBatches     int   `json:"scheduled_batches"`
+	ScheduledEvents      int64 `json:"scheduled_events"`
+	NeverSentBatches     int   `json:"never_sent_dispatch_timeout_batches"`
+	NeverSentEvents      int64 `json:"never_sent_dispatch_timeout_events"`
+	SentBatches          int   `json:"sent_batches"`
+	SentEvents           int64 `json:"sent_events"`
+	ReceiptAccepted      int64 `json:"receipt_accepted"`
+	ReceiptDuplicates    int64 `json:"receipt_duplicates"`
+	ReceiptRejected      int64 `json:"receipt_rejected"`
+	ReceiptErrors        int   `json:"receipt_errors"`
+	SentUnacceptedEvents int64 `json:"sent_unaccepted_events"`
+}
+
 // AuditIntegrity is the audit-acceptance and export/chain verification result.
-// EventsSent/ReceiptAccepted cover warmup and measurement; throughput uses
-// MeasurementAccepted only.
+// Measurement accounting is authoritative for the §4 audit-integrity
+// assertions; warmup and post-window outcomes are reported separately and do
+// not fail measurement integrity.
 type AuditIntegrity struct {
-	Batches               int      `json:"batches"`
-	SentEvents            int64    `json:"events_sent"`
-	ReceiptAccepted       int64    `json:"receipt_accepted"`
-	ReceiptDuplicates     int64    `json:"receipt_duplicates"`
-	ReceiptRejected       int64    `json:"receipt_rejected"`
-	ReceiptErrors         int      `json:"receipt_errors"`
-	MeasurementBatches    int      `json:"measurement_batches"`
-	MeasurementSentEvents int64    `json:"measurement_events_sent"`
-	MeasurementAccepted   int64    `json:"measurement_events_accepted"`
-	SentUnique            int64    `json:"sent_unique"`
-	ExportVerified        bool     `json:"export_verified"`
-	ExportFiles           int      `json:"export_files"`
-	ExportDeviceBatches   int      `json:"export_device_batches"`
-	ExportDeviceEvents    int64    `json:"export_device_events"`
-	Missing               int64    `json:"missing"`
-	Duplicates            int64    `json:"duplicates"`
-	Extra                 int64    `json:"extra"`
-	ChainHeadSeq          int64    `json:"chain_head_seq"`
-	ChainHeadHash         string   `json:"chain_head_hash"`
-	Errors                []string `json:"errors,omitempty"`
+	Batches                int                  `json:"batches"`
+	SentEvents             int64                `json:"events_sent"`
+	ReceiptAccepted        int64                `json:"receipt_accepted"`
+	ReceiptDuplicates      int64                `json:"receipt_duplicates"`
+	ReceiptRejected        int64                `json:"receipt_rejected"`
+	ReceiptErrors          int                  `json:"receipt_errors"`
+	MeasurementBatches     int                  `json:"measurement_batches"`
+	MeasurementSentEvents  int64                `json:"measurement_events_sent"`
+	MeasurementAccepted    int64                `json:"measurement_events_accepted"`
+	MeasurementSentUnique  int64                `json:"measurement_sent_unique"`
+	MeasurementExported    int64                `json:"measurement_exported_events"`
+	NonMeasurementExported int64                `json:"non_measurement_exported_events"`
+	SentUnique             int64                `json:"sent_unique"`
+	ExportVerified         bool                 `json:"export_verified"`
+	ExportFiles            int                  `json:"export_files"`
+	ExportDeviceBatches    int                  `json:"export_device_batches"`
+	ExportDeviceEvents     int64                `json:"export_device_events"`
+	Missing                int64                `json:"missing"`
+	Duplicates             int64                `json:"duplicates"`
+	Extra                  int64                `json:"extra"`
+	ChainHeadSeq           int64                `json:"chain_head_seq"`
+	ChainHeadHash          string               `json:"chain_head_hash"`
+	Warmup                 AuditPhaseAccounting `json:"warmup_accounting"`
+	Measurement            AuditPhaseAccounting `json:"measurement_accounting"`
+	PostWindow             AuditPhaseAccounting `json:"post_window_accounting"`
+	NeverSentBatches       int                  `json:"never_sent_dispatch_timeout_batches"`
+	NeverSentEvents        int64                `json:"never_sent_dispatch_timeout_events"`
+	Errors                 []string             `json:"errors,omitempty"`
 }
 
 // ETagMetrics counts conditional-request outcomes for bundle/KRL/status.
@@ -135,22 +184,28 @@ type ETagChangeResult struct {
 // ResourceMetrics is filled by the process/cgroup sampler.
 type ResourceMetrics struct {
 	Passed     bool                `json:"passed"`
+	Window     *ResourceWindow     `json:"window,omitempty"`
 	Violations []string            `json:"violations,omitempty"`
 	Components []ComponentResource `json:"components,omitempty"`
 	Storage    *StorageMetrics     `json:"storage,omitempty"`
 }
 
 // ComponentResource is the observed peak of one component/process group.
+// PeakRSSBytes/PeakCPUCores/Samples/MeasurementSamples are measurement-window
+// values used for budgets; Phases carries warmup/post_window/export_verify/
+// cleanup peaks separately.
 type ComponentResource struct {
-	Name         string  `json:"name"`
-	PID          int     `json:"pid,omitempty"`
-	PeakRSSBytes uint64  `json:"peak_rss_bytes"`
-	MaxRSSBytes  uint64  `json:"max_rss_bytes"`
-	PeakCPUCores float64 `json:"peak_cpu_cores"`
-	MaxCPUCores  float64 `json:"max_cpu_cores"`
-	OOM          bool    `json:"oom"`
-	Restarted    bool    `json:"restarted"`
-	Samples      int     `json:"samples"`
+	Name               string                          `json:"name"`
+	PID                int                             `json:"pid,omitempty"`
+	PeakRSSBytes       uint64                          `json:"peak_rss_bytes"`
+	MaxRSSBytes        uint64                          `json:"max_rss_bytes"`
+	PeakCPUCores       float64                         `json:"peak_cpu_cores"`
+	MaxCPUCores        float64                         `json:"max_cpu_cores"`
+	OOM                bool                            `json:"oom"`
+	Restarted          bool                            `json:"restarted"`
+	Samples            int                             `json:"samples"`
+	MeasurementSamples int                             `json:"measurement_samples"`
+	Phases             map[string]PhaseResourceMetrics `json:"phases,omitempty"`
 }
 
 // StorageMetrics records local disk usage during the run. Sampling errors and
@@ -186,9 +241,42 @@ type RequestFailure struct {
 	Endpoint   Endpoint `json:"endpoint"`
 	Phase      Phase    `json:"phase"`
 	Status     int      `json:"status"`
+	ErrorClass string   `json:"error_class,omitempty"`
 	Error      string   `json:"error,omitempty"`
 	RequestID  string   `json:"request_id,omitempty"`
 	DurationMS float64  `json:"duration_ms"`
+}
+
+// ErrorCount is one endpoint x phase x error-class aggregate.
+type ErrorCount struct {
+	Endpoint   string `json:"endpoint"`
+	Phase      string `json:"phase"`
+	ErrorClass string `json:"error_class"`
+	Count      int    `json:"count"`
+}
+
+// FlowCounts reconciles offered/scheduled/sent/completed outcomes for one
+// endpoint and phase. Dropped is always zero: capacity exhaustion is recorded
+// explicitly as DispatchTimeout (never a silent scheduler drop). Offered and
+// Scheduled are counted when arrivals are launched; Sent/Completed are counted
+// when a dispatched request returns (a post-window completion is therefore
+// counted in post_window Sent/Completed while its arrival was scheduled in
+// measure; totals across phases reconcile).
+type FlowCounts struct {
+	Endpoint           string  `json:"endpoint"`
+	Phase              string  `json:"phase"`
+	Offered            int     `json:"offered"`
+	Scheduled          int     `json:"scheduled"`
+	Sent               int     `json:"sent"`
+	Completed          int     `json:"completed"`
+	Legal              int     `json:"legal"`
+	Failed             int     `json:"failed"`
+	Timeout            int     `json:"timeout"`
+	DispatchTimeout    int     `json:"dispatch_timeout"`
+	Dropped            int     `json:"dropped"`
+	DispatchLagSamples int     `json:"dispatch_lag_samples"`
+	DispatchLagMaxMS   float64 `json:"dispatch_lag_max_ms"`
+	DispatchLagAvgMS   float64 `json:"dispatch_lag_avg_ms"`
 }
 
 // Finding is one failed assertion.
@@ -209,6 +297,7 @@ type RoundMetrics struct {
 	SuccessRate        float64                    `json:"success_rate"`
 	HTTPThroughput     float64                    `json:"http_throughput_per_sec"`
 	AuditEventsPerSec  float64                    `json:"audit_events_per_sec"`
+	LatencyBasis       string                     `json:"latency_denominator"`
 	Endpoints          map[string]EndpointMetrics `json:"endpoints"`
 	InteractiveLatency LatencyMetrics             `json:"interactive_latency_ms"`
 	AuditLatency       LatencyMetrics             `json:"audit_latency_ms"`
@@ -219,11 +308,15 @@ type RoundMetrics struct {
 	ETagChange         *ETagChangeResult          `json:"etag_change,omitempty"`
 	Resources          *ResourceMetrics           `json:"resources,omitempty"`
 	Cleanup            *CleanupResult             `json:"cleanup,omitempty"`
+	Flow               []FlowCounts               `json:"request_flow,omitempty"`
+	ErrorCounts        []ErrorCount               `json:"error_counts,omitempty"`
 	Failures           []RequestFailure           `json:"failure_samples,omitempty"`
 	Diagnostics        []string                   `json:"diagnostics,omitempty"`
 	Findings           []Finding                  `json:"findings,omitempty"`
 	Passed             bool                       `json:"passed"`
 }
+
+const maxFailureSamplesPerEndpointPhase = 10
 
 type endpointAccumulator struct {
 	requests      int
@@ -244,31 +337,93 @@ type phaseAccumulator struct {
 	auditAccepted int64
 }
 
+type flowKey struct {
+	endpoint Endpoint
+	phase    Phase
+}
+
+type errorKey struct {
+	endpoint   Endpoint
+	phase      Phase
+	errorClass string
+}
+
+type flowAccumulator struct {
+	offered         int
+	scheduled       int
+	sent            int
+	completed       int
+	legal           int
+	failed          int
+	timeout         int
+	dispatchTimeout int
+	dropped         int
+	lagSamples      int
+	lagMaxMS        float64
+	lagTotalMS      float64
+}
+
+type auditPhaseAccumulator struct {
+	scheduledBatches  int
+	scheduledEvents   int64
+	neverSentBatches  int
+	neverSentEvents   int64
+	sentBatches       int
+	sentEvents        int64
+	receiptAccepted   int64
+	receiptDuplicates int64
+	receiptRejected   int64
+	receiptErrors     int
+}
+
+func (a *auditPhaseAccumulator) addScheduled(events int) {
+	a.scheduledBatches++
+	a.scheduledEvents += int64(events)
+}
+
+func (a *auditPhaseAccumulator) addNeverSent(events int) {
+	a.neverSentBatches++
+	a.neverSentEvents += int64(events)
+}
+
+func (a *auditPhaseAccumulator) accounting() AuditPhaseAccounting {
+	out := AuditPhaseAccounting{
+		ScheduledBatches:  a.scheduledBatches,
+		ScheduledEvents:   a.scheduledEvents,
+		NeverSentBatches:  a.neverSentBatches,
+		NeverSentEvents:   a.neverSentEvents,
+		SentBatches:       a.sentBatches,
+		SentEvents:        a.sentEvents,
+		ReceiptAccepted:   a.receiptAccepted,
+		ReceiptDuplicates: a.receiptDuplicates,
+		ReceiptRejected:   a.receiptRejected,
+		ReceiptErrors:     a.receiptErrors,
+	}
+	out.SentUnacceptedEvents = out.SentEvents - out.ReceiptAccepted
+	return out
+}
+
 // Collector aggregates observations under a mutex so concurrent endpoint
 // workers can record without holding per-request result slices.
 type Collector struct {
-	profile          BenchmarkProfile
-	mu               sync.Mutex
-	measureEndpoints map[Endpoint]*endpointAccumulator
-	measureTotal     int
-	measureLegal     int
-	measureFailed    int
-	measure5xx       int
-	interactiveLat   []float64
-	auditLat         []float64
-	warmup           phaseAccumulator
-	postWindow       phaseAccumulator
-	auditBatches     int
-	auditSent        int64
-	auditAccepted    int64
-	auditDuplicates  int64
-	auditRejected    int64
-	auditErrors      int
-	measureBatches   int
-	measureSent      int64
-	measureAccepted  int64
-	failures         []RequestFailure
-	diagnostics      []string
+	profile              BenchmarkProfile
+	mu                   sync.Mutex
+	measureEndpoints     map[Endpoint]*endpointAccumulator
+	measureTotal         int
+	measureLegal         int
+	measureFailed        int
+	measure5xx           int
+	interactiveLat       []float64
+	auditLat             []float64
+	warmup               phaseAccumulator
+	postWindow           phaseAccumulator
+	flows                map[flowKey]*flowAccumulator
+	errors               map[errorKey]int
+	failureCounts        map[flowKey]int
+	failures             []RequestFailure
+	diagnostics          []string
+	auditAccounting      map[Phase]*auditPhaseAccumulator
+	measureAuditAccepted int64
 }
 
 // NewCollector creates an empty collector for profile.
@@ -276,12 +431,12 @@ func NewCollector(profile BenchmarkProfile) *Collector {
 	return &Collector{
 		profile:          profile,
 		measureEndpoints: make(map[Endpoint]*endpointAccumulator),
-		warmup: phaseAccumulator{
-			statusCounts: make(map[int]int),
-		},
-		postWindow: phaseAccumulator{
-			statusCounts: make(map[int]int),
-		},
+		warmup:           phaseAccumulator{statusCounts: make(map[int]int)},
+		postWindow:       phaseAccumulator{statusCounts: make(map[int]int)},
+		flows:            make(map[flowKey]*flowAccumulator),
+		errors:           make(map[errorKey]int),
+		failureCounts:    make(map[flowKey]int),
+		auditAccounting:  make(map[Phase]*auditPhaseAccumulator),
 	}
 }
 
@@ -319,24 +474,170 @@ func (c *Collector) endpointAccumulator(endpoint Endpoint) *endpointAccumulator 
 	return acc
 }
 
-// Record adds one request outcome. Warmup outcomes are counted separately and
-// never contribute to measured latency or success statistics.
+func (c *Collector) flowLocked(endpoint Endpoint, phase Phase) *flowAccumulator {
+	key := flowKey{endpoint: endpoint, phase: phase}
+	acc := c.flows[key]
+	if acc == nil {
+		acc = &flowAccumulator{}
+		c.flows[key] = acc
+	}
+	return acc
+}
+
+func (c *Collector) auditAccountingLocked(phase Phase) *auditPhaseAccumulator {
+	acc := c.auditAccounting[phase]
+	if acc == nil {
+		acc = &auditPhaseAccumulator{}
+		c.auditAccounting[phase] = acc
+	}
+	return acc
+}
+
+// RecordOffered records the fixed-rate arrivals the profile targets for an
+// endpoint/phase (before dispatch).
+func (c *Collector) RecordOffered(endpoint Endpoint, phase Phase, count int) {
+	if count <= 0 {
+		// Still materialize the flow row for zero-count phases.
+		count = 0
+	}
+	c.mu.Lock()
+	c.flowLocked(endpoint, phase).offered += count
+	c.mu.Unlock()
+}
+
+// RecordScheduled records one arrival that reached its target time and was
+// handed to the dispatcher.
+func (c *Collector) RecordScheduled(endpoint Endpoint, phase Phase) {
+	c.mu.Lock()
+	c.flowLocked(endpoint, phase).scheduled++
+	c.mu.Unlock()
+}
+
+// RecordDispatchLag records how long after its scheduled arrival a request
+// acquired an execution slot.
+func (c *Collector) RecordDispatchLag(endpoint Endpoint, phase Phase, lag time.Duration) {
+	ms := durationMS(lag)
+	if ms < 0 {
+		ms = 0
+	}
+	c.mu.Lock()
+	flow := c.flowLocked(endpoint, phase)
+	flow.lagSamples++
+	flow.lagTotalMS += ms
+	if ms > flow.lagMaxMS {
+		flow.lagMaxMS = ms
+	}
+	c.mu.Unlock()
+}
+
+// RecordAuditScheduled records one audit batch arrival (batch events fixed by
+// the profile) before dispatch.
+func (c *Collector) RecordAuditScheduled(phase Phase, events int) {
+	c.mu.Lock()
+	c.auditAccountingLocked(phase).addScheduled(events)
+	c.mu.Unlock()
+}
+
+// RecordAuditNeverSent records a batch that timed out waiting for a dispatch
+// slot before any ledger add / HTTP send (never-sent, distinct from
+// sent-unaccepted).
+func (c *Collector) RecordAuditNeverSent(phase Phase, events int) {
+	c.mu.Lock()
+	c.auditAccountingLocked(phase).addNeverSent(events)
+	c.mu.Unlock()
+}
+
+func inferObservationErrorClass(obs Observation) string {
+	if obs.ErrorClass != "" {
+		return obs.ErrorClass
+	}
+	if obs.Legal || obs.Error == "" {
+		return ""
+	}
+	low := strings.ToLower(obs.Error)
+	if strings.Contains(low, "timeout") || strings.Contains(low, "deadline exceeded") || strings.Contains(low, "context deadline") {
+		return ErrorClassTimeout
+	}
+	if obs.Status == 0 {
+		return ErrorClassConnection
+	}
+	if obs.Status >= 400 {
+		return ErrorClassHTTPStatus
+	}
+	return ErrorClassValidation
+}
+
+func inferAuditErrorClass(obs AuditObservation) string {
+	if obs.ErrorClass != "" {
+		return obs.ErrorClass
+	}
+	if obs.ReceiptOK {
+		return ""
+	}
+	low := strings.ToLower(obs.Error)
+	if strings.Contains(low, "timeout") || strings.Contains(low, "deadline exceeded") || strings.Contains(low, "context deadline") {
+		return ErrorClassTimeout
+	}
+	if obs.Status == 0 {
+		return ErrorClassConnection
+	}
+	if obs.Status != 202 {
+		return ErrorClassHTTPStatus
+	}
+	return ErrorClassAuditReceipt
+}
+
+func (c *Collector) appendFailureLocked(obs Observation, class string) {
+	key := flowKey{endpoint: obs.Endpoint, phase: obs.Phase}
+	if c.failureCounts[key] >= maxFailureSamplesPerEndpointPhase {
+		return
+	}
+	c.failureCounts[key]++
+	c.failures = append(c.failures, RequestFailure{
+		Endpoint: obs.Endpoint, Phase: obs.Phase, Status: obs.Status,
+		ErrorClass: class, Error: obs.Error, RequestID: obs.RequestID,
+		DurationMS: durationMS(obs.Duration),
+	})
+}
+
+// Record adds one request outcome. Warmup and post-window outcomes are counted
+// separately and never contribute to measured latency or success statistics.
 func (c *Collector) Record(obs Observation) {
+	class := ""
+	if !obs.Legal {
+		class = inferObservationErrorClass(obs)
+		obs.ErrorClass = class
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	flow := c.flowLocked(obs.Endpoint, obs.Phase)
+	flow.completed++
+	if class != ErrorClassDispatchTimeout {
+		flow.sent++
+	}
+	if obs.Legal {
+		flow.legal++
+	} else {
+		flow.failed++
+		if class == ErrorClassTimeout {
+			flow.timeout++
+		}
+		if class == ErrorClassDispatchTimeout {
+			flow.dispatchTimeout++
+		}
+		if class == "" {
+			class = ErrorClassValidation
+		}
+		c.errors[errorKey{endpoint: obs.Endpoint, phase: obs.Phase, errorClass: class}]++
+		c.appendFailureLocked(obs, class)
+	}
 
 	if obs.Phase == PhaseWarmup || obs.Phase == PhaseDrain {
 		if obs.Phase == PhaseWarmup {
 			recordPhase(&c.warmup, obs)
 		} else {
 			recordPhase(&c.postWindow, obs)
-		}
-		if !obs.Legal && len(c.failures) < maxFailureSamples {
-			c.failures = append(c.failures, RequestFailure{
-				Endpoint: obs.Endpoint, Phase: obs.Phase, Status: obs.Status,
-				Error: obs.Error, RequestID: obs.RequestID,
-				DurationMS: durationMS(obs.Duration),
-			})
 		}
 		return
 	}
@@ -359,7 +660,10 @@ func (c *Collector) Record(obs Observation) {
 		acc.unexpected5xx++
 		c.measure5xx++
 	}
-	if obs.Duration > 0 {
+	// Latency denominator: dispatched measurement requests including timeout
+	// errors; never-sent dispatch_timeout observations have zero duration and
+	// are excluded (documented in RoundMetrics.LatencyBasis).
+	if obs.Duration > 0 && class != ErrorClassDispatchTimeout {
 		ms := durationMS(obs.Duration)
 		acc.latencies = append(acc.latencies, ms)
 		if obs.Endpoint == EndpointAudit {
@@ -368,34 +672,34 @@ func (c *Collector) Record(obs Observation) {
 			c.interactiveLat = append(c.interactiveLat, ms)
 		}
 	}
-	if !obs.Legal && len(c.failures) < maxFailureSamples {
-		c.failures = append(c.failures, RequestFailure{
-			Endpoint: obs.Endpoint, Phase: obs.Phase, Status: obs.Status,
-			Error: obs.Error, RequestID: obs.RequestID,
-			DurationMS: durationMS(obs.Duration),
-		})
-	}
 }
 
-const maxFailureSamples = 50
-
-// RecordAudit adds one audit batch receipt outcome. Integrity totals include
-// warmup+measurement; measurement counters drive throughput.
+// RecordAudit adds one audit batch receipt outcome. Integrity accounting is
+// keyed by the scheduled phase (measurement assertions ignore warmup and
+// post-window); throughput uses measurement-completion accepted events.
 func (c *Collector) RecordAudit(obs AuditObservation) {
+	scheduled := obs.ScheduledPhase
+	if scheduled == "" {
+		scheduled = obs.Phase
+	}
+	if obs.Phase == "" {
+		obs.Phase = scheduled
+	}
+	if !obs.ReceiptOK && obs.ErrorClass == "" && obs.Error != "" {
+		obs.ErrorClass = inferAuditErrorClass(obs)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.auditBatches++
-	c.auditSent += int64(obs.SentEvents)
-	c.auditAccepted += obs.Accepted
-	c.auditDuplicates += obs.Duplicates
-	c.auditRejected += int64(obs.Rejected)
+	acc := c.auditAccountingLocked(scheduled)
+	if obs.SentEvents > 0 {
+		acc.sentBatches++
+		acc.sentEvents += int64(obs.SentEvents)
+	}
+	acc.receiptAccepted += obs.Accepted
+	acc.receiptDuplicates += obs.Duplicates
+	acc.receiptRejected += int64(obs.Rejected)
 	if !obs.ReceiptOK {
-		c.auditErrors++
-		if len(c.failures) < maxFailureSamples {
-			c.failures = append(c.failures, RequestFailure{
-				Endpoint: EndpointAudit, Phase: obs.Phase, Error: obs.Error,
-			})
-		}
+		acc.receiptErrors++
 	}
 	switch obs.Phase {
 	case PhaseWarmup:
@@ -407,9 +711,7 @@ func (c *Collector) RecordAudit(obs AuditObservation) {
 		c.postWindow.auditAccepted += obs.Accepted
 		return
 	}
-	c.measureBatches++
-	c.measureSent += int64(obs.SentEvents)
-	c.measureAccepted += obs.Accepted
+	c.measureAuditAccepted += obs.Accepted
 }
 
 // AddDiagnostic records a harness diagnostic line in the report.
@@ -463,6 +765,90 @@ func latencyMetrics(samples []float64) LatencyMetrics {
 	}
 }
 
+func phaseIndex(p Phase) int {
+	for i, candidate := range phaseOrder {
+		if candidate == p {
+			return i
+		}
+	}
+	return len(phaseOrder)
+}
+
+func endpointIndex(endpoint Endpoint) int {
+	for i, candidate := range Endpoints {
+		if candidate == endpoint {
+			return i
+		}
+	}
+	return len(Endpoints)
+}
+
+func (c *Collector) sortedFlowLocked() []FlowCounts {
+	keys := make([]flowKey, 0, len(c.flows))
+	for key := range c.flows {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		ei, ej := endpointIndex(keys[i].endpoint), endpointIndex(keys[j].endpoint)
+		if ei != ej {
+			return ei < ej
+		}
+		if keys[i].endpoint != keys[j].endpoint {
+			return keys[i].endpoint < keys[j].endpoint
+		}
+		pi, pj := phaseIndex(keys[i].phase), phaseIndex(keys[j].phase)
+		if pi != pj {
+			return pi < pj
+		}
+		return keys[i].phase < keys[j].phase
+	})
+	out := make([]FlowCounts, 0, len(keys))
+	for _, key := range keys {
+		acc := c.flows[key]
+		avg := 0.0
+		if acc.lagSamples > 0 {
+			avg = acc.lagTotalMS / float64(acc.lagSamples)
+		}
+		out = append(out, FlowCounts{
+			Endpoint: string(key.endpoint), Phase: string(key.phase),
+			Offered: acc.offered, Scheduled: acc.scheduled, Sent: acc.sent,
+			Completed: acc.completed, Legal: acc.legal, Failed: acc.failed,
+			Timeout: acc.timeout, DispatchTimeout: acc.dispatchTimeout, Dropped: acc.dropped,
+			DispatchLagSamples: acc.lagSamples, DispatchLagMaxMS: acc.lagMaxMS, DispatchLagAvgMS: avg,
+		})
+	}
+	return out
+}
+
+func (c *Collector) sortedErrorsLocked() []ErrorCount {
+	keys := make([]errorKey, 0, len(c.errors))
+	for key := range c.errors {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		ei, ej := endpointIndex(keys[i].endpoint), endpointIndex(keys[j].endpoint)
+		if ei != ej {
+			return ei < ej
+		}
+		if keys[i].endpoint != keys[j].endpoint {
+			return keys[i].endpoint < keys[j].endpoint
+		}
+		pi, pj := phaseIndex(keys[i].phase), phaseIndex(keys[j].phase)
+		if pi != pj {
+			return pi < pj
+		}
+		if keys[i].phase != keys[j].phase {
+			return keys[i].phase < keys[j].phase
+		}
+		return keys[i].errorClass < keys[j].errorClass
+	})
+	out := make([]ErrorCount, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, ErrorCount{Endpoint: string(key.endpoint), Phase: string(key.phase), ErrorClass: key.errorClass, Count: c.errors[key]})
+	}
+	return out
+}
+
 // Metrics snapshots the collected statistics. actualSeconds is the measured
 // window wall duration used for throughput.
 func (c *Collector) Metrics(actualSeconds float64) *RoundMetrics {
@@ -470,6 +856,24 @@ func (c *Collector) Metrics(actualSeconds float64) *RoundMetrics {
 	defer c.mu.Unlock()
 	if actualSeconds <= 0 {
 		actualSeconds = c.profile.Duration.Seconds()
+	}
+	measure := c.auditAccountingLocked(PhaseMeasure).accounting()
+	warmup := c.auditAccountingLocked(PhaseWarmup).accounting()
+	postWindow := c.auditAccountingLocked(PhaseDrain).accounting()
+	var totalBatches int
+	var totalSent, totalAccepted, totalDuplicates, totalRejected int64
+	var totalErrors int
+	var totalNeverSentBatches int
+	var totalNeverSentEvents int64
+	for _, acc := range []AuditPhaseAccounting{warmup, measure, postWindow} {
+		totalBatches += acc.SentBatches
+		totalSent += acc.SentEvents
+		totalAccepted += acc.ReceiptAccepted
+		totalDuplicates += acc.ReceiptDuplicates
+		totalRejected += acc.ReceiptRejected
+		totalErrors += acc.ReceiptErrors
+		totalNeverSentBatches += acc.NeverSentBatches
+		totalNeverSentEvents += acc.NeverSentEvents
 	}
 	m := &RoundMetrics{
 		ActualSeconds:      actualSeconds,
@@ -479,6 +883,7 @@ func (c *Collector) Metrics(actualSeconds float64) *RoundMetrics {
 		FailedRequests:     c.measureFailed,
 		Unexpected5xx:      c.measure5xx,
 		Endpoints:          make(map[string]EndpointMetrics, len(Endpoints)),
+		LatencyBasis:       "dispatched measurement requests (legal + failed, including timeout outcomes; excludes never-sent dispatch_timeout, warmup and post-window completions)",
 		InteractiveLatency: latencyMetrics(c.interactiveLat),
 		AuditLatency:       latencyMetrics(c.auditLat),
 		Warmup: PhaseMetrics{
@@ -500,16 +905,23 @@ func (c *Collector) Metrics(actualSeconds float64) *RoundMetrics {
 			AuditAccepted: c.postWindow.auditAccepted,
 		},
 		AuditIntegrity: &AuditIntegrity{
-			Batches:               c.auditBatches,
-			SentEvents:            c.auditSent,
-			ReceiptAccepted:       c.auditAccepted,
-			ReceiptDuplicates:     c.auditDuplicates,
-			ReceiptRejected:       c.auditRejected,
-			ReceiptErrors:         c.auditErrors,
-			MeasurementBatches:    c.measureBatches,
-			MeasurementSentEvents: c.measureSent,
-			MeasurementAccepted:   c.measureAccepted,
+			Batches:               totalBatches,
+			SentEvents:            totalSent,
+			ReceiptAccepted:       totalAccepted,
+			ReceiptDuplicates:     totalDuplicates,
+			ReceiptRejected:       totalRejected,
+			ReceiptErrors:         totalErrors,
+			MeasurementBatches:    measure.SentBatches,
+			MeasurementSentEvents: measure.SentEvents,
+			MeasurementAccepted:   measure.ReceiptAccepted,
+			Warmup:                warmup,
+			Measurement:           measure,
+			PostWindow:            postWindow,
+			NeverSentBatches:      totalNeverSentBatches,
+			NeverSentEvents:       totalNeverSentEvents,
 		},
+		Flow:        c.sortedFlowLocked(),
+		ErrorCounts: c.sortedErrorsLocked(),
 		Failures:    append([]RequestFailure(nil), c.failures...),
 		Diagnostics: append([]string(nil), c.diagnostics...),
 	}
@@ -518,7 +930,7 @@ func (c *Collector) Metrics(actualSeconds float64) *RoundMetrics {
 	}
 	if actualSeconds > 0 {
 		m.HTTPThroughput = float64(c.measureLegal) / actualSeconds
-		m.AuditEventsPerSec = float64(c.measureAccepted) / actualSeconds
+		m.AuditEventsPerSec = float64(c.measureAuditAccepted) / actualSeconds
 	}
 	for _, endpoint := range Endpoints {
 		acc := c.measureEndpoints[endpoint]
@@ -590,22 +1002,37 @@ func Evaluate(profile BenchmarkProfile, m *RoundMetrics) []Finding {
 	if m.AuditEventsPerSec < th.MinAuditEventRate {
 		add("AUDIT_THROUGHPUT", "audit event throughput = %.2f events/s, want >= %.2f events/s", m.AuditEventsPerSec, th.MinAuditEventRate)
 	}
+	totalDispatchTimeouts := 0
+	totalDrops := 0
+	for _, flow := range m.Flow {
+		totalDispatchTimeouts += flow.DispatchTimeout
+		totalDrops += flow.Dropped
+	}
+	if totalDrops > 0 {
+		add("SCHEDULER_DROP", "scheduler silently dropped %d requests, want 0", totalDrops)
+	}
+	if totalDispatchTimeouts > 0 {
+		add("DISPATCH_TIMEOUT", "scheduler dispatch_timeout = %d requests (capacity exhausted before request deadline), want 0", totalDispatchTimeouts)
+	}
 	if th.RequireAuditExact {
 		ai := m.AuditIntegrity
 		if ai == nil {
 			add("AUDIT_INTEGRITY", "audit integrity metrics missing")
 		} else {
-			if ai.SentEvents != ai.ReceiptAccepted {
-				add("AUDIT_LOSS", "sent unique events = %d, receipt accepted sum = %d", ai.SentEvents, ai.ReceiptAccepted)
+			if ai.Measurement.SentEvents != ai.Measurement.ReceiptAccepted {
+				add("AUDIT_LOSS", "measurement sent unique events = %d, receipt accepted sum = %d", ai.Measurement.SentEvents, ai.Measurement.ReceiptAccepted)
 			}
-			if ai.ReceiptDuplicates != 0 {
-				add("AUDIT_DUPLICATE", "receipt duplicates = %d, want 0", ai.ReceiptDuplicates)
+			if ai.Measurement.ReceiptDuplicates != 0 {
+				add("AUDIT_DUPLICATE", "measurement receipt duplicates = %d, want 0", ai.Measurement.ReceiptDuplicates)
 			}
-			if ai.ReceiptRejected != 0 {
-				add("AUDIT_REJECTED", "receipt rejected = %d, want 0", ai.ReceiptRejected)
+			if ai.Measurement.ReceiptRejected != 0 {
+				add("AUDIT_REJECTED", "measurement receipt rejected = %d, want 0", ai.Measurement.ReceiptRejected)
 			}
-			if ai.ReceiptErrors != 0 {
-				add("AUDIT_RECEIPT", "audit receipt errors = %d, want 0", ai.ReceiptErrors)
+			if ai.Measurement.ReceiptErrors != 0 {
+				add("AUDIT_RECEIPT", "measurement audit receipt errors = %d, want 0", ai.Measurement.ReceiptErrors)
+			}
+			if ai.Measurement.NeverSentBatches != 0 {
+				add("AUDIT_LOSS", "measurement audit batches never sent (dispatch timeout) = %d, events = %d", ai.Measurement.NeverSentBatches, ai.Measurement.NeverSentEvents)
 			}
 			if !ai.ExportVerified {
 				add("AUDIT_EXPORT", "audit export/chain verification did not pass")

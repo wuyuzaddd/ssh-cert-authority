@@ -407,3 +407,169 @@ func TestDirectorySizeIgnoresVanishedExportChildButFailsRoot(t *testing.T) {
 		t.Fatal("missing sampled root must still fail closed")
 	}
 }
+
+func TestComputePeakCPUUsesAnchoredRollingWindowAndClampsToPhysicalCap(t *testing.T) {
+	t0 := time.Unix(0, 0)
+	// Regression for the pre-T160 sampler artifact: a stale/shifted timestamp
+	// produces a 0.1 s consecutive interval carrying 2 core-seconds of CPU,
+	// which the old consecutive-delta formula would report as 20 cores. The
+	// anchored >=1 s rolling window sees the true 2.0 cores.
+	samples := []resourceSample{
+		{at: t0, cpu: 0, mode: "proc_ns"},
+		{at: t0.Add(900 * time.Millisecond), cpu: 0, mode: "proc_ns"},
+		{at: t0.Add(time.Second), cpu: 2_000_000_000, mode: "proc_ns"},
+	}
+	legacy := float64(samples[2].cpu-samples[1].cpu) / ((samples[2].at.Sub(samples[1].at)).Seconds() * 1e9)
+	if legacy <= 4 {
+		t.Fatalf("test fixture legacy consecutive peak = %v, want >4 core impossible peak", legacy)
+	}
+	got := computePeakCPU(samples, time.Second, 4)
+	if got < 1.99 || got > 2.01 {
+		t.Fatalf("computePeakCPU = %v cores, want 2.0 (legacy would report %v)", got, legacy)
+	}
+	if got > 4 {
+		t.Fatalf("reported peak %v exceeds 4-core affinity/cgroup cap", got)
+	}
+
+	// A shorter-than-minimum window is ignored, preventing a single 100 ms tick
+	// from being extrapolated into an impossible peak.
+	short := []resourceSample{
+		{at: t0, cpu: 0, mode: "proc_ns"},
+		{at: t0.Add(100 * time.Millisecond), cpu: 2_000_000_000, mode: "proc_ns"},
+	}
+	if got := computePeakCPU(short, time.Second, 4); got != 0 {
+		t.Fatalf("short interval peak = %v, want 0 (below 1s minimum window)", got)
+	}
+
+	// Even an anomalous counter jump is clamped to the detected physical cap.
+	spike := []resourceSample{
+		{at: t0, cpu: 0, mode: "proc_ns"},
+		{at: t0.Add(1 * time.Second), cpu: 10_000_000_000, mode: "proc_ns"},
+	}
+	if got := computePeakCPU(spike, time.Second, 4); got != 4 {
+		t.Fatalf("spike peak = %v, want clamped 4", got)
+	}
+}
+
+func TestResourceSamplerSeparatesMeasurementFromWarmupPostExportCleanup(t *testing.T) {
+	profile, _ := ProfileSpec("smoke")
+	sampler := NewResourceSampler(profile, []ComponentSpec{
+		{Name: "postgres", Self: true}, {Name: "ca", Self: true},
+		{Name: "mocks", Self: true}, {Name: "harness", Self: true},
+	}, StorageConfig{})
+	start := time.Unix(1000, 0)
+	end := start.Add(15 * time.Second)
+	sampler.measureStart, sampler.measureEnd = start, end
+	t0 := start.Add(-5 * time.Second)
+	add := func(name string, samples ...resourceSample) {
+		for _, m := range sampler.monitors {
+			if m.name != name {
+				continue
+			}
+			m.samples = append(m.samples, samples...)
+		}
+	}
+	tMeasure := start.Add(5 * time.Second)
+	for _, name := range []string{"postgres", "ca", "mocks", "harness"} {
+		cpuDelta := uint64(4_000_000_000) // 2 cores over 2 s
+		if name == "mocks" {
+			cpuDelta = 2_000_000_000 // 1 core over 2 s (combined mock budget = 1)
+		}
+		add(name, resourceSample{at: tMeasure, phase: ResourcePhaseMeasure, cpu: 0, mode: "proc_ns", rss: 1 << 20})
+		add(name, resourceSample{at: tMeasure.Add(2 * time.Second), phase: ResourcePhaseMeasure, cpu: cpuDelta, mode: "proc_ns", rss: 1 << 20})
+	}
+	// Warmup and post-measure export spikes exceed the component budgets but
+	// must be reported separately and must not fail measurement-window budgets.
+	add("harness",
+		resourceSample{at: t0, phase: ResourcePhaseWarmup, cpu: 0, mode: "proc_ns", rss: 2 << 30},
+		resourceSample{at: t0.Add(2 * time.Second), phase: ResourcePhaseWarmup, cpu: 9_000_000_000, mode: "proc_ns", rss: 2 << 30},
+		resourceSample{at: end.Add(2 * time.Second), phase: ResourcePhaseExport, cpu: 0, mode: "proc_ns", rss: 3 << 30},
+		resourceSample{at: end.Add(4 * time.Second), phase: ResourcePhaseExport, cpu: 8_000_000_000, mode: "proc_ns", rss: 3 << 30},
+		resourceSample{at: end.Add(6 * time.Second), phase: ResourcePhaseCleanup, cpu: 0, mode: "proc_ns", rss: 4 << 30},
+		resourceSample{at: end.Add(8 * time.Second), phase: ResourcePhaseCleanup, cpu: 8_000_000_000, mode: "proc_ns", rss: 4 << 30},
+	)
+	sampler.mu.Lock()
+	sampler.storageMetrics = StorageMetrics{FreeBytes: 10 << 30, FreeBytesValid: true}
+	sampler.mu.Unlock()
+	metrics := sampler.result()
+	var harness *ComponentResource
+	for i := range metrics.Components {
+		if metrics.Components[i].Name == "harness" {
+			harness = &metrics.Components[i]
+		}
+	}
+	if harness == nil {
+		t.Fatal("harness component missing")
+	}
+	if harness.PeakRSSBytes != 1<<20 || harness.PeakCPUCores < 1.99 || harness.PeakCPUCores > 2.01 {
+		t.Fatalf("measurement peaks = rss %d cpu %v, want 1MiB/2.0 cores (warmup/export excluded)", harness.PeakRSSBytes, harness.PeakCPUCores)
+	}
+	if harness.MeasurementSamples != 2 {
+		t.Fatalf("measurement samples = %d, want 2", harness.MeasurementSamples)
+	}
+	for _, phase := range []string{ResourcePhaseWarmup, ResourcePhaseExport, ResourcePhaseCleanup} {
+		pr, ok := harness.Phases[phase]
+		if !ok || pr.Samples == 0 || pr.PeakRSSBytes < 2<<30 {
+			t.Fatalf("phase %s not reported separately: %+v (all=%+v)", phase, pr, harness.Phases)
+		}
+	}
+	if !metrics.Passed {
+		t.Fatalf("warmup/export spikes incorrectly failed measurement-window budget: %v", metrics.Violations)
+	}
+	if metrics.Window == nil || !metrics.Window.MeasureStartedAt.Equal(start) || !metrics.Window.MeasureEndedAt.Equal(end) || metrics.Window.MinCPUWindowSeconds != 1 {
+		t.Fatalf("resource window = %+v", metrics.Window)
+	}
+}
+
+func TestResourceSamplerBlockingStorageProbeDoesNotStallMonitorSampling(t *testing.T) {
+	originalExec := dockerExecFunc
+	t.Cleanup(func() { dockerExecFunc = originalExec })
+	blocked := make(chan struct{})
+	release := make(chan struct{})
+	dockerExecFunc = func(ctx context.Context, container string, args ...string) ([]byte, error) {
+		select {
+		case <-blocked:
+		default:
+			close(blocked)
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return []byte("1\t/var/lib/postgresql/data\n"), nil
+	}
+	profile, _ := ProfileSpec("smoke")
+	dir := t.TempDir()
+	sampler := NewResourceSampler(profile, []ComponentSpec{
+		{Name: "postgres", Self: true}, {Name: "ca", Self: true},
+		{Name: "mocks", Self: true}, {Name: "harness", Self: true},
+	}, StorageConfig{PostgresDataContainer: "pg-test", FreeSpacePath: dir})
+	sampler.sampleEvery = 20 * time.Millisecond
+	sampler.storageEvery = 10 * time.Millisecond
+	if err := sampler.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocked:
+	case <-time.After(time.Second):
+		t.Fatal("storage probe did not start")
+	}
+	// Hold the storage probe blocked while the CPU/RSS monitor loop must keep
+	// sampling independently.
+	time.Sleep(250 * time.Millisecond)
+	close(release)
+	metrics := sampler.Stop()
+	var samples int
+	for _, c := range metrics.Components {
+		if c.Name == "harness" {
+			samples = c.Samples
+		}
+	}
+	if samples < 5 {
+		t.Fatalf("monitor samples = %d while storage probe blocked; CPU/RSS loop stalled behind docker exec", samples)
+	}
+	if !metrics.Passed {
+		t.Fatalf("sampler violations = %v", metrics.Violations)
+	}
+}

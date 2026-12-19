@@ -127,7 +127,7 @@ func TestPendingAndPollRequestSpecsAreValidAndUnique(t *testing.T) {
 }
 
 func TestDatasetSizesForProfilesDetermineSeedCounts(t *testing.T) {
-	for _, name := range []string{"smoke", "ci", "full"} {
+	for _, name := range []string{"smoke", "stage0-5k", "stage1-20k", "stage2-50k", "stage3-100k", "ci", "full"} {
 		p, _ := ProfileSpec(name)
 		decisions := DecisionRequestsNeeded(p)
 		polls := PollRequestsNeeded(p)

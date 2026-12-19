@@ -28,8 +28,8 @@ func OpenStore(ctx context.Context, dsn string) (*postgres.Store, error) {
 	return store, nil
 }
 
-// ResetAllData clears all device/request/audit data (including the 200k
-// dataset) and resets the audit chain to genesis. Trust tables (CA keys,
+// ResetAllData clears all device/request/audit data (profile-sized dataset,
+// up to 200k devices for legacy full) and resets the audit chain to genesis. Trust tables (CA keys,
 // bundles, KRL) are retained: the runbook bootstraps the CA key before seeding
 // and multi-round runs reuse the trust state. The target database must be a
 // dedicated load-test database.
@@ -93,7 +93,7 @@ func resetAuditChain(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 // SeedDataset bulk-loads subjects and devices. It uses pgx COPY from streaming
-// rows so the 200k-device dataset stays within the memory budget and no SQL
+// rows so the profile-sized (up to 200k-device) dataset stays within the memory budget and no SQL
 // dump is written anywhere.
 func SeedDataset(ctx context.Context, pool *pgxpool.Pool, ds *Dataset) error {
 	now := time.Now().UTC()

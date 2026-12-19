@@ -2,7 +2,7 @@
 # Repeatable S13/T154 CA load harness runner.
 #
 # Usage:
-#   scripts/loadtest.sh [--profile smoke|ci|full] [--rounds N] \
+#   scripts/loadtest.sh [--profile smoke|stage0-5k|stage1-20k|stage2-50k|stage3-100k|ci|full] [--rounds N] \
 #     [--evidence-dir DIR] [--workdir DIR] [--keep] [--quiet]
 #
 # Starts a dedicated local Postgres container (data/WAL on the local disk work
@@ -44,7 +44,10 @@ while [ "$#" -gt 0 ]; do
     *) echo "loadtest: unknown argument $1" >&2; exit 2 ;;
   esac
 done
-case "$PROFILE" in smoke|ci|full) ;; *) echo "loadtest: unknown profile '$PROFILE'" >&2; exit 2 ;; esac
+case "$PROFILE" in
+  smoke|stage0-5k|stage1-20k|stage2-50k|stage3-100k|ci|full) ;;
+  *) echo "loadtest: unknown profile '$PROFILE' (want smoke, stage0-5k, stage1-20k, stage2-50k, stage3-100k, ci or full)" >&2; exit 2 ;;
+esac
 
 log() { if [ "$QUIET" = "0" ]; then echo "loadtest: $*" >&2; fi; }
 fail() { echo "loadtest: $*" >&2; exit 1; }
@@ -204,8 +207,9 @@ PG_TUNE=(
 # Keep the reference container limits (4 CPU / 3 GiB RSS) while using the
 # tuned checkpoint/WAL settings that avoid the baseline host's ~25 s forced
 # checkpoints. Shared buffers and WAL sizing stay within each profile's
-# contract storage budget (smoke <=0.5GiB, CI <=2GiB, full <=4GiB); max_wal_size
-# is bounded by the budget rather than the production 8GiB value.
+# contract storage budget (smoke <=0.5GiB, CI 50k <=2GiB, staged S0-S4/full
+# local <=4GiB); max_wal_size is bounded by the budget rather than the
+# production 8GiB value.
 case "$PROFILE" in
   smoke)
     PG_TUNE+=(-c shared_buffers=512MB -c effective_cache_size=2GB -c wal_buffers=16MB \
@@ -215,7 +219,7 @@ case "$PROFILE" in
     PG_TUNE+=(-c shared_buffers=2GB -c effective_cache_size=4GB -c wal_buffers=16MB \
       -c max_wal_size=1GB -c min_wal_size=256MB)
     ;;
-  full)
+  stage0-5k|stage1-20k|stage2-50k|stage3-100k|full)
     PG_TUNE+=(-c shared_buffers=2GB -c effective_cache_size=6GB -c wal_buffers=16MB \
       -c max_wal_size=2GB -c min_wal_size=512MB)
     ;;

@@ -8,28 +8,44 @@ budgets are owned by the contract repository's
 at `contract-v1.5.2`, which defines staged S0–S4 profiles (current target S2 =
 50,000 devices; CI profile 50k/batch 500) and local ZFS `/data` evidence with
 no NAS. This document explains how to run and operate the CA implementation.
-The harness profile set in `internal/loadtest/profile.go` remains the pre-T158
-`smoke`/`ci`/`full` set (including 200k-device `ci`/`full` and `ci` batch 250)
-until T160 (`wuyuzaddd/ssh-ca-center#180`) aligns it with the staged profiles;
-report `BaselineContract: contract-v1.5.2` records the contract version pin and
-is not a claim that staged profiles are implemented yet. The harness does not
-relax thresholds or change the frozen wire contract.
+T160 (`wuyuzaddd/ssh-ca-center#180`) aligned the harness profile table with
+the contract-v1.5.2 staged S0–S4 profiles (`stage0-5k`, `stage1-20k`,
+`stage2-50k`, `stage3-100k`), the 50k/batch-500 `ci` profile, PR `smoke` and
+the legacy 200k `full` stretch. The measurement-correctness fixes in T160
+(anchored ≥1s rolling CPU windows, measurement-window-only component budgets
+with phase-separated warmup/export/cleanup reporting, decoupled storage
+sampling, bounded open-loop dispatch slots with explicit `dispatch_timeout`
+instead of silent `scheduler_queue_full` drops, endpoint×phase×error-class
+aggregation, and measurement-only audit integrity with separate warmup
+accounting) are implemented, but **staged acceptance execution is still owned
+by T164 and has not yet passed**; report `BaselineContract: contract-v1.5.2`
+records the contract version pin, not a capacity-pass claim. The harness does
+not relax thresholds or change the frozen wire contract.
 
 ## Components
 
 - `cmd/ca-loadtest` + `internal/loadtest` — external HTTP/mTLS harness:
-  deterministic dataset seeding (pre-T160 profiles seed 200k devices for ci/full; staged sizes pending T160; bulk Postgres COPY, streaming, no
-  dump files), pre-seeded pending-approval and status-poll pools, open-loop
-  mixed workload at the fixed profile rate, device-signed audit batch uploads
-  (batch size from the profile, ≤500), controlled mid-measurement bundle ETag
-  change with 200→304 verification through the external `ca-admin` CLI process
-  (never an in-process domain call), process/cgroup/storage sampling with
-  fail-closed sampling errors, streamed WORM export verification
-  (reusing `worm.VerifyDirectoryFromWithKeys` for sidecars/manifest/chain/
-  batch signatures plus exact sent-event/batch membership), per-round
-  transient-state cleanup/vacuum/checkpoint and local staging removal,
-  deterministic per-round archive manifests, and machine-readable
-  `report.json` output.
+  deterministic dataset seeding per fixed profile (5k/20k/50k/100k/200k/1k;
+  bulk Postgres COPY, streaming, no dump files), pre-seeded pending-approval
+  and status-poll pools, open-loop mixed workload at the fixed profile rate
+  with per-endpoint bounded dispatch slots sized for
+  `ceil(rate * MaxRequestTimeout) + headroom` (exhausted capacity is an
+  explicit `dispatch_timeout` failure, never a silent queue drop),
+  device-signed audit batch uploads (batch size from the profile, ≤500;
+  ledger add at send-time so never-sent dispatch-dropped batches reconcile
+  separately from sent-unaccepted batches), controlled mid-measurement bundle
+  ETag change with 200→304 verification through the external `ca-admin` CLI
+  process (never an in-process domain call), process/cgroup sampling with
+  CPU/RSS counters anchored to their read instant, ≥1 s rolling CPU windows,
+  measurement-window-only component budgets, decoupled storage probe and
+  warmup/post_window/export_verify/cleanup phase reporting, fail-closed
+  sampling errors, endpoint×phase×error-class failure aggregation with bounded
+  per-endpoint+phase samples, streamed WORM export verification (reusing
+  `worm.VerifyDirectoryFromWithKeys` for sidecars/manifest/chain/batch
+  signatures plus exact measurement sent-event/batch membership while warmup
+  and post-window accounting is reported separately), per-round transient-state
+  cleanup/vacuum/checkpoint and local staging removal, deterministic per-round
+  archive manifests, and machine-readable `report.json` output.
 - `scripts/loadtest.sh` — runbook entrypoint. It validates the contract pin,
   builds the CA binaries, starts an ephemeral local-disk Postgres container and
   the T148-compatible dev services (`ca-dev-init` runtime secrets/certs,
@@ -60,10 +76,11 @@ relax thresholds or change the frozen wire contract.
 - `.github/workflows/load-smoke.yml` — PR CI lightweight smoke (`smoke` profile)
   on **every push and pull_request** (no path filters) plus the real CA
   HTTP/mTLS integration E2E/failure-path Go test job; it never silently skips.
-- `.github/workflows/load-baseline.yml` — pre-T160 CI 200k-device scale profile
-  (`ci` profile; staged CI 50k alignment lands in T160), run on pushes to
-  `main`/`integration/s13`, nightly schedule and manual dispatch; legacy full
-  profile is a non-blocking stretch under T158/T164, not a release gate.
+- `.github/workflows/load-baseline.yml` — CI scale profile (`ci`: 50,000
+  devices, 250 req/s, 1,250 audit events/s, batch 500 per contract-v1.5.2
+  §2.2), run on pushes to `main`/`integration/s13`, nightly schedule and manual
+  dispatch; legacy 200k `full` profile is a non-blocking stretch under
+  T158/T164, not a release gate.
 
 The load traffic uses only external HTTPS + mTLS endpoints against a real CA
 process and real Postgres. No internal function micro-benchmark is used as
@@ -72,22 +89,33 @@ performance evidence.
 ## Fixed profiles and assertions
 
 The process reads the fixed profiles from `internal/loadtest/profile.go`, which
-mirrors `docs/performance-baseline.md`. The harness profile definitions below
-remain the pre-T158 set until the staged S0–S4 profile alignment lands in T160
-(`wuyuzaddd/ssh-ca-center#180`); contract pin/version references here are
-already synced to `contract-v1.5.2`:
+mirrors `docs/performance-baseline.md` at `contract-v1.5.2`:
 
-| Profile | Devices / subjects / targets | HTTP rate | Warmup / measure | Rounds | Audit | Use |
+| Profile | Devices / subjects / targets | HTTP rate | Warmup / measure | Rounds | Audit | Thresholds / use |
 |---|---|---:|---|---:|---|---|
-| `smoke` | 1,000 / 100 / 100 | 50 req/s | 5 s / 15 s | 1 | 50 events/batch, 100 events/s | PR CI smoke |
-| `ci` | 200,000 / 20,000 / 10,000 | 250 req/s | 30 s / 120 s | 1 | 250 events/batch, 1,250 events/s | Pre-T160 CI scale profile |
-| `full` | 200,000 / 20,000 / 10,000 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | Legacy full stretch (non-blocking) |
+| `smoke` | 1,000 / 100 / 100 | 50 req/s | 5 s / 15 s | 1 | 50 events/batch, 100 events/s | §2.3 PR smoke (no §4 p95/throughput gates) |
+| `stage0-5k` | 5,000 / 500 / 250 | 250 req/s | 30 s / 120 s | 1 | 500 events/batch, 1,250 events/s | S0 ≥247.5 req/s / ≥1,237.5 events/s; local `/data` budgets |
+| `stage1-20k` | 20,000 / 2,000 / 1,000 | 500 req/s | 30 s / 120 s | 1 | 500 events/batch, 2,500 events/s | S1 ≥495 req/s / ≥2,475 events/s; local `/data` budgets |
+| `stage2-50k` | 50,000 / 5,000 / 2,500 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | S2 current target ≥990 req/s / ≥4,950 events/s; local `/data` budgets |
+| `stage3-100k` | 100,000 / 10,000 / 5,000 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | S3 only after S2 pass + user confirmation; local `/data` budgets |
+| `ci` | 50,000 / 5,000 / 2,500 | 250 req/s | 30 s / 120 s | 1 | 500 events/batch, 1,250 events/s | §2.2 CI scale ≥247.5 req/s / ≥1,237.5 events/s; PG ≤2 GiB, temp ≤0.5 GiB |
+| `full` | 200,000 / 20,000 / 10,000 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | legacy S4 non-blocking stretch (same §4 thresholds) |
 
-Audit request rates are computed from the profile's audit event target and
-batch size (for example `full` = 10 audit POST/s; `ci` = 5 POST/s; `smoke` = 2
-POST/s). The remaining non-audit requests are split across the six non-audit
-endpoints by renormalizing the §2.1 weights (30/30/15/10/10/4, sum 99) so the
-total endpoint request rate equals the profile HTTP rate.
+All staged profiles and `ci` use batch size 500 and the §1.2 local/CI
+component budgets (Postgres 4 CPU/3.0 GiB, CA 4 CPU/1.5 GiB, mocks 1 CPU/0.5
+GiB, harness 2 CPU/1.5 GiB); staged S0–S4 local storage budgets are Postgres
+data+WAL ≤4 GiB, temp ≤1 GiB, total local peak ≤5 GiB, free reserve ≥2 GiB.
+The CI profile keeps its §2.2 storage budgets (Postgres data+WAL ≤2 GiB, temp
+≤0.5 GiB; total peak derived as Postgres+temp ≤2.5 GiB, free reserve ≥2 GiB).
+`smoke` keeps its 0.5 GiB local peak budget and component limits.
+
+Audit POST rate = `AuditEventsPerSec / AuditBatchSize`; the remaining
+interactive rate = `HTTPRate - audit POST rate`; the six interactive endpoints
+are split by relative weights `30:30:15:10:10:4` (sum 99) normalized over the
+interactive rate. Derived rates: S0/CI audit 2.5 + 75/75/37.5/25/25/10 req/s;
+S1 audit 5 + 150/150/75/50/50/20; S2/S3/S4/full audit 10 +
+300/300/150/100/100/40; smoke audit 2 + 14.545…/14.545…/7.273…/4.848…/4.848…/1.939…
+(interactive total 48 req/s).
 
 Throughput is legal requests completed **within the measured window** (audit
 batches included) divided by the actual measured-window elapsed seconds
@@ -100,16 +128,68 @@ throughput statistics, so a slow drain cannot pass by keeping the configured
 denominator. `wall_seconds` records the total time including post-window drain,
 and post-window unexpected 5xx responses still fail the round.
 
-Assertions implement §4 of the baseline for `ci`/`full`: zero unexpected 5xx,
+### Measurement correctness and report fields (T160)
+
+- **Latency denominator:** interactive/audit latency percentiles are computed
+  over **dispatched measurement-window requests** (legal and failed attempts,
+  including timeout errors) and exclude never-sent `dispatch_timeout`
+  observations, warmup and post-window completions. `metrics.latency_denominator`
+  records this basis. Dispatch lag (`request_flow[].dispatch_lag_max_ms/avg_ms`)
+  is reported separately and noted in diagnostics when ≥1 ms.
+- **Failure aggregation:** `metrics.error_counts[]` is a deterministic
+  endpoint × phase (`warmup`/`measure`/`post_window`) × error-class aggregate
+  using classes `timeout`, `connection`, `dispatch_timeout`, `http_status`,
+  `audit_receipt`, `validation`, `harness_error`. `metrics.request_flow[]`
+  records `offered`, `scheduled`, `sent`, `completed`, `legal`, `failed`,
+  `timeout`, `dispatch_timeout`, `dropped` (always 0 — no silent scheduler
+  drops) and dispatch-lag stats per endpoint × phase. `failure_samples` is
+  bounded at 10 per endpoint+phase so warmup failures cannot starve
+  measurement samples.
+- **Scheduler capacity:** each endpoint gets
+  `ceil(rate * MaxRequestTimeout) + 64` bounded dispatch slots. Arrivals stay
+  open-loop fixed-rate; an arrival waits at most until its own request deadline
+  for a slot. If the service stalls long enough to exhaust the real timeout
+  window, the overflow is counted as `dispatch_timeout` (endpoint/phase/class),
+  fails the round (`DISPATCH_TIMEOUT`), and for audit batches increments
+  `never_sent_dispatch_timeout_*` without a ledger add. No
+  `scheduler_queue_full` silent drop path remains.
+- **Audit accounting:** `audit_integrity.measurement_accounting`,
+  `.warmup_accounting` and `.post_window_accounting` separately track
+  `scheduled_batches/events`, `never_sent_dispatch_timeout_batches/events`,
+  `sent_batches/events`, `receipt_accepted/duplicates/rejected/errors` and
+  `sent_unaccepted_events`. Audit ledger add occurs after batch build and
+  before the HTTP attempt: never-sent dispatch timeouts never enter the ledger,
+  sent-unaccepted batches do (so measurement loss is visible). §4
+  loss/duplicate/rejected/receipt-error and exact export/chain membership
+  assertions apply to the measurement phase only; warmup receipt
+  errors/loss/unaccepted counts are reported separately and do not fail
+  measurement integrity. Warmup and post-window events accepted by the server
+  are still chain/export verified as part of the WORM stream.
+- **Resource sampling:** CPU/RSS counter reads are timestamped at their
+  read-instant midpoint; CPU peaks use cumulative rotations over ≥1 s rolling
+  windows and are clamped to the detected process affinity/cgroup CPU cap, so
+  timer catch-up or a stalled sampler cannot produce physically impossible
+  peaks. `resources.window` states the measurement window scope
+  (`warmup end → measure end`); each component's `peak_rss_bytes`/
+  `peak_cpu_cores`/`measurement_samples` are the measurement-window values
+  used for §1.2 budgets, while `phases.{warmup,post_window,export_verify,cleanup}`
+  are reported separately (not used for component RSS/CPU budget failures).
+  OOM/restart flags and storage budgets (sampled by a separate goroutine over
+  the full round, including the storage `docker exec du` probe decoupled from
+  the CPU/RSS loop) remain fail-closed.
+
+Assertions implement §4 of the baseline for every staged profile and `ci`
+(`full` is the same §4 non-blocking legacy stretch): zero unexpected 5xx,
 legal success rate ≥99.9%, interactive p95/p99 ≤250/500 ms and audit-batch
 p95/p99 ≤500/1,000 ms, throughput ≥99% of the configured request/audit target,
-audit zero loss/duplicate/rejected with export/chain/batch-signature
-verification, 100% ETag/304 correctness, component CPU/RSS and storage
-budgets, and cleanup. PR `smoke` executes only the §2.3 assertions (no §4
-p95/p99 or throughput gates; it skips the controlled-ETag-change gate too) but
-still exercises and reports those values so a slow drain is visible. Any failure
-leaves a non-zero exit status, a report with `findings` and bounded
-`failure_samples`, and logs in the evidence directory.
+measurement audit zero loss/duplicate/rejected/receipt-error with export/chain/
+batch-signature verification, 100% ETag/304 correctness, measurement-window
+component CPU/RSS budgets, full-round storage budgets, and cleanup. PR
+`smoke` executes only the §2.3 assertions (no §4 p95/p99 or throughput gates;
+it skips the controlled-ETag-change gate too) but still exercises and reports
+those values so a slow drain is visible. Any failure leaves a non-zero exit
+status, a report with `findings` and bounded `failure_samples`, and logs in the
+evidence directory.
 
 ### Interpretation notes / contract-to-implementation alignment
 
@@ -122,11 +202,11 @@ leaves a non-zero exit status, a report with `findings` and bounded
   define conditional requests (`GET /v1/ca/public-keys`,
   `GET /v1/revocations/krl`, `GET /v1/certificates/{request_id}`).
 - Device mTLS certificates and audit migrations use the real CA mTLS/JWT/API
-  code paths. The 200k dataset is bulk-loaded with deterministic device keys,
-  X.509 certificates and Postgres `COPY`; all active load devices are real
-  registered devices that authenticate over TLS and upload device-signed audit
-  batches. No private keys or database dumps are written to the repository or
-  evidence directory.
+  code paths. The profile-sized dataset (5k/20k/50k/100k/200k/1k) is
+  bulk-loaded with deterministic device keys, X.509 certificates and Postgres
+  `COPY`; all active load devices are real registered devices that authenticate
+  over TLS and upload device-signed audit batches. No private keys or database
+  dumps are written to the repository or evidence directory.
 - The CA service and mocks run with the reference component budgets:
   Postgres `--memory=3g --cpus=4` with local bind-mounted PGDATA/WAL,
   `GOMAXPROCS=4`/`GOMEMLIMIT=1280MiB` for CA, `GOMAXPROCS=2` for the harness.
@@ -141,7 +221,9 @@ leaves a non-zero exit status, a report with `findings` and bounded
   `maintenance_work_mem=512MB`, `work_mem=8MB`, `max_connections=200`,
   `autovacuum=off`) while sizing shared buffers and WAL per profile to stay
   inside the contract storage budgets: `smoke` 512MB shared/256MB max WAL/64MB
-  min WAL, `ci` 2GB/1GB/256MB, `full` 2GB/2GB/512MB. Because background
+  min WAL, `ci` (50k, 2 GiB budget) 2GB/1GB/256MB, and staged
+  `stage0-5k`/`stage1-20k`/`stage2-50k`/`stage3-100k` plus legacy `full`
+  (4 GiB local budget) 2GB/2GB/512MB. Because background
   autovacuum/autoanalyze bursts do not compete with the measured window,
   per-round cleanup runs explicit `VACUUM (ANALYZE)` and the harness runs an
   explicit `ANALYZE` after each round's dataset/pending seed (before resource
@@ -246,8 +328,9 @@ leaves a non-zero exit status, a report with `findings` and bounded
   requirement.** The historical T154 smoke/CI-scale reports below and any
   not-yet-rerun full profile predate this T151 change; they must not be cited
   as evidence for the T151 code. Under contract-v1.5.2 staged acceptance, a
-  fresh stage-profile run (current target S2 50k after T160 aligns profiles,
-  tracked by T164) must pass on merged final code before any capacity claim;
+  fresh stage-profile run (current target S2 50k; profiles aligned by T160,
+  staged acceptance tracked by T164) must pass on merged final code before any
+  capacity claim;
   the legacy S4 200k full profile is a non-blocking stretch. The baseline is
   still NOT met and no T151-only performance pass is claimed here.
 
@@ -305,12 +388,49 @@ docs-only pin; wire unchanged):
   independent-reference equivalence tests and golden chain/export fixtures;
   malformed input, rollback, signature, membership, projection-version and
   purge-anchor behavior remain fail-closed.
-- **Harness:** deterministic dataset/workload bytes, profiles, thresholds and
-  assertions are unchanged; faster deterministic key/JSON generation, prebuilt
-  target descriptors, complete multi-thread child-process accounting, accurate
-  sampler timestamps and fail-closed storage checks are behavior-equivalent
-  harness optimizations. Ephemeral Postgres tuning stays within the profile
-  storage budgets as documented above.
+- **Harness (T157 scope):** deterministic dataset/workload bytes, profiles,
+  thresholds and assertions were unchanged by T157; faster deterministic
+  key/JSON generation, prebuilt target descriptors, complete multi-thread
+  child-process accounting, accurate sampler timestamps and fail-closed storage
+  checks are behavior-equivalent harness optimizations. Ephemeral Postgres
+  tuning stays within the profile storage budgets as documented above.
+
+### T160 staged profiles and measurement-correctness fixes
+
+T160 (`wuyuzaddd/ssh-ca-center#180`, S13-fix-4) implements the T158 staged
+profile table and fixes the measurement artifacts diagnosed in T157 without
+changing server/API/wire/contract semantics:
+
+- **Profiles:** `stage0-5k`, `stage1-20k`, `stage2-50k`, `stage3-100k` added
+  exactly per contract-v1.5.2 §1.1/§2.1; `ci` redefined to the §2.2 50k
+  devices / 250 req/s / 1,250 events/s / batch 500 profile with PG ≤2 GiB and
+  temp ≤0.5 GiB; `smoke` (§2.3) and legacy 200k `full` parameters/budgets are
+  unchanged; all profiles report `BaselineContract: contract-v1.5.2`. Endpoint
+  rates follow the explicit audit/interactive arithmetic above.
+- **Sampler:** CPU/RSS counter timestamps are anchored to the read instant
+  (before/after midpoint); peaks use cumulative counters over ≥1 s rolling
+  windows and clamp to the detected affinity/cgroup cap; storage sampling runs
+  in a separate goroutine from the CPU/RSS monitor loop; component CPU/RSS
+  budgets use only the fixed measurement window (`warmup end → measure end`)
+  while warmup/post-window/export-verify/cleanup peaks are reported separately
+  and storage/OOM/restart checks still cover the full round.
+- **Scheduler:** fixed-rate open-loop arrivals use bounded per-endpoint
+  dispatch slots (`ceil(rate * MaxRequestTimeout) + 64`) and record an explicit
+  `dispatch_timeout` (fail-closed finding, per-endpoint/phase/class count)
+  instead of the old silent `scheduler_queue_full` drop when genuine capacity
+  is exhausted past the request deadline; offered/scheduled/sent/completed/
+  failed/timeout/dispatch_timeout/dropped=0 and dispatch-lag diagnostics are in
+  `request_flow`.
+- **Reporting/audit:** endpoint×phase×error-class counts and bounded
+  per-endpoint+phase failure samples are in report JSON; latency denominator is
+  documented; warmup and post-window audit receipt accounting is separate from
+  the measurement integrity/export/chain assertions; never-sent dispatch
+  timeouts are distinguished from sent-unaccepted batches (ledger add timing).
+- **CI:** the reusable `load-baseline.yml` workflow now runs the contract §2.2
+  50k `ci` profile; PR smoke remains the §2.3 lightweight profile. Staged
+  acceptance runs (S0→S1→S2, S3 only after S2 pass + user confirmation) and
+  their stage reports remain T164 work; legacy 200k `full` remains a
+  non-blocking stretch.
 
 ## Commands
 
@@ -320,30 +440,44 @@ the sibling `../sshCA-center`, which must be linked to the pinned checkout for
 the Go `replace` used by all CA builds).
 
 ```bash
-# PR CI lightweight smoke (small data, short window; §2.3 assertions: no
-# unexpected 5xx, legal statuses/throughput, 304, audit export/chain, cleanup;
-# no p95/p99 or ETag-change gate). Safe to run often; cleans up state.
+# PR CI lightweight smoke (1k devices, 50 req/s, 15s window; §2.3 assertions:
+# no unexpected 5xx, legal statuses, ETag/304, audit export/chain, cleanup; no
+# p95/p99 or ETag-change gate). Safe to run often; cleans up state.
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
-  scripts/loadtest.sh --profile smoke --evidence-dir ./loadtest-evidence/smoke
+  scripts/loadtest.sh --profile smoke --evidence-dir /data/sshca-loadtest/evidence/smoke
 
-# Pre-T160 CI 200k-device scale profile (medium load + integrity assertions +
-# budget); staged CI 50k alignment lands in T160. In CI, --evidence-dir points
-# at the workspace artifact directory; local runs default to
-# /data/sshca-loadtest/{work,evidence}.
+# CI scale profile (§2.2): 50k devices, 250 req/s, 1,250 audit events/s,
+# batch 500, 30s warmup + 120s measure, 1 round; PG <=2 GiB/temp <=0.5 GiB.
+# In CI, --evidence-dir points at the workspace artifact directory; local
+# runs default to /data/sshca-loadtest/{work,evidence}.
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
   scripts/loadtest.sh --profile ci
 
-# Pre-T160 legacy full profile runbook (12 cores / 8 GiB, 3 measured rounds of
-# 300 s after 60 s warmup at 1,000 req/s and 5,000 audit events/s). Under
-# contract-v1.5.2 staged S0–S4/S2 50k target this is a non-blocking stretch
-# until T160 aligns profiles and T164 executes staged acceptance. Work and
-# evidence default to /data/sshca-loadtest/{work,evidence} (tuned local
-# volume); explicit --evidence-dir/--workdir paths are respected and any
-# off-volume path is recorded in report.notes. Postgres data/WAL stays local.
+# Staged S0/S1 regression ladder (local /data budgets; 30s warmup + 120s
+# measure, 1 round; run S0 then S1 before attempting S2).
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+  scripts/loadtest.sh --profile stage0-5k
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+  scripts/loadtest.sh --profile stage1-20k
+
+# Current acceptance target S2 (50k devices, 1,000 req/s, 5,000 audit
+# events/s, batch 500, 60s warmup + 300s measure, 3 independently-judged
+# rounds; local /data budgets). Acceptance runs and stage reports are T164;
+# this ticket only validated the harness/profile behavior with smoke/S0.
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+  scripts/loadtest.sh --profile stage2-50k
+
+# S3 (100k/1,000 req/s/5,000 events/s, 3 rounds) only after S2 passes all 3
+# rounds with no waiver and the user explicitly confirms.
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+  scripts/loadtest.sh --profile stage3-100k
+
+# Legacy 200k full profile (non-blocking stretch; NOT a release gate and not
+# claimed as passed). 12 cores / 8 GiB, 3 rounds of 300s after 60s warmup.
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
   scripts/loadtest.sh --profile full
 
-# Local short sanity check of the full-property rate for debugging only (one
+# Local short sanity check of the full-profile rate for debugging only (one
 # round; NOT a 3-round release full-profile claim; the report records the
 # override in notes):
 scripts/loadtest.sh --profile full --rounds 1 --evidence-dir /data/sshca-loadtest/evidence/full-short
@@ -379,11 +513,18 @@ into `report.json` after the script stops services and removes local state.
 Sample post-run checks:
 
 ```bash
-jq '.passed, .findings, .notes, .rounds[] | {round, passed, metrics: {requests: .metrics.total_requests, success_rate: .metrics.success_rate, p95: .metrics.interactive_latency_ms.p95_ms, audit: .metrics.audit_integrity, resources: .metrics.resources.passed, cleanup: .metrics.cleanup.passed}}' \
-  /data/sshca-loadtest/evidence/full-*/report.json
+jq '.passed, .baseline_contract, .findings, .notes,
+    .rounds[] | {round, passed,
+      flow: .metrics.request_flow,
+      errors: .metrics.error_counts,
+      audit_measurement: .metrics.audit_integrity.measurement_accounting,
+      audit_warmup: .metrics.audit_integrity.warmup_accounting,
+      resources: {passed: .metrics.resources.passed, window: .metrics.resources.window, components: .metrics.resources.components},
+      cleanup: .metrics.cleanup.passed}' \
+  /data/sshca-loadtest/evidence/stage2-50k-*/report.json
 ```
 
-### Local full-profile runbook (12 cores / 8 GiB, no swap)
+### Local staged/full-profile runbook (12 cores / 8 GiB, no swap)
 
 1. Confirm no other heavy processes are running (`uptime`/`free -m`); the
    reference measurement assumes an otherwise idle 12C/8G host. Local non-CI
@@ -392,11 +533,12 @@ jq '.passed, .findings, .notes, .rounds[] | {round, passed, metrics: {requests: 
    `/data/sshca-loadtest/evidence/<profile>-<stamp>` on the tuned local
    `/data` volume (fail closed if `/data` is unavailable; no `/var/tmp` or NAS
    fallback). Confirm `/data` has at least ~8 GiB free; the script still
-   enforces `≤4 GiB Postgres+WAL`, `≤1 GiB` temporary files, total `≤5 GiB`
-   and `≥2 GiB` free in the report. The staged baseline targets local `/data`
-   ZFS storage; legacy ext4 SSD reference is optional/future, and the actual
-   storage/IO deviation is recorded in the report/handoff without relaxing
-   data, budgets or thresholds.
+   enforces the profile storage budget (`≤4 GiB Postgres+WAL`, `≤1 GiB`
+   temporary files, total `≤5 GiB` and `≥2 GiB` free for staged profiles;
+   `≤2 GiB`/`≤0.5 GiB` for `ci`; 0.5 GiB local peak for `smoke`). The staged
+   baseline targets local `/data` ZFS storage; legacy ext4 SSD reference is
+   optional/future, and the actual storage/IO deviation is recorded in the
+   report/handoff without relaxing data, budgets or thresholds.
 2. Put the contract checkout at `contract-v1.5.2` outside the CA repo and set
    `SSHCA_CONTRACT_DIR`.
 3. No NAS mount is required or auto-detected: evidence defaults under
@@ -405,16 +547,22 @@ jq '.passed, .findings, .notes, .rounds[] | {round, passed, metrics: {requests: 
    Explicit `--workdir`/`--evidence-dir` overrides remain supported and are
    respected; any path off the tuned `/data` volume is logged and recorded in
    `report.notes`.
-4. Run the full command above (3 rounds are required for a release full-profile
-   claim). For a shorter local sanity run use `--rounds 1` and label the report
-   as non-release evidence.
-5. Verify `report.json` has `passed: true`, all three rounds pass
-   independently, each `round-N/archive.json` exists with matching hashes/logs/
-   WORM, `environment` records actual hardware/deviations (reference should be
-   `meets_reference: true` on the release reference host), `report.notes`
-   records any off-volume paths, `runner_cleanup` shows container/workdir
-   removed and zero leftover processes, and archive the evidence path/SHA-256
-   in the ticket/handoff record.
+4. Run stages strictly in order: `stage0-5k`, `stage1-20k`, then `stage2-50k`
+   (3 rounds). `stage3-100k` only after all S2 rounds pass with no waiver and
+   explicit user confirmation. `full` 200k is a non-blocking legacy stretch
+   and must not be claimed passed unless all 3 rounds pass. Use `--rounds 1`
+   only for a non-release diagnostic.
+5. Verify `report.json` has `passed: true`, each round passed independently
+   (3/3 for S2/S3/full), `request_flow[].dropped == 0` and no
+   `dispatch_timeout`/findings, `audit_integrity.measurement_accounting` has
+   `sent == accepted` with zero duplicates/rejected/errors/never-sent and
+   `export_verified: true` (warmup accounting separate), `resources.window`
+   identifies the measurement window and component measurement peaks are
+   within budgets, each `round-N/archive.json` exists with matching hashes/
+   logs/WORM, `environment` records actual hardware/storage deviations,
+   `report.notes` records any off-volume paths, `runner_cleanup` shows
+   container/workdir removed and zero leftover processes, and archive the
+   evidence path/SHA-256 in the ticket/handoff record.
 
 On failure the script prints component log tails, stops services, removes the
 container and workdir (unless `SSHCA_LOADTEST_KEEP=1` is set explicitly for
@@ -428,7 +576,12 @@ required before changing the baseline.
 **The performance baseline is NOT met.** Historical T154/T156 artifacts below
 were archived on the S13 NAS (`/mnt/sshca-nas/tmp/sshca-s13/`, now unmounted);
 current local runs store evidence under `/data/sshca-loadtest/evidence/`
-(tuned local volume; hashes are SHA-256 unless stated otherwise).
+(tuned local volume; hashes are SHA-256 unless stated otherwise). Historical
+runs below at earlier commits predate T160's staged-profile/measurement fixes
+and are retained for traceability only; they are not T160 evidence or a
+contract-v1.5.2 staged-profile capacity pass. T160 smoke/stage0 evidence (on
+`/data`) and T164 staged acceptance (S0→S1→S2; S3 only after S2 + user
+confirmation) are tracked separately below/issue `wuyuzaddd/ssh-ca-center#180`.
 
 #### T157 remediation evidence on `/data` (commit `37c663ab26186b8f07a000c73e041f890e91f3cd`)
 
@@ -572,8 +725,8 @@ Post-review reviewed evidence on NAS:
   with no hardware deviations); it is not a baseline pass.
 - Historical release full-profile note: T154/T156 had not produced a passing
   full profile; the T157 full profile above ran 3 rounds on `/data` and FAILED
-  0/3. Under contract-v1.5.2 the current staged target is S2 50k (T160 aligns
-  profiles, T164 runs staged acceptance) and S4 200k legacy full is a
+  0/3. Under contract-v1.5.2 the current staged target is S2 50k (profiles
+  aligned by T160; T164 runs staged acceptance) and S4 200k legacy full is a
   non-blocking stretch. Do not claim the capacity baseline is met until
   reviewed staged acceptance passes and is archived.
 
@@ -585,14 +738,14 @@ ingestion/export, CA public-key bundle/KRL/ETag, auth/token/mTLS paths, or this
 load harness itself must rerun or cite the baseline before merge/release:
 
 - at minimum the applicable stage/CI profile for affected changes/PRs that
-  touch those paths (current pre-T160 harness uses `ci`; after T160 the
-  contract-v1.5.2 staged profiles apply), with the report/evidence cited in
-  the PR/issue;
-- the current target staged profile (S2 50k, 3 rounds, once T160/T164 land)
-  before an S13/release capacity claim and for any change to the fixed
-  data/load/environment/threshold specification (which additionally requires a
-  reviewed contract docs-only change first); the S4 200k legacy full profile
-  is a non-blocking stretch.
+  touch those paths (use the contract-v1.5.2 staged `stage0-5k`/`stage1-20k`/
+  `stage2-50k` profiles as applicable, or the §2.2 `ci` 50k profile for light
+  verification), with the report/evidence cited in the PR/issue;
+- the current target staged profile (S2 50k, 3 rounds; staged acceptance
+  execution/reporting owned by T164) before an S13/release capacity claim and
+  for any change to the fixed data/load/environment/threshold specification
+  (which additionally requires a reviewed contract docs-only change first);
+  the S4 200k legacy full profile is a non-blocking stretch.
 
 Changes that alter the dataset size, workload mix, reference environment,
 measurement method or thresholds must not be landed by editing the harness
