@@ -24,9 +24,10 @@ type guardTestSigner struct {
 	pub   ed25519.PublicKey
 	priv  ed25519.PrivateKey
 
-	signStarted chan struct{}
-	releaseSign chan struct{}
-	signCalls   atomic.Int32
+	signStarted  chan struct{}
+	releaseSign  chan struct{}
+	publicKeyErr error
+	signCalls    atomic.Int32
 }
 
 func newGuardTestSigner(t *testing.T, keyID string) *guardTestSigner {
@@ -41,6 +42,9 @@ func newGuardTestSigner(t *testing.T, keyID string) *guardTestSigner {
 func (s *guardTestSigner) KeyID() string     { return s.keyID }
 func (s *guardTestSigner) Algorithm() string { return ssh.KeyAlgoED25519 }
 func (s *guardTestSigner) PublicKey(context.Context) (crypto.PublicKey, error) {
+	if s.publicKeyErr != nil {
+		return nil, s.publicKeyErr
+	}
 	return s.pub, nil
 }
 func (s *guardTestSigner) Sign(ctx context.Context, data []byte) ([]byte, error) {
@@ -93,15 +97,16 @@ func guardTestKey(t *testing.T, keyID string, status domain.CAKeyStatus) (*guard
 
 func TestGuardRequiresActiveMatchingRegisteredKey(t *testing.T) {
 	ctx := context.Background()
+	clock := func() time.Time { return time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC) }
 	s, store := guardTestKey(t, "ca-active", domain.CAKeyActive)
-	guard := trustguard.New(store, s, "ca-active")
+	guard := trustguard.New(store, s, "ca-active").WithClock(clock)
 	if err := guard.Check(ctx); err != nil {
 		t.Fatalf("ACTIVE matching guard failed: %v", err)
 	}
 
 	for _, status := range []domain.CAKeyStatus{domain.CAKeyDeprecated, domain.CAKeyRevoked} {
 		s, store := guardTestKey(t, "ca-not-active", status)
-		guard := trustguard.New(store, s, "ca-not-active")
+		guard := trustguard.New(store, s, "ca-not-active").WithClock(clock)
 		err := guard.Check(ctx)
 		if err == nil || signer.CodeOf(err) != signer.CodeSigningFailed || signer.IsRetryable(err) {
 			t.Fatalf("status %s: err=%v code=%s retryable=%v", status, err, signer.CodeOf(err), signer.IsRetryable(err))
@@ -111,12 +116,12 @@ func TestGuardRequiresActiveMatchingRegisteredKey(t *testing.T) {
 	// Key ID registered but configured signer material is different.
 	_, store = guardTestKey(t, "ca-mismatch", domain.CAKeyActive)
 	other := newGuardTestSigner(t, "ca-mismatch")
-	guard = trustguard.New(store, other, "ca-mismatch")
+	guard = trustguard.New(store, other, "ca-mismatch").WithClock(clock)
 	if err := guard.Check(ctx); err == nil || signer.CodeOf(err) != signer.CodeSigningFailed {
 		t.Fatalf("fingerprint mismatch err=%v code=%s", err, signer.CodeOf(err))
 	}
 
-	guard = trustguard.New(store, other, "missing")
+	guard = trustguard.New(store, other, "missing").WithClock(clock)
 	if err := guard.Check(ctx); err == nil || signer.CodeOf(err) != signer.CodeSigningFailed {
 		t.Fatalf("unknown key err=%v code=%s", err, signer.CodeOf(err))
 	}
@@ -176,7 +181,7 @@ func TestGuardedIssuerSerializesWithTrustMutations(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			guarded := trustguard.NewIssuer(inner, trustguard.New(store, oldSigner, oldSigner.keyID))
+			guarded := trustguard.NewIssuer(inner, trustguard.New(store, oldSigner, oldSigner.keyID).WithClock(func() time.Time { return now }))
 			req := guardIssueRequest(t)
 
 			type result struct {
@@ -260,5 +265,84 @@ func TestGuardedIssuerSerializesWithTrustMutations(t *testing.T) {
 				t.Fatalf("signer.Sign called %d times after %s, want no new calls", got-callsBefore, mutation)
 			}
 		})
+	}
+}
+
+func TestGuardRejectsKeysOutsideValidityWindow(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC)
+
+	expiredAt := now.Add(-time.Minute)
+	s, store := guardTestKey(t, "ca-expired", domain.CAKeyActive)
+	key, err := store.GetCAKey(ctx, "ca-expired")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key.NotBefore = now.Add(-2 * time.Hour)
+	key.NotAfter = &expiredAt
+	if err := store.UpdateCAKey(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	guard := trustguard.New(store, s, "ca-expired").WithClock(func() time.Time { return now })
+	if err := guard.Check(ctx); err == nil || signer.CodeOf(err) != signer.CodeSigningFailed || signer.IsRetryable(err) {
+		t.Fatalf("expired key err=%v code=%s retryable=%v", err, signer.CodeOf(err), signer.IsRetryable(err))
+	}
+
+	s, store = guardTestKey(t, "ca-future", domain.CAKeyActive)
+	key, err = store.GetCAKey(ctx, "ca-future")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key.NotBefore = now.Add(time.Hour)
+	key.NotAfter = nil
+	if err := store.UpdateCAKey(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	guard = trustguard.New(store, s, "ca-future").WithClock(func() time.Time { return now })
+	if err := guard.Check(ctx); err == nil || signer.CodeOf(err) != signer.CodeSigningFailed || signer.IsRetryable(err) {
+		t.Fatalf("future key err=%v code=%s retryable=%v", err, signer.CodeOf(err), signer.IsRetryable(err))
+	}
+}
+
+func TestGuardErrorPrecedenceChecksStatusBeforeSigner(t *testing.T) {
+	ctx := context.Background()
+	s, store := guardTestKey(t, "ca-deprecated", domain.CAKeyDeprecated)
+	s.publicKeyErr = errors.New("KMS unavailable")
+	guard := trustguard.New(store, s, "ca-deprecated")
+	err := guard.Check(ctx)
+	if err == nil || signer.CodeOf(err) != signer.CodeSigningFailed || signer.IsRetryable(err) {
+		t.Fatalf("deprecated key precedence err=%v code=%s retryable=%v", err, signer.CodeOf(err), signer.IsRetryable(err))
+	}
+}
+
+type exclusiveOnlyRepo struct {
+	domain.Repository
+}
+
+func (r exclusiveOnlyRepo) WithTx(ctx context.Context, fn func(domain.Repository) error) error {
+	return r.Repository.WithTx(ctx, func(inner domain.Repository) error {
+		return fn(exclusiveOnlyRepo{Repository: inner})
+	})
+}
+
+func TestGuardedIssuerNeedsSharedLockCapabilityNoExclusiveFallback(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC)
+	signerImpl, store := guardTestKey(t, "ca-no-fallback", domain.CAKeyActive)
+	inner, err := signer.NewIssuer(signerImpl, signer.IssuerConfig{
+		MaxStandardTTL: time.Hour,
+		ClockSkew:      30 * time.Second,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	guarded := trustguard.NewIssuer(inner, trustguard.New(exclusiveOnlyRepo{Repository: store}, signerImpl, "ca-no-fallback"))
+	issued, err := guarded.Issue(ctx, guardIssueRequest(t))
+	if err == nil || issued != nil {
+		t.Fatalf("guarded issue without shared lock capability issued=%+v err=%v, want fail closed", issued, err)
+	}
+	if signerImpl.signCalls.Load() != 0 {
+		t.Fatal("guarded issue reached signer.Sign without shared trust lock")
 	}
 }

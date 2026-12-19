@@ -367,6 +367,35 @@ Between rounds the harness archives that round's per-file log slice (byte
 counts + SHA-256 in `round-N/report.json` and `round-N/archive.json`), truncates
 transient DB tables, vacuums/checkpoints, removes per-round local staging
 (temporary controlled-bundle outputs), and verifies local disk headroom.
+### T161 shared issuance trust lock (performance observation)
+
+T161 (`wuyuzaddd/ssh-ca-center#181`) changes ordinary issuance from the
+exclusive trust advisory transaction lock to the shared lock on the same key
+(`pg_advisory_xact_lock_shared(1397966915)`, migration `0024`), held across key
+validation and the signer call; CA-key/bundle/KRL mutations keep the exclusive
+`pg_advisory_xact_lock(1397966915)`. Wire/API/error/certificate/audit semantics,
+thresholds, and durable transaction settings (`synchronous_commit`/`fsync`/
+`full_page_writes`) are unchanged.
+
+Local same-host observation on an isolated temp Postgres 16 container using
+the real HTTP approval-decision handler, real Postgres store and a mock signer
+with a fixed 31 ms signing latency, 48 decisions at concurrency 8 (local
+`scripts/agent-test.sh` 4-CPU `taskset` limits; not a T164 stage run):
+
+- Exclusive 0023 helper baseline (3 runs): 24.8, 27.9, 28.4 req/s; p50
+  257-313 ms; p95 317-464 ms.
+- Shared 0024 helper (clean runs): 65.5-73.8 req/s; p50 94-107 ms; p95
+  145-151 ms (later concurrent host load produced 37-49 req/s, still above
+  baseline); 0 failed decisions in all runs.
+- The barrier regression tests also prove two decision/auto-sign/BreakGlass
+  issuance transactions reach the signer concurrently under the shared lock
+  (the exclusive helper times out with only 1 of 2 arriving).
+
+This supports the T157/T161 diagnosis that the global exclusive trust lock
+serialized ~31 ms signer latency at ~30 req/s. It does **not** replace the T164
+staged-profile acceptance or the contract §5 rerun/cite requirement; the
+performance baseline remains NOT met until T164 runs on merged final code.
+
 Live CA/mock logs and the shared runtime TLS/token/mock keys are per-run
 resources under `$WORK` shared across rounds; they are not deleted per round
 because no per-round key files exist, and are removed at final run exit after
