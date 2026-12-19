@@ -31,6 +31,8 @@ type Store struct {
 
 	linkColumnMu     sync.Mutex
 	linkHasAppendSeq bool
+	schemaMu         sync.Mutex
+	schemaHas0026    bool
 }
 
 func auditAppendSeqColumnExists(ctx context.Context, b *baseRepo) (bool, error) {
@@ -43,6 +45,29 @@ func auditAppendSeqColumnExists(ctx context.Context, b *baseRepo) (bool, error) 
 			  AND column_name = 'append_seq'
 		)`).Scan(&exists); err != nil {
 		return false, fmt.Errorf("inspect audit_events columns: %w", err)
+	}
+	return exists, nil
+}
+
+// auditSchemaHas0026Cached reports whether migration 0026 storage objects are
+// present. Only a positive result is cached, so a Store opened before Migrate
+// (and integration fixtures that migrate through another pool) re-checks until
+// the migration is applied.
+func (s *Store) auditSchemaHas0026Cached(ctx context.Context, q querier) (bool, error) {
+	s.schemaMu.Lock()
+	if s.schemaHas0026 {
+		s.schemaMu.Unlock()
+		return true, nil
+	}
+	s.schemaMu.Unlock()
+	var exists bool
+	if err := q.QueryRow(ctx, `SELECT to_regclass('audit_export_ranges') IS NOT NULL`).Scan(&exists); err != nil {
+		return false, fmt.Errorf("inspect audit storage schema: %w", err)
+	}
+	if exists {
+		s.schemaMu.Lock()
+		s.schemaHas0026 = true
+		s.schemaMu.Unlock()
 	}
 	return exists, nil
 }
@@ -490,6 +515,9 @@ func (b *baseRepo) UpdateRequestAndCreateApproval(ctx context.Context, r *domain
 // gets the same fail-closed behavior: no outbox row is inserted on revision
 // conflict, and a duplicate event_id maps to ErrAuditEventConflict.
 func (b *baseRepo) UpdateRequestWithAudit(ctx context.Context, r *domain.Request, expectedRevision int64, event audit.Event) error {
+	if err := b.requireAuditSchema0026(ctx, "UpdateRequestWithAudit"); err != nil {
+		return err
+	}
 	event, err := prepareStoredAuditEvent(event)
 	if err != nil {
 		return err
@@ -540,7 +568,7 @@ func (b *baseRepo) UpdateRequestWithAudit(ctx context.Context, r *domain.Request
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "audit_events_pkey" {
 			return domain.ErrAuditEventConflict
 		}
-		return fmt.Errorf("update request with audit: %w", err)
+		return fmt.Errorf("update request with audit: %w", legacyWriteError(err))
 	}
 	if updatedCount == 0 {
 		var exists bool
@@ -1060,6 +1088,13 @@ func scanIdempotencyRecord(row rowScanner) (*domain.IdempotencyRecord, error) {
 }
 
 func (b *baseRepo) LockAndGetIdempotency(ctx context.Context, scope, key string) (*domain.IdempotencyRecord, error) {
+	hasSchema, err := b.auditSchemaHas0026(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !hasSchema {
+		return b.lockAndGetIdempotencyLegacy(ctx, scope, key)
+	}
 	sum := sha256.Sum256([]byte(scope + "\x00" + key))
 	rec, err := scanIdempotencyRecord(b.q.QueryRow(ctx, `
 		SELECT scope, idempotency_key, request_hash, status_code,
@@ -1090,6 +1125,13 @@ func (b *baseRepo) lockAdvisory(ctx context.Context, scope, key string) error {
 }
 
 func (b *baseRepo) GetIdempotency(ctx context.Context, scope, key string) (*domain.IdempotencyRecord, error) {
+	hasSchema, err := b.auditSchemaHas0026(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !hasSchema {
+		return b.getLegacyIdempotency(ctx, scope, key)
+	}
 	rec, err := scanIdempotencyRecord(b.q.QueryRow(ctx, `
 		SELECT scope, idempotency_key, request_hash, status_code, response, created_at, expires_at,
 		       response_compact, response_encoding
@@ -1108,6 +1150,9 @@ func encodeIdempotencyRecord(rec *domain.IdempotencyRecord) ([]byte, int16, erro
 }
 
 func (b *baseRepo) PutIdempotency(ctx context.Context, rec *domain.IdempotencyRecord) error {
+	if err := b.requireAuditSchema0026(ctx, "PutIdempotency"); err != nil {
+		return err
+	}
 	compact, encoding, err := encodeIdempotencyRecord(rec)
 	if err != nil {
 		return err
@@ -1118,7 +1163,7 @@ func (b *baseRepo) PutIdempotency(ctx context.Context, rec *domain.IdempotencyRe
 		ON CONFLICT (scope, idempotency_key) DO NOTHING`,
 		rec.Scope, rec.Key, rec.RequestHash, rec.StatusCode, rec.CreatedAt, rec.ExpiresAt, compact, encoding)
 	if err != nil {
-		return fmt.Errorf("insert idempotency key: %w", err)
+		return fmt.Errorf("insert idempotency key: %w", legacyWriteError(err))
 	}
 	if tag.RowsAffected() > 0 {
 		return nil
@@ -1216,6 +1261,9 @@ func auditInsertSelectSQL(fromClause string, firstParam int) string {
 }
 
 func (b *baseRepo) PutIdempotencyAndAppendAudit(ctx context.Context, rec *domain.IdempotencyRecord, events []audit.Event) (bool, error) {
+	if err := b.requireAuditSchema0026(ctx, "PutIdempotencyAndAppendAudit"); err != nil {
+		return false, err
+	}
 	responseCompact, responseEncoding, err := encodeIdempotencyRecord(rec)
 	if err != nil {
 		return false, err
@@ -1227,7 +1275,7 @@ func (b *baseRepo) PutIdempotencyAndAppendAudit(ctx context.Context, rec *domain
 			ON CONFLICT (scope, idempotency_key) DO NOTHING`,
 			rec.Scope, rec.Key, rec.RequestHash, rec.StatusCode, rec.CreatedAt, rec.ExpiresAt, responseCompact, responseEncoding)
 		if err != nil {
-			return false, fmt.Errorf("insert idempotency key: %w", err)
+			return false, fmt.Errorf("insert idempotency key: %w", legacyWriteError(err))
 		}
 		return tag.RowsAffected() > 0, nil
 	}
@@ -1260,7 +1308,7 @@ func (b *baseRepo) PutIdempotencyAndAppendAudit(ctx context.Context, rec *domain
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "audit_events_pkey" {
 			return false, domain.ErrAuditEventConflict
 		}
-		return false, fmt.Errorf("insert idempotency key with audit: %w", err)
+		return false, fmt.Errorf("insert idempotency key with audit: %w", legacyWriteError(err))
 	}
 	if insertedCount == 0 {
 		return false, nil
@@ -1274,6 +1322,9 @@ func (b *baseRepo) PutIdempotencyAndAppendAudit(ctx context.Context, rec *domain
 // in one statement. The request/audit CTEs select from inserted_ideme so a
 // lost idempotency race writes nothing and returns false.
 func (b *baseRepo) CreateRequestWithIdempotencyAndAudit(ctx context.Context, r *domain.Request, rec *domain.IdempotencyRecord, events []audit.Event) (bool, error) {
+	if err := b.requireAuditSchema0026(ctx, "CreateRequestWithIdempotencyAndAudit"); err != nil {
+		return false, err
+	}
 	reasons, err := encodeJSON(r.PolicyReasons, []byte("[]"))
 	if err != nil {
 		return false, err
@@ -1363,7 +1414,7 @@ func (b *baseRepo) CreateRequestWithIdempotencyAndAudit(ctx context.Context, r *
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "audit_events_pkey" {
 			return false, domain.ErrAuditEventConflict
 		}
-		return false, fmt.Errorf("insert certificate request with idempotency: %w", err)
+		return false, fmt.Errorf("insert certificate request with idempotency: %w", legacyWriteError(err))
 	}
 	if idemCount == 0 {
 		return false, nil
@@ -1377,6 +1428,9 @@ func (b *baseRepo) CreateRequestWithIdempotencyAndAudit(ctx context.Context, r *
 // audit event in one statement. All writes depend on inserted_idem so a lost
 // idempotency race leaves the database untouched.
 func (b *baseRepo) UpdateRequestWithApprovalAndIdempotencyAndAudit(ctx context.Context, r *domain.Request, expectedRevision int64, a *domain.Approval, rec *domain.IdempotencyRecord, events []audit.Event) (bool, error) {
+	if err := b.requireAuditSchema0026(ctx, "UpdateRequestWithApprovalAndIdempotencyAndAudit"); err != nil {
+		return false, err
+	}
 	decision, err := encodeJSON(r.Decision, nil)
 	if err != nil {
 		return false, err
@@ -1444,7 +1498,7 @@ func (b *baseRepo) UpdateRequestWithApprovalAndIdempotencyAndAudit(ctx context.C
 				return false, domain.ErrAuditEventConflict
 			}
 		}
-		return false, fmt.Errorf("update request with approval and idempotency: %w", err)
+		return false, fmt.Errorf("update request with approval and idempotency: %w", legacyWriteError(err))
 	}
 	if idemCount == 0 {
 		return false, nil
@@ -1497,6 +1551,9 @@ func prepareStoredAuditEvent(event audit.Event) (audit.Event, error) {
 }
 
 func (b *baseRepo) appendAudit(ctx context.Context, event audit.Event) error {
+	if err := b.requireAuditSchema0026(ctx, "appendAudit"); err != nil {
+		return err
+	}
 	var err error
 	event, err = prepareStoredAuditEvent(event)
 	if err != nil {
@@ -1529,7 +1586,7 @@ func (b *baseRepo) appendAudit(ctx context.Context, event audit.Event) error {
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "audit_events_pkey" {
 			return domain.ErrAuditEventConflict
 		}
-		return fmt.Errorf("append audit outbox: %w", err)
+		return fmt.Errorf("append audit outbox: %w", legacyWriteError(err))
 	}
 	b.noteAuditWritten()
 	return nil

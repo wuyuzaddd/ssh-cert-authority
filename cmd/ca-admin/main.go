@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/cloudtools/ssh-cert-authority/internal/admin"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
 	"github.com/cloudtools/ssh-cert-authority/internal/store/postgres"
@@ -729,16 +731,29 @@ func runStorageLegacy(args []string, common commonFlags) error {
 		return errors.New("database URL is required (--database-url or SSHCA_DATABASE_URL)")
 	}
 	ctx := context.Background()
-	store, err := postgres.Open(ctx, dsnValue)
+	// Conversion-only plain pool: do not call postgres.Open, which starts the
+	// background audit-chain linker (a dry-run must be side-effect free and
+	// conversion must not race linker writes).
+	pool, err := pgxpool.New(ctx, dsnValue)
 	if err != nil {
-		return err
+		return fmt.Errorf("connect postgres for storage-legacy: %w", err)
 	}
-	defer store.Close()
+	defer pool.Close()
+	if err := pool.Ping(ctx); err != nil {
+		return fmt.Errorf("ping postgres for storage-legacy: %w", err)
+	}
 	if common.dryRun {
 		fmt.Fprintln(os.Stdout, "storage-legacy dry-run: no rows modified")
 		return nil
 	}
-	if err := postgres.ConvertAuditStorageToLegacy(ctx, store.Pool()); err != nil {
+	var unlinked int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE chain_seq = 0`).Scan(&unlinked); err != nil {
+		return fmt.Errorf("check unlinked audit rows before storage-legacy: %w", err)
+	}
+	if unlinked > 0 {
+		return fmt.Errorf("storage-legacy refuses conversion: %d unlinked audit row(s) present; run Migrate and let the linker drain first", unlinked)
+	}
+	if err := postgres.ConvertAuditStorageToLegacy(ctx, pool); err != nil {
 		return err
 	}
 	fmt.Fprintln(os.Stdout, "storage-legacy complete")

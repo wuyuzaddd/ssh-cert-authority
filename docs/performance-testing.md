@@ -1068,8 +1068,12 @@ purge-anchor/head semantics or offline verification. It adds migration
   `idempotency_keys` response bodies use the same compact representation.
   Legacy JSONB/bytea columns remain readable/fallback-compatible for mixed
   versions, and `postgres.BackfillAuditStorage` idempotently compacts existing
-  rows after migrations (interrupted runs resume; an old-schema/legacy row can
-  still be read and exported). `audit_event_tombstones` and the high-frequency
+  rows after migrations (interrupted runs resume atomically per batch; an
+  old-schema/legacy row can still be read and exported). On a pre-0026 schema,
+  reads/claims/marks/purge/export for CA and device-batch rows and idempotency
+  reads use legacy-schema fallbacks, while writes return the explicit
+  `postgres.ErrAuditStorageMigrationRequired` ("run Migrate") error instead of
+  raw missing-column failures. `audit_event_tombstones` and the high-frequency
   `audit_events` hash text columns were deliberately kept in their existing
   representation because legacy/mixed-version SQL inserts and the tombstone
   path are not hot-storage bottlenecks; the compact payload/idempotency/batch
@@ -1086,7 +1090,11 @@ purge-anchor/head semantics or offline verification. It adds migration
   lock); purge walks contiguous published ranges, writes the same tombstones
   and advances the same anchor/head. Legacy rows not yet in the ledger are
   materialized from the old outbox columns (and `GetAuditEvent` derives logical
-  state), keeping mixed-version/pre-0026 schemas workable. The unused
+  state), keeping mixed-version/pre-0026 read/export paths workable. Direct
+  public `Store` claim/mark mutations self-wrap in one transaction and share
+  the `audit_export` advisory lock, so concurrent/cancelled/failed direct calls
+  roll back range splits instead of orphaning rows; lock-and-get helpers on
+  pre-0026 schemas also self-wrap their lock+read fallback. The unused
   `audit_events_batch_idx` was dropped (claim/purge use chain ranges and the
   range ledger's batch index); primary key, unique partial `chain_seq` and the
   unlinked partial index remain.
@@ -1126,8 +1134,12 @@ purge-anchor/head semantics or offline verification. It adds migration
   inside budget: Postgres data+WAL peak **1,073,156,907 B** (1.073 GB < 4 GiB),
   temp **4,291,734 B** (<1 GiB), total 1,077,448,641 B (<5 GiB), cleanup PASS
   (container/workdir removed, 0 leftover processes, free 39.18 GB). This is a
-  failed partial single round (184k audit rows accepted, not 1.5M), not a
-  performance pass.
+  failed partial single round, not a performance pass. Its `chain_head_seq`
+  was 184,134 `audit_events` rows at measurement end — **not** 184k accepted
+  device audit events: `receipt_accepted` was 36,000 total device events
+  (27,000 measurement + 9,000 warmup of 1,584,500 sent), and the remaining
+  rows were CA-originated audit events from the ~293k HTTP requests and
+  pending/auth traffic.
 - **Direct S2-relevant load on `/data` (1.5M device + 100k CA audit events):**
   evidence `/data/sshca-loadtest/evidence/t163-direct-1.5m-20261219T115656Z/`
   `report.json` SHA-256
@@ -1158,21 +1170,38 @@ purge-anchor/head semantics or offline verification. It adds migration
   well under 1 GiB; container/workdir were removed and evidence retained.
   This is direct-load storage/WAL evidence, not an HTTP capacity or 3-round S2
   acceptance run. No threshold or durability setting was relaxed.
-- **Fail-before/pass-after probe:** a temporary copy of the pre-T163 commit
-  (`6baf6733`) probed with the same 2,020-event fixture
-  (`/tmp/opencode/t163-fail-before.log`) measured **2,356.2 B/event** storage
-  and **2,020 export row UPDATEs / 2,020 new dead tuples**; the committed
+- **Fail-before/pass-after probe:** a temporary non-committed copy of the
+  pre-T163 commit (`6baf6733`, exported to `/tmp/opencode/t163-base` and
+  removed afterward) ran a temporary non-committed `t163_base_probe_test.go`
+  against an isolated temp Postgres database; log
+  `/tmp/opencode/t163-fail-before.log` measured **2,356.2 B/event** storage and
+  **2,020 export row UPDATEs / 2,020 new dead tuples**. The committed
   regression test measures compact live storage **803 B/event** and zero
   `audit_events` UPDATEs/dead-tuple changes during export (probe trigger count
   0 + unchanged tuple/xmin fingerprint).
+- **Direct-load provenance:** the 1.6M-event direct measurement used a
+  temporary non-committed `cmd/t163-measure` harness (deleted before commit)
+  against an isolated temp Postgres container on `/data`; the retained
+  evidence `report.json` was compiled from captured psql/du/pg_stat/log
+  outputs after stopping the exporter mid-export (it does not claim a full
+  direct WORM export), while the committed integration tests cover export
+  equivalence, no-row-update behavior and migration paths.
 - **Test commands/evidence:** `SSHCA_TEST_DATABASE_URL=<isolated temp PG>
   scripts/agent-test.sh ./...` PASS (log
-  `/tmp/opencode/t163-agent-test-final3.log`), plus its final rerun after the
-  race-fix test change; `go test -race -count=5 ./internal/store/postgres`
-  targeted T162/T163/T65/T61/T165 concurrency/export/purge/linker tests PASS
-  (`/tmp/opencode/t163-race-count5.log`) and `-race -count=5 ./internal/worm
-  ./internal/audit` PASS (`/tmp/opencode/t163-race-worm-audit.log`);
-  `gofmt`/`go vet`/`bash -n` green via the wrapper. `scripts/upgrade-rollback-smoke.sh`
+  `/tmp/opencode/t163-review1-agent-test.log`); Postgres verbose integration
+  115 PASS / 0 SKIP / 0 FAIL
+  (`/tmp/opencode/t163-review1-postgres-verbose.log`); `go test -race
+  -count=5 ./internal/store/postgres` targeted T163/T162/T65/T61/T165
+  concurrency/export/purge/linker tests PASS
+  (`/tmp/opencode/t163-review1-race-count5.log`) and `-race -count=5
+  ./internal/worm ./internal/audit` PASS
+  (`/tmp/opencode/t163-review1-race-worm-audit.log`);
+  `gofmt`/`go vet`/`bash -n` green via the wrapper; first-review fixes add
+  schema-0018 device-batch/idempotency/export tests, direct-Store
+  concurrency/cancellation/failure atomicity tests, actual drop-0026
+  rollback/re-Migrate and mid-failure BackfillAuditStorage resume tests,
+  bounded/trailing-data/expansion-bomb decoder tests, and `storage-legacy`
+  dry-run/conversion tests. `scripts/upgrade-rollback-smoke.sh`
   was updated for 0026/`storage-legacy`/0018→0026 assertions but could not be
   executed locally because the Docker Compose build could not download Go
   modules (proxy timeout); its migration/fixture SQL is covered by the new Go

@@ -137,11 +137,7 @@ const selectAuditExportRangeColumns = `
 	next_attempt_at, last_error`
 
 func (b *baseRepo) auditExportRangesTableExists(ctx context.Context) (bool, error) {
-	var exists bool
-	if err := b.q.QueryRow(ctx, `SELECT to_regclass('audit_export_ranges') IS NOT NULL`).Scan(&exists); err != nil {
-		return false, fmt.Errorf("inspect audit export ranges table: %w", err)
-	}
-	return exists, nil
+	return b.auditSchemaHas0026(ctx)
 }
 
 // materializeLegacyAuditExportRanges converts any linked legacy audit row not

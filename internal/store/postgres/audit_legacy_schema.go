@@ -21,9 +21,155 @@ import (
 func isLegacyAuditSchemaError(err error) bool {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
-		return pgErr.Code == "42703" || pgErr.Code == "42P01" || pgErr.Code == "42883"
+		switch pgErr.Code {
+		case "42703", "42P01", "42883", "42804":
+			return true
+		}
 	}
 	return false
+}
+
+// ErrAuditStorageMigrationRequired is returned by write paths when the
+// database still has the pre-0026 audit/idempotency schema. Reads/export keep
+// working through the legacy fallback, but mutating writes require Migrate.
+var ErrAuditStorageMigrationRequired = errors.New("postgres schema is pre-0026: run Migrate before writing audit/idempotency storage")
+
+func (b *baseRepo) auditSchemaHas0026(ctx context.Context) (bool, error) {
+	if b.linker != nil && b.linker.store != nil {
+		return b.linker.store.auditSchemaHas0026Cached(ctx, b.q)
+	}
+	var exists bool
+	if err := b.q.QueryRow(ctx, `SELECT to_regclass('audit_export_ranges') IS NOT NULL`).Scan(&exists); err != nil {
+		return false, fmt.Errorf("inspect audit storage schema: %w", err)
+	}
+	return exists, nil
+}
+
+func (b *baseRepo) requireAuditSchema0026(ctx context.Context, op string) error {
+	has, err := b.auditSchemaHas0026(ctx)
+	if err != nil {
+		return err
+	}
+	if !has {
+		return fmt.Errorf("%w (%s)", ErrAuditStorageMigrationRequired, op)
+	}
+	return nil
+}
+
+func legacyWriteError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrAuditStorageMigrationRequired) {
+		return err
+	}
+	if isLegacyAuditSchemaError(err) {
+		return fmt.Errorf("%w: %v", ErrAuditStorageMigrationRequired, err)
+	}
+	return err
+}
+
+// withSelfTx executes a multi-statement mutation atomically. Nested calls
+// inside an existing transaction reuse it; direct Store calls own a transaction
+// so advisory/row locks and range splits cannot leak across autocommit
+// statements.
+func (b *baseRepo) withSelfTx(ctx context.Context, fn func(*baseRepo) error) error {
+	if b.inTx {
+		return fn(b)
+	}
+	pool, ok := unwrapPool(b.q)
+	if !ok {
+		return errors.New("postgres: mutation requires a pool or transaction")
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return wrapStorageError(err)
+	}
+	txRepo := &baseRepo{q: unavailableQuerier{q: tx}, inTx: true, linker: b.linker}
+	if err := fn(txRepo); err != nil {
+		_ = tx.Rollback(ctx)
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return wrapStorageError(err)
+	}
+	return nil
+}
+
+func (b *baseRepo) getAuditBatchLegacy(ctx context.Context, batchID string) (*domain.AuditBatch, error) {
+	var (
+		batch     domain.AuditBatch
+		signature []byte
+		receipt   []byte
+	)
+	err := b.q.QueryRow(ctx, `
+		SELECT batch_id, device_uuid, batch_hash, canonical_bytes, signature, receipt, received_at
+		FROM audit_batches WHERE batch_id = $1`, batchID).
+		Scan(&batch.BatchID, &batch.DeviceUUID, &batch.BatchHash, &batch.CanonicalBytes,
+			&signature, &receipt, &batch.ReceivedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrAuditBatchNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get legacy audit batch: %w", err)
+	}
+	batch.Signature = signature
+	batch.Receipt = receipt
+	return &batch, nil
+}
+
+func (b *baseRepo) lockAndGetAuditBatchLegacy(ctx context.Context, batchID string) (*domain.AuditBatch, error) {
+	var batch *domain.AuditBatch
+	err := b.withSelfTx(ctx, func(tx *baseRepo) error {
+		if err := tx.lockAdvisory(ctx, "audit_batch", audit.UUIDValueKey(batchID)); err != nil {
+			return err
+		}
+		found, err := tx.getAuditBatchLegacy(ctx, batchID)
+		if err != nil {
+			return err
+		}
+		batch = found
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return batch, nil
+}
+
+func (b *baseRepo) getLegacyIdempotency(ctx context.Context, scope, key string) (*domain.IdempotencyRecord, error) {
+	var rec domain.IdempotencyRecord
+	err := b.q.QueryRow(ctx, `
+		SELECT scope, idempotency_key, request_hash, status_code, response, created_at, expires_at
+		FROM idempotency_keys WHERE scope = $1 AND idempotency_key = $2`, scope, key).
+		Scan(&rec.Scope, &rec.Key, &rec.RequestHash, &rec.StatusCode, &rec.Response,
+			&rec.CreatedAt, &rec.ExpiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get legacy idempotency key: %w", err)
+	}
+	return &rec, nil
+}
+
+func (b *baseRepo) lockAndGetIdempotencyLegacy(ctx context.Context, scope, key string) (*domain.IdempotencyRecord, error) {
+	var rec *domain.IdempotencyRecord
+	err := b.withSelfTx(ctx, func(tx *baseRepo) error {
+		if err := tx.lockAdvisory(ctx, scope, key); err != nil {
+			return err
+		}
+		found, err := tx.getLegacyIdempotency(ctx, scope, key)
+		if err != nil {
+			return err
+		}
+		rec = found
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rec, nil
 }
 
 const auditEventColumns = `

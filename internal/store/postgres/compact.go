@@ -3,9 +3,11 @@ package postgres
 import (
 	"bytes"
 	"compress/flate"
+	"encoding/json"
 	"fmt"
 	"io"
 	"sync"
+	"unicode/utf8"
 )
 
 // Compact internal storage encodings for JSON/text payloads stored by the CA.
@@ -18,6 +20,10 @@ const (
 	compactEncodingFlate   int16 = 1
 	compactEncodingRaw     int16 = 2
 	compactMaxLastErrorLen       = 2000
+	// compactMaxDecodedBytes bounds any single decoded value so a malformed or
+	// adversarial small compressed value cannot expand without limit. It is
+	// above the frozen maximum audit batch line (4/3 x 8 MiB + 256 KiB).
+	compactMaxDecodedBytes = 16 << 20
 )
 
 var (
@@ -70,26 +76,30 @@ func decodeCompactValue(encoding int16, compact, legacy []byte, what string) ([]
 		if legacy == nil {
 			return nil, fmt.Errorf("%s: legacy value is NULL", what)
 		}
+		if len(legacy) > compactMaxDecodedBytes {
+			return nil, fmt.Errorf("%s: legacy value exceeds %d bytes", what, compactMaxDecodedBytes)
+		}
 		return legacy, nil
 	case compactEncodingFlate:
 		if compact == nil {
 			return nil, fmt.Errorf("%s: compact value is NULL", what)
 		}
+		source := bytes.NewReader(compact)
 		var reader io.ReadCloser
 		if pooled := flateReaderPool.Get(); pooled != nil {
 			reader = pooled.(io.ReadCloser)
 			if resetter, ok := reader.(flate.Resetter); ok {
-				if err := resetter.Reset(bytes.NewReader(compact), nil); err != nil {
+				if err := resetter.Reset(source, nil); err != nil {
 					flateReaderPool.Put(reader)
 					return nil, fmt.Errorf("reset %s reader: %w", what, err)
 				}
 			} else {
-				reader = flate.NewReader(bytes.NewReader(compact))
+				reader = flate.NewReader(source)
 			}
 		} else {
-			reader = flate.NewReader(bytes.NewReader(compact))
+			reader = flate.NewReader(source)
 		}
-		decoded, err := io.ReadAll(reader)
+		decoded, err := io.ReadAll(io.LimitReader(reader, compactMaxDecodedBytes+1))
 		if closeErr := reader.Close(); err == nil {
 			err = closeErr
 		}
@@ -98,10 +108,19 @@ func decodeCompactValue(encoding int16, compact, legacy []byte, what string) ([]
 		if err != nil {
 			return nil, fmt.Errorf("decompress %s: %w", what, err)
 		}
+		if len(decoded) > compactMaxDecodedBytes {
+			return nil, fmt.Errorf("%s: decoded value exceeds %d bytes", what, compactMaxDecodedBytes)
+		}
+		if source.Len() != 0 {
+			return nil, fmt.Errorf("%s: trailing data after compressed stream (%d bytes)", what, source.Len())
+		}
 		return decoded, nil
 	case compactEncodingRaw:
 		if compact == nil {
 			return nil, fmt.Errorf("%s: compact value is NULL", what)
+		}
+		if len(compact) > compactMaxDecodedBytes {
+			return nil, fmt.Errorf("%s: compact value exceeds %d bytes", what, compactMaxDecodedBytes)
 		}
 		return compact, nil
 	default:
@@ -109,12 +128,29 @@ func decodeCompactValue(encoding int16, compact, legacy []byte, what string) ([]
 	}
 }
 
+func validateCompactJSON(raw []byte, what string) error {
+	if !utf8.Valid(raw) {
+		return fmt.Errorf("%s: decoded bytes are not valid UTF-8", what)
+	}
+	if !json.Valid(raw) {
+		return fmt.Errorf("%s: decoded bytes are not valid JSON", what)
+	}
+	return nil
+}
+
 func encodeCompactPayload(raw []byte) ([]byte, int16, error) {
 	return encodeCompactValue(raw)
 }
 
 func decodeCompactPayload(encoding int16, compact, legacy []byte) ([]byte, error) {
-	return decodeCompactValue(encoding, compact, legacy, "audit payload")
+	decoded, err := decodeCompactValue(encoding, compact, legacy, "audit payload")
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCompactJSON(decoded, "audit payload"); err != nil {
+		return nil, err
+	}
+	return decoded, nil
 }
 
 func encodeCompactResponse(raw []byte) ([]byte, int16, error) {
@@ -122,7 +158,14 @@ func encodeCompactResponse(raw []byte) ([]byte, int16, error) {
 }
 
 func decodeCompactResponse(encoding int16, compact, legacy []byte) ([]byte, error) {
-	return decodeCompactValue(encoding, compact, legacy, "idempotency response")
+	decoded, err := decodeCompactValue(encoding, compact, legacy, "idempotency response")
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCompactJSON(decoded, "idempotency response"); err != nil {
+		return nil, err
+	}
+	return decoded, nil
 }
 
 func encodeCompactCanonical(raw []byte) ([]byte, int16, error) {
@@ -130,7 +173,14 @@ func encodeCompactCanonical(raw []byte) ([]byte, int16, error) {
 }
 
 func decodeCompactCanonical(encoding int16, compact, legacy []byte) ([]byte, error) {
-	return decodeCompactValue(encoding, compact, legacy, "audit batch canonical bytes")
+	decoded, err := decodeCompactValue(encoding, compact, legacy, "audit batch canonical bytes")
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCompactJSON(decoded, "audit batch canonical bytes"); err != nil {
+		return nil, err
+	}
+	return decoded, nil
 }
 
 func truncateLastError(reason string) string {

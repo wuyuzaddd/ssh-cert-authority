@@ -47,6 +47,9 @@ func scanAuditBatch(row rowScanner) (*domain.AuditBatch, error) {
 }
 
 func (b *baseRepo) CreateAuditBatch(ctx context.Context, batch *domain.AuditBatch) error {
+	if err := b.requireAuditSchema0026(ctx, "CreateAuditBatch"); err != nil {
+		return err
+	}
 	signature := batch.Signature
 	if len(signature) == 0 {
 		signature = []byte(`{}`)
@@ -68,7 +71,7 @@ func (b *baseRepo) CreateAuditBatch(ctx context.Context, batch *domain.AuditBatc
 		batch.BatchID, batch.DeviceUUID, batch.BatchHash, canonicalCompact, canonicalEncoding,
 		signature, receipt, batch.ReceivedAt)
 	if err != nil {
-		return fmt.Errorf("insert audit batch: %w", err)
+		return fmt.Errorf("insert audit batch: %w", legacyWriteError(err))
 	}
 	if tag.RowsAffected() == 0 {
 		existing, err := b.GetAuditBatch(ctx, batch.BatchID)
@@ -86,6 +89,13 @@ func (b *baseRepo) CreateAuditBatch(ctx context.Context, batch *domain.AuditBatc
 // RETURN QUERY, so a waiting concurrent uploader sees the committed batch with a
 // fresh READ COMMITTED snapshot instead of its pre-wait empty snapshot.
 func (b *baseRepo) LockAndGetAuditBatch(ctx context.Context, batchID string) (*domain.AuditBatch, error) {
+	hasSchema, err := b.auditSchemaHas0026(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !hasSchema {
+		return b.lockAndGetAuditBatchLegacy(ctx, batchID)
+	}
 	sum := sha256.Sum256([]byte("audit_batch" + "\x00" + audit.UUIDValueKey(batchID)))
 	var (
 		outBatchID string
@@ -98,7 +108,7 @@ func (b *baseRepo) LockAndGetAuditBatch(ctx context.Context, batchID string) (*d
 		outCompact []byte
 		outEnc     int16
 	)
-	err := b.q.QueryRow(ctx, `
+	err = b.q.QueryRow(ctx, `
 		SELECT batch_id::text, device_uuid::text, batch_hash, canonical_bytes,
 		       signature, receipt, received_at, canonical_compact, canonical_encoding
 		FROM sshca_lock_and_get_audit_batch($1, $2::uuid)`,
@@ -127,6 +137,13 @@ func (b *baseRepo) LockAndGetAuditBatch(ctx context.Context, batchID string) (*d
 }
 
 func (b *baseRepo) GetAuditBatch(ctx context.Context, batchID string) (*domain.AuditBatch, error) {
+	hasSchema, err := b.auditSchemaHas0026(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !hasSchema {
+		return b.getAuditBatchLegacy(ctx, batchID)
+	}
 	batch, err := scanAuditBatch(b.q.QueryRow(ctx,
 		`SELECT `+auditBatchColumns+` FROM audit_batches WHERE batch_id = $1`, batchID))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -151,6 +168,13 @@ func (b *baseRepo) UpdateAuditBatchReceipt(ctx context.Context, batchID string, 
 }
 
 func (b *baseRepo) GetAuditEvent(ctx context.Context, eventID string) (*audit.Event, *domain.AuditBatch, error) {
+	hasSchema, schemaErr := b.auditSchemaHas0026(ctx)
+	if schemaErr != nil {
+		return nil, nil, schemaErr
+	}
+	if !hasSchema {
+		return b.getAuditEventLegacy(ctx, eventID)
+	}
 	var (
 		event         audit.Event
 		batchID       *string
@@ -190,9 +214,6 @@ func (b *baseRepo) GetAuditEvent(ctx context.Context, eventID string) (*audit.Ev
 		return nil, nil, domain.ErrNotFound
 	}
 	if err != nil {
-		if isLegacyAuditSchemaError(err) {
-			return b.getAuditEventLegacy(ctx, eventID)
-		}
 		return nil, nil, fmt.Errorf("get audit event: %w", err)
 	}
 	payload, err := decodeCompactPayload(encoding, compact, legacyPayload)
@@ -289,6 +310,9 @@ func (b *baseRepo) appendAuditBatch(ctx context.Context, events []audit.Event) e
 	if len(events) == 0 {
 		return nil
 	}
+	if err := b.requireAuditSchema0026(ctx, "AppendAuditBatch"); err != nil {
+		return err
+	}
 	normalized := make([]audit.Event, len(events))
 	payloadCompacts := make([][]byte, len(events))
 	payloadEncodings := make([]int16, len(events))
@@ -349,7 +373,7 @@ func (b *baseRepo) appendAuditBatch(ctx context.Context, events []audit.Event) e
 		}
 		n, err := b.q.CopyFrom(ctx, pgx.Identifier{"audit_events"}, columns, pgx.CopyFromRows(rows))
 		if err != nil {
-			return appendAuditBatchError(err)
+			return legacyWriteError(appendAuditBatchError(err))
 		}
 		if n != int64(len(rows)) {
 			return fmt.Errorf("append audit outbox: copied %d rows, want %d", n, len(rows))
@@ -446,14 +470,26 @@ func (b *baseRepo) claimPendingAuditExportAfter(ctx context.Context, now time.Ti
 	if limit <= 0 {
 		limit = 1000
 	}
-	// Direct (non-transaction) claim calls wait on the pool before reading so
-	// unlinked outbox rows cannot be skipped. Callers inside WithTx (including
-	// worm.Exporter) wait outside the transaction first; waiting while holding
-	// a transaction/connection could deadlock a maxConns=1 pool.
+	// Direct (non-transaction) claim calls wait on the pool before opening
+	// their transaction so unlinked outbox rows cannot be skipped; waiting
+	// while holding a transaction/connection could deadlock a maxConns=1 pool.
 	if !b.inTx {
 		if err := b.waitAuditChainLinked(ctx); err != nil {
 			return nil, err
 		}
+		var claim *domain.AuditExportClaim
+		err := b.withSelfTx(ctx, func(tx *baseRepo) error {
+			found, err := tx.claimPendingAuditExportAfter(ctx, now, limit, afterSeq)
+			if err != nil {
+				return err
+			}
+			claim = found
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return claim, nil
 	}
 	if err := b.LockIdempotency(ctx, "audit_export", "claim"); err != nil {
 		return nil, err
@@ -675,14 +711,20 @@ func (b *baseRepo) MarkAuditExportPublished(ctx context.Context, eventIDs []stri
 	if len(eventIDs) == 0 {
 		return nil
 	}
-	hasRanges, err := b.auditExportRangesTableExists(ctx)
+	err := b.withSelfTx(ctx, func(tx *baseRepo) error {
+		hasRanges, err := tx.auditExportRangesTableExists(ctx)
+		if err != nil {
+			return err
+		}
+		if !hasRanges {
+			return tx.markAuditExportPublishedLegacy(ctx, eventIDs, at)
+		}
+		if err := tx.LockIdempotency(ctx, "audit_export", "claim"); err != nil {
+			return err
+		}
+		return tx.transitionAuditExportEvents(ctx, eventIDs, true, at, time.Time{}, "")
+	})
 	if err != nil {
-		return fmt.Errorf("mark audit export published: %w", err)
-	}
-	if !hasRanges {
-		return b.markAuditExportPublishedLegacy(ctx, eventIDs, at)
-	}
-	if err := b.transitionAuditExportEvents(ctx, eventIDs, true, at, time.Time{}, ""); err != nil {
 		return fmt.Errorf("mark audit export published: %w", err)
 	}
 	return nil
@@ -696,14 +738,20 @@ func (b *baseRepo) MarkAuditExportFailed(ctx context.Context, eventIDs []string,
 	// at names the attempt boundary for callers and logs; the only durable
 	// bookkeeping is the attempt count and the next retry time.
 	_ = at
-	hasRanges, err := b.auditExportRangesTableExists(ctx)
+	err := b.withSelfTx(ctx, func(tx *baseRepo) error {
+		hasRanges, err := tx.auditExportRangesTableExists(ctx)
+		if err != nil {
+			return err
+		}
+		if !hasRanges {
+			return tx.markAuditExportFailedLegacy(ctx, eventIDs, at, nextAttempt, reason)
+		}
+		if err := tx.LockIdempotency(ctx, "audit_export", "claim"); err != nil {
+			return err
+		}
+		return tx.transitionAuditExportEvents(ctx, eventIDs, false, at, nextAttempt, reason)
+	})
 	if err != nil {
-		return fmt.Errorf("mark audit export failed: %w", err)
-	}
-	if !hasRanges {
-		return b.markAuditExportFailedLegacy(ctx, eventIDs, at, nextAttempt, reason)
-	}
-	if err := b.transitionAuditExportEvents(ctx, eventIDs, false, at, nextAttempt, reason); err != nil {
 		return fmt.Errorf("mark audit export failed: %w", err)
 	}
 	return nil

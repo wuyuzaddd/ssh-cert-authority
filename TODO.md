@@ -442,7 +442,15 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   new range table without changing profiles/sampler/scheduler logic. Wire API,
   Schema, export JSONL/header/manifest/sidecar, chain hashes, offline verifier
   and idempotency semantics are unchanged; mixed-version legacy rows remain
-  readable/exportable and pre-0026 schema fallback is covered. Evidence:
+  readable/exportable. Pre-0026 schema reads/claim/mark/purge/export and
+  idempotency reads have legacy fallbacks; writes return an explicit
+  `ErrAuditStorageMigrationRequired` ("run Migrate") error. Direct public
+  Store claim/mark mutations self-wrap transactionally under the audit_export
+  advisory lock; decoder bounds/UTF-8/JSON/trailing-data checks, actual
+  drop-0026 rollback/re-Migrate and mid-failure backfill resume, schema-0018
+  device-batch/idempotency/export, and storage-legacy dry-run/conversion tests
+  are covered (first review fixes also added range-mutation atomicity and
+  decoder hardening). Evidence:
   `scripts/agent-test.sh ./...` PASS with isolated temp PG, targeted
   `-race -count=5` PASS, fail-before probe
   `/tmp/opencode/t163-fail-before.log` (2,356 B/event + 2,020 export row
@@ -455,7 +463,11 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   linker dead tuples, 0 export row updates; single-round `stage2-50k` harness
   evidence `/data/sshca-loadtest/evidence/stage2-50k-20261219T114344Z/` FAILS
   capacity/latency (CPU saturation/dispatch timeouts) while storage peak
-  1.073 GB <4 GiB, cleanup PASS, not S2 acceptance. `scripts/upgrade-rollback-smoke.sh`
+  1.073 GB <4 GiB, cleanup PASS, not S2 acceptance; its `chain_head_seq`
+  184,134 rows include CA-originated audit rows and only 36,000 accepted
+  device audit events (27,000 measurement + 9,000 warmup), not 184k accepted
+  device events. Fail-before probe and direct-load harness were temporary
+  non-committed tools (logs/evidence provenance in docs/performance-testing.md). `scripts/upgrade-rollback-smoke.sh`
   fixture/assertions updated for 0026 but Docker Compose build could not run
   locally due module-download proxy timeout; migration SQL covered by Go
   integration/asset tests. S2 baseline remains NOT met; T164 owns staged

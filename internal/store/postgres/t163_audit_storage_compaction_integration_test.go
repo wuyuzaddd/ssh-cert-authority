@@ -1,10 +1,17 @@
 package postgres_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -204,6 +211,11 @@ type t163Scratch struct {
 
 func t163ScratchBefore0026(t *testing.T) *t163Scratch {
 	t.Helper()
+	return t163ScratchBeforeMigration(t, "0026")
+}
+
+func t163ScratchBeforeMigration(t *testing.T, cutoff string) *t163Scratch {
+	t.Helper()
 	dsn := os.Getenv("SSHCA_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("SSHCA_TEST_DATABASE_URL not set")
@@ -240,7 +252,7 @@ func t163ScratchBefore0026(t *testing.T) *t163Scratch {
 	}
 	var names []string
 	for _, entry := range entries {
-		if !entry.IsDir() && entry.Name() < "0026" {
+		if !entry.IsDir() && entry.Name() < cutoff {
 			names = append(names, entry.Name())
 		}
 	}
@@ -536,18 +548,111 @@ func TestIntegrationT163MigrationBackfillMixedVersionRollbackAndExport(t *testin
 		t.Fatalf("legacy conversion left %d compact idempotency rows", compactLeft)
 	}
 
-	// Re-upgrade from the converted legacy rows: auth chain and payload
-	// equivalence remain intact.
+	// Actually revert the 0026 schema objects and schema_migrations row so the
+	// next Migrate really reapplies 0026 and backfills from legacy columns.
+	if _, err := scratch.pool.Exec(ctx, `
+		ALTER TABLE audit_events DROP CONSTRAINT IF EXISTS audit_events_payload_encoding_check;
+		ALTER TABLE idempotency_keys DROP CONSTRAINT IF EXISTS idempotency_keys_response_encoding_check;
+		ALTER TABLE audit_batches DROP CONSTRAINT IF EXISTS audit_batches_canonical_encoding_check;
+		DROP TABLE IF EXISTS audit_export_ranges;
+		DROP INDEX IF EXISTS audit_events_export_legacy_idx;
+		ALTER TABLE audit_events
+			DROP COLUMN IF EXISTS payload_compact,
+			DROP COLUMN IF EXISTS payload_encoding,
+			DROP COLUMN IF EXISTS export_tracked;
+		ALTER TABLE idempotency_keys
+			DROP COLUMN IF EXISTS response_compact,
+			DROP COLUMN IF EXISTS response_encoding;
+		ALTER TABLE audit_batches
+			DROP COLUMN IF EXISTS canonical_compact,
+			DROP COLUMN IF EXISTS canonical_encoding;
+		ALTER TABLE audit_events ALTER COLUMN payload SET NOT NULL;
+		ALTER TABLE idempotency_keys ALTER COLUMN response SET NOT NULL;
+		ALTER TABLE audit_batches ALTER COLUMN canonical_bytes SET NOT NULL;
+		CREATE INDEX IF NOT EXISTS audit_events_batch_idx
+			ON audit_events (batch_id) WHERE batch_id IS NOT NULL;
+		DELETE FROM schema_migrations
+		WHERE version = '0026_s13_audit_storage_compaction.sql';`); err != nil {
+		t.Fatalf("drop 0026 objects for real re-upgrade: %v", err)
+	}
+	var rangesAfterDrop, compactColumnsAfterDrop int
+	var migrationAfterDrop int
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM information_schema.tables
+		        WHERE table_schema = current_schema() AND table_name = 'audit_export_ranges'),
+		       (SELECT count(*) FROM information_schema.columns
+		        WHERE table_schema = current_schema()
+		          AND column_name IN ('payload_compact','payload_encoding','export_tracked',
+		                              'response_compact','response_encoding',
+		                              'canonical_compact','canonical_encoding')),
+		       (SELECT count(*) FROM schema_migrations
+		        WHERE version = '0026_s13_audit_storage_compaction.sql')`).
+		Scan(&rangesAfterDrop, &compactColumnsAfterDrop, &migrationAfterDrop); err != nil {
+		t.Fatal(err)
+	}
+	if rangesAfterDrop != 0 || compactColumnsAfterDrop != 0 || migrationAfterDrop != 0 {
+		t.Fatalf("pre-0026 rollback fixture still has ranges=%d compact=%d migration=%d",
+			rangesAfterDrop, compactColumnsAfterDrop, migrationAfterDrop)
+	}
+	var legacyPublished, legacyFailed int
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT count(*) FILTER (WHERE outbox_state = 'PUBLISHED' AND published_at IS NOT NULL),
+		       count(*) FILTER (WHERE outbox_state = 'FAILED' AND worm_attempts = 2
+		                        AND last_error = 'blocked export')
+		FROM audit_events`).Scan(&legacyPublished, &legacyFailed); err != nil {
+		t.Fatal(err)
+	}
+	if legacyPublished != 4 || legacyFailed != 1 {
+		t.Fatalf("legacy outbox before re-upgrade published=%d failed=%d, want 4/1",
+			legacyPublished, legacyFailed)
+	}
 	if err := postgres.Migrate(ctx, scratch.pool); err != nil {
-		t.Fatalf("re-Migrate after legacy conversion: %v", err)
+		t.Fatalf("real re-Migrate 0026 after drop: %v", err)
+	}
+	var migrationReapplied, compactRows int
+	var coveredRows, failedRows, rangeFailedAttempts int
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM schema_migrations
+		        WHERE version = '0026_s13_audit_storage_compaction.sql'),
+		       (SELECT count(*) FROM audit_events
+		        WHERE payload_encoding IN (1,2) AND payload IS NULL AND payload_compact IS NOT NULL),
+		       (SELECT COALESCE(sum(end_seq - start_seq + 1), 0) FROM audit_export_ranges),
+		       (SELECT count(*) FROM audit_export_ranges WHERE state = 'FAILED'),
+		       (SELECT COALESCE(max(attempts), 0) FROM audit_export_ranges WHERE state = 'FAILED')`).
+		Scan(&migrationReapplied, &compactRows, &coveredRows, &failedRows, &rangeFailedAttempts); err != nil {
+		t.Fatal(err)
+	}
+	if migrationReapplied != 1 || compactRows != 5 || coveredRows != 5 ||
+		failedRows < 1 || rangeFailedAttempts != 2 {
+		t.Fatalf("re-applied 0026 = migration:%d compact:%d covered:%d failedRanges:%d maxAttempts:%d",
+			migrationReapplied, compactRows, coveredRows, failedRows, rangeFailedAttempts)
+	}
+	var rangeFailedNext *time.Time
+	var failedLastError string
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT next_attempt_at, last_error FROM audit_export_ranges
+		WHERE state = 'FAILED' LIMIT 1`).Scan(&rangeFailedNext, &failedLastError); err != nil {
+		t.Fatal(err)
+	}
+	if rangeFailedNext == nil || !rangeFailedNext.Equal(old.Add(time.Hour)) || failedLastError != "blocked export" {
+		t.Fatalf("re-applied failed range next=%v error=%q", rangeFailedNext, failedLastError)
 	}
 	for _, row := range rows {
 		stored, _, err := store.GetAuditEvent(ctx, row.event.EventID)
 		if err != nil {
-			t.Fatalf("GetAuditEvent after re-upgrade: %v", err)
+			t.Fatalf("GetAuditEvent after real re-upgrade: %v", err)
 		}
-		if stored.RecordHash != row.hash || len(stored.Payload) == 0 {
-			t.Fatalf("seq %d changed after rollback/forward cycle", row.seq)
+		if stored.RecordHash != row.hash || string(stored.Payload) != payloadSnapshots[row.seq-1] {
+			t.Fatalf("seq %d changed after real rollback/forward cycle", row.seq)
+		}
+		wantState := row.state
+		if row.seq >= 3 {
+			// seq 3..5 were published by the export step before conversion.
+			wantState = "PUBLISHED"
+		}
+		if stored.OutboxState != wantState || stored.WORMAttempts != row.attempts {
+			t.Fatalf("seq %d state after re-upgrade = %s/%d, want %s/%d",
+				row.seq, stored.OutboxState, stored.WORMAttempts, wantState, row.attempts)
 		}
 	}
 }
@@ -726,4 +831,627 @@ func TestIntegrationT163ConcurrentExportLinkerAndPurge(t *testing.T) {
 	if issue := audit.VerifyChainHead(remaining, anchor, head); issue != nil {
 		t.Fatalf("chain after concurrent purge/append: %v", issue)
 	}
+}
+
+func TestIntegrationT163LegacySchema0018BatchIdempotencyExportAndWriteGuards(t *testing.T) {
+	scratch := t163ScratchBeforeMigration(t, "0019")
+	ctx := context.Background()
+	at := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicPEM := t58PEM(t, public)
+	batchID := "b1630000-0000-4000-8000-0000000000a1"
+	batch := t58ParseBatch(t, private, batchID, []map[string]any{
+		t58Event(0, 300), t58Event(1, 300),
+	})
+	prev := audit.GenesisHash
+	for i, parsed := range batch.Events {
+		event := audit.Event{
+			EventID: parsed.EventID, SchemaVersion: audit.SchemaVersion,
+			RequestID: parsed.RequestID, EventType: parsed.EventType,
+			EventTime: parsed.EventTime, RecordedAt: parsed.RecordedAt,
+			Payload: parsed.Payload, ChainSeq: int64(i + 1), PrevRecordHash: prev,
+		}
+		projected, err := audit.ProjectEvent(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash, err := audit.RecordHash(projected, prev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := scratch.pool.Exec(ctx, `
+			INSERT INTO audit_events
+				(event_id, schema_version, request_id, event_type, event_time, recorded_at,
+				 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id,
+				 source, projection_version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'PENDING',$11,'DEVICE',3)`,
+			event.EventID, event.SchemaVersion, event.RequestID, string(event.EventType),
+			event.EventTime, event.RecordedAt, event.Payload, event.ChainSeq, prev, hash,
+			batchID); err != nil {
+			t.Fatalf("seed legacy device event %d: %v", i, err)
+		}
+		prev = hash
+	}
+	if _, err := scratch.pool.Exec(ctx, `
+		UPDATE audit_chain SET last_seq = 2, last_hash = $1, start_seq = 1, start_hash = $2
+		WHERE id = 1`, prev, audit.GenesisHash); err != nil {
+		t.Fatal(err)
+	}
+	signatureJSON, err := json.Marshal(batch.Signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiptJSON, err := json.Marshal(domain.AuditBatchReceipt{
+		BatchID: batchID, Accepted: len(batch.Events), Duplicates: 0,
+		Rejected: []domain.AuditRejection{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scratch.pool.Exec(ctx, `
+		INSERT INTO audit_batches
+			(batch_id, device_uuid, batch_hash, canonical_bytes, signature, receipt, received_at)
+		VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7)`,
+		batchID, batch.DeviceUUID, batch.BatchHash, batch.CanonicalBytes,
+		signatureJSON, receiptJSON, at); err != nil {
+		t.Fatalf("seed legacy audit batch: %v", err)
+	}
+	if _, err := scratch.pool.Exec(ctx, `
+		INSERT INTO idempotency_keys
+			(scope, idempotency_key, request_hash, status_code, response, created_at, expires_at)
+		VALUES ('legacy-scope','legacy-key','hash-1',202,'{"legacy":true}'::jsonb,$1,$2)`,
+		at, at.Add(time.Hour)); err != nil {
+		t.Fatalf("seed legacy idempotency row: %v", err)
+	}
+	var eventPayloadSnapshot, responseSnapshot string
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT payload::text FROM audit_events WHERE event_id = $1`, batch.Events[0].EventID).
+		Scan(&eventPayloadSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT response::text FROM idempotency_keys
+		WHERE scope = 'legacy-scope' AND idempotency_key = 'legacy-key'`).Scan(&responseSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	// Confirm the fixture really is pre-0026/0019.
+	var hasAppendSeq, hasRanges bool
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM information_schema.columns
+		 WHERE table_schema = current_schema() AND table_name = 'audit_events'
+		   AND column_name = 'append_seq'), to_regclass('audit_export_ranges') IS NOT NULL`).
+		Scan(&hasAppendSeq, &hasRanges); err != nil {
+		t.Fatal(err)
+	}
+	if hasAppendSeq || hasRanges {
+		t.Fatalf("schema 0018 fixture unexpectedly modern: append_seq=%v ranges=%v", hasAppendSeq, hasRanges)
+	}
+
+	store := t121ScratchStore(t, scratch.schema)
+	if got, err := store.GetAuditBatch(ctx, batchID); err != nil {
+		t.Fatalf("GetAuditBatch legacy: %v", err)
+	} else if !bytes.Equal(got.CanonicalBytes, batch.CanonicalBytes) || got.BatchHash != batch.BatchHash {
+		t.Fatalf("legacy batch canonical/hash mismatch")
+	}
+	if got, err := store.LockAndGetAuditBatch(ctx, batchID); err != nil {
+		t.Fatalf("LockAndGetAuditBatch legacy: %v", err)
+	} else if !bytes.Equal(got.CanonicalBytes, batch.CanonicalBytes) {
+		t.Fatalf("locked legacy batch canonical mismatch")
+	}
+	event, eventBatch, err := store.GetAuditEvent(ctx, batch.Events[0].EventID)
+	if err != nil {
+		t.Fatalf("GetAuditEvent legacy device row: %v", err)
+	}
+	if string(event.Payload) != eventPayloadSnapshot || eventBatch == nil ||
+		eventBatch.BatchID != batchID {
+		t.Fatalf("legacy event payload/batch mismatch: payload=%q batch=%+v", event.Payload, eventBatch)
+	}
+	rec, err := store.GetIdempotency(ctx, "legacy-scope", "legacy-key")
+	if err != nil {
+		t.Fatalf("GetIdempotency legacy: %v", err)
+	}
+	if string(rec.Response) != responseSnapshot || rec.StatusCode != 202 {
+		t.Fatalf("legacy idempotency = %+v, want snapshot %q", rec, responseSnapshot)
+	}
+	lockedRec, err := store.LockAndGetIdempotency(ctx, "legacy-scope", "legacy-key")
+	if err != nil {
+		t.Fatalf("LockAndGetIdempotency legacy: %v", err)
+	}
+	if string(lockedRec.Response) != responseSnapshot {
+		t.Fatalf("locked legacy idempotency response = %q", lockedRec.Response)
+	}
+
+	// Write paths require Migrate with a clear sentinel instead of raw
+	// missing-column storage errors.
+	if err := store.PutIdempotency(ctx, &domain.IdempotencyRecord{
+		Scope: "s", Key: "k", RequestHash: "h", StatusCode: 200,
+		Response: []byte(`{}`), CreatedAt: at, ExpiresAt: at.Add(time.Hour),
+	}); !errors.Is(err, postgres.ErrAuditStorageMigrationRequired) {
+		t.Fatalf("PutIdempotency legacy err = %v, want ErrAuditStorageMigrationRequired", err)
+	}
+	if err := store.CreateAuditBatch(ctx, &domain.AuditBatch{
+		BatchID: "b1630000-0000-4000-8000-0000000000a2", DeviceUUID: batch.DeviceUUID,
+		BatchHash: batch.BatchHash, CanonicalBytes: batch.CanonicalBytes,
+		Signature: signatureJSON, Receipt: receiptJSON, ReceivedAt: at,
+	}); !errors.Is(err, postgres.ErrAuditStorageMigrationRequired) {
+		t.Fatalf("CreateAuditBatch legacy err = %v, want ErrAuditStorageMigrationRequired", err)
+	}
+	appendEvent := t163Event(99, at)
+	if err := store.WithTx(ctx, func(repo domain.Repository) error {
+		return repo.AppendAudit(ctx, appendEvent)
+	}); !errors.Is(err, postgres.ErrAuditStorageMigrationRequired) {
+		t.Fatalf("AppendAudit legacy err = %v, want ErrAuditStorageMigrationRequired", err)
+	}
+
+	// Legacy device batch export/claim/publish works through the fallback and
+	// produces an offline-verifiable WORM file.
+	dir := t.TempDir()
+	exporter := worm.NewExporter(store, worm.Config{Directory: dir, Limit: 100}).
+		WithClock(func() time.Time { return at })
+	result, err := exporter.ExportPending(ctx)
+	if err != nil {
+		t.Fatalf("legacy batch export: %v", err)
+	}
+	if result.Exported != 2 || result.Failed != 0 || result.Files != 1 {
+		t.Fatalf("legacy batch export result = %+v, want 2 events in 1 file", result)
+	}
+	files, err := worm.VerifyDirectory(dir, publicPEM)
+	if err != nil {
+		t.Fatalf("verify legacy batch export: %v", err)
+	}
+	if len(files) != 1 || files[0].Header.BatchID != batchID {
+		t.Fatalf("verified legacy files = %+v", files)
+	}
+	after, _, err := store.GetAuditEvent(ctx, batch.Events[0].EventID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.OutboxState != "PUBLISHED" || after.PublishedAt == nil {
+		t.Fatalf("legacy export state = %s/%v, want PUBLISHED", after.OutboxState, after.PublishedAt)
+	}
+	// Standalone conversion on an already-legacy schema is a safe no-op.
+	if err := postgres.ConvertAuditStorageToLegacy(ctx, scratch.pool); err != nil {
+		t.Fatalf("ConvertAuditStorageToLegacy on pre-0026 schema: %v", err)
+	}
+	var payloadNotNull int
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT count(*) FROM audit_events WHERE payload IS NOT NULL`).Scan(&payloadNotNull); err != nil {
+		t.Fatal(err)
+	}
+	if payloadNotNull != 2 {
+		t.Fatalf("legacy schema conversion changed payload rows = %d, want 2", payloadNotNull)
+	}
+}
+
+func TestIntegrationT163BackfillAuditStorageFailureAndResume(t *testing.T) {
+	store, _ := integrationStore(t)
+	ctx := context.Background()
+	at := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
+	_, err := store.Pool().Exec(ctx, `
+		INSERT INTO audit_events
+			(event_id, schema_version, request_id, event_type, event_time, recorded_at,
+			 payload, chain_seq, prev_record_hash, record_hash, outbox_state, source, projection_version)
+		SELECT ('e163b000-0000-4000-8000-' || lpad(i::text, 12, '0'))::uuid,
+		       '1.0', '71111111-1111-4111-8111-111111111111', 'REQUEST_RECEIVED',
+		       $1, $1,
+		       jsonb_build_object('EventID', 'e163b000-0000-4000-8000-' || lpad(i::text, 12, '0'),
+		                          'TTL_Seconds', 300, 'index', i),
+		       1000000 + i, '', '', 'PENDING', 'CA', 3
+		FROM generate_series(1, 600) AS i`, at)
+	if err != nil {
+		t.Fatalf("seed 600 legacy rows: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = store.Pool().Exec(context.Background(), `
+			DROP TRIGGER IF EXISTS t163_backfill_fail ON audit_events;
+			DROP FUNCTION IF EXISTS t163_backfill_fail_fn();
+			DELETE FROM audit_events WHERE event_id::text LIKE 'e163b000-0000-4000-8000-%';`)
+	})
+	var snapshot string
+	if err := store.Pool().QueryRow(ctx, `
+		SELECT payload::text FROM audit_events
+		WHERE event_id = 'e163b000-0000-4000-8000-000000000001'`).Scan(&snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Pool().Exec(ctx, `
+		CREATE OR REPLACE FUNCTION t163_backfill_fail_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF OLD.event_id = 'e163b000-0000-4000-8000-000000000550' THEN
+				RAISE EXCEPTION 'injected T163 backfill failure';
+			END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER t163_backfill_fail
+			BEFORE UPDATE OF payload_encoding ON audit_events
+			FOR EACH ROW EXECUTE FUNCTION t163_backfill_fail_fn();`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = store.Pool().Exec(context.Background(), `
+			DROP TRIGGER IF EXISTS t163_backfill_fail ON audit_events;
+			DROP FUNCTION IF EXISTS t163_backfill_fail_fn();`)
+	})
+	if err := postgres.BackfillAuditStorage(ctx, store.Pool()); err == nil ||
+		!strings.Contains(err.Error(), "injected T163 backfill failure") {
+		t.Fatalf("BackfillAuditStorage failure = %v, want injected failure", err)
+	}
+	var compacted, legacy int
+	if err := store.Pool().QueryRow(ctx, `
+		SELECT count(*) FILTER (WHERE payload_encoding IN (1,2) AND payload IS NULL),
+		       count(*) FILTER (WHERE payload_encoding = 0 AND payload IS NOT NULL)
+		FROM audit_events`).Scan(&compacted, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if compacted != 500 || legacy != 100 {
+		t.Fatalf("partial backfill compacted=%d legacy=%d, want 500/100", compacted, legacy)
+	}
+	// The failed second batch rolled back atomically; no partial compact rows.
+	var partial int
+	if err := store.Pool().QueryRow(ctx, `
+		SELECT count(*) FROM audit_events
+		WHERE event_id BETWEEN 'e163b000-0000-4000-8000-000000000501'
+		                   AND 'e163b000-0000-4000-8000-000000000600'
+		  AND payload_encoding <> 0`).Scan(&partial); err != nil {
+		t.Fatal(err)
+	}
+	if partial != 0 {
+		t.Fatalf("failed backfill batch left %d compacted rows", partial)
+	}
+	if _, err := store.Pool().Exec(ctx, `
+		DROP TRIGGER t163_backfill_fail ON audit_events;
+		DROP FUNCTION t163_backfill_fail_fn();`); err != nil {
+		t.Fatal(err)
+	}
+	if err := postgres.BackfillAuditStorage(ctx, store.Pool()); err != nil {
+		t.Fatalf("resume BackfillAuditStorage: %v", err)
+	}
+	if err := store.Pool().QueryRow(ctx, `
+		SELECT count(*) FILTER (WHERE payload_encoding IN (1,2) AND payload IS NULL AND payload_compact IS NOT NULL),
+		       count(*) FILTER (WHERE payload_encoding = 0 OR payload IS NOT NULL)
+		FROM audit_events`).Scan(&compacted, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if compacted != 600 || legacy != 0 {
+		t.Fatalf("resumed backfill compacted=%d legacy=%d, want 600/0", compacted, legacy)
+	}
+	var legacyPayload []byte
+	var encoding int16
+	if err := store.Pool().QueryRow(ctx, `
+		SELECT payload_compact, payload_encoding FROM audit_events
+		WHERE event_id = 'e163b000-0000-4000-8000-000000000001'`).Scan(&legacyPayload, &encoding); err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := postgres.DecodeStoredAuditPayload(encoding, legacyPayload, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(decoded) != snapshot {
+		t.Fatalf("resumed payload = %q, want snapshot %q", decoded, snapshot)
+	}
+	// Idempotent third run leaves rows untouched.
+	if err := postgres.BackfillAuditStorage(ctx, store.Pool()); err != nil {
+		t.Fatalf("idempotent BackfillAuditStorage: %v", err)
+	}
+}
+
+func t163LinkedCAEventsForRange(t *testing.T, store *postgres.Store, count int) []string {
+	t.Helper()
+	ctx := context.Background()
+	at := time.Date(2026, 12, 19, 16, 0, 0, 0, time.UTC)
+	events := make([]audit.Event, count)
+	for i := range events {
+		ev := t163Event(int64(8000+i), at.Add(time.Duration(i)*time.Second))
+		ev.Source = "CA"
+		events[i] = ev
+	}
+	if err := store.AppendAuditBatch(ctx, events); err != nil {
+		t.Fatalf("seed linked CA events: %v", err)
+	}
+	t162WaitAuditChainLinked(t, store)
+	rows, err := store.Pool().Query(ctx, `SELECT event_id::text FROM audit_events ORDER BY chain_seq`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != count {
+		t.Fatalf("seeded CA event IDs = %d, want %d", len(ids), count)
+	}
+	var ranges int
+	var start, end int64
+	var state string
+	if err := store.Pool().QueryRow(ctx, `
+		SELECT count(*), min(start_seq), max(end_seq), min(state)
+		FROM audit_export_ranges`).Scan(&ranges, &start, &end, &state); err != nil {
+		t.Fatal(err)
+	}
+	if ranges != 1 || start != 1 || end != int64(count) || state != "PENDING" {
+		t.Fatalf("seeded range = count:%d %d..%d %s, want 1 range 1..%d PENDING",
+			ranges, start, end, state, count)
+	}
+	return ids
+}
+
+func t163AssertRangePartition(t *testing.T, store *postgres.Store, wantRows int) {
+	t.Helper()
+	ctx := context.Background()
+	var ranges, covered, uncovered, overlap int
+	if err := store.Pool().QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM audit_export_ranges),
+		       (SELECT COALESCE(sum(end_seq - start_seq + 1),0) FROM audit_export_ranges),
+		       (SELECT count(*) FROM audit_events e
+		        WHERE e.chain_seq > 0 AND NOT EXISTS (
+		            SELECT 1 FROM audit_export_ranges r
+		            WHERE r.start_seq <= e.chain_seq AND r.end_seq >= e.chain_seq)),
+		       (SELECT count(*) FROM audit_events e
+		        WHERE e.chain_seq > 0 AND (
+		            SELECT count(*) FROM audit_export_ranges r
+		            WHERE r.start_seq <= e.chain_seq AND r.end_seq >= e.chain_seq) <> 1)`).
+		Scan(&ranges, &covered, &uncovered, &overlap); err != nil {
+		t.Fatal(err)
+	}
+	if covered != wantRows || uncovered != 0 || overlap != 0 {
+		t.Fatalf("range partition broken: ranges=%d covered=%d/%d uncovered=%d overlap=%d",
+			ranges, covered, wantRows, uncovered, overlap)
+	}
+	_ = ranges
+}
+
+func t163WaitLockWaiter(t *testing.T, store *postgres.Store, queryFragment string) {
+	t.Helper()
+	ctx := context.Background()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var waiters int
+		if err := store.Pool().QueryRow(ctx, `
+			SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database()
+			  AND pid <> pg_backend_pid()
+			  AND wait_event_type = 'Lock'
+			  AND query ILIKE $1`, "%"+queryFragment+"%").Scan(&waiters); err != nil {
+			t.Fatal(err)
+		}
+		if waiters > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no lock waiter matching %q became visible", queryFragment)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestIntegrationT163DirectStoreRangeMutationsAreAtomic(t *testing.T) {
+	t.Run("mark cancel rolls back split", func(t *testing.T) {
+		store, _ := integrationStore(t)
+		ctx := context.Background()
+		ids := t163LinkedCAEventsForRange(t, store, 10)
+		at := time.Date(2026, 12, 19, 17, 0, 0, 0, time.UTC)
+		tx, err := store.Pool().Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var locked int
+		if err := tx.QueryRow(ctx, `SELECT 1 FROM audit_export_ranges WHERE start_seq = 1 FOR UPDATE`).Scan(&locked); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		opCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() {
+			done <- store.MarkAuditExportPublished(opCtx, []string{ids[0]}, at)
+		}()
+		t163WaitLockWaiter(t, store, "audit_export_ranges")
+		cancel()
+		select {
+		case err := <-done:
+			if err == nil || !errors.Is(err, context.Canceled) {
+				_ = tx.Rollback(ctx)
+				t.Fatalf("direct MarkPublished cancel err = %v, want context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			_ = tx.Rollback(ctx)
+			t.Fatal("direct MarkPublished did not return promptly after cancellation")
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var ranges, start, end int64
+		var state string
+		if err := store.Pool().QueryRow(ctx, `
+			SELECT count(*), min(start_seq), max(end_seq), min(state)
+			FROM audit_export_ranges`).Scan(&ranges, &start, &end, &state); err != nil {
+			t.Fatal(err)
+		}
+		if ranges != 1 || start != 1 || end != 10 || state != "PENDING" {
+			t.Fatalf("cancelled direct Mark left ranges=%d %d..%d %s, want original 1..10 PENDING",
+				ranges, start, end, state)
+		}
+		t163AssertRangePartition(t, store, 10)
+		if err := store.MarkAuditExportPublished(ctx, []string{ids[0]}, at); err != nil {
+			t.Fatalf("retry direct MarkPublished: %v", err)
+		}
+		event, _, err := store.GetAuditEvent(ctx, ids[0])
+		if err != nil || event.OutboxState != "PUBLISHED" {
+			t.Fatalf("retried direct publish state=%v err=%v", event, err)
+		}
+		t163AssertRangePartition(t, store, 10)
+	})
+
+	t.Run("concurrent direct marks partition consistently", func(t *testing.T) {
+		store, _ := integrationStore(t)
+		ctx := context.Background()
+		ids := t163LinkedCAEventsForRange(t, store, 12)
+		at := time.Date(2026, 12, 19, 17, 1, 0, 0, time.UTC)
+		next := at.Add(time.Minute)
+		publishIDs := []string{ids[0], ids[1], ids[2], ids[6], ids[7], ids[8]}
+		failIDs := []string{ids[3], ids[4], ids[5], ids[9], ids[10], ids[11]}
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			errs <- store.MarkAuditExportPublished(ctx, publishIDs, at)
+		}()
+		go func() {
+			defer wg.Done()
+			errs <- store.MarkAuditExportFailed(ctx, failIDs, at, next, "concurrent fail")
+		}()
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent direct Mark: %v", err)
+			}
+		}
+		t163AssertRangePartition(t, store, 12)
+		published := map[string]bool{}
+		failed := map[string]bool{}
+		for _, id := range publishIDs {
+			published[id] = true
+		}
+		for _, id := range failIDs {
+			failed[id] = true
+		}
+		for _, id := range ids {
+			event, _, err := store.GetAuditEvent(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch {
+			case published[id]:
+				if event.OutboxState != "PUBLISHED" || event.PublishedAt == nil {
+					t.Fatalf("published row %s = %s/%v", id, event.OutboxState, event.PublishedAt)
+				}
+			case failed[id]:
+				if event.OutboxState != "FAILED" || event.WORMAttempts != 1 ||
+					event.NextAttemptAt == nil || event.LastError != "concurrent fail" {
+					t.Fatalf("failed row %s = %+v", id, event)
+				}
+			default:
+				t.Fatalf("unexpected row %s", id)
+			}
+		}
+	})
+
+	t.Run("mark insert failure rolls back split", func(t *testing.T) {
+		store, _ := integrationStore(t)
+		ctx := context.Background()
+		ids := t163LinkedCAEventsForRange(t, store, 6)
+		at := time.Date(2026, 12, 19, 17, 2, 0, 0, time.UTC)
+		if _, err := store.Pool().Exec(ctx, `
+			CREATE OR REPLACE FUNCTION t163_mark_fail_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				IF NEW.state = 'PUBLISHED' THEN
+					RAISE EXCEPTION 'injected range publish failure';
+				END IF;
+				RETURN NEW;
+			END $$;
+			CREATE TRIGGER t163_mark_fail
+				BEFORE INSERT ON audit_export_ranges FOR EACH ROW
+				EXECUTE FUNCTION t163_mark_fail_fn();`); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = store.Pool().Exec(context.Background(), `
+				DROP TRIGGER IF EXISTS t163_mark_fail ON audit_export_ranges;
+				DROP FUNCTION IF EXISTS t163_mark_fail_fn();`)
+		})
+		if err := store.MarkAuditExportPublished(ctx, []string{ids[0]}, at); err == nil {
+			t.Fatal("failing direct MarkPublished succeeded despite injected trigger failure")
+		}
+		var ranges, start, end int64
+		var state string
+		if err := store.Pool().QueryRow(ctx, `
+			SELECT count(*), min(start_seq), max(end_seq), min(state)
+			FROM audit_export_ranges`).Scan(&ranges, &start, &end, &state); err != nil {
+			t.Fatal(err)
+		}
+		if ranges != 1 || start != 1 || end != 6 || state != "PENDING" {
+			t.Fatalf("failed direct Mark left ranges=%d %d..%d %s, want original 1..6 PENDING",
+				ranges, start, end, state)
+		}
+		t163AssertRangePartition(t, store, 6)
+	})
+
+	t.Run("direct claim cancellation rolls back range split", func(t *testing.T) {
+		store, _ := integrationStore(t)
+		ctx := context.Background()
+		ids := t163LinkedCAEventsForRange(t, store, 10)
+		_ = ids
+		tx, err := store.Pool().Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var locked int
+		if err := tx.QueryRow(ctx, `SELECT 1 FROM audit_events WHERE chain_seq = 3 FOR UPDATE`).Scan(&locked); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 19, 17, 3, 0, 0, time.UTC)
+		opCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() {
+			_, err := store.ClaimPendingAuditExportAfter(opCtx, now, 8, 0)
+			done <- err
+		}()
+		t163WaitLockWaiter(t, store, "audit_events")
+		cancel()
+		select {
+		case err := <-done:
+			if err == nil || !errors.Is(err, context.Canceled) {
+				_ = tx.Rollback(ctx)
+				t.Fatalf("direct claim cancel err = %v, want context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			_ = tx.Rollback(ctx)
+			t.Fatal("direct claim did not return promptly after cancellation")
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var ranges, start, end int64
+		var state string
+		if err := store.Pool().QueryRow(ctx, `
+			SELECT count(*), min(start_seq), max(end_seq), min(state)
+			FROM audit_export_ranges`).Scan(&ranges, &start, &end, &state); err != nil {
+			t.Fatal(err)
+		}
+		if ranges != 1 || start != 1 || end != 10 || state != "PENDING" {
+			t.Fatalf("cancelled direct claim left ranges=%d %d..%d %s, want original 1..10 PENDING",
+				ranges, start, end, state)
+		}
+		t163AssertRangePartition(t, store, 10)
+		claim, err := store.ClaimPendingAuditExportAfter(ctx, now, 8, 0)
+		if err != nil {
+			t.Fatalf("retry direct claim: %v", err)
+		}
+		if claim == nil || len(claim.Events) != 8 {
+			t.Fatalf("retry direct claim = %+v, want 8 events", claim)
+		}
+		var r2, covering int
+		if err := store.Pool().QueryRow(ctx, `
+			SELECT (SELECT count(*) FROM audit_export_ranges),
+			       (SELECT COALESCE(sum(end_seq-start_seq+1),0) FROM audit_export_ranges)`).
+			Scan(&r2, &covering); err != nil {
+			t.Fatal(err)
+		}
+		if r2 != 2 || covering != 10 {
+			t.Fatalf("post-claim range split count=%d covered=%d, want 2/10", r2, covering)
+		}
+		t163AssertRangePartition(t, store, 10)
+	})
 }

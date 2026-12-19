@@ -12,9 +12,30 @@ import (
 // still marked encoding 0 are touched, each batch is committed atomically, and
 // an interrupted run leaves already-converted rows compact and the rest
 // readable through the legacy fallback.
+func tableHasColumn(ctx context.Context, pool *pgxpool.Pool, table, column string) (bool, error) {
+	var exists bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = current_schema()
+			  AND table_name = $1
+			  AND column_name = $2
+		)`, table, column).Scan(&exists); err != nil {
+		return false, fmt.Errorf("inspect %s.%s column: %w", table, column, err)
+	}
+	return exists, nil
+}
+
 func BackfillAuditStorage(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
 		return nil
+	}
+	hasCompact, err := tableHasColumn(ctx, pool, "audit_events", "payload_compact")
+	if err != nil {
+		return err
+	}
+	if !hasCompact {
+		return fmt.Errorf("%w: BackfillAuditStorage requires migration 0026 columns", ErrAuditStorageMigrationRequired)
 	}
 	if err := backfillAuditEventPayloads(ctx, pool); err != nil {
 		return err
@@ -221,14 +242,32 @@ func ConvertAuditStorageToLegacy(ctx context.Context, pool *pgxpool.Pool) error 
 			return fmt.Errorf("restore legacy outbox columns from ranges: %w", err)
 		}
 	}
-	if err := convertAuditEventPayloadsToLegacy(ctx, pool); err != nil {
+	hasEventCompact, err := tableHasColumn(ctx, pool, "audit_events", "payload_compact")
+	if err != nil {
 		return err
 	}
-	if err := convertAuditBatchCanonicalToLegacy(ctx, pool); err != nil {
+	if hasEventCompact {
+		if err := convertAuditEventPayloadsToLegacy(ctx, pool); err != nil {
+			return err
+		}
+	}
+	hasBatchCompact, err := tableHasColumn(ctx, pool, "audit_batches", "canonical_compact")
+	if err != nil {
 		return err
 	}
-	if err := convertIdempotencyResponsesToLegacy(ctx, pool); err != nil {
+	if hasBatchCompact {
+		if err := convertAuditBatchCanonicalToLegacy(ctx, pool); err != nil {
+			return err
+		}
+	}
+	hasIdemCompact, err := tableHasColumn(ctx, pool, "idempotency_keys", "response_compact")
+	if err != nil {
 		return err
+	}
+	if hasIdemCompact {
+		if err := convertIdempotencyResponsesToLegacy(ctx, pool); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -435,9 +435,13 @@ legacy JSONB/bytea columns stay readable; `postgres.BackfillAuditStorage`
 idempotently compacts pre-0026 rows after migrations. The repository decodes
 both encodings, so `AuditEvent`/projection/record hashes, exports, offline
 verification, idempotency replay/conflict/status semantics and mixed-version
-legacy rows are unchanged. `ca-admin storage-legacy` reverses the data
-representation for the upgrade-rollback smoke fixture (normal rollback remains
-backup/restore). Export publication/failure/retry bookkeeping now lives in
+legacy rows are unchanged. On a pre-0026 schema, reads/claim/mark/purge/export
+(CA and device batches) and idempotency reads use legacy fallbacks while writes
+return the explicit `ErrAuditStorageMigrationRequired` ("run Migrate") error.
+`ca-admin storage-legacy` uses a conversion-only plain pool (no background
+linker; dry-run is side-effect free, unlinked rows are refused) and reverses the
+data representation for the upgrade-rollback smoke fixture (normal rollback
+remains backup/restore). Export publication/failure/retry bookkeeping now lives in
 `audit_export_ranges` (one range per device batch or contiguous CA/legacy run)
 so export updates one range row instead of every `audit_events` row; legacy
 per-row outbox columns remain as a fallback for pre-0026/mixed rows and are
