@@ -477,6 +477,8 @@ db_value "
   DROP FUNCTION IF EXISTS sshca_lock_and_get_audit_batch(text, uuid);
   DROP FUNCTION IF EXISTS sshca_lock_and_get_idempotency(text, text, text);
   DROP TABLE IF EXISTS certificate_request_secondary_routes;
+  DROP INDEX IF EXISTS certificate_requests_pending_owner_idx;
+  DROP INDEX IF EXISTS certificate_requests_pending_approver_idx;
   DROP INDEX IF EXISTS audit_events_unlinked_idx;
   DROP INDEX IF EXISTS audit_events_chain_seq_key;
   ALTER TABLE audit_events DROP COLUMN IF EXISTS append_pos;
@@ -507,6 +509,9 @@ fixture_secondary_table="$(db_value "SELECT count(*) FROM information_schema.tab
 fixture_functions="$(db_value "SELECT count(*) FROM pg_proc WHERE proname IN ('sshca_lock_and_get_idempotency','sshca_lock_and_get_audit_batch','sshca_lock_trust_and_get_ca_key','sshca_lock_device_and_get_request')")"
 [ "$fixture_functions" = "0" ] ||
   fail "previous-schema fixture still has 0022/0023 lock-and-get functions"
+fixture_pending_indexes="$(db_value "SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND indexname IN ('certificate_requests_pending_owner_idx','certificate_requests_pending_approver_idx')")"
+[ "$fixture_pending_indexes" = "0" ] ||
+  fail "previous-schema fixture still has 0019 pending-request indexes"
 [ "$(db_value "SELECT last_seq || ' ' || last_hash FROM audit_chain WHERE id=1")" = "$(cat "$TMP/pre-chain.txt")" ] ||
   fail "previous-schema fixture changed the audit-chain head"
 
@@ -553,6 +558,9 @@ migrated_secondary_routes="$(db_value "SELECT count(*) FROM certificate_request_
 migrated_functions="$(db_value "SELECT count(*) FROM pg_proc WHERE proname IN ('sshca_lock_and_get_idempotency','sshca_lock_and_get_audit_batch','sshca_lock_trust_and_get_ca_key','sshca_lock_device_and_get_request')")"
 [ "$migrated_functions" = "4" ] ||
   fail "forward migrations 0022/0023 created $migrated_functions lock-and-get function(s), want 4"
+migrated_pending_indexes="$(db_value "SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND indexname IN ('certificate_requests_pending_owner_idx','certificate_requests_pending_approver_idx')")"
+[ "$migrated_pending_indexes" = "2" ] ||
+  fail "forward migration 0019 created $migrated_pending_indexes pending-request index(es), want 2"
 if [ "$(db_value "SELECT to_regclass('public.certificate_requests_expiry_idx') IS NULL")" != "t" ] ||
    [ "$(db_value "SELECT to_regclass('public.idempotency_keys_expiry_idx') IS NULL")" != "t" ]; then
   fail "forward migration 0021 did not drop the hot-insert expiry indexes"
@@ -588,6 +596,7 @@ restored_column="$(db_value "SELECT count(*) FROM information_schema.columns WHE
 restored_append_columns="$(db_value "SELECT count(*) FROM information_schema.columns WHERE table_name='audit_events' AND column_name IN ('append_seq','append_pos')" sshca_restore)"
 restored_secondary_table="$(db_value "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='certificate_request_secondary_routes'" sshca_restore)"
 restored_functions="$(db_value "SELECT count(*) FROM pg_proc WHERE proname IN ('sshca_lock_and_get_idempotency','sshca_lock_and_get_audit_batch','sshca_lock_trust_and_get_ca_key','sshca_lock_device_and_get_request')" sshca_restore)"
+restored_pending_indexes="$(db_value "SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND indexname IN ('certificate_requests_pending_owner_idx','certificate_requests_pending_approver_idx')" sshca_restore)"
 pre_chain="$(cat "$TMP/pre-chain.txt")"
 pre_devices="$(cat "$TMP/pre-devices.txt")"
 pre_events="$(cat "$TMP/pre-audit-events.txt")"
@@ -600,6 +609,7 @@ pre_events="$(cat "$TMP/pre-audit-events.txt")"
 [ "$restored_append_columns" = "0" ] || fail "restored backup unexpectedly has 0019 append_seq/append_pos columns"
 [ "$restored_secondary_table" = "0" ] || fail "restored backup unexpectedly has the 0020 secondary routes table"
 [ "$restored_functions" = "0" ] || fail "restored backup unexpectedly has 0022/0023 lock-and-get functions"
+[ "$restored_pending_indexes" = "0" ] || fail "restored backup unexpectedly has 0019 pending-request indexes"
 compose exec -T postgres sh -c '
   export PGPASSWORD="$(cat /run/sshca-postgres/postgres-password)"
   dropdb -U sshca --if-exists --force sshca_restore

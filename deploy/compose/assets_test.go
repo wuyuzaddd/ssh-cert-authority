@@ -413,6 +413,8 @@ func TestT155ReleaseDeploymentDocsSamplesAndUpgradeSmoke(t *testing.T) {
 		"previous-schema fixture",
 		"0018_s13_enrollment_token_created_by.sql",
 		"0019_s13_perf_indexes.sql",
+		"certificate_requests_pending_owner_idx",
+		"certificate_requests_pending_approver_idx",
 		"0020_s13_request_secondary_routes.sql",
 		"0021_s13_drop_hot_insert_indexes.sql",
 		"0022_s13_lock_and_get_functions.sql",
