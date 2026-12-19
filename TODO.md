@@ -333,7 +333,11 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   passes at 1-core budget/cap, 1.03 fails; statm/RSS excluded from the weighted
   tick window; dead `readCgroupCPUQuota` removed; latest targeted/full/race
   logs `/tmp/opencode/t160-rereview4-pass-after.log`,
-  `t160-rereview4-full-test.log`, `t160-rereview4-race-loadtest.log`).
+  `t160-rereview4-full-test.log`, `t160-rereview4-race-loadtest.log`;
+  smoke PASS at commit `418e1ec` in
+  `/data/sshca-loadtest/evidence/t160-thirdreview-smoke-20261219T094338Z`,
+  `report.json` SHA-256
+  `de2e4d509b3133cb27a663ec928cf0b2cd6ab77477393df894fcb744b9cf584e`).
   Merged `origin/integration/s13` (`8fb4e16`,
   T161 shared trust lock migration `0024` and docs) at merge commit
   `b789e974af93438348c5ac363372bd0351fccd94`, preserving T161/T160 docs.

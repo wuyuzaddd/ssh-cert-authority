@@ -830,6 +830,14 @@ Regression tests validate a 2-process `mode=proc` tree at 1.02 cores over 1s
 passes at a 1-core budget/cap while 1.03 fails, single-process 4.01/4 passes
 while 4.02 fails, high-resolution boundary accounting still passes, and
 `readProcTreeTickSnapshot` reports the live per-process counter count.
+Post-fix `/data` smoke PASS at commit `418e1ec3ec703ef42ab7cf86ab6dabd39500998b`:
+`/data/sshca-loadtest/evidence/t160-thirdreview-smoke-20261219T094338Z`
+(`report.json` SHA-256
+`de2e4d509b3133cb27a663ec928cf0b2cd6ab77477393df894fcb744b9cf584e`,
+`summary.txt` `b042e3570bab9ea4ba9ba8680880f9e69c82d3a492ffbbbfbc9a4b555afcfe84`,
+`round-1/archive.json` `f85c381d6046592f01c29f706151d4607e24d96b1027fe7c499ef93267cdff05`):
+750/750 legal, 0 5xx, audit 2,000/2,000 verified, resources PASS/no anomalies,
+flow `unscheduled=0`/`dropped=0`/`dispatch_timeout=0`, cleanup PASS.
 
 Validation at merged commit `b789e974af93438348c5ac363372bd0351fccd94`:
 
