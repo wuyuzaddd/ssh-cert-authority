@@ -206,8 +206,8 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
 - [ ] **Load harness and performance acceptance (S13/T154)** —
   Implementation delivered: `cmd/ca-loadtest` + `internal/loadtest` +
   `scripts/loadtest.sh` drive the real CA over HTTPS/mTLS with deterministic
-  200k-device bulk seeding, the fixed `smoke`/`ci`/`full` profiles from
-  contract `docs/performance-baseline.md` (mixed workload, audit batches ≤500,
+  bulk seeding and the pre-T160 `smoke`/`ci`/`full` profiles (staged S0–S4/CI 50k
+  alignment pending T160; mixed workload, audit batches ≤500,
   controlled bundle ETag change via external `ca-admin`, bundle/KRL/status
   conditional requests, pending 200 snapshot requests), streamed WORM export
   verification via the shared `worm.VerifyDirectoryFromWithKeys` verifier plus
@@ -215,14 +215,16 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   per-round WORM/report/sliced-log archives, local staging/transient cleanup,
   environment/hardware-deviation reporting, and external HTTP/mTLS E2E +
   failure-path tests. PR CI runs the lightweight smoke workflow on every PR and
-  the real CA E2E job; CI scale runs the 200k medium-load workflow;
+  the real CA E2E job; the CI workflow currently runs the pre-T160 200k
+  medium-load `ci` profile (staged 50k lands in T160);
   local/release runbook is `docs/performance-testing.md` (local non-CI
   work/evidence default to the tuned local `/data` volume; CI uploads evidence
   artifacts; explicit off-volume paths are recorded in `report.notes`; no NAS
-  fallback).
+  fallback; Postgres/WAL local; staged S0–S4 alignment pending T160).
   **Status: performance baseline NOT met — historical CI-scale FAIL; T157 full
-  profile on `/data` FAIL 0/3 (see the T157 item below and
-  `docs/performance-testing.md`).** Historical pre-review artifacts: smoke PASS at
+  profile on `/data` FAIL 0/3; contract-v1.5.2 staged S0–S4/S2 50k alignment is
+  pending T160/T164 (current harness profiles remain pre-T158).** Historical
+  pre-review artifacts: smoke PASS at
   `5c92cfa5b9ff5830e8d81ad6f6f9b55720dff917`
   (`/mnt/sshca-nas/tmp/sshca-s13/T154-smoke/report.json`, SHA-256
   `66baf908ed7e325b4e63cbfa598b6d7540f3a341b03e60010dc564f093d85ffd`);
