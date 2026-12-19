@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: wuyuzaddd/ssh-ca-center
-          ref: contract-v1.5.1
+          ref: contract-v1.5.2
           path: .contract
       - name: Link pinned contract checkout for CA Go replace
         run: ln -sfn "$GITHUB_WORKSPACE/.contract" "$GITHUB_WORKSPACE/../sshCA-center"

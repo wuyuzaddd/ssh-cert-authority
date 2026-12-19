@@ -3,7 +3,7 @@
 This document is the CA-repository operational guide for the `/v1` service,
 the Docker Compose integration stack, non-secret configuration samples,
 upgrade/rollback smoke validation and known release gaps. Wire semantics stay
-frozen at contract `contract-v1.5.0` (docs-only tag `contract-v1.5.1`); the
+frozen at contract `contract-v1.5.0` (docs-only tag `contract-v1.5.2`); the
 authoritative protocol behavior is in [CA-SERVICE.md](../CA-SERVICE.md) and in
 the contract repository `wuyuzaddd/ssh-ca-center`.
 
@@ -27,7 +27,7 @@ Related component documents:
   `python3`; for the Trust/KRL E2E checks also `ssh-keyscan` and
   `ssh-keygen`. Linux package/CI checks live in the Linux repository.
 - A sibling checkout of `wuyuzaddd/ssh-ca-center` at the CI-pinned docs-only
-  tag `contract-v1.5.1` (wire files byte-identical to `contract-v1.5.0`) or
+  tag `contract-v1.5.2` (wire files byte-identical to `contract-v1.5.0`) or
   `SSHCA_CONTRACT_DIR` pointing to it. `scripts/check_contract_pin.py` fails
   fast on a stale/mismatched checkout before any image build.
 - Host resources: the reference/acceptance environment is 12 logical cores,
@@ -282,13 +282,15 @@ requires the backup/restore procedure.
 
 ## 5. Performance baseline and manual acceptance gates (honest status)
 
-- **Performance baseline: NOT met.** T154's lightweight smoke passed, but the
-  historical CI-scale 200k-device profile failed thresholds (success rate,
-  throughput, audit completeness and audit acceptance), and T151 later added
-  `MarkIssued` locking/revalidation plus signer trust-lock work on the issuance
-  hot path. The release full profile (`full`) has not been run on final merged
-  code/reference environment and is pending **T156**. Do not cite old reports
-  as a performance pass or claim capacity acceptance.
+- **Performance baseline: NOT met (staged plan).** Contract docs-only
+  `contract-v1.5.2` defines staged acceptance S0 5k → S1 20k → S2 50k (current
+  target; S3 100k conditional, S4 200k legacy non-blocking stretch) using local
+  ZFS `/data` evidence (no NAS). T154's historical smoke passed; the
+  historical T154 200k CI-scale run failed thresholds, and no staged/full
+  capacity pass exists (the CA harness profile set remains pre-T158 until T160
+  `wuyuzaddd/ssh-ca-center#180` implements the staged profiles; staged
+  acceptance is tracked by T164; S4 200k legacy stretch is non-blocking). Do
+  not cite old reports as a performance pass or claim capacity acceptance.
 - **Production KMS/HSM auto key swap** remains an operator follow-up (T151
   drills the trust metadata lifecycle and a mock OpenBao two-key switch; it
   does not automate production KMS/HSM key creation/rotation).

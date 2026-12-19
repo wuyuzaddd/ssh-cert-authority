@@ -5,14 +5,20 @@ This runbook covers the repeatable CA load harness delivered by
 reference environment, fixed workload profile, measurement method and storage
 budgets are owned by the contract repository's
 [`docs/performance-baseline.md`](https://github.com/wuyuzaddd/ssh-ca-center/blob/main/docs/performance-baseline.md)
-at `contract-v1.5.1`; this document explains how to run and operate the CA
-implementation against that baseline. The harness never relaxes or substitutes
-those values, and it does not change the frozen wire contract.
+at `contract-v1.5.2`, which defines staged S0–S4 profiles (current target S2 =
+50,000 devices; CI profile 50k/batch 500) and local ZFS `/data` evidence with
+no NAS. This document explains how to run and operate the CA implementation.
+The harness profile set in `internal/loadtest/profile.go` remains the pre-T158
+`smoke`/`ci`/`full` set (including 200k-device `ci`/`full` and `ci` batch 250)
+until T160 (`wuyuzaddd/ssh-ca-center#180`) aligns it with the staged profiles;
+report `BaselineContract: contract-v1.5.2` records the contract version pin and
+is not a claim that staged profiles are implemented yet. The harness does not
+relax thresholds or change the frozen wire contract.
 
 ## Components
 
 - `cmd/ca-loadtest` + `internal/loadtest` — external HTTP/mTLS harness:
-  deterministic 200k-device dataset seeding (bulk Postgres COPY, streaming, no
+  deterministic dataset seeding (pre-T160 profiles seed 200k devices for ci/full; staged sizes pending T160; bulk Postgres COPY, streaming, no
   dump files), pre-seeded pending-approval and status-poll pools, open-loop
   mixed workload at the fixed profile rate, device-signed audit batch uploads
   (batch size from the profile, ≤500), controlled mid-measurement bundle ETag
@@ -44,9 +50,10 @@ those values, and it does not change the frozen wire contract.
 - `.github/workflows/load-smoke.yml` — PR CI lightweight smoke (`smoke` profile)
   on **every push and pull_request** (no path filters) plus the real CA
   HTTP/mTLS integration E2E/failure-path Go test job; it never silently skips.
-- `.github/workflows/load-baseline.yml` — CI 200k-device scale profile (`ci`
-  profile), run on pushes to `main`/`integration/s13`, nightly schedule and
-  manual dispatch; it never replaces the release full-profile gate.
+- `.github/workflows/load-baseline.yml` — pre-T160 CI 200k-device scale profile
+  (`ci` profile; staged CI 50k alignment lands in T160), run on pushes to
+  `main`/`integration/s13`, nightly schedule and manual dispatch; legacy full
+  profile is a non-blocking stretch under T158/T164, not a release gate.
 
 The load traffic uses only external HTTPS + mTLS endpoints against a real CA
 process and real Postgres. No internal function micro-benchmark is used as
@@ -55,13 +62,16 @@ performance evidence.
 ## Fixed profiles and assertions
 
 The process reads the fixed profiles from `internal/loadtest/profile.go`, which
-mirrors `docs/performance-baseline.md`:
+mirrors `docs/performance-baseline.md`. The harness profile definitions below
+remain the pre-T158 set until the staged S0–S4 profile alignment lands in T160
+(`wuyuzaddd/ssh-ca-center#180`); contract pin/version references here are
+already synced to `contract-v1.5.2`:
 
 | Profile | Devices / subjects / targets | HTTP rate | Warmup / measure | Rounds | Audit | Use |
 |---|---|---:|---|---:|---|---|
 | `smoke` | 1,000 / 100 / 100 | 50 req/s | 5 s / 15 s | 1 | 50 events/batch, 100 events/s | PR CI smoke |
-| `ci` | 200,000 / 20,000 / 10,000 | 250 req/s | 30 s / 120 s | 1 | 250 events/batch, 1,250 events/s | CI scale profile |
-| `full` | 200,000 / 20,000 / 10,000 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | Release full profile |
+| `ci` | 200,000 / 20,000 / 10,000 | 250 req/s | 30 s / 120 s | 1 | 250 events/batch, 1,250 events/s | Pre-T160 CI scale profile |
+| `full` | 200,000 / 20,000 / 10,000 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | Legacy full stretch (non-blocking) |
 
 Audit request rates are computed from the profile's audit event target and
 batch size (for example `full` = 10 audit POST/s; `ci` = 5 POST/s; `smoke` = 2
@@ -181,15 +191,16 @@ leaves a non-zero exit status, a report with `findings` and bounded
   **T151 explicitly does NOT satisfy the contract baseline §5 rerun/cite
   requirement.** The historical T154 smoke/CI-scale reports below and any
   not-yet-rerun full profile predate this T151 change; they must not be cited
-  as evidence for the T151 code. A fresh CI-scale run and the required release
-  full-profile run must be executed on the merged final code (mandatory release
-  gate in T156 / reference environment) before any capacity claim; the
-  baseline is still NOT met and no T151-only performance pass is claimed here.
+  as evidence for the T151 code. Under contract-v1.5.2 staged acceptance, a
+  fresh stage-profile run (current target S2 50k after T160 aligns profiles,
+  tracked by T164) must pass on merged final code before any capacity claim;
+  the legacy S4 200k full profile is a non-blocking stretch. The baseline is
+  still NOT met and no T151-only performance pass is claimed here.
 
 ## Commands
 
 Prerequisites: Go 1.24, Docker Engine + Compose v2, `curl`, Python 3, and a
-contract checkout at `contract-v1.5.1` (set `SSHCA_CONTRACT_DIR` if it is not
+contract checkout at `contract-v1.5.2` (set `SSHCA_CONTRACT_DIR` if it is not
 the sibling `../sshCA-center`, which must be linked to the pinned checkout for
 the Go `replace` used by all CA builds).
 
@@ -197,18 +208,21 @@ the Go `replace` used by all CA builds).
 # PR CI lightweight smoke (small data, short window; §2.3 assertions: no
 # unexpected 5xx, legal statuses/throughput, 304, audit export/chain, cleanup;
 # no p95/p99 or ETag-change gate). Safe to run often; cleans up state.
-SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.1 \
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
   scripts/loadtest.sh --profile smoke --evidence-dir ./loadtest-evidence/smoke
 
-# CI 200k-device scale profile (medium load + integrity assertions + budget).
-SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.1 \
+# Pre-T160 CI 200k-device scale profile (medium load + integrity assertions + budget); staged CI 50k pending T160.
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
   scripts/loadtest.sh --profile ci --evidence-dir ./loadtest-evidence/ci
 
-# Local/release full profile runbook (12 cores / 8 GiB, 3 measured rounds of
-# 300 s after 60 s warmup at 1,000 req/s and 5,000 audit events/s).
-SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.1 \
+# Pre-T160 legacy full profile runbook (12 cores / 8 GiB, 3 measured rounds of
+# 300 s after 60 s warmup at 1,000 req/s and 5,000 audit events/s); under
+# contract-v1.5.2 staged S0-S4/S2 50k target this is a non-blocking stretch
+# until T160 aligns profiles and T164 executes staged acceptance. Evidence goes
+# to local /data (no NAS); Postgres data/WAL stays local.
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
   scripts/loadtest.sh --profile full \
-    --evidence-dir /mnt/sshca-nas/tmp/sshca-s13/T154-full-$(date -u +%Y%m%dT%H%M%SZ)
+    --evidence-dir /data/sshca-loadtest/evidence/full-$(date -u +%Y%m%dT%H%M%SZ)
 
 # Local short sanity check of the full-property rate for debugging only (one
 # round; NOT a 3-round release full-profile claim; the report records the
@@ -256,7 +270,7 @@ jq '.passed, .findings, .rounds[] | {round, passed, metrics: {requests: .metrics
    local root disk has at least ~8 GiB free (Postgres data+WAL stay on local
    disk under `/var/tmp`; the script enforces `≤4 GiB Postgres+WAL`,
    `≤1 GiB` temporary files, total `≤5 GiB` and `≥2 GiB` free in the report).
-2. Put the contract checkout at `contract-v1.5.1` outside the CA repo and set
+2. Put the contract checkout at `contract-v1.5.2` outside the CA repo and set
    `SSHCA_CONTRACT_DIR`.
 3. Ensure the SMB NAS is mounted at `/mnt/sshca-nas` with writable
    `/mnt/sshca-nas/tmp/sshca-s13`. The script writes reports/logs/WORM only to
@@ -330,9 +344,11 @@ Post-review reviewed evidence on NAS:
   incomplete), harness peak CPU 2.354 cores over the 2.0-core budget, cleanup
   PASS. This is a threshold failure (the report records reference hardware
   with no hardware deviations); it is not a baseline pass.
-- Release full profile: **not run**; pending T156 and the idle reference
-  12C/8 GiB/no-swap environment (3 measured rounds). Do not claim the capacity
-  baseline is met until a reviewed full profile passes and is archived.
+- Legacy release full profile: **not run** as a T154 gate; under
+  contract-v1.5.2 the current staged target is S2 50k (T160 aligns profiles,
+  T164 runs staged acceptance) and S4 200k legacy full is a non-blocking
+  stretch. Do not claim the capacity baseline is met until reviewed staged
+  acceptance passes and is archived.
 
 ## Performance-sensitive rerun rule
 
@@ -341,11 +357,15 @@ issuance/signer, Postgres persistence/transactions/queries, audit chain/batch
 ingestion/export, CA public-key bundle/KRL/ETag, auth/token/mTLS paths, or this
 load harness itself must rerun or cite the baseline before merge/release:
 
-- at minimum the CI-scale profile (`ci`) for affected changes/PRs that touch
-  those paths, with the report/evidence cited in the PR/issue;
-- the release full profile (`full`, 3 rounds) before an S13/release claim and
-  for any change to the fixed data/load/environment/threshold specification
-  (which additionally requires a reviewed contract docs-only change first).
+- at minimum the applicable stage/CI profile for affected changes/PRs that
+  touch those paths (current pre-T160 harness uses `ci`; after T160 the
+  contract-v1.5.2 staged profiles apply), with the report/evidence cited in
+  the PR/issue;
+- the current target staged profile (S2 50k, 3 rounds, once T160/T164 land)
+  before an S13/release capacity claim and for any change to the fixed
+  data/load/environment/threshold specification (which additionally requires a
+  reviewed contract docs-only change first); the S4 200k legacy full profile
+  is a non-blocking stretch.
 
 Changes that alter the dataset size, workload mix, reference environment,
 measurement method or thresholds must not be landed by editing the harness
