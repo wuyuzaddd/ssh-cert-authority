@@ -121,7 +121,7 @@ func TestIntegrationT151SignerGuardSerializesWithTrustMutations(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			guarded := trustguard.NewIssuer(inner, trustguard.New(store, oldSigner, oldSigner.keyID))
+			guarded := trustguard.NewIssuer(inner, trustguard.New(store, oldSigner, oldSigner.keyID).WithClock(func() time.Time { return now }))
 			req := t151GuardIssueRequest(t)
 
 			type issueResult struct {

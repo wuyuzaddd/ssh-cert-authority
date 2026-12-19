@@ -454,11 +454,11 @@ and mock IdP remain development-only boundaries.
 `scripts/upgrade-rollback-smoke.sh` verifies the Compose-compatible path on an
 isolated fresh project (per-run unique image tags/ports/volumes, cleanup on
 success/failure/interrupt): zero-deploy + enrollment, a deterministic
-previous-schema fixture (migrations 0019–0023 reverted so schema is at the
+previous-schema fixture (migrations 0019–0024 reverted so schema is at the
 previous release boundary 0018 while preserving data and a pending request),
 pre-upgrade `pg_dump` backup (DSN passed via a temporary 0600 mounted file, not
 host args/inspect env), the current image applying the real forward migrations
-0019–0023 (including `append_seq` and secondary-route backfill) while preserving
+0019–0024 (including `append_seq`, secondary-route backfill and the T161 shared issuance trust lock function) while preserving
 device/bundle/KRL/audit state, pre/post-upgrade audit events verified offline
 with `ca-audit-verify`/`ca-audit-export -action verify`, scratch restore of the
 backup, and live restore/restart rollback back to the pre-upgrade state. No
@@ -471,9 +471,9 @@ T162 (`wuyuzaddd/ssh-ca-center#182`, audit-chain linker decoupling) adds no
 migration: the existing `0019` `append_seq`/`append_pos` columns and partial
 unlinked index support the background linker, and crash-left unlinked rows are
 recovered by `Migrate`/`BackfillAuditChain` plus the linker startup pass.
-Migration `0025` is reserved and not created in this branch (`0024` belongs to
-T161); the upgrade smoke fixture and latest-migration assertions above remain
-unchanged for this branch.
+Migration `0025` is reserved and not created in this branch; current latest is
+T161's `0024`, and the upgrade smoke fixture/latest-migration assertions above
+remain accurate for the merged branch.
 
 **Release status (honest):** performance baseline is NOT met (T154 CI-scale
 failed thresholds; T151 changed the issuance hot path; full profile pending

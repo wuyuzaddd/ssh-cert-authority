@@ -155,21 +155,41 @@ through the same out-of-band operator path.
   `contract-v1.5.2` `docs/performance-baseline.md` and requires the baseline
   rerun before a performance claim.
 - The configured signer-key guard (`internal/trustguard`, wired in
-  `cmd/ca-service`) checks that the configured key is registered `ACTIVE` with
-  matching public key material in `ca_keys` both for `/readyz` and before every
-  issuer call. Issuance performs the guard check and signer call inside one
-  transaction holding the same trust advisory lock (`LockTrust`) as
-  `TrustService` CA-key mutations, so a concurrent deprecate/revoke either
-  commits first (the next check fails closed) or waits for the in-flight sign
-  to finish before committing; the sign transaction takes only the trust lock,
-  while `MarkIssued` takes device/entitlement locks separately, so there is no
-  lock-order inversion. This adds trust-lock/transaction work to the issuance
-  hot path as well; T151 explicitly does **not** satisfy the contract
+  `cmd/ca-service`) checks that the configured key is registered `ACTIVE`, is
+  within its `not_before`/`not_after` trust window, and matches the signer
+  public key material in `ca_keys` both for `/readyz` and before every issuer
+  call. Issuance performs the guard check and signer call inside one
+  transaction holding the **shared** trust advisory lock
+  (`pg_advisory_xact_lock_shared(1397966915)` via
+  `sshca_lock_trust_and_get_ca_key`, migration `0024`), while `TrustService`
+  CA-key/bundle/KRL/trust mutations keep the exclusive
+  `pg_advisory_xact_lock(1397966915)` (`LockTrust`). The same transaction-scoped
+  lock stays held through key validation, the signer call and commit/rollback:
+  concurrent issuance transactions overlap instead of serializing on one global
+  queue, an exclusive deprecate/revoke/rotation still waits for every in-flight
+  signer to finish before committing, and after it commits new issuance reads
+  the new key state and fails closed for the old/revoked/deprecated key.
+  Migration `0024_s13_shared_trust_lock.sql` replaces only the body of the
+  existing helper with the same signature/return shape/single-call snapshot
+  semantics; published `0023` is unchanged. No wire/API/error/certificate/
+  audit semantics or thresholds changed. The sign transaction takes only the
+  trust lock, while `MarkIssued` takes device/entitlement locks separately
+  afterwards, so there is no lock-order inversion or deadlock. Signer
+  failure/timeout/context cancellation/DB error rolls back and releases the
+  shared lock without writing issuance state. This lock/transaction work still
+  means T151/T161 explicitly do **not** satisfy the contract
   `docs/performance-baseline.md` §5 rerun/cite gate. The historical T154
-  reports predate T151, the baseline remains NOT met, and fresh staged-profile
-  runs on merged code (contract-v1.5.2 S0-S4 current target S2 50k after T160,
-  acceptance T164; S4 200k legacy stretch non-blocking) are required before any
-  performance claim.
+  reports predate T151/T161, the baseline remains NOT met, and fresh
+  staged-profile runs on merged code (contract-v1.5.2 S0-S4 current target S2
+  50k after T160, acceptance T164; S4 200k legacy stretch non-blocking) are
+  required before any performance claim. T161's local same-host decision
+  microbenchmark (fixed 31 ms signer, 48 decisions, 8 concurrent clients;
+  saved diagnostic logs `/tmp/opencode/t161-perf-baseline.log` and
+  `/tmp/opencode/t161-perf-shared.log`) recorded exclusive 0023 baseline runs
+  at 24.79/28.42/27.92 req/s and shared 0024 runs at
+  73.78/48.78/37.10 req/s (host-load variance; 0 failures, every shared run
+  above baseline, first clean run ~2.6-3.0x baseline); this is supporting
+  evidence only, not a replacement for T164.
 
 Device-management audit events (`DEVICE_ENROLLED`, `DEVICE_REVOKED`,
 `APPROVAL_CAPABILITY_REVOKED`) are stored in `device_events`, not in the frozen
@@ -470,8 +490,8 @@ link any `chain_seq=0` rows left by a crash or failed/canceled linker using the
 same `append_seq, append_pos, event_id` order and unchanged hash preimages,
 anchors and heads. This needs no new schema migration: migration `0019`
 already provides `append_seq`, `append_pos` and the partial unlinked index
-(migration `0025` remains reserved and is not created in this branch; `0024`
-belongs to T161, so future migrations sort after `0023`/`0024`). No wire,
+(migration `0025` remains reserved and is not created in this branch; current
+latest is T161's `0024`, so future migrations sort after `0023`/`0024`). No wire,
 export-format, error or hash semantics changed.
 
 `cmd/ca-audit-verify -input export.jsonl -device-public-key device.pub.pem`
@@ -956,6 +976,14 @@ go test ./internal/trustguard ./internal/domain -run 'Guard|T151' -count=1 -v
 SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
   go test -race ./internal/trustguard ./internal/domain ./internal/store/postgres -run 'T151|Guard' -count=3 -v
 SSHCA_CONTRACT_DIR=../sshCA-center scripts/trust-lifecycle-e2e.sh
+
+# S13/T161: shared issuance trust lock (migration 0024), concurrent issuance
+# barrier over decision/LocalGrant/BreakGlass, exclusive mutation ordering and
+# fail-closed errors on real Postgres.
+SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
+  scripts/agent-test.sh -race -count=5 ./internal/trustguard ./internal/store/postgres ./internal/domain -run 'T161|T151|Guard|Trust'
+SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
+  scripts/agent-test.sh ./...
 
 # S13/T152: security negative/fail-closed suite, redaction and exposure checks.
 go test ./internal/devicetoken ./internal/api ./internal/policy ./internal/signer ./cmd/ca-service ./deploy/compose -run 'T152' -v

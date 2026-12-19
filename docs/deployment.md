@@ -254,9 +254,11 @@ repeatable part of this path against an **isolated fresh** Compose stack
 
 - deterministic previous-schema fixture: after enrollment/audit setup it
   stops the CA, verifies the schema is at the latest migration
-  (`0023_s13_lock_and_get_issuance.sql`), removes the `0019`–`0023` schema
-  changes and `schema_migrations` records (audit `append_seq`/`append_pos`,
-  secondary-route table, lock-and-get functions and dropped indexes) so the
+  (`0024_s13_shared_trust_lock.sql`, which body-replaces the
+  `0023_s13_lock_and_get_issuance.sql` helper), removes the `0019`–`0024`
+  schema changes and `schema_migrations` records (audit
+  `append_seq`/`append_pos`, secondary-route table, lock-and-get functions and
+  dropped indexes) so the
   database is exactly at the previous release boundary
   (`0018_s13_enrollment_token_created_by.sql`) while preserving
   device/bundle/KRL/audit state and the pending request used for
@@ -266,16 +268,19 @@ repeatable part of this path against an **isolated fresh** Compose stack
   mounted file, never host CLI args or `docker inspect` env) taken at the
   pre-upgrade schema/state;
 - upgrade: the current CA image starts on the existing volumes and applies the
-  real forward migrations `0019`–`0023` (including `append_seq` backfill for
+  real forward migrations `0019`–`0024` (including `append_seq` backfill for
   existing audit rows, `certificate_request_secondary_routes` backfill for the
-  pending request, and the `0022`/`0023` lock-and-get functions); state/device/
+  pending request, the `0022`/`0023` lock-and-get functions, and `0024`'s
+  body-only replacement of `sshca_lock_trust_and_get_ca_key` to the shared
+  issuance trust lock while `LockTrust` keeps the exclusive mutation lock);
+  state/device/
   bundle/KRL/audit-chain head stay identical, pre- and post-upgrade audit
   events are exported and independently verified offline with
   `ca-audit-export -action verify`/`ca-audit-verify`;
 - rollback: the backup is restored into a scratch database (asserting
   pre-upgrade schema `0018` + matching device/audit-chain state) and then into
   the live isolated database with the current CA restarted (re-applying the
-  forward migrations `0019`–`0023`), verifying state/audit-chain match the
+  forward migrations `0019`–`0024`), verifying state/audit-chain match the
   pre-upgrade snapshot; post-upgrade events are discarded by the restore by
   design.
 
@@ -284,8 +289,8 @@ migration: the existing `0019` `append_seq`/`append_pos` columns and partial
 unlinked index support the background linker, while unlinked rows left by a
 crash are recovered by `Migrate`/`BackfillAuditChain` and the linker startup
 pass. Migration `0025` is reserved for a future change and is not created in
-this branch; if merged after T161's `0024`, future migrations continue to sort
-after `0023`/`0024` without editing published migrations.
+this branch; current latest is T161's immutable `0024`, and future migrations
+continue to sort after `0023`/`0024` without editing published migrations.
 
 No previous v1.0.0 release image/binary exists yet, so the smoke deliberately
 does **not** rebuild/retag an identical image as a "previous" image or claim
@@ -354,7 +359,7 @@ Commands below use the same `$PROJECT` as §3/§4 (for example
   `scripts/trust-lifecycle-e2e.sh`, `scripts/audit-export-e2e.sh`.
 - Upgrade/rollback smoke: `scripts/upgrade-rollback-smoke.sh` (also in
   `.github/workflows/compose-smoke.yml`; isolated fresh stack with deterministic
-  previous-schema fixture `0018` -> real forward migrations `0019`–`0023` +
+  previous-schema fixture `0018` -> real forward migrations `0019`–`0024` +
   backup restore; does not validate an existing upgraded stack).
 - Contract pin: `python3 scripts/check_contract_pin.py --contract-dir "$SSHCA_CONTRACT_DIR"`.
 - CI runs on GitHub Actions with fixed isolated loopback ports; local runs use
