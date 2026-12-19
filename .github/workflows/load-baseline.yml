@@ -1,3 +1,4 @@
+# pre-T160 CI 200k profile; staged S0-S4/CI 50k alignment tracked by T160 (wuyuzaddd/ssh-ca-center#180).
 name: S13 load baseline (CI 200k scale)
 
 on:

@@ -217,8 +217,8 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   failure-path tests. PR CI runs the lightweight smoke workflow on every PR and
   the real CA E2E job; the CI workflow currently runs the pre-T160 200k
   medium-load `ci` profile (staged 50k lands in T160);
-  local/release runbook is `docs/performance-testing.md` (evidence to NAS,
-  Postgres/WAL local).
+  local/release runbook is `docs/performance-testing.md` (evidence to local
+  `/data`; no NAS; Postgres/WAL local; staged S0–S4 alignment pending T160).
   **Status: performance baseline NOT met — CI-scale FAIL, release full profile
   not run; contract-v1.5.2 staged S0–S4/S2 50k alignment is pending T160/T164
   (current harness profiles remain pre-T158).** Historical pre-review artifacts: smoke PASS at

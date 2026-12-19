@@ -191,10 +191,11 @@ leaves a non-zero exit status, a report with `findings` and bounded
   **T151 explicitly does NOT satisfy the contract baseline §5 rerun/cite
   requirement.** The historical T154 smoke/CI-scale reports below and any
   not-yet-rerun full profile predate this T151 change; they must not be cited
-  as evidence for the T151 code. A fresh CI-scale run and the required release
-  full-profile run must be executed on the merged final code (mandatory release
-  gate in T156 / reference environment) before any capacity claim; the
-  baseline is still NOT met and no T151-only performance pass is claimed here.
+  as evidence for the T151 code. Under contract-v1.5.2 staged acceptance, a
+  fresh stage-profile run (current target S2 50k after T160 aligns profiles,
+  tracked by T164) must pass on merged final code before any capacity claim;
+  the legacy S4 200k full profile is a non-blocking stretch. The baseline is
+  still NOT met and no T151-only performance pass is claimed here.
 
 ## Commands
 
@@ -214,11 +215,14 @@ SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
   scripts/loadtest.sh --profile ci --evidence-dir ./loadtest-evidence/ci
 
-# Local/release full profile runbook (12 cores / 8 GiB, 3 measured rounds of
-# 300 s after 60 s warmup at 1,000 req/s and 5,000 audit events/s).
+# Pre-T160 legacy full profile runbook (12 cores / 8 GiB, 3 measured rounds of
+# 300 s after 60 s warmup at 1,000 req/s and 5,000 audit events/s); under
+# contract-v1.5.2 staged S0-S4/S2 50k target this is a non-blocking stretch
+# until T160 aligns profiles and T164 executes staged acceptance. Evidence goes
+# to local /data (no NAS); Postgres data/WAL stays local.
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
   scripts/loadtest.sh --profile full \
-    --evidence-dir /mnt/sshca-nas/tmp/sshca-s13/T154-full-$(date -u +%Y%m%dT%H%M%SZ)
+    --evidence-dir /data/sshca-loadtest/evidence/full-$(date -u +%Y%m%dT%H%M%SZ)
 
 # Local short sanity check of the full-property rate for debugging only (one
 # round; NOT a 3-round release full-profile claim; the report records the
@@ -340,9 +344,11 @@ Post-review reviewed evidence on NAS:
   incomplete), harness peak CPU 2.354 cores over the 2.0-core budget, cleanup
   PASS. This is a threshold failure (the report records reference hardware
   with no hardware deviations); it is not a baseline pass.
-- Release full profile: **not run**; pending T156 and the idle reference
-  12C/8 GiB/no-swap environment (3 measured rounds). Do not claim the capacity
-  baseline is met until a reviewed full profile passes and is archived.
+- Legacy release full profile: **not run** as a T154 gate; under
+  contract-v1.5.2 the current staged target is S2 50k (T160 aligns profiles,
+  T164 runs staged acceptance) and S4 200k legacy full is a non-blocking
+  stretch. Do not claim the capacity baseline is met until reviewed staged
+  acceptance passes and is archived.
 
 ## Performance-sensitive rerun rule
 
@@ -351,11 +357,15 @@ issuance/signer, Postgres persistence/transactions/queries, audit chain/batch
 ingestion/export, CA public-key bundle/KRL/ETag, auth/token/mTLS paths, or this
 load harness itself must rerun or cite the baseline before merge/release:
 
-- at minimum the CI-scale profile (`ci`) for affected changes/PRs that touch
-  those paths, with the report/evidence cited in the PR/issue;
-- the release full profile (`full`, 3 rounds) before an S13/release claim and
-  for any change to the fixed data/load/environment/threshold specification
-  (which additionally requires a reviewed contract docs-only change first).
+- at minimum the applicable stage/CI profile for affected changes/PRs that
+  touch those paths (current pre-T160 harness uses `ci`; after T160 the
+  contract-v1.5.2 staged profiles apply), with the report/evidence cited in
+  the PR/issue;
+- the current target staged profile (S2 50k, 3 rounds, once T160/T164 land)
+  before an S13/release capacity claim and for any change to the fixed
+  data/load/environment/threshold specification (which additionally requires a
+  reviewed contract docs-only change first); the S4 200k legacy full profile
+  is a non-blocking stretch.
 
 Changes that alter the dataset size, workload mix, reference environment,
 measurement method or thresholds must not be landed by editing the harness
