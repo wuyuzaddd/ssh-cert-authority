@@ -284,6 +284,14 @@ repeatable part of this path against an **isolated fresh** Compose stack
   pre-upgrade snapshot; post-upgrade events are discarded by the restore by
   design.
 
+T162 (`wuyuzaddd/ssh-ca-center#182`, audit-chain linker decoupling) adds no
+migration: the existing `0019` `append_seq`/`append_pos` columns and partial
+unlinked index support the background linker, while unlinked rows left by a
+crash are recovered by `Migrate`/`BackfillAuditChain` and the linker startup
+pass. Migration `0025` is reserved for a future change and is not created in
+this branch; current latest is T161's immutable `0024`, and future migrations
+continue to sort after `0023`/`0024` without editing published migrations.
+
 No previous v1.0.0 release image/binary exists yet, so the smoke deliberately
 does **not** rebuild/retag an identical image as a "previous" image or claim
 same-schema previous-binary rollback, arbitrary schema downgrade, or

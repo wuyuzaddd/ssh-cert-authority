@@ -399,6 +399,33 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   shared run above baseline; supporting only). No wire/API/schema change;
   T164 staged acceptance still required and baseline remains NOT met.
   (2026-12-19 T161)
+- [x] **Audit-chain linker decoupling / lock convoy fix (S13-fix-6 / T162)** —
+  `wuyuzaddd/ssh-ca-center#182` on `fix/t162-audit-chain-linker`: removed the
+  post-commit synchronous linker wait from `Store.WithTx` (mutations and signed
+  audit batches now commit durable `chain_seq=0` outbox rows with
+  `synchronous_commit=on`/`fsync=on`/`full_page_writes=on` and wake a
+  background single-writer linker after commit), decoupled batch ingestion from
+  the `audit_chain` head lock via one shared per-batch `append_seq` plus
+  `append_pos` wire ordering, moved projection/hashing outside the short
+  optimistic-checked head UPDATE/commit critical section, added bounded retry
+  and startup drain for crash/backfill recovery in deterministic
+  `(append_seq, append_pos, event_id)` order, and made export claims/hot purge
+  wait/retry for unlinked rows with existing fail-closed context/storage
+  semantics. Tests include deterministic blocked-linker barrier (WithTx/service
+  mutation returns before link; durable outbox row then verifies via export),
+  commit-then-context-cancel safety, injected linker failure/retry and
+  fail-closed export/purge, export/purge unlinked-row waiting, deterministic
+  backfill/restart recovery, and concurrent mutation+audit ingest+linker+export
+  +purge with `-race -count=5`; regression tests failed on base before the fix.
+  Review fixes add bounded backoff under continuous notifications, wait-outside-
+  transaction behavior with maxConns=1/2 + context cancellation, periodic
+  sweep recovery, pre-0019 schema-0018 wait/claim/purge compatibility, and a
+  deterministic two-linker optimistic head-move retry barrier. No new migration
+  (0019 already provides `append_seq`/`append_pos`/partial index; current
+  latest is `0024` from T161, `0025` reserved), no
+  wire/API/export-format/hash change, no durability weakening, and **no performance acceptance pass is
+  claimed** — T164 staged-profile acceptance remains pending.
+  (2026-12-19 T162)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define

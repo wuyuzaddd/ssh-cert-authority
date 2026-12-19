@@ -50,6 +50,7 @@ func t61AppendCAEvent(t *testing.T, store *postgres.Store, n int) int64 {
 	}); err != nil {
 		t.Fatalf("append CA event %d: %v", n, err)
 	}
+	t162WaitAuditChainLinked(t, store)
 	var seq int64
 	if err := store.Pool().QueryRow(ctx,
 		`SELECT chain_seq FROM audit_events WHERE event_id = $1`, event.EventID).Scan(&seq); err != nil {

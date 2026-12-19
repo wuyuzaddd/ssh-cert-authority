@@ -9,9 +9,11 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/store/postgres"
 )
 
-// T165 A3: successful append links synchronously and a crash before the linker
-// commits (chain_seq=0 outbox row) is deterministically recovered by the
-// startup BackfillAuditChain without dropping/reordering rows.
+// T165 A3 (T162 semantics): a successful append commits its durable outbox row
+// synchronously (synchronous_commit=on) and the background linker assigns the
+// chain fields without blocking WithTx. A crash before the linker commits
+// (chain_seq=0 outbox row) is deterministically recovered by the startup
+// BackfillAuditChain without dropping/reordering rows.
 func TestIntegrationT165AuditLinkerSynchronousDurabilityAndCrashRecovery(t *testing.T) {
 	store, _ := integrationStore(t)
 	ctx := context.Background()
@@ -27,6 +29,18 @@ func TestIntegrationT165AuditLinkerSynchronousDurabilityAndCrashRecovery(t *test
 	if syncCommit != "on" {
 		t.Fatalf("server synchronous_commit = %q, want on (tests require durable commit)", syncCommit)
 	}
+	// The outbox row is durable before AppendAudit returns; chain fields may be
+	// assigned asynchronously by the background linker.
+	var firstState string
+	if err := store.Pool().QueryRow(ctx, `
+		SELECT outbox_state FROM audit_events WHERE event_id = $1`,
+		first.EventID).Scan(&firstState); err != nil {
+		t.Fatalf("committed outbox row missing after AppendAudit: %v", err)
+	}
+	if firstState != "PENDING" {
+		t.Fatalf("outbox_state = %q, want PENDING", firstState)
+	}
+	t162WaitAuditChainLinked(t, store)
 	var firstSeq int64
 	var firstHash string
 	if err := store.Pool().QueryRow(ctx, `
@@ -35,7 +49,7 @@ func TestIntegrationT165AuditLinkerSynchronousDurabilityAndCrashRecovery(t *test
 		t.Fatal(err)
 	}
 	if firstSeq != 1 || firstHash == "" {
-		t.Fatalf("first linked row = seq %d hash %q, want linked synchronously", firstSeq, firstHash)
+		t.Fatalf("first linked row = seq %d hash %q, want seq 1 with record hash", firstSeq, firstHash)
 	}
 
 	// Simulate a crash/window where the outbox row committed with

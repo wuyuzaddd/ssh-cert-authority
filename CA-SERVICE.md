@@ -449,8 +449,50 @@ the anchor from `min(chain_seq)` and that row's `prev_record_hash`, or from
 and the verifiers start at this anchor, so a chain whose oldest rows were
 purged still verifies. `PurgePublishedAuditEvents` deletes only the contiguous
 `PUBLISHED` prefix (a `PENDING`/`FAILED` row or a `chain_seq` gap stops it),
-locks `audit_chain` so it cannot race an append, advances the anchor to the
-first survivor, and never resets `last_seq`/`last_hash`.
+locks `audit_chain` so it cannot race a link/anchor update, waits for any
+unlinked outbox rows first, advances the anchor to the first survivor, and never
+resets `last_seq`/`last_hash`.
+
+**T162 audit-chain linker decoupling (`wuyuzaddd/ssh-ca-center#182`).** State-
+changing transactions and `POST /v1/audit/events` batches insert their durable
+`audit_events` outbox rows (`chain_seq=0`) in the business transaction and
+return without synchronously waiting for chain assignment; the same commit
+keeps `synchronous_commit=on`, `fsync=on` and `full_page_writes=on` (no
+durability weakening). A background single-writer `auditChainLinker` starts
+with `Store`, drains pending rows on startup, is woken without blocking after
+each commit, and also runs a one-second safety sweep to recover committed rows
+whose notification was missed or ambiguous. Failed link attempts use bounded
+exponential backoff; notifications during backoff do not bypass or shorten the
+retry timer (the buffered wakeup is consumed after recovery). It batches up to
+1000 rows in deterministic
+`(append_seq, append_pos, event_id)` order, prepares/validates projections and
+computes record hashes before taking the `audit_chain` head lock, then verifies
+the head is unchanged and applies the row/head UPDATE in one short transaction;
+optimistic head races and transient DB errors retry with bounded backoff.
+`AppendAuditBatch` allocates one `append_seq` for the whole signed batch and
+orders its rows with `append_pos`, so concurrent single events cannot interleave
+inside a batch and the wire order is preserved without holding the
+`audit_chain` lock across JSONB/COPY/index work. `WithTx` only wakes the linker
+after commit: a request context cancellation or linker failure after commit
+never turns a committed transaction into a false failure and never drops the
+pending link. Export (`worm.Exporter.ExportPending`, through
+`Store.WaitForAuditChainLinked`) and `PurgePublishedAuditEvents` wait/retry for
+unlinked rows observed at entry before opening their claim/purge transaction,
+notifying the linker once and honoring context cancellation/fail-closed
+context/storage semantics. Wait polls use short pool queries that release the
+connection between sleeps, so `SSHCA_DATABASE_MAX_CONNS=1` cannot deadlock the
+background linker; a caller-owned transaction with unlinked rows fails closed
+instead of waiting on a pinned connection. Pre-0019 schemas without
+`append_seq` report nothing to wait for (no deferred outbox representation).
+An incomplete chain is never presented as complete. Startup
+`BackfillAuditChain`/`Migrate` and the linker startup pass deterministically
+link any `chain_seq=0` rows left by a crash or failed/canceled linker using the
+same `append_seq, append_pos, event_id` order and unchanged hash preimages,
+anchors and heads. This needs no new schema migration: migration `0019`
+already provides `append_seq`, `append_pos` and the partial unlinked index
+(migration `0025` remains reserved and is not created in this branch; current
+latest is T161's `0024`, so future migrations sort after `0023`/`0024`). No wire,
+export-format, error or hash semantics changed.
 
 `cmd/ca-audit-verify -input export.jsonl -device-public-key device.pub.pem`
 verifies the S7 JSONL export offline. Two formats are accepted.
@@ -572,8 +614,10 @@ resolve to one stored record instead of racing to a database constraint error.
 
 Migration `0012_s7_audit_ingest.sql` adds `audit_batches` (canonical bytes,
 signature and stored receipt) plus `audit_events.batch_id/source/worm_attempts/
-next_attempt_at/last_error`. Accepted events are appended through the existing
-`AppendAudit` hash-chain path. Every `event_id` is unique across the audit
+next_attempt_at/last_error`. Accepted events are inserted as durable outbox rows in the same transaction
+and linked into the hash chain in wire order by the background single-writer
+linker described above (with export/purge waiting for unlinked rows rather than
+exposing a partial chain). Every `event_id` is unique across the audit
 stream: a repeated `event_id` inside one batch, or one already stored in a hot
 audit row or an `audit_event_tombstones` row under any batch, rejects the whole
 batch with `422 IDEMPOTENCY_CONFLICT`. The service classifies every event before

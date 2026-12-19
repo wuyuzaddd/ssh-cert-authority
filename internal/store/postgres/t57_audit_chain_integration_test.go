@@ -110,6 +110,7 @@ func TestIntegrationAuditChainDetectsTamperAndDeletion(t *testing.T) {
 			t.Fatalf("re-append %d: %v", i, err)
 		}
 	}
+	t162WaitAuditChainLinked(t, store)
 	if _, err := store.Pool().Exec(ctx, `DELETE FROM audit_events WHERE chain_seq = 2`); err != nil {
 		t.Fatal(err)
 	}
@@ -385,6 +386,7 @@ func t57PostgresEvent(n int) audit.Event {
 
 func t57ReadEvents(t *testing.T, pool *pgxpool.Pool) []audit.Event {
 	t.Helper()
+	t162WaitAuditChainLinkedPool(t, pool)
 	rows, err := pool.Query(context.Background(), `
 		SELECT event_id, schema_version, request_id, event_type, event_time, recorded_at,
 		       payload, chain_seq, prev_record_hash, record_hash, projection_version
@@ -417,6 +419,7 @@ func t57ReadEvents(t *testing.T, pool *pgxpool.Pool) []audit.Event {
 
 func t57ReadHead(t *testing.T, pool *pgxpool.Pool) audit.ChainHead {
 	t.Helper()
+	t162WaitAuditChainLinkedPool(t, pool)
 	var head audit.ChainHead
 	if err := pool.QueryRow(context.Background(),
 		`SELECT last_seq, last_hash FROM audit_chain WHERE id = 1`).

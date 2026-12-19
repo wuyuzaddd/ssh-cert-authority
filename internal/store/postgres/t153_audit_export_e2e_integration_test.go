@@ -455,6 +455,7 @@ func t153DecodeReceipt(t *testing.T, raw []byte) contract.AuditBatchReceipt {
 
 func t153ChainHead(t *testing.T, store *postgres.Store) audit.ChainHead {
 	t.Helper()
+	t162WaitAuditChainLinked(t, store)
 	var head audit.ChainHead
 	if err := store.Pool().QueryRow(context.Background(),
 		`SELECT last_seq, last_hash FROM audit_chain WHERE id = 1`).
@@ -466,6 +467,7 @@ func t153ChainHead(t *testing.T, store *postgres.Store) audit.ChainHead {
 
 func t153ChainAnchor(t *testing.T, store *postgres.Store) audit.ChainAnchor {
 	t.Helper()
+	t162WaitAuditChainLinked(t, store)
 	var anchor audit.ChainAnchor
 	if err := store.Pool().QueryRow(context.Background(),
 		`SELECT start_seq, start_hash FROM audit_chain WHERE id = 1`).

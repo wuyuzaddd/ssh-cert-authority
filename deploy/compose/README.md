@@ -467,6 +467,14 @@ identical image as a "previous" release and does not verify arbitrary schema
 downgrade, previous-binary same-schema rollback, or production KMS/HSM key
 swap; it does not claim production upgrade safety.
 
+T162 (`wuyuzaddd/ssh-ca-center#182`, audit-chain linker decoupling) adds no
+migration: the existing `0019` `append_seq`/`append_pos` columns and partial
+unlinked index support the background linker, and crash-left unlinked rows are
+recovered by `Migrate`/`BackfillAuditChain` plus the linker startup pass.
+Migration `0025` is reserved and not created in this branch; current latest is
+T161's `0024`, and the upgrade smoke fixture/latest-migration assertions above
+remain accurate for the merged branch.
+
 **Release status (honest):** performance baseline is NOT met (T154 CI-scale
 failed thresholds; T151 changed the issuance hot path; full profile pending
 T156); production KMS/HSM auto key swap remains an operator follow-up; real
