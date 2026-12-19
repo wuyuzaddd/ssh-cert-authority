@@ -255,8 +255,8 @@ leaves a non-zero exit status, a report with `findings` and bounded
 
 T157 (`wuyuzaddd/ssh-ca-center#177`) addresses the audit-batch fan-out and
 transaction contention observed by the full/CI profiles without changing the
-frozen wire/API/JSON-schema/event/error/receipt semantics (`contract-v1.5.1`
-pin unchanged):
+frozen wire/API/JSON-schema/event/error/receipt semantics (`contract-v1.5.2`
+docs-only pin; wire unchanged):
 
 - **Bulk audit ingest:** `IngestBatch` resolves all event IDs in one
   `FindExistingAuditEvents` query (hot rows + tombstones) and appends accepted
