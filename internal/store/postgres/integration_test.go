@@ -43,7 +43,7 @@ func integrationStore(t *testing.T) (*postgres.Store, *domain.Service) {
 		t.Fatalf("migrate: %v", err)
 	}
 	if _, err := store.Pool().Exec(ctx, `TRUNCATE audit_events, audit_batches, audit_event_tombstones,
-		approvals, idempotency_keys,
+		approvals, certificate_request_secondary_routes, idempotency_keys,
 		certificate_requests, devices, subjects, ca_keys, bundles, krl_versions,
 		break_glass_entitlements, enrollment_tokens, device_events, pending_revocations,
 		break_glass_cache, trust_events, audit_chain RESTART IDENTITY CASCADE`); err != nil {

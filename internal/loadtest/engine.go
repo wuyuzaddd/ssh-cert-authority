@@ -78,6 +78,7 @@ type roundEngine struct {
 	auditBuilders   []*AuditBatchBuilder
 	trustRuntime    []*deviceRuntime
 	trustState      *trustRuntimeState
+	targets         []DeviceDescriptor
 	seq             map[Endpoint]*atomic.Uint64
 	auditBatchSeq   atomic.Uint64
 	clients         []*http.Client
@@ -111,6 +112,18 @@ func newRoundEngine(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, 
 	for _, endpoint := range Endpoints {
 		e.seq[endpoint] = &atomic.Uint64{}
 	}
+	{
+		count := spec.Targets
+		if count < 1 {
+			count = 1
+		}
+		e.targets = make([]DeviceDescriptor, count)
+		start := ds.TargetDeviceIndex(0)
+		for i := 0; i < count; i++ {
+			e.targets[i] = ds.Device(start + i)
+		}
+	}
+
 	makeRuntime := func(index int, approver bool) (*deviceRuntime, error) {
 		identity, err := ds.DeviceIdentity(index)
 		if err != nil {
@@ -270,11 +283,9 @@ func (e *roundEngine) createRequest(ctx context.Context, phase Phase) Observatio
 	subjectIdx := e.layout.CreateSubjects[idx]
 	pairedApprover := e.ds.Device(subjectIdx)
 	targetIdx := e.ds.TargetDeviceIndex(seq)
-	target := e.ds.Device(targetIdx)
-	publicKey, _, err := UniqueSSHPublicKey("create", int(seq))
-	if err != nil {
-		return Observation{Endpoint: EndpointCreate, Phase: phase, Duration: time.Since(start), Error: err.Error()}
-	}
+	target := e.targets[int(seq)%len(e.targets)]
+	publicKey := uniqueEd25519SSHAuthorized("create", int(seq))
+	var err error
 	approverUUID := contract.UUID(pairedApprover.UUID)
 	audit := contract.AuditContext{
 		ConnectionMode:     "DIRECT",

@@ -65,6 +65,59 @@ func (b *baseRepo) GetSubject(ctx context.Context, subjectUUID string) (*domain.
 	return &subject, nil
 }
 
+// GetDeviceWithSubject loads a device and its bound Subject in one statement.
+func (b *baseRepo) GetDeviceWithSubject(ctx context.Context, deviceUUID string) (*domain.Device, *domain.Subject, error) {
+	var (
+		subjectUUID    *string
+		subjectAccount *string
+		subjectType    *string
+		owner          *string
+		displayName    *string
+		subjectCreated *time.Time
+		subjectUpdated *time.Time
+	)
+	row := rowWithExtra{
+		row: b.q.QueryRow(ctx, `
+			SELECT d.device_uuid, d.hostname, d.platform, d.client_type, d.approval_capable, d.subject_uuid,
+			       d.last_seen_at, d.last_approval_at, d.approval_revoked_at, d.revoked_at, d.revocation_reason, d.revoked_by,
+			       d.mtls_fingerprint_sha256, d.mtls_not_after, d.signing_public_key_pem, d.revision, d.created_at, d.updated_at,
+			       s.subject_uuid::text, s.subject_account, s.subject_type, s.owner_subject_uuid::text,
+			       s.display_name, s.created_at, s.updated_at
+			FROM devices d
+			LEFT JOIN subjects s ON s.subject_uuid = d.subject_uuid
+			WHERE d.device_uuid = $1`, deviceUUID),
+		extra: []any{&subjectUUID, &subjectAccount, &subjectType, &owner, &displayName, &subjectCreated, &subjectUpdated},
+	}
+	device, err := scanDevice(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, domain.ErrDeviceNotFound
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if subjectUUID == nil || subjectAccount == nil || subjectType == nil {
+		return device, nil, nil
+	}
+	subject := &domain.Subject{
+		UUID:    *subjectUUID,
+		Account: *subjectAccount,
+		Type:    domain.SubjectType(*subjectType),
+	}
+	if owner != nil {
+		subject.OwnerSubjectUUID = *owner
+	}
+	if displayName != nil {
+		subject.DisplayName = *displayName
+	}
+	if subjectCreated != nil {
+		subject.CreatedAt = *subjectCreated
+	}
+	if subjectUpdated != nil {
+		subject.UpdatedAt = *subjectUpdated
+	}
+	return device, subject, nil
+}
+
 func (b *baseRepo) CreateDevice(ctx context.Context, d *domain.Device) error {
 	_, err := b.q.Exec(ctx, `
 		INSERT INTO devices (`+deviceColumns+`)

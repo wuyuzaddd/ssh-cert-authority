@@ -48,12 +48,32 @@ func BackfillAuditChain(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	anchor = anchor.Normalize()
 
+	// Any outbox rows that a process left unlinked before a crash are linked
+	// first, in insertion order, so the chain is contiguous before verification.
+	txRepo := &baseRepo{q: unavailableQuerier{q: tx}, inTx: true}
+	hasAppendSeq, err := auditAppendSeqColumnExists(ctx, txRepo)
+	if err != nil {
+		return err
+	}
+	for {
+		linked, nextSeq, nextHash, err := linkUnlinkedRowsTx(ctx, txRepo,
+			head.LastSeq, head.LastHash, auditLinkMaxRows, hasAppendSeq, false)
+		if err != nil {
+			return err
+		}
+		if len(linked) == 0 {
+			break
+		}
+		head.LastSeq = nextSeq
+		head.LastHash = nextHash
+	}
+
 	// Rows below the anchor cannot exist: the anchor is either genesis or the
 	// first surviving row after a contiguous purge. A row below it, or a gap
 	// between the anchor and the first row, means the anchor no longer matches
 	// the stored chain. Fail closed instead of silently skipping records.
 	var minSeq *int64
-	if err := tx.QueryRow(ctx, `SELECT min(chain_seq) FROM audit_events`).Scan(&minSeq); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT min(chain_seq) FROM audit_events WHERE chain_seq > 0`).Scan(&minSeq); err != nil {
 		return fmt.Errorf("read audit chain start: %w", err)
 	}
 	if minSeq != nil && *minSeq != anchor.StartSeq {

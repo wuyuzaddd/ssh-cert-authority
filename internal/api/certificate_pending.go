@@ -141,16 +141,24 @@ func scanPendingCandidates(ctx context.Context, opts CertificateOptions, device 
 	items := make([]contract.PendingApproval, 0, query.limit)
 
 	for {
-		candidates, err := listPendingCandidates(ctx, opts.Requests, device, cursor, pageSize)
+		var (
+			candidates         []*domain.Request
+			approvalsByRequest map[string][]domain.Approval
+			err                error
+		)
+		if pageLoader, ok := opts.Requests.(PendingApprovalPageLoader); ok {
+			candidates, approvalsByRequest, err = pageLoader.ListPendingRequestsForApproverWithApprovals(ctx, device.SubjectUUID, device.UUID, cursor, pageSize)
+		} else {
+			candidates, err = listPendingCandidates(ctx, opts.Requests, device, cursor, pageSize)
+			if err == nil {
+				approvalsByRequest, err = loadPendingApprovals(ctx, opts.Requests, candidates)
+			}
+		}
 		if err != nil {
 			return nil, nil, err
 		}
 		if len(candidates) == 0 {
 			break
-		}
-		approvalsByRequest, err := loadPendingApprovals(ctx, opts.Requests, candidates)
-		if err != nil {
-			return nil, nil, err
 		}
 
 		for i, req := range candidates {
@@ -270,18 +278,23 @@ func loadApprovableRequest(w http.ResponseWriter, r *http.Request, opts Certific
 // APPROVAL_ROUTING_DENIED audit event through the optional recorder. A nil
 // actor keeps the single-detail/list behavior (log-only or silent).
 func loadApprovableRequestWithDenial(w http.ResponseWriter, r *http.Request, opts CertificateOptions, device *domain.Device, denialActor *domain.Actor) (*domain.Request, bool) {
+	req, _, ok := loadApprovableRequestWithApprovals(w, r, opts, device, denialActor)
+	return req, ok
+}
+
+func loadApprovableRequestWithApprovals(w http.ResponseWriter, r *http.Request, opts CertificateOptions, device *domain.Device, denialActor *domain.Actor) (*domain.Request, []domain.Approval, bool) {
 	req, ok := loadRequestFromPath(w, r, opts)
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
 	if req.Status != domain.StatusPending {
 		writeProblem(w, r, http.StatusConflict, "APPROVAL_ALREADY_DECIDED", "request is no longer pending")
-		return nil, false
+		return nil, nil, false
 	}
 	approvals, err := opts.Requests.ListApprovals(r.Context(), req.ID)
 	if err != nil {
 		writeDomainProblem(w, r, err, problemCertificate)
-		return nil, false
+		return nil, nil, false
 	}
 	if denial := approvalRoutingDenial(req, device, approvals, opts.now(), opts.fallback(), req.ApproverFallbackEnabled); !denial.Allowed() {
 		// The structured log keeps the human-readable detail for every
@@ -299,9 +312,9 @@ func loadApprovableRequestWithDenial(w http.ResponseWriter, r *http.Request, opt
 			recordRoutingDenial(r.Context(), opts, req.ID, *denialActor)
 		}
 		writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", denial.DenialReason)
-		return nil, false
+		return nil, nil, false
 	}
-	return req, true
+	return req, approvals, true
 }
 
 // recordRoutingDenial writes the decide-time audit event through the optional

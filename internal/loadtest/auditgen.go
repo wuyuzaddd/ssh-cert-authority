@@ -6,9 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
@@ -28,6 +28,9 @@ type AuditBatchPayload struct {
 type AuditBatchBuilder struct {
 	identity *DeviceIdentity
 	nonce    [8]byte
+
+	targetUUIDs     [1000]string
+	targetHostnames [1000]string
 }
 
 // NewAuditBatchBuilder prepares a builder for deviceIndex. If nonce is nil or
@@ -46,10 +49,32 @@ func NewAuditBatchBuilder(dataset *Dataset, deviceIndex int, nonce []byte) (*Aud
 		sum := sha256.Sum256(nonce)
 		copy(n[:], sum[:8])
 	}
-	return &AuditBatchBuilder{identity: identity, nonce: n}, nil
+	builder := &AuditBatchBuilder{identity: identity, nonce: n}
+	for i := 0; i < 1000; i++ {
+		builder.targetUUIDs[i] = scopedUUID(n[:], "audit-target", 0, uint64(i))
+		var hostBuf [24]byte
+		host := append(hostBuf[:0], "load-target-"...)
+		host = appendPadded4(host, i)
+		builder.targetHostnames[i] = string(host)
+	}
+	return builder, nil
+}
+
+func appendPadded4(dst []byte, value int) []byte {
+	if value < 10 {
+		dst = append(dst, '0', '0', '0')
+	} else if value < 100 {
+		dst = append(dst, '0', '0')
+	} else if value < 1000 {
+		dst = append(dst, '0')
+	}
+	return strconv.AppendInt(dst, int64(value), 10)
 }
 
 // Build constructs one signed batch with size unique events at timestamp now.
+// The canonical payload is assembled directly in RFC 8785 key order instead of
+// allocating a generic map per event and re-canonicalizing the whole batch;
+// the resulting bytes, hashes and signature are identical to the map path.
 func (b *AuditBatchBuilder) Build(batchSeq uint64, size int, now time.Time) (*AuditBatchPayload, error) {
 	if size < 1 || size > audit.MaxAuditBatchEvents {
 		return nil, fmt.Errorf("audit batch size %d must be between 1 and %d", size, audit.MaxAuditBatchEvents)
@@ -59,88 +84,117 @@ func (b *AuditBatchBuilder) Build(batchSeq uint64, size int, now time.Time) (*Au
 	}
 	at := now.UTC().Format(time.RFC3339Nano)
 	batchID := scopedUUID(b.nonce[:], "audit-batch", batchSeq, 0)
-	eventID := b.identity.UUID
+	in := b.identity.UUID
 	subjectUUID := b.identity.SubjectUUID
 	subjectAccount := b.identity.SubjectAccount
 	eventIDs := make([]string, size)
-	events := make([]any, size)
+	buf := make([]byte, 0, 64+size*560)
+	buf = append(buf, `{"batch_id":`...)
+	buf = appendJSONString(buf, batchID)
+	buf = append(buf, `,"device_uuid":`...)
+	buf = appendJSONString(buf, in)
+	buf = append(buf, `,"events":[`...)
 	for i := 0; i < size; i++ {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
 		id := scopedUUID(b.nonce[:], "audit-event", batchSeq, uint64(i))
 		eventIDs[i] = id
 		requestID := scopedUUID(b.nonce[:], "audit-request", batchSeq, uint64(i))
-		events[i] = map[string]any{
-			"SchemaVersion":      "1.0",
-			"EventID":            id,
-			"RequestID":          requestID,
-			"EventType":          "REQUEST_RECEIVED",
-			"EventTime":          at,
-			"RecordedAt":         at,
-			"ConnectionMode":     "DIRECT",
-			"Subject_UUID":       subjectUUID,
-			"Subject_Account":    subjectAccount,
-			"Subject_Type":       "HUMAN",
-			"Initiator_UUID":     eventID,
-			"Initiator_Hostname": "load-audit-node",
-			"Initiator_IP":       "10.20.0.10",
-			"Initiator_Platform": "LINUX",
-			"Target_UUID":        scopedUUID(b.nonce[:], "audit-target", 0, uint64(i%1000)),
-			"Target_Hostname":    fmt.Sprintf("load-target-%04d", i%1000),
-			"Target_IP":          "10.30.0.20",
-			"App_Context":        "ssh",
-			"App_Context_Source": "DECLARED",
-			"Principals":         []string{"alice"},
-			"TTL_Seconds":        300,
-			"Request_Origin":     "CLI",
-		}
+		targetUUID := b.targetUUIDs[i%1000]
+		targetHostname := b.targetHostnames[i%1000]
+		buf = append(buf, `{"App_Context":"ssh","App_Context_Source":"DECLARED","ConnectionMode":"DIRECT","EventID":`...)
+		buf = appendJSONString(buf, id)
+		buf = append(buf, `,"EventTime":`...)
+		buf = appendJSONString(buf, at)
+		buf = append(buf, `,"EventType":"REQUEST_RECEIVED","Initiator_Hostname":"load-audit-node","Initiator_IP":"10.20.0.10","Initiator_Platform":"LINUX","Initiator_UUID":`...)
+		buf = appendJSONString(buf, in)
+		buf = append(buf, `,"Principals":["alice"],"RecordedAt":`...)
+		buf = appendJSONString(buf, at)
+		buf = append(buf, `,"RequestID":`...)
+		buf = appendJSONString(buf, requestID)
+		buf = append(buf, `,"Request_Origin":"CLI","SchemaVersion":"1.0","Subject_Account":`...)
+		buf = appendJSONString(buf, subjectAccount)
+		buf = append(buf, `,"Subject_Type":"HUMAN","Subject_UUID":`...)
+		buf = appendJSONString(buf, subjectUUID)
+		buf = append(buf, `,"TTL_Seconds":300,"Target_Hostname":`...)
+		buf = appendJSONString(buf, targetHostname)
+		buf = append(buf, `,"Target_IP":"10.30.0.20","Target_UUID":`...)
+		buf = appendJSONString(buf, targetUUID)
+		buf = append(buf, '}')
 	}
-	payload := map[string]any{
-		"batch_id":    batchID,
-		"device_uuid": b.identity.UUID,
-		"sent_at":     at,
-		"events":      events,
-	}
-	canonical, err := audit.CanonicalizeValue(payload)
-	if err != nil {
-		return nil, fmt.Errorf("canonicalize audit batch: %w", err)
-	}
+	buf = append(buf, `],"sent_at":`...)
+	buf = appendJSONString(buf, at)
+	buf = append(buf, '}')
+	canonical := append([]byte(nil), buf...)
 	hash := audit.SHA256Hex(canonical)
 	signature := base64.StdEncoding.EncodeToString(ed25519.Sign(b.identity.PrivateKey, canonical))
-	bodyMap := map[string]any{
-		"batch_id":    batchID,
-		"device_uuid": b.identity.UUID,
-		"sent_at":     at,
-		"events":      events,
-		"signature": map[string]any{
-			"algorithm":  "ED25519",
-			"key_id":     b.identity.UUID,
-			"signature":  signature,
-			"signed_at":  at,
-			"batch_hash": hash,
-		},
-	}
-	body, err := json.Marshal(bodyMap)
-	if err != nil {
-		return nil, fmt.Errorf("encode audit batch: %w", err)
-	}
+	buf = buf[:len(buf)-1]
+	buf = append(buf, `,"signature":{"algorithm":"ED25519","batch_hash":`...)
+	buf = appendJSONString(buf, hash)
+	buf = append(buf, `,"key_id":`...)
+	buf = appendJSONString(buf, in)
+	buf = append(buf, `,"signature":`...)
+	buf = appendJSONString(buf, signature)
+	buf = append(buf, `,"signed_at":`...)
+	buf = appendJSONString(buf, at)
+	buf = append(buf, `}}`...)
 	return &AuditBatchPayload{
 		BatchID:   batchID,
 		EventIDs:  eventIDs,
-		Body:      body,
+		Body:      buf,
 		BatchHash: hash,
 	}, nil
 }
 
+func appendJSONString(dst []byte, value string) []byte {
+	dst = append(dst, '"')
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch c {
+		case '"', '\\':
+			dst = append(dst, '\\', c)
+		case '\b':
+			dst = append(dst, `\b`...)
+		case '\f':
+			dst = append(dst, `\f`...)
+		case '\n':
+			dst = append(dst, `\n`...)
+		case '\r':
+			dst = append(dst, `\r`...)
+		case '\t':
+			dst = append(dst, `\t`...)
+		default:
+			if c < 0x20 {
+				const hexDigits = "0123456789abcdef"
+				dst = append(dst, `\u00`...)
+				dst = append(dst, hexDigits[c>>4], hexDigits[c&0x0f])
+			} else {
+				dst = append(dst, c)
+			}
+		}
+	}
+	return append(dst, '"')
+}
+
 func scopedUUID(nonce []byte, namespace string, a, b uint64) string {
-	h := sha256.New()
-	h.Write(nonce)
-	h.Write([]byte{0})
-	h.Write([]byte(namespace))
-	h.Write([]byte{0})
-	var buf [16]byte
-	binary.BigEndian.PutUint64(buf[:8], a)
-	binary.BigEndian.PutUint64(buf[8:], b)
-	h.Write(buf[:])
-	sum := h.Sum(nil)
+	var tail [16]byte
+	binary.BigEndian.PutUint64(tail[:8], a)
+	binary.BigEndian.PutUint64(tail[8:], b)
+	total := len(nonce) + 1 + len(namespace) + 1 + len(tail)
+	var stack [192]byte
+	var input []byte
+	if total <= len(stack) {
+		input = stack[:0]
+	} else {
+		input = make([]byte, 0, total)
+	}
+	input = append(input, nonce...)
+	input = append(input, 0)
+	input = append(input, namespace...)
+	input = append(input, 0)
+	input = append(input, tail[:]...)
+	sum := sha256.Sum256(input)
 	var u [16]byte
 	copy(u[:], sum[:16])
 	u[6] = (u[6] & 0x0f) | 0x40
@@ -149,5 +203,17 @@ func scopedUUID(nonce []byte, namespace string, a, b uint64) string {
 }
 
 func formatUUID(u [16]byte) string {
-	return fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+	const hexDigits = "0123456789abcdef"
+	var out [36]byte
+	j := 0
+	for i, b := range u {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			out[j] = '-'
+			j++
+		}
+		out[j] = hexDigits[b>>4]
+		out[j+1] = hexDigits[b&0x0f]
+		j += 2
+	}
+	return string(out[:])
 }

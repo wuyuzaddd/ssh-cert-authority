@@ -202,7 +202,7 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       CI. Postgres data/WAL stay in the local Docker volume; mock components are
       development-only boundaries documented in `deploy/compose/README.md`.
       (2026-12-16 T148)
-- [x] **Release deployment docs, production config sample and upgrade/rollback smoke (S13/T155)** — added `docs/deployment.md` with prerequisites, secret/KMS/IdP boundaries, Postgres local data/WAL vs NAS, zero-to-deploy, live-stack post-upgrade verification commands **distinct from isolated smoke scripts**, backup/upgrade/rollback limits (no automatic rollback, forward-only migrations), honest performance NOT met/T156 pending and unexecuted manual gates; added non-secret `deploy/production/ca.env.example` (production `openbao-transit`, no mock endpoints/secrets); linked from `deploy/compose/README.md`; added `scripts/upgrade-rollback-smoke.sh` (isolated fresh per-run project/unique image tags, enrollment, deterministic previous-schema fixture 0017 with latest migration 0018 omitted, `pg_dump` backup with DSN mounted via 0600 temp file rather than host args/inspect env, current-image real forward migration 0018 preserving device/bundle/KRL/audit state, pre/post-upgrade audit events verified offline with `ca-audit-verify`/`ca-audit-export -action verify`, scratch + live backup-restore rollback; does not claim previous-binary image rollback or arbitrary schema downgrade) wired into `compose-smoke.yml` and asset tests. Verified locally: `scripts/agent-test.sh`, `scripts/compose-smoke.sh`, `scripts/upgrade-rollback-smoke.sh`. (2026-12-17 T155)
+- [x] **Release deployment docs, production config sample and upgrade/rollback smoke (S13/T155)** — added `docs/deployment.md` with prerequisites, secret/KMS/IdP boundaries, Postgres local data/WAL vs NAS, zero-to-deploy, live-stack post-upgrade verification commands **distinct from isolated smoke scripts**, backup/upgrade/rollback limits (no automatic rollback, forward-only migrations), honest performance NOT met/T156 pending and unexecuted manual gates; added non-secret `deploy/production/ca.env.example` (production `openbao-transit`, no mock endpoints/secrets); linked from `deploy/compose/README.md`; added `scripts/upgrade-rollback-smoke.sh` (isolated fresh per-run project/unique image tags, enrollment, deterministic previous-schema fixture [initially 0017 with migration 0018 omitted; updated by T165 to the 0018 boundary with migrations 0019–0023 reverted, including `append_seq` and secondary-route backfill checks], `pg_dump` backup with DSN mounted via 0600 temp file rather than host args/inspect env, current-image real forward migrations through `0023` preserving device/bundle/KRL/audit state, pre/post-upgrade audit events verified offline with `ca-audit-verify`/`ca-audit-export -action verify`, scratch + live backup-restore rollback; does not claim previous-binary image rollback or arbitrary schema downgrade) wired into `compose-smoke.yml` and asset tests. Verified locally: `scripts/agent-test.sh`, `scripts/compose-smoke.sh`, `scripts/upgrade-rollback-smoke.sh`. (2026-12-17 T155)
 - [ ] **Load harness and performance acceptance (S13/T154)** —
   Implementation delivered: `cmd/ca-loadtest` + `internal/loadtest` +
   `scripts/loadtest.sh` drive the real CA over HTTPS/mTLS with deterministic
@@ -217,11 +217,14 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   failure-path tests. PR CI runs the lightweight smoke workflow on every PR and
   the real CA E2E job; the CI workflow currently runs the pre-T160 200k
   medium-load `ci` profile (staged 50k lands in T160);
-  local/release runbook is `docs/performance-testing.md` (evidence to local
-  `/data`; no NAS; Postgres/WAL local; staged S0–S4 alignment pending T160).
-  **Status: performance baseline NOT met — CI-scale FAIL, release full profile
-  not run; contract-v1.5.2 staged S0–S4/S2 50k alignment is pending T160/T164
-  (current harness profiles remain pre-T158).** Historical pre-review artifacts: smoke PASS at
+  local/release runbook is `docs/performance-testing.md` (local non-CI
+  work/evidence default to the tuned local `/data` volume; CI uploads evidence
+  artifacts; explicit off-volume paths are recorded in `report.notes`; no NAS
+  fallback; Postgres/WAL local; staged S0–S4 alignment pending T160).
+  **Status: performance baseline NOT met — historical CI-scale FAIL; T157 full
+  profile on `/data` FAIL 0/3; contract-v1.5.2 staged S0–S4/S2 50k alignment is
+  pending T160/T164 (current harness profiles remain pre-T158).** Historical
+  pre-review artifacts: smoke PASS at
   `5c92cfa5b9ff5830e8d81ad6f6f9b55720dff917`
   (`/mnt/sshca-nas/tmp/sshca-s13/T154-smoke/report.json`, SHA-256
   `66baf908ed7e325b4e63cbfa598b6d7540f3a341b03e60010dc564f093d85ffd`);
@@ -250,9 +253,10 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   `b2ff8a0b6375ff30af6ad43190c7e83cc4e0a7b0924307e7dbcbbc1caef46fd2`: legal
   success 0.1658, HTTP throughput 40.23 req/s, audit 125 events/s, p95
   5,005 ms, audit accepted 29,750/68,750, export incomplete, harness peak CPU
-  2.354/2.0 cores, cleanup PASS). Release full profile has not been run and
-  remains pending T156/reference 12C/8G idle environment; do not claim the
-  performance baseline is met until a reviewed full profile passes.
+  2.354/2.0 cores, cleanup PASS). T154/T156 did not produce a passing release
+  full profile; the T157 full profile on `/data` later ran 3 rounds and FAILED
+  0/3 (see T157 below). Do not claim the performance baseline is met until a
+  reviewed full profile passes on an adequate reference environment.
   Contract docs-only errata (no wire/API/schema change; `contract-v1.5.1` tag
   not moved): `GET /v1/approvals/pending` is a 200 snapshot with no ETag/304
   semantics; baseline §2.1/§3/§4 and the harness assert 200-only and the
@@ -262,6 +266,28 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   archives sliced live logs with hashes, truncates/vacuums transient DB state
   and removes local staging, and shared runtime keys/logs are removed at run
   exit). (2026-12-16 T154)
+- [ ] **Audit batch performance remediation (S13-fix-1 / T157)** —
+  Implemented bulk audit ingest/outbox-link/query-canonicalization/harness
+  performance work on `fix/t157-s13-audit-batch-performance` with unchanged
+  wire/API/schema/event/error/receipt semantics, profile and thresholds, and
+  local harness data now defaults to the tuned `/data` volume (CI keeps runner
+  temp/artifact paths; explicit off-volume paths recorded in `report.notes`;
+  NAS auto-detection/fallback removed). Verified at commit
+  `37c663ab26186b8f07a000c73e041f890e91f3cd` on `/data`: full Go suite + race
+  targeted green, local smoke PASS (`smoke-20261219T022313Z`), CI-scale PASS
+  (`ci-20261219T022354Z`), and release full profile **FAIL 0/3**
+  (`full-20261219T023151Z`, `report.json` SHA-256
+  `b7128d2a85a5089af440369fe61881cbd8f9f786bf5abafcd0f0462ff9afee6b`):
+  legal success 0.808–0.830, HTTP throughput 804–826 req/s (target ≥990),
+  audit 4,848–4,993 events/s, interactive p95 2.28–2.48 s, audit p95 2.06–2.24 s,
+  timed-out audit requests missing 2.5k–19k events/batches, Postgres data+WAL
+  7.64–7.74 GB (budget 4 GiB), resource budget violations, and ZFS checkpoints
+  taking 445–618 s per ~1.1 GB during each 15–39-minute export/verify phase.
+  Cleanup passed all rounds (0 leftovers, workdir/container removed). Blocker:
+  mutation-path starvation on `audit_chain`/outbox-linker under 5k events/s
+  against the fixed 4-CPU CA/Postgres budgets plus storage budget/checkpoint
+  behavior on ZFS `/data` vs reference ext4 SSD; full baseline remains NOT met.
+  (2026-12-19 T157)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define

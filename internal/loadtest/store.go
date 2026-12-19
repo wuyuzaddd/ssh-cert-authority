@@ -36,6 +36,7 @@ func OpenStore(ctx context.Context, dsn string) (*postgres.Store, error) {
 func ResetAllData(ctx context.Context, pool *pgxpool.Pool) error {
 	if _, err := pool.Exec(ctx, `TRUNCATE TABLE
 		approvals,
+		certificate_request_secondary_routes,
 		certificate_requests,
 		idempotency_keys,
 		audit_batches,
@@ -58,6 +59,7 @@ func ResetAllData(ctx context.Context, pool *pgxpool.Pool) error {
 func CleanupTransient(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 	tag, err := pool.Exec(ctx, `TRUNCATE TABLE
 		approvals,
+		certificate_request_secondary_routes,
 		certificate_requests,
 		idempotency_keys,
 		audit_batches,
@@ -267,6 +269,22 @@ func DatabaseSize(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 		return 0, err
 	}
 	return size, nil
+}
+
+// AnalyzeLoadTables refreshes planner statistics after seeding the 200k device
+// dataset and each round's pending-request pools. The dedicated harness
+// disables background autovacuum so deterministic explicit ANALYZE is required
+// before measured queries plan against fresh tables.
+func AnalyzeLoadTables(ctx context.Context, pool *pgxpool.Pool) error {
+	_, err := pool.Exec(ctx, `ANALYZE
+		subjects, devices, certificate_requests, approvals,
+		certificate_request_secondary_routes, idempotency_keys,
+		audit_batches, audit_events, audit_event_tombstones,
+		ca_keys, bundles, krl_versions, trust_events`)
+	if err != nil {
+		return fmt.Errorf("analyze loadtest tables: %w", err)
+	}
+	return nil
 }
 
 // VacuumTransient runs VACUUM (ANALYZE) on the transient tables after cleanup

@@ -737,6 +737,7 @@ service refuses to start without them. Environment variables:
 | Variable | Default |
 |---|---|
 | `SSHCA_LISTEN_ADDR` | `127.0.0.1:8443` |
+| `SSHCA_DATABASE_MAX_CONNS` | `64` (1–200; bounded Postgres connection pool) |
 | `SSHCA_DEFAULT_TTL_SECONDS` | `300` |
 | `SSHCA_MAX_TTL_SECONDS` | `3600` |
 | `SSHCA_BREAK_GLASS_MAX_TTL_SECONDS` | `604800` |
@@ -780,6 +781,15 @@ service refuses to start without them. Environment variables:
 | `SSHCA_SIGNER_FILE` / `SSHCA_SIGNER_AGENT_SOCKET` / `SSHCA_SIGNER_AGENT_KEY` | signer backend inputs |
 | `SSHCA_OPENBAO_ADDRESS` / `SSHCA_OPENBAO_TOKEN` / `SSHCA_OPENBAO_MOUNT` / `SSHCA_OPENBAO_KEY_NAME` / `SSHCA_OPENBAO_NAMESPACE` | OpenBao Transit inputs |
 | `SSHCA_GCP_KMS_KEY_NAME` | GCP KMS key resource |
+
+`ca-service` does not override Go's garbage-collector setting: when `GOGC` is
+unset the Go runtime default (`GOGC=100`) applies, and an operator can set
+`GOGC` explicitly to tune the CPU/heap tradeoff (a higher value such as
+`GOGC=400` reduces GC cycles but increases live heap/RSS headroom, which must
+fit the container memory budget, for example the compose CA `mem_limit` of
+256 MiB). The load harness `cmd/ca-loadtest` alone defaults to `GOGC=400`
+when unset so its measurement is not dominated by GC; production `ca-service`
+startups do not inherit that hidden override.
 
 `/healthz` is liveness only: it returns `200 ok` while the process is running,
 regardless of dependency state. `/readyz` is fail-closed readiness and requires

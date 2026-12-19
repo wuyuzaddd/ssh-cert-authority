@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +24,13 @@ type uuidKey [16]byte
 
 func parseUUIDKey(s string) (uuidKey, error) {
 	var key uuidKey
+	if len(s) == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' {
+		if decodeUUIDPair(s[0:8], key[0:4]) && decodeUUIDPair(s[9:13], key[4:6]) &&
+			decodeUUIDPair(s[14:18], key[6:8]) && decodeUUIDPair(s[19:23], key[8:10]) &&
+			decodeUUIDPair(s[24:36], key[10:16]) {
+			return key, nil
+		}
+	}
 	clean := strings.ReplaceAll(strings.TrimSpace(s), "-", "")
 	if len(clean) != 32 {
 		return key, fmt.Errorf("invalid UUID %q", s)
@@ -34,6 +41,31 @@ func parseUUIDKey(s string) (uuidKey, error) {
 	}
 	copy(key[:], raw)
 	return key, nil
+}
+
+func decodeUUIDPair(src string, dst []byte) bool {
+	for i := 0; i < len(dst); i++ {
+		hi, ok1 := hexNibble(src[2*i])
+		lo, ok2 := hexNibble(src[2*i+1])
+		if !ok1 || !ok2 {
+			return false
+		}
+		dst[i] = hi<<4 | lo
+	}
+	return true
+}
+
+func hexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 type auditLedger struct {
@@ -141,16 +173,6 @@ func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledge
 		addErr("ledger directed event count %d != receipt sent total %d", len(sentKeys), base.SentEvents)
 	}
 
-	files, err := worm.VerifyDirectoryFromWithKeys(dir, lookup, audit.GenesisAnchor())
-	if err != nil {
-		addErr("verify WORM export directory: %v", err)
-		out.ExportVerified = false
-		return out
-	}
-	if len(sentKeys) > 0 && len(files) == 0 {
-		addErr("sent %d audit events but export directory has no files", len(sentKeys))
-	}
-
 	var (
 		exportedDeviceKeys []uuidKey
 		exportedBatches    = make(map[string]struct{})
@@ -160,7 +182,7 @@ func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledge
 		deviceEvents       int
 		deviceBatches      int
 	)
-	for _, file := range files {
+	verifiedFiles, err := worm.VerifyDirectoryStreamFromWithKeys(dir, lookup, audit.GenesisAnchor(), func(file *worm.VerifiedFile) error {
 		header := file.Header
 		prevSeq = header.EndSeq
 		prevHash = header.HeadHash
@@ -175,22 +197,35 @@ func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledge
 			}
 			exportedBatches[header.BatchID] = struct{}{}
 			for _, record := range file.Records {
-				var event struct {
-					EventID string `json:"EventID"`
+				eventID := record.EventID
+				if eventID == "" {
+					var event struct {
+						EventID string `json:"EventID"`
+					}
+					if unmarshalErr := json.Unmarshal(record.Event, &event); unmarshalErr != nil {
+						addErr("decode exported event in %s: %v", filepath.Base(file.Path), unmarshalErr)
+						continue
+					}
+					eventID = event.EventID
 				}
-				if err := json.Unmarshal(record.Event, &event); err != nil {
-					addErr("decode exported event in %s: %v", filepath.Base(file.Path), err)
-					continue
-				}
-				key, err := parseUUIDKey(event.EventID)
-				if err != nil {
-					addErr("exported event ID invalid in %s: %v", filepath.Base(file.Path), err)
+				key, parseErr := parseUUIDKey(eventID)
+				if parseErr != nil {
+					addErr("exported event ID invalid in %s: %v", filepath.Base(file.Path), parseErr)
 					continue
 				}
 				exportedDeviceKeys = append(exportedDeviceKeys, key)
 				deviceEvents++
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		addErr("verify WORM export directory: %v", err)
+		out.ExportVerified = false
+		return out
+	}
+	if len(sentKeys) > 0 && verifiedFiles == 0 {
+		addErr("sent %d audit events but export directory has no files", len(sentKeys))
 	}
 	for batchID := range sentBatches {
 		if _, ok := exportedBatches[batchID]; !ok {
@@ -239,7 +274,7 @@ func VerifyRoundAudit(ctx context.Context, pool *pgxpool.Pool, dir string, ledge
 }
 
 func sortUUIDKeys(keys []uuidKey) {
-	sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i][:], keys[j][:]) < 0 })
+	slices.SortFunc(keys, func(a, b uuidKey) int { return bytes.Compare(a[:], b[:]) })
 }
 
 func uniqueUUIDKeys(sorted []uuidKey) (unique int, duplicates int) {

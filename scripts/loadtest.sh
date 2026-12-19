@@ -7,11 +7,17 @@
 #
 # Starts a dedicated local Postgres container (data/WAL on the local disk work
 # directory), the T148 dev-init/mock services and the real CA binary, then runs
-# `ca-loadtest run`. Postgres data/WAL never touch NAS; evidence (report.json,
-# summary.txt, WORM exports, logs) goes to --evidence-dir (NAS for the local
-# full runbook, CI artifact path in CI, or a local fallback if SMB is down).
-# All services/containers/local state are cleaned up on success, failure and
-# interrupt; secrets are generated into temporary 0600 files outside the repo.
+# `ca-loadtest run`. Local (non-CI) runs default work and evidence storage to
+# the tuned local volume root (SSHCA_LOADTEST_LOCAL_ROOT, default
+# /data/sshca-loadtest): work under .../work/<profile>.XXXXXX and evidence
+# (report.json, summary.txt, WORM exports, logs) under
+# .../evidence/<profile>-<stamp>. Local defaults fail closed if /data is not
+# available and never fall back to /var/tmp or a NAS mount. CI runs use the
+# runner temp directory/workspace and upload evidence as an artifact. Explicit
+# --workdir/--evidence-dir paths are respected and recorded in report notes if
+# off the tuned volume. All services/containers/local state are cleaned up on
+# success, failure and interrupt; secrets are generated into temporary 0600
+# files outside the repo.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,6 +45,9 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 case "$PROFILE" in smoke|ci|full) ;; *) echo "loadtest: unknown profile '$PROFILE'" >&2; exit 2 ;; esac
+
+log() { if [ "$QUIET" = "0" ]; then echo "loadtest: $*" >&2; fi; }
+fail() { echo "loadtest: $*" >&2; exit 1; }
 
 CONTRACT_DIR="${SSHCA_CONTRACT_DIR:-$ROOT/../sshCA-center}"
 if [ ! -f "$CONTRACT_DIR/models/go/go.mod" ]; then
@@ -88,44 +97,129 @@ IDP_PORT="${SSHCA_LOADTEST_IDP_PORT:-${ports[3]}}"
 is_ci=0
 if [ "${GITHUB_ACTIONS:-}" = "true" ] || [ -n "${CI:-}" ]; then is_ci=1; fi
 
+TUNED_VOLUME="/data"
+LOCAL_ROOT_OVERRIDE=0
+if [ -n "${SSHCA_LOADTEST_LOCAL_ROOT:-}" ]; then
+  LOCAL_ROOT="$SSHCA_LOADTEST_LOCAL_ROOT"
+  LOCAL_ROOT_OVERRIDE=1
+else
+  LOCAL_ROOT="${TUNED_VOLUME}/sshca-loadtest"
+fi
+NOTES=()
+
+# Resolve the local (non-CI) tuned-volume root. The default fails closed when
+# /data is absent/not writable so test data never silently lands on /var/tmp or
+# the root filesystem.
+prepare_local_root() {
+  if [ "$LOCAL_ROOT_OVERRIDE" = "0" ]; then
+    if [ ! -d "$TUNED_VOLUME" ] || [ ! -w "$TUNED_VOLUME" ]; then
+      fail "local tuned volume $TUNED_VOLUME is unavailable or not writable; set SSHCA_LOADTEST_LOCAL_ROOT or pass --workdir/--evidence-dir explicitly"
+    fi
+  fi
+  mkdir -p "$LOCAL_ROOT" || fail "unable to create local root $LOCAL_ROOT"
+  LOCAL_ROOT="$(cd "$LOCAL_ROOT" && pwd -P)"
+}
+
+path_on_tuned_volume() {
+  local path="$1"
+  [ -d "$TUNED_VOLUME" ] || return 1
+  while [ ! -e "$path" ] && [ "$path" != "/" ] && [ "$path" != "." ]; do
+    path="$(dirname "$path")"
+  done
+  [ -e "$path" ] || return 1
+  local tuned_dev path_dev
+  tuned_dev="$(stat -c %d "$TUNED_VOLUME" 2>/dev/null)" || return 1
+  path_dev="$(stat -c %d "$path" 2>/dev/null)" || return 1
+  [ -n "$tuned_dev" ] && [ "$tuned_dev" = "$path_dev" ]
+}
+
+record_off_volume() {
+  local kind="$1" path="$2" note
+  note="$kind $path is not on the tuned local volume $TUNED_VOLUME"
+  NOTES+=("$note")
+  log "WARNING: $note"
+}
+
+WORK_EXPLICIT=0
 if [ -n "$WORKDIR_ARG" ]; then
   WORK="$WORKDIR_ARG"
-  mkdir -p "$WORK"
+  WORK_EXPLICIT=1
+  mkdir -p "$WORK" || fail "unable to create work directory $WORK"
+elif [ "$is_ci" = "1" ]; then
+  CI_TMP="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+  WORK="$(mktemp -d "$CI_TMP/sshca-loadtest.${PROFILE}.XXXXXX")" || fail "unable to create CI work directory under $CI_TMP"
 else
-  if [ -d /var/tmp ] && [ -w /var/tmp ]; then
-    WORK="$(mktemp -d "/var/tmp/sshca-loadtest.${PROFILE}.XXXXXX")"
-  else
-    WORK="$(mktemp -d "${TMPDIR:-/tmp}/sshca-loadtest.${PROFILE}.XXXXXX")"
-  fi
+  prepare_local_root
+  mkdir -p "$LOCAL_ROOT/work" || fail "unable to create local work root $LOCAL_ROOT/work"
+  WORK="$(mktemp -d "$LOCAL_ROOT/work/${PROFILE}.XXXXXX")" || fail "unable to create local work directory under $LOCAL_ROOT/work"
 fi
-WORK="$(cd "$WORK" && pwd)"
+WORK="$(cd "$WORK" && pwd -P)"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-EVID_DEGRADED=""
-if [ -z "$EVIDENCE_ARG" ]; then
-  if [ "$PROFILE" = "full" ] && [ -d /mnt/sshca-nas/tmp/sshca-s13 ] && [ -w /mnt/sshca-nas/tmp/sshca-s13 ]; then
-    EVID="/mnt/sshca-nas/tmp/sshca-s13/T154-${PROFILE}-${STAMP}"
-  else
-    EVID="$ROOT/loadtest-evidence/${PROFILE}-${STAMP}"
-    if [ "$PROFILE" = "full" ]; then EVID_DEGRADED="NAS evidence directory /mnt/sshca-nas/tmp/sshca-s13 unavailable; used local fallback $EVID"; fi
-  fi
-else
+EVID_EXPLICIT=0
+if [ -n "$EVIDENCE_ARG" ]; then
   EVID="$EVIDENCE_ARG"
-  case "$EVID" in
-    /mnt/sshca-nas/*)
-      if [ ! -d /mnt/sshca-nas/tmp/sshca-s13 ] || [ ! -w /mnt/sshca-nas/tmp/sshca-s13 ]; then
-        EVID="$ROOT/loadtest-evidence/${PROFILE}-${STAMP}-fallback"
-        EVID_DEGRADED="NAS evidence storage unavailable; used local fallback $EVID"
-      fi
-      ;;
-  esac
+  EVID_EXPLICIT=1
+elif [ "$is_ci" = "1" ]; then
+  EVID="$ROOT/loadtest-evidence/${PROFILE}-${STAMP}"
+else
+  prepare_local_root
+  mkdir -p "$LOCAL_ROOT/evidence" || fail "unable to create local evidence root $LOCAL_ROOT/evidence"
+  EVID="$LOCAL_ROOT/evidence/${PROFILE}-${STAMP}"
 fi
-mkdir -p "$EVID/logs"
-EVID="$(cd "$EVID" && pwd)"
+mkdir -p "$EVID/logs" || fail "unable to create evidence directory $EVID/logs"
+EVID="$(cd "$EVID" && pwd -P)"
+if [ "$is_ci" = "0" ]; then
+  if [ "$WORK_EXPLICIT" = "0" ] && [ "$LOCAL_ROOT_OVERRIDE" = "0" ] && ! path_on_tuned_volume "$WORK"; then
+    fail "default local work directory $WORK is not on tuned volume $TUNED_VOLUME"
+  fi
+  if [ "$EVID_EXPLICIT" = "0" ] && [ "$LOCAL_ROOT_OVERRIDE" = "0" ] && ! path_on_tuned_volume "$EVID"; then
+    fail "default local evidence directory $EVID is not on tuned volume $TUNED_VOLUME"
+  fi
+  if { [ "$WORK_EXPLICIT" = "1" ] || [ "$LOCAL_ROOT_OVERRIDE" = "1" ]; } && ! path_on_tuned_volume "$WORK"; then
+    record_off_volume "workdir" "$WORK"
+  fi
+  if { [ "$EVID_EXPLICIT" = "1" ] || [ "$LOCAL_ROOT_OVERRIDE" = "1" ]; } && ! path_on_tuned_volume "$EVID"; then
+    record_off_volume "evidence directory" "$EVID"
+  fi
+fi
 
 BIN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sshca-loadtest-bin.XXXXXX")"
 chmod 700 "$BIN_DIR"
 
 PG_NAME="sshca-loadtest-pg-$$"
+PG_TUNE=(
+  -c max_connections=200
+  -c wal_compression=zstd
+  -c checkpoint_completion_target=0.9
+  -c checkpoint_timeout=30min
+  -c effective_io_concurrency=32
+  -c random_page_cost=1.1
+  -c commit_delay=1000 -c commit_siblings=5
+  -c work_mem=8MB -c maintenance_work_mem=512MB
+  # The harness runs explicit VACUUM (ANALYZE) during per-round cleanup and
+  # measures the fixed CA workload; prevent background autovacuum/autoanalyze
+  # bursts from silently competing with the measurement window.
+  -c autovacuum=off
+)
+# Keep the reference container limits (4 CPU / 3 GiB RSS) while using the
+# tuned checkpoint/WAL settings that avoid the baseline host's ~25 s forced
+# checkpoints. Shared buffers and WAL sizing stay within each profile's
+# contract storage budget (smoke <=0.5GiB, CI <=2GiB, full <=4GiB); max_wal_size
+# is bounded by the budget rather than the production 8GiB value.
+case "$PROFILE" in
+  smoke)
+    PG_TUNE+=(-c shared_buffers=512MB -c effective_cache_size=2GB -c wal_buffers=16MB \
+      -c max_wal_size=256MB -c min_wal_size=64MB)
+    ;;
+  ci)
+    PG_TUNE+=(-c shared_buffers=2GB -c effective_cache_size=4GB -c wal_buffers=16MB \
+      -c max_wal_size=1GB -c min_wal_size=256MB)
+    ;;
+  full)
+    PG_TUNE+=(-c shared_buffers=2GB -c effective_cache_size=6GB -c wal_buffers=16MB \
+      -c max_wal_size=2GB -c min_wal_size=512MB)
+    ;;
+esac
 PG_STARTED=0
 PG_REMOVED=1
 CA_PID=""
@@ -133,9 +227,6 @@ OPENBAO_PID=""
 IDP_PID=""
 HARNESS_STATUS=1
 CLEANUP_ERRORS=()
-
-log() { if [ "$QUIET" = "0" ]; then echo "loadtest: $*" >&2; fi; }
-fail() { echo "loadtest: $*" >&2; exit 1; }
 
 copy_logs() {
   if [ -d "$WORK/logs" ]; then
@@ -239,7 +330,9 @@ cleanup() {
   [ -n "$free_bytes" ] || free_bytes=0
   if [ -f "$EVID/report.json" ]; then
     local finalize_args=(--evidence-dir "$EVID" --postgres-container-removed="$([ "$PG_REMOVED" = "1" ] && echo true || echo false)" --workdir-removed="$work_removed" --leftover-processes="$leftover" --free-bytes="$free_bytes")
-    [ -n "$EVID_DEGRADED" ] && finalize_args+=(--evidence-degraded "$EVID_DEGRADED")
+    for note in "${NOTES[@]:-}"; do
+      [ -n "$note" ] && finalize_args+=(--note "$note")
+    done
     for err in "${CLEANUP_ERRORS[@]:-}"; do
       [ -n "$err" ] && finalize_args+=(--error "$err")
     done
@@ -313,6 +406,43 @@ if command -v taskset >/dev/null 2>&1; then
     CA_PREFIX=(taskset -c "$(cpus_slice 0 4)")
     MOCK_PREFIX=(taskset -c "$(cpus_slice 4 1)")
     HARNESS_PREFIX=(taskset -c "$(cpus_slice 5 2)")
+    # Enforce the 4-CPU Postgres budget as at most 4 cores at every instant:
+    # CFS quota alone can burst over 4 cores inside a sub-second sampling
+    # window. Reserve four dedicated logical CPUs for Postgres from the cores
+    # left after CA/mocks/harness, preferring distinct physical threads when
+    # the host exposes SMT siblings (otherwise 4 logical CPUs still cap peak
+    # CPU at four cores).
+    PG_CPUS="$(python3 - "$CPUS_OUT" <<'PY'
+import sys
+cpus = [int(x) for x in sys.argv[1].split()]
+assigned = set(cpus[:7])  # CA 4, mock 1, harness 2
+remaining = [c for c in cpus if c not in assigned]
+def sibling_key(cpu):
+    try:
+        with open(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list") as f:
+            return f.read().strip()
+    except OSError:
+        return str(cpu)
+chosen, seen = [], set()
+for cpu in remaining:
+    if len(chosen) >= 4:
+        break
+    key = sibling_key(cpu)
+    if key not in seen:
+        chosen.append(cpu)
+        seen.add(key)
+for cpu in remaining:
+    if len(chosen) >= 4:
+        break
+    if cpu not in chosen:
+        chosen.append(cpu)
+print(",".join(str(c) for c in chosen[:4]))
+PY
+)"
+    if [ -n "$PG_CPUS" ]; then
+      PG_CPU_ARGS+=(--cpuset-cpus "$PG_CPUS")
+      log "Postgres pinned to dedicated CPUs $PG_CPUS with 4-CPU quota"
+    fi
   else
     # CI runs without the local CA/harness affinity split, but both mock
     # services still share one allowed CPU so their combined CPU budget (1 core)
@@ -341,9 +471,7 @@ docker run -d --name "$PG_NAME" \
   --env-file "$WORK/pg.env" \
   --mount "type=bind,source=$WORK/postgres-data,target=/var/lib/postgresql/data" \
   postgres:16-alpine \
-  -c max_connections=200 -c shared_buffers=512MB -c effective_cache_size=2GB \
-  -c work_mem=8MB -c maintenance_work_mem=128MB -c max_wal_size=256MB \
-  -c min_wal_size=64MB -c checkpoint_completion_target=0.9 -c wal_compression=on \
+  "${PG_TUNE[@]}" \
   >/dev/null
 PG_STARTED=1
 deadline=$((SECONDS + 60))
@@ -436,6 +564,9 @@ done
 
 PG_PID="$(docker inspect -f '{{.State.Pid}}' "$PG_NAME")"
 
+# TempDirs are local temporary keys, logs and staging only; evidence/WORM
+# under --evidence-dir is archived output (not temporary scratch) and free
+# space is still sampled on the local work filesystem (tuned /data locally).
 TEMP_ARGS=(
   --temp-dir "$WORK/runtime"
   --temp-dir "$WORK/logs"
@@ -445,10 +576,6 @@ TEMP_ARGS=(
   --temp-dir "$WORK/openbao-secret"
   --temp-dir "$WORK/idp-secret"
 )
-case "$EVID" in
-  /mnt/sshca-nas/*) ;;
-  *) TEMP_ARGS+=(--temp-dir "$EVID") ;;
-esac
 
 log "running ca-loadtest profile=$PROFILE"
 HARNESS_ARGS=(

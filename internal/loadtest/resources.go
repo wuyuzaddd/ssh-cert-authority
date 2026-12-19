@@ -154,7 +154,7 @@ func (s *ResourceSampler) Start(parent context.Context) error {
 	s.done = make(chan struct{})
 	s.sampleStorage()
 	for _, monitor := range s.monitors {
-		s.sampleMonitor(monitor, time.Now())
+		s.sampleMonitor(monitor)
 	}
 	go func() {
 		defer close(s.done)
@@ -166,10 +166,10 @@ func (s *ResourceSampler) Start(parent context.Context) error {
 			case <-s.ctx.Done():
 				return
 			case <-ticker.C:
-				now := time.Now()
 				for _, monitor := range s.monitors {
-					s.sampleMonitor(monitor, now)
+					s.sampleMonitor(monitor)
 				}
+				now := time.Now()
 				if now.Sub(lastStorage) >= s.storageEvery {
 					s.sampleStorage()
 					lastStorage = now
@@ -195,7 +195,7 @@ func (s *ResourceSampler) Stop() *ResourceMetrics {
 		<-s.done
 	}
 	for _, monitor := range s.monitors {
-		s.sampleMonitor(monitor, time.Now())
+		s.sampleMonitor(monitor)
 	}
 	s.sampleStorage()
 	s.stopped = true
@@ -424,10 +424,21 @@ func directorySize(root string) (uint64, error) {
 	var total uint64
 	err := walkDirFunc(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			// A directory being removed/replaced between ReadDir and WalkDir
+			// is a real sampling failure. A single child file renaming away
+			// mid-walk (the WORM exporter writes a temp file then atomically
+			// renames it while the sampler runs) is not a missing directory;
+			// skip only that vanished child and keep all other errors closed.
+			if path != root && errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
 			return fmt.Errorf("walk %s: %w", path, walkErr)
 		}
 		info, err := entry.Info()
 		if err != nil {
+			if path != root && errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return fmt.Errorf("stat %s: %w", path, err)
 		}
 		if !info.IsDir() && info.Size() > 0 {
@@ -441,9 +452,17 @@ func directorySize(root string) (uint64, error) {
 	return total, nil
 }
 
-func (s *ResourceSampler) sampleMonitor(monitor *componentMonitor, now time.Time) {
+func (s *ResourceSampler) sampleMonitor(monitor *componentMonitor) {
 	monitor.samples++
-	mode, cpuValue, rss, oom, restarted := sampleComponent(monitor, now)
+	mode, cpuValue, rss, oom, restarted, readAt := sampleComponent(monitor)
+	// Timestamp the CPU counter read itself, not the ticker schedule or the
+	// later memory/OOM reads: a slow /proc walk or extra file read must not
+	// make a full-interval CPU delta look like a shorter interval (which would
+	// over-report cores).
+	now := readAt
+	if now.IsZero() {
+		now = time.Now()
+	}
 	if rss > monitor.peakRSS {
 		monitor.peakRSS = rss
 	}
@@ -465,7 +484,7 @@ func (s *ResourceSampler) sampleMonitor(monitor *componentMonitor, now time.Time
 			}
 		}
 	}
-	if mode == "proc" || mode == "cgroup" {
+	if mode == "proc" || mode == "proc_ns" || mode == "cgroup" {
 		monitor.lastMode = mode
 		monitor.lastCPU = cpuValue
 		monitor.lastAt = now
@@ -473,13 +492,17 @@ func (s *ResourceSampler) sampleMonitor(monitor *componentMonitor, now time.Time
 }
 
 func cpuUnitsPerSecond(mode string) float64 {
-	if mode == "cgroup" {
+	switch mode {
+	case "cgroup":
 		return 1_000_000 // cpu.stat usage_usec
+	case "proc_ns":
+		return 1_000_000_000 // schedstat runtime nanoseconds
+	default:
+		return 100 // Linux USER_HZ CLK_TCK
 	}
-	return 100 // Linux USER_HZ CLK_TCK
 }
 
-func sampleComponent(monitor *componentMonitor, now time.Time) (mode string, cpu uint64, rss uint64, oom bool, restarted bool) {
+func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss uint64, oom bool, restarted bool, readAt time.Time) {
 	pids := monitor.spec.PIDs
 	if monitor.spec.Self || len(pids) == 0 {
 		pids = []int{os.Getpid()}
@@ -495,7 +518,7 @@ func sampleComponent(monitor *componentMonitor, now time.Time) (mode string, cpu
 		alive = append(alive, pid)
 	}
 	if len(alive) == 0 {
-		return "", 0, 0, false, restarted
+		return "", 0, 0, false, restarted, time.Time{}
 	}
 	if monitor.cgroupPath == "" {
 		cpath := readDockerCgroupPath(alive[0])
@@ -505,6 +528,7 @@ func sampleComponent(monitor *componentMonitor, now time.Time) (mode string, cpu
 	}
 	if monitor.cgroupPath != "" {
 		if usage, ok := readCgroupCPU(monitor.cgroupPath); ok {
+			readAt = time.Now()
 			mem := readCgroupMemory(monitor.cgroupPath)
 			oomKills, hasOOM := readCgroupOOM(monitor.cgroupPath)
 			if hasOOM {
@@ -519,14 +543,15 @@ func sampleComponent(monitor *componentMonitor, now time.Time) (mode string, cpu
 				// keep direct update too
 				monitor.peakRSS = mem
 			}
-			return "cgroup", usage, mem, oom, restarted
+			return "cgroup", usage, mem, oom, restarted, readAt
 		}
 	}
-	ticks, rssSum, ok := collectProcTree(alive)
+	cpuValue, mode, rssSum, ok := collectProcTree(alive)
+	readAt = time.Now()
 	if !ok && len(alive) == 0 {
-		return "", 0, 0, false, true
+		return "", 0, 0, false, true, readAt
 	}
-	return "proc", ticks, rssSum, false, restarted
+	return mode, cpuValue, rssSum, false, restarted, readAt
 }
 
 func readDockerCgroupPath(pid int) string {
@@ -621,48 +646,99 @@ type procInfo struct {
 	rss   uint64
 }
 
-func collectProcTree(roots []int) (uint64, uint64, bool) {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return 0, 0, false
-	}
-	procs := make(map[int]procInfo)
-	children := make(map[int][]int)
-	for _, entry := range entries {
-		if !entry.IsDir() {
+func collectProcTree(roots []int) (cpu uint64, mode string, rssTotal uint64, ok bool) {
+	var totalTicks, totalNanos, totalRSS uint64
+	allNanos := true
+	visited := make(map[int]bool)
+	queue := append([]int(nil), roots...)
+	anyAlive := false
+	for len(queue) > 0 {
+		pid := queue[0]
+		queue = queue[1:]
+		if pid <= 0 || visited[pid] {
 			continue
 		}
-		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || pid <= 0 {
-			continue
-		}
+		visited[pid] = true
 		info, ok := readProcInfo(pid)
 		if !ok {
 			continue
 		}
-		procs[pid] = info
-		children[info.ppid] = append(children[info.ppid], pid)
-	}
-	var totalTicks, totalRSS uint64
-	visited := make(map[int]bool)
-	var walk func(pid int)
-	walk = func(pid int) {
-		if visited[pid] {
-			return
+		anyAlive = true
+		totalTicks += info.ticks
+		totalRSS += info.rss
+		if nanos, ok := readProcCPUNs(pid); ok {
+			totalNanos += nanos
+		} else {
+			allNanos = false
 		}
-		visited[pid] = true
-		if info, ok := procs[pid]; ok {
-			totalTicks += info.ticks
-			totalRSS += info.rss
+		// Read the children of every thread in the thread group: os/exec may
+		// fork from a non-leader Go runtime thread, so only the leader's
+		// children file would miss spawned helpers. Scanning task entries is
+		// still bounded to the monitored process tree instead of all /proc.
+		threads, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
+		if err != nil {
+			continue
 		}
-		for _, child := range children[pid] {
-			walk(child)
+		for _, thread := range threads {
+			if !thread.IsDir() {
+				continue
+			}
+			childrenData, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/children", pid, thread.Name()))
+			if err != nil {
+				continue
+			}
+			for _, field := range strings.Fields(string(childrenData)) {
+				child, err := strconv.Atoi(field)
+				if err == nil && child > 0 && !visited[child] {
+					queue = append(queue, child)
+				}
+			}
 		}
 	}
-	for _, root := range roots {
-		walk(root)
+	if !anyAlive {
+		return 0, "", 0, false
 	}
-	return totalTicks, totalRSS, len(visited) > 0
+	if allNanos {
+		return totalNanos, "proc_ns", totalRSS, true
+	}
+	return totalTicks, "proc", totalRSS, true
+}
+
+// readProcCPUNs sums the nanosecond scheduler runtime of every thread in one
+// process. /proc/<pid>/stat reports user+system time in 10 ms jiffies, which
+// can over-report a four-core or two-core component at a 500 ms sample by
+// ~1-2% at the budget boundary; schedstat is high-resolution and avoids that
+// quantization false positive.
+func readProcCPUNs(pid int) (uint64, bool) {
+	tasks, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
+	if err != nil || len(tasks) == 0 {
+		return 0, false
+	}
+	var total uint64
+	read := 0
+	for _, task := range tasks {
+		if !task.IsDir() {
+			continue
+		}
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/schedstat", pid, task.Name()))
+		if err != nil {
+			continue
+		}
+		fields := strings.Fields(string(data))
+		if len(fields) == 0 {
+			continue
+		}
+		nanos, err := strconv.ParseUint(fields[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		total += nanos
+		read++
+	}
+	if read == 0 {
+		return 0, false
+	}
+	return total, true
 }
 
 func readProcInfo(pid int) (procInfo, bool) {

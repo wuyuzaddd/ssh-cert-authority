@@ -1,9 +1,12 @@
 package audit
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -246,7 +249,28 @@ var (
 	contractPayloadKeySet       = keySet(contractPayloadKeys)
 	v14ContractPayloadKeySet    = keySet(v14ContractPayloadKeys)
 	legacyContractPayloadKeySet = keySet(legacyContractPayloadKeys)
+
+	sortedContractPayloadKeys       = sortedUTF16Keys(contractPayloadKeys)
+	sortedV14ContractPayloadKeys    = sortedUTF16Keys(v14ContractPayloadKeys)
+	sortedLegacyContractPayloadKeys = sortedUTF16Keys(legacyContractPayloadKeys)
 )
+
+func sortedUTF16Keys(keys []string) []string {
+	out := append([]string(nil), keys...)
+	slices.SortFunc(out, compareUTF16)
+	return out
+}
+
+func sortedKeysForProjectionVersion(version int) []string {
+	switch version {
+	case ProjectionVersionLegacy:
+		return sortedLegacyContractPayloadKeys
+	case ProjectionVersionV14:
+		return sortedV14ContractPayloadKeys
+	default:
+		return sortedContractPayloadKeys
+	}
+}
 
 // NormalizeProjectionVersion resolves the zero-value default to the current
 // projection and rejects unknown versions fail closed.
@@ -270,11 +294,248 @@ func ContractPayloadKeys() []string {
 	return keys
 }
 
+// PreparedEvent is a projected audit event whose payload has already been
+// decoded and validated. The append hot path prepares it before taking the
+// audit_chain row lock, then derives the record hash under the lock without
+// decoding the projected JSON again. Its hash and marshalled bytes are
+// identical to ProjectEvent followed by RecordHash.
+type PreparedEvent struct {
+	projected       map[string]any
+	preimage        []byte
+	prevValueOffset int
+	// jsonBytes is set by the fast batch parser, which already holds the
+	// canonical event bytes and does not need to retain a projected map.
+	jsonBytes []byte
+}
+
+const prevHashPlaceholder = "0000000000000000000000000000000000000000000000000000000000000000"
+
+// PrepareEvent flattens and validates one internal outbox record into its
+// contract AuditEvent projection without encoding it yet. It also canonicalizes
+// the hash preimage template once with a fixed-width Prev_Record_Hash
+// placeholder, so the append hot path only has to splice the predecessor hash
+// and SHA-256 it while holding the single audit_chain row lock.
+func PrepareEvent(event Event) (*PreparedEvent, error) {
+	version, err := NormalizeProjectionVersion(event.ProjectionVersion)
+	if err != nil {
+		return nil, fmt.Errorf("project audit event %s: %w", event.EventID, err)
+	}
+	projected, err := projectEventValue(event)
+	if err != nil {
+		return nil, err
+	}
+	object := make(map[string]any, len(projected)+1)
+	for key, value := range projected {
+		if key == "Record_Hash" {
+			continue
+		}
+		object[key] = value
+	}
+	object["Prev_Record_Hash"] = prevHashPlaceholder
+	preimage, err := canonicalizeMapWithSortedKeys(object, sortedKeysForProjectionVersion(version))
+	if err != nil {
+		return nil, fmt.Errorf("canonicalize audit record preimage: %w", err)
+	}
+	return preparedFromParts(projected, preimage), nil
+}
+
+func preparedFromParts(projected map[string]any, preimage []byte) *PreparedEvent {
+	prepared := &PreparedEvent{projected: projected, preimage: preimage}
+	needle := []byte(`"Prev_Record_Hash":"`)
+	if index := bytes.Index(preimage, needle); index >= 0 {
+		offset := index + len(needle)
+		if offset+len(prevHashPlaceholder) < len(preimage) &&
+			bytes.Equal(preimage[offset:offset+len(prevHashPlaceholder)], []byte(prevHashPlaceholder)) {
+			prepared.prevValueOffset = offset
+		}
+	}
+	return prepared
+}
+
+// ValidateEventForStorage validates the projection inputs without building the
+// canonical hash preimage. The deferred chain linker builds the preimage later.
+func ValidateEventForStorage(event Event) error {
+	_, err := projectEventValue(event)
+	return err
+}
+
+// canonicalizeEventObjectWithPrev writes the record-hash preimage for an
+// already-decoded projected event without cloning/sorting the map. It omits
+// Record_Hash and substitutes prev at Prev_Record_Hash. Unknown keys fall back
+// to the generic clone+canonicalize path so strict behavior is preserved.
+func canonicalizeEventObjectWithPrev(object map[string]any, prev string) ([]byte, error) {
+	if object == nil {
+		return nil, fmt.Errorf("projected audit event is not a JSON object")
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(object)*32 + 128)
+	buf.WriteByte('{')
+	written := 0
+	for _, key := range sortedContractPayloadKeys {
+		if key == "Record_Hash" {
+			continue
+		}
+		var value any
+		if key == "Prev_Record_Hash" {
+			value = prev
+		} else {
+			var ok bool
+			value, ok = object[key]
+			if !ok {
+				continue
+			}
+		}
+		if written > 0 {
+			buf.WriteByte(',')
+		}
+		writeCanonicalString(&buf, key)
+		buf.WriteByte(':')
+		if err := writeCanonicalValue(&buf, value); err != nil {
+			return nil, fmt.Errorf("canonicalize audit record preimage: %w", err)
+		}
+		written++
+	}
+	expected := len(object)
+	if _, ok := object["Record_Hash"]; ok {
+		expected--
+	}
+	if _, ok := object["Prev_Record_Hash"]; !ok {
+		expected++
+	}
+	if written != expected {
+		// Unknown key present: preserve the generic path's exact semantics.
+		preimageObject := make(map[string]any, len(object)+1)
+		for key, value := range object {
+			if key == "Record_Hash" {
+				continue
+			}
+			preimageObject[key] = value
+		}
+		preimageObject["Prev_Record_Hash"] = prev
+		buf.Reset()
+		if err := writeCanonicalValue(&buf, preimageObject); err != nil {
+			return nil, fmt.Errorf("canonicalize audit record preimage: %w", err)
+		}
+		return buf.Bytes(), nil
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
+// EventProjectionCache reuses timestamp parsing across a batch of events while
+// projecting them and computing their membership identities. One export file or
+// signed batch normally shares a few timestamp strings across all its events.
+type EventProjectionCache struct {
+	timestamps timestampParseCache
+}
+
+// NewEventProjectionCache allocates a per-batch projection cache.
+func NewEventProjectionCache() *EventProjectionCache {
+	return &EventProjectionCache{timestamps: make(timestampParseCache, 4)}
+}
+
+// ProjectEventWithIdentity returns the projected event JSON, its normalized
+// membership identity, and its EventID in one projection pass. The results are
+// identical to ProjectEvent followed by ExportEventIdentity.
+func (c *EventProjectionCache) ProjectEventWithIdentity(event Event) ([]byte, []byte, string, error) {
+	projected, err := projectEventValue(event)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	encoded, err := json.Marshal(projected)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("encode projected audit event %s: %w", event.EventID, err)
+	}
+	identity, eventID, err := eventMembershipIdentityCached(projected, "event", c.timestamps)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("normalize audit event %s: %w", event.EventID, err)
+	}
+	if eventID == "" {
+		eventID = event.EventID
+	}
+	return encoded, identity, eventID, nil
+}
+
+// JSON encodes the projected event exactly like ProjectEvent.
+func (p *PreparedEvent) JSON() ([]byte, error) {
+	if p == nil {
+		return nil, fmt.Errorf("prepared audit event is not initialized")
+	}
+	if p.projected == nil {
+		if len(p.jsonBytes) == 0 {
+			return nil, fmt.Errorf("prepared audit event is not initialized")
+		}
+		return append([]byte(nil), p.jsonBytes...), nil
+	}
+	return json.Marshal(p.projected)
+}
+
+// RecordHash computes the S7 record hash for this projected event and prev
+// without a JSON decode round trip. Valid chain predecessors are 64 lowercase
+// hex characters; other inputs fall back to the full canonicalization path.
+func (p *PreparedEvent) RecordHash(prev string) (string, error) {
+	if p == nil || (p.projected == nil && len(p.preimage) == 0) {
+		return "", fmt.Errorf("prepared audit event is not initialized")
+	}
+	if p.prevValueOffset > 0 && isLowerHex64(prev) {
+		buffer := make([]byte, len(p.preimage))
+		copy(buffer, p.preimage)
+		copy(buffer[p.prevValueOffset:], prev)
+		digest := sha256.Sum256(buffer)
+		return hex.EncodeToString(digest[:]), nil
+	}
+	object := make(map[string]any, len(p.projected)+1)
+	for key, value := range p.projected {
+		if key == "Record_Hash" {
+			continue
+		}
+		object[key] = value
+	}
+	object["Prev_Record_Hash"] = prev
+	preimage, err := CanonicalizeValue(object)
+	if err != nil {
+		return "", fmt.Errorf("canonicalize audit record preimage: %w", err)
+	}
+	digest := sha256.Sum256(preimage)
+	return hex.EncodeToString(digest[:]), nil
+}
+
+func isLowerHex64(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		ch := value[i]
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// ProjectEventHash projects one event and computes its chained record hash in
+// one pass. The result is identical to RecordHash(ProjectEvent(event), prev).
+func ProjectEventHash(event Event, prev string) (string, error) {
+	prepared, err := PrepareEvent(event)
+	if err != nil {
+		return "", err
+	}
+	return prepared.RecordHash(prev)
+}
+
 // ProjectEvent flattens one internal outbox record into the contract AuditEvent
 // shape. Envelope fields always come from the Event row (SchemaVersion defaults
 // to SchemaVersion), and payload keys outside the contract allowlist are
 // dropped. The result is canonical JSON suitable for the S7 forwarder.
 func ProjectEvent(event Event) ([]byte, error) {
+	projected, err := projectEventValue(event)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(projected)
+}
+
+func projectEventValue(event Event) (map[string]any, error) {
 	version, err := NormalizeProjectionVersion(event.ProjectionVersion)
 	if err != nil {
 		return nil, fmt.Errorf("project audit event %s: %w", event.EventID, err)
@@ -339,12 +600,7 @@ func ProjectEvent(event Event) ([]byte, error) {
 	// different hash for a record written with nanosecond clock precision.
 	projected["EventTime"] = event.EventTime.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 	projected["RecordedAt"] = event.RecordedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
-
-	encoded, err := json.Marshal(projected)
-	if err != nil {
-		return nil, fmt.Errorf("encode projected audit event %s: %w", event.EventID, err)
-	}
-	return encoded, nil
+	return projected, nil
 }
 
 // signedIdentifier resolves one UUID envelope field. A device signs its payload

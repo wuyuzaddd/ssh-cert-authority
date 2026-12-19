@@ -61,10 +61,11 @@ type Result struct {
 
 // Exporter claims PENDING units and writes them to immutable JSONL files.
 type Exporter struct {
-	repo  domain.Repository
-	cfg   Config
-	now   func() time.Time
-	write func(dir, name string, encode func(io.Writer) error) (string, string, bool, error)
+	repo           domain.Repository
+	cfg            Config
+	now            func() time.Time
+	write          func(dir, name string, encode func(io.Writer) error) (string, string, bool, error)
+	upsertManifest func(dir string, entries []ManifestEntry) error
 }
 
 // NewExporter builds an exporter. A zero Limit means 1000 events per CA file.
@@ -79,10 +80,11 @@ func NewExporter(repo domain.Repository, cfg Config) *Exporter {
 		cfg.MaxClaims = 1000
 	}
 	return &Exporter{
-		repo:  repo,
-		cfg:   cfg,
-		now:   func() time.Time { return time.Now().UTC() },
-		write: writeExportFile,
+		repo:           repo,
+		cfg:            cfg,
+		now:            func() time.Time { return time.Now().UTC() },
+		write:          writeExportFile,
+		upsertManifest: upsertExportEntries,
 	}
 }
 
@@ -105,53 +107,182 @@ func (e *Exporter) ExportPending(ctx context.Context) (Result, error) {
 		return result, fmt.Errorf("create WORM export directory: %w", err)
 	}
 
-	for claim := 0; claim < e.cfg.MaxClaims; claim++ {
-		now := e.now().UTC()
+	type claimAfterRepository interface {
+		ClaimPendingAuditExportAfter(context.Context, time.Time, int, int64) (*domain.AuditExportClaim, error)
+	}
+	const unitsPerTx = 64
+	claims := 0
+	// The cursor only lives for this call: a later ExportPending call rescans
+	// from the start so rows reset to PENDING or adopted after a crash are
+	// still seen. Within one drain it skips the already-published prefix.
+	cursor := int64(0)
+	hadFailure := false
+	for claims < e.cfg.MaxClaims {
+		limit := unitsPerTx
+		if remaining := e.cfg.MaxClaims - claims; remaining < limit {
+			limit = remaining
+		}
 		var (
-			claimed bool
-			unit    Result
+			units       []Result
+			stop        bool
+			priorCursor = cursor
 		)
 		err := e.repo.WithTx(ctx, func(repo domain.Repository) error {
-			pending, err := repo.ClaimPendingAuditExport(ctx, now, e.cfg.Limit)
-			if err != nil {
-				return err
-			}
-			if pending.IsZero() {
+			_, supportsAfter := repo.(claimAfterRepository)
+			var pending []pendingExport
+			publishPending := func() error {
+				if len(pending) == 0 {
+					return nil
+				}
+				entries := make([]ManifestEntry, len(pending))
+				for i := range pending {
+					entries[i] = pending[i].entry
+				}
+				// Manifest entries must be durable BEFORE any row is marked
+				// PUBLISHED. A crash after publish can therefore never leave an
+				// immutable file missing from manifest.jsonl.
+				if err := e.upsertManifest(e.cfg.Directory, entries); err != nil {
+					e.discardUnpublishedFiles(pending)
+					return fmt.Errorf("flush export manifest: %w", err)
+				}
+				for _, item := range pending {
+					if err := repo.MarkAuditExportPublished(ctx, item.claim.EventIDs(), item.now); err != nil {
+						return err
+					}
+					units = append(units, item.result)
+				}
+				pending = nil
 				return nil
 			}
-			claimed = true
-			unit, err = e.exportUnit(ctx, repo, pending, now)
-			return err
+
+			claimedInTx := 0
+			for claimedInTx < limit {
+				now := e.now().UTC()
+				var (
+					claim *domain.AuditExportClaim
+					err   error
+				)
+				if afterRepo, ok := repo.(claimAfterRepository); ok {
+					claim, err = afterRepo.ClaimPendingAuditExportAfter(ctx, now, e.cfg.Limit, cursor)
+				} else {
+					claim, err = repo.ClaimPendingAuditExport(ctx, now, e.cfg.Limit)
+				}
+				if err != nil {
+					return err
+				}
+				if claim.IsZero() {
+					stop = true
+					break
+				}
+				claimedInTx++
+				item, unit, nextCursor, err := e.exportUnit(ctx, repo, claim, now)
+				if err != nil {
+					return err
+				}
+				if nextCursor > cursor {
+					cursor = nextCursor
+				}
+				if item != nil {
+					pending = append(pending, *item)
+					if !supportsAfter {
+						// Repositories without the after-cursor cannot skip
+						// not-yet-published rows inside this transaction, so
+						// publish this unit before claiming the next one.
+						if err := publishPending(); err != nil {
+							return err
+						}
+					}
+				} else {
+					units = append(units, unit)
+				}
+			}
+			return publishPending()
 		})
 		if err != nil {
+			cursor = priorCursor
 			return result, err
 		}
-		result.Exported += unit.Exported
-		result.Failed += unit.Failed
-		result.Files += unit.Files
-		if unit.Path != "" {
-			result.Path = unit.Path
-		}
-		if unit.Checksum != "" {
-			result.Checksum = unit.Checksum
-		}
-		if unit.Err != "" {
-			result.Err = unit.Err
-		}
-		if !claimed {
+		if len(units) == 0 {
 			break
 		}
+		claims += len(units)
+		for _, unit := range units {
+			result.Exported += unit.Exported
+			result.Failed += unit.Failed
+			result.Files += unit.Files
+			if unit.Failed > 0 {
+				hadFailure = true
+			}
+			if unit.Path != "" {
+				result.Path = unit.Path
+			}
+			if unit.Checksum != "" {
+				result.Checksum = unit.Checksum
+			}
+			if unit.Err != "" {
+				result.Err = unit.Err
+			}
+		}
+		if stop {
+			break
+		}
+	}
+	if hadFailure {
+		cursor = 0
 	}
 	return result, nil
 }
 
+// pendingExport is a written unit whose manifest entry was not yet flushed or
+// whose rows are not yet PUBLISHED.
+type pendingExport struct {
+	claim  *domain.AuditExportClaim
+	result Result
+	entry  ManifestEntry
+	now    time.Time
+}
+
+// discardUnpublishedFiles removes unpublished files when the manifest flush
+// fails, so the export directory remains verifiable without orphan shards.
+// Files already listed in the durable manifest are kept.
+func (e *Exporter) discardUnpublishedFiles(pending []pendingExport) {
+	manifest, err := LoadManifest(e.cfg.Directory)
+	if err != nil {
+		return
+	}
+	listed := make(map[string]struct{}, len(manifest.Entries))
+	for _, entry := range manifest.Entries {
+		listed[entry.FileName] = struct{}{}
+	}
+	removed := false
+	for _, item := range pending {
+		if _, ok := listed[item.entry.FileName]; ok {
+			continue
+		}
+		path := filepath.Join(e.cfg.Directory, item.entry.FileName)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		_ = os.Remove(path + ".sha256")
+		removed = true
+	}
+	if removed {
+		_ = syncDir(e.cfg.Directory)
+	}
+}
+
 // exportUnit writes one claimed unit to its file and marks exactly those rows
 // PUBLISHED. Any failure before the publish leaves the rows retryable.
-func (e *Exporter) exportUnit(ctx context.Context, repo domain.Repository, claim *domain.AuditExportClaim, now time.Time) (Result, error) {
+func (e *Exporter) exportUnit(ctx context.Context, repo domain.Repository, claim *domain.AuditExportClaim, now time.Time) (*pendingExport, Result, int64, error) {
+	lastSeq := int64(0)
+	if len(claim.Events) > 0 {
+		lastSeq = claim.Events[len(claim.Events)-1].ChainSeq
+	}
 	if claim.Problem != "" {
 		// The unit cannot become one complete file. Leave it retryable with the
 		// reason visible instead of writing a partial batch.
-		return e.failUnit(ctx, repo, claim, now, errors.New(claim.Problem))
+		unit, err := e.failUnit(ctx, repo, claim, now, errors.New(claim.Problem))
+		return nil, unit, lastSeq, err
 	}
 	fileName := exportFileName(claim)
 	finalPath := filepath.Join(e.cfg.Directory, fileName)
@@ -162,16 +293,22 @@ func (e *Exporter) exportUnit(ctx context.Context, repo domain.Repository, claim
 	if existing, err := readExportHeader(finalPath); err == nil {
 		shrunk, shrinkErr := shrinkClaim(claim, existing)
 		if shrinkErr != nil {
-			return e.failUnit(ctx, repo, claim, now, shrinkErr)
+			unit, err := e.failUnit(ctx, repo, claim, now, shrinkErr)
+			return nil, unit, lastSeq, err
 		}
 		claim = shrunk
+		if len(claim.Events) > 0 {
+			lastSeq = claim.Events[len(claim.Events)-1].ChainSeq
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return e.failUnit(ctx, repo, claim, now, err)
+		unit, err := e.failUnit(ctx, repo, claim, now, err)
+		return nil, unit, lastSeq, err
 	}
 
-	header, err := exportHeader(claim)
+	header, projectedRecords, err := exportHeaderWithProjected(claim)
 	if err != nil {
-		return e.failUnit(ctx, repo, claim, now, err)
+		unit, err := e.failUnit(ctx, repo, claim, now, err)
+		return nil, unit, lastSeq, err
 	}
 	encode := func(writer io.Writer) error {
 		line, err := audit.EncodeExportHeader(header)
@@ -181,14 +318,12 @@ func (e *Exporter) exportUnit(ctx context.Context, repo domain.Repository, claim
 		if _, err := writer.Write(line); err != nil {
 			return fmt.Errorf("write WORM header: %w", err)
 		}
-		for _, event := range claim.Events {
-			projected, err := audit.ProjectEvent(event)
-			if err != nil {
-				return fmt.Errorf("project audit event %s: %w", event.EventID, err)
-			}
-			record, err := audit.EncodeExportRecord(audit.ExportRecord{
+		var recordBuf []byte
+		for i, event := range claim.Events {
+			recordBuf = recordBuf[:0]
+			recordBuf, err = audit.AppendExportRecord(recordBuf, audit.ExportRecord{
 				RecordType:     audit.ExportRecordTypeEvent,
-				Event:          projected,
+				Event:          projectedRecords[i],
 				ChainSeq:       event.ChainSeq,
 				PrevRecordHash: event.PrevRecordHash,
 				RecordHash:     event.RecordHash,
@@ -197,7 +332,7 @@ func (e *Exporter) exportUnit(ctx context.Context, repo domain.Repository, claim
 			if err != nil {
 				return err
 			}
-			if _, err := writer.Write(record); err != nil {
+			if _, err := writer.Write(recordBuf); err != nil {
 				return fmt.Errorf("write WORM record %s: %w", event.EventID, err)
 			}
 		}
@@ -206,26 +341,25 @@ func (e *Exporter) exportUnit(ctx context.Context, repo domain.Repository, claim
 
 	path, checksum, _, err := e.write(e.cfg.Directory, fileName, encode)
 	if err != nil {
-		return e.failUnit(ctx, repo, claim, now, err)
+		unit, err := e.failUnit(ctx, repo, claim, now, err)
+		return nil, unit, lastSeq, err
 	}
 
-	// The manifest is a whole-file rewrite. Serialize the load-modify-save with
-	// every other exporter and PurgeFiles through the shared directory lock, or
-	// a concurrent purge could drop this entry.
-	if err := recordExportEntry(e.cfg.Directory, EntryFromHeader(fileName, checksum, header)); err != nil {
-		return e.failUnit(ctx, repo, claim, now, err)
-	}
-
-	// Only this unit's rows are published: a batch is never partially visible.
-	if err := repo.MarkAuditExportPublished(ctx, claim.EventIDs(), now); err != nil {
-		return Result{}, err
-	}
-	return Result{
-		Exported: len(claim.Events),
-		Files:    1,
-		Path:     path,
-		Checksum: checksum,
-	}, nil
+	// The file is immutable and synced, but the unit is not published until the
+	// caller has durably flushed this manifest entry. PublishPending in
+	// ExportPending batches the manifest upsert across claims in one transaction
+	// and only then marks the rows PUBLISHED.
+	return &pendingExport{
+		claim: claim,
+		result: Result{
+			Exported: len(claim.Events),
+			Files:    1,
+			Path:     path,
+			Checksum: checksum,
+		},
+		entry: EntryFromHeader(fileName, checksum, header),
+		now:   now,
+	}, Result{}, lastSeq, nil
 }
 
 func (e *Exporter) failUnit(ctx context.Context, repo domain.Repository, claim *domain.AuditExportClaim, now time.Time, cause error) (Result, error) {
@@ -249,8 +383,13 @@ func exportFileName(claim *domain.AuditExportClaim) string {
 // wall clock: a retried export of the same rows must be byte-identical, which is
 // what lets the exporter adopt an already written file by checksum.
 func exportHeader(claim *domain.AuditExportClaim) (audit.ExportHeader, error) {
+	header, _, err := exportHeaderWithProjected(claim)
+	return header, err
+}
+
+func exportHeaderWithProjected(claim *domain.AuditExportClaim) (audit.ExportHeader, [][]byte, error) {
 	if claim.IsZero() {
-		return audit.ExportHeader{}, errors.New("audit export claim is empty")
+		return audit.ExportHeader{}, nil, errors.New("audit export claim is empty")
 	}
 	events := claim.Events
 	header := audit.ExportHeader{
@@ -263,58 +402,66 @@ func exportHeader(claim *domain.AuditExportClaim) (audit.ExportHeader, error) {
 	}
 	for i := 1; i < len(events); i++ {
 		if events[i].ChainSeq != events[i-1].ChainSeq+1 {
-			return audit.ExportHeader{}, fmt.Errorf("audit export unit is not contiguous: chain_seq %d follows %d",
+			return audit.ExportHeader{}, nil, fmt.Errorf("audit export unit is not contiguous: chain_seq %d follows %d",
 				events[i].ChainSeq, events[i-1].ChainSeq)
 		}
 		if events[i].PrevRecordHash != events[i-1].RecordHash {
-			return audit.ExportHeader{}, fmt.Errorf("audit chain break at chain_seq %d: prev_record_hash %s, want %s",
+			return audit.ExportHeader{}, nil, fmt.Errorf("audit chain break at chain_seq %d: prev_record_hash %s, want %s",
 				events[i].ChainSeq, events[i].PrevRecordHash, events[i-1].RecordHash)
 		}
 	}
 	if claim.Batch == nil {
 		for _, event := range events {
 			if event.BatchID != "" {
-				return audit.ExportHeader{}, fmt.Errorf(
+				return audit.ExportHeader{}, nil, fmt.Errorf(
 					"CA export unit contains batch event %s; a batch must keep its own file", event.EventID)
 			}
 		}
 		header.RecordType = audit.ExportRecordTypeAnchorHeader
 		header.Source = audit.ExportSourceCA
-		return header, nil
+		projected := make([][]byte, len(events))
+		for i, event := range events {
+			p, err := audit.ProjectEvent(event)
+			if err != nil {
+				return audit.ExportHeader{}, nil, fmt.Errorf("project audit event %s: %w", event.EventID, err)
+			}
+			projected[i] = p
+		}
+		return header, projected, nil
 	}
 
 	if claim.Batch.BatchID == "" {
-		return audit.ExportHeader{}, errors.New("audit export claim has a batch without a batch_id")
+		return audit.ExportHeader{}, nil, errors.New("audit export claim has a batch without a batch_id")
 	}
 	for _, event := range events {
 		if !audit.SameUUIDValue(event.BatchID, claim.Batch.BatchID) {
-			return audit.ExportHeader{}, fmt.Errorf("audit batch %s contains event %s of batch %q",
+			return audit.ExportHeader{}, nil, fmt.Errorf("audit batch %s contains event %s of batch %q",
 				claim.Batch.BatchID, event.EventID, event.BatchID)
 		}
 	}
 	var signature audit.BatchSignature
 	if len(claim.Batch.Signature) == 0 {
-		return audit.ExportHeader{}, fmt.Errorf("audit batch %s has no stored signature", claim.Batch.BatchID)
+		return audit.ExportHeader{}, nil, fmt.Errorf("audit batch %s has no stored signature", claim.Batch.BatchID)
 	}
 	if err := json.Unmarshal(claim.Batch.Signature, &signature); err != nil {
-		return audit.ExportHeader{}, fmt.Errorf("decode batch signature %s: %w", claim.Batch.BatchID, err)
+		return audit.ExportHeader{}, nil, fmt.Errorf("decode batch signature %s: %w", claim.Batch.BatchID, err)
 	}
 	// Never write an immutable file whose header could not verify: a mismatch
 	// here means the stored batch provenance is corrupt, so the unit stays
 	// retryable instead of becoming poison in the WORM store.
 	canonicalHash := audit.SHA256Hex(claim.Batch.CanonicalBytes)
 	if claim.Batch.BatchHash != canonicalHash {
-		return audit.ExportHeader{}, fmt.Errorf(
+		return audit.ExportHeader{}, nil, fmt.Errorf(
 			"audit batch %s batch_hash %s does not match its canonical bytes (%s)",
 			claim.Batch.BatchID, claim.Batch.BatchHash, canonicalHash)
 	}
 	if signature.BatchHash != canonicalHash {
-		return audit.ExportHeader{}, fmt.Errorf(
+		return audit.ExportHeader{}, nil, fmt.Errorf(
 			"audit batch %s signature.batch_hash %s does not match its canonical bytes (%s)",
 			claim.Batch.BatchID, signature.BatchHash, canonicalHash)
 	}
 	if !audit.SameUUIDValue(signature.KeyID, claim.Batch.DeviceUUID) {
-		return audit.ExportHeader{}, fmt.Errorf(
+		return audit.ExportHeader{}, nil, fmt.Errorf(
 			"audit batch %s signature.key_id %s does not match device_uuid %s",
 			claim.Batch.BatchID, signature.KeyID, claim.Batch.DeviceUUID)
 	}
@@ -324,13 +471,13 @@ func exportHeader(claim *domain.AuditExportClaim) (audit.ExportHeader, error) {
 	// would reject it forever, and the missing rows would look exported.
 	membership, err := audit.ParseBatchMembership(claim.Batch.CanonicalBytes)
 	if err != nil {
-		return audit.ExportHeader{}, fmt.Errorf(
+		return audit.ExportHeader{}, nil, fmt.Errorf(
 			"audit batch %s signed canonical payload is not a valid batch: %w",
 			claim.Batch.BatchID, err)
 	}
 	if !audit.SameUUIDValue(membership.BatchID, claim.Batch.BatchID) ||
 		!audit.SameUUIDValue(membership.DeviceUUID, claim.Batch.DeviceUUID) {
-		return audit.ExportHeader{}, fmt.Errorf(
+		return audit.ExportHeader{}, nil, fmt.Errorf(
 			"audit batch %s signed canonical payload names batch %q device %q",
 			claim.Batch.BatchID, membership.BatchID, membership.DeviceUUID)
 	}
@@ -338,17 +485,17 @@ func exportHeader(claim *domain.AuditExportClaim) (audit.ExportHeader, error) {
 	if len(claim.Batch.Receipt) > 0 {
 		var receipt domain.AuditBatchReceipt
 		if err := json.Unmarshal(claim.Batch.Receipt, &receipt); err != nil {
-			return audit.ExportHeader{}, fmt.Errorf(
+			return audit.ExportHeader{}, nil, fmt.Errorf(
 				"audit batch %s stored receipt is invalid: %w", claim.Batch.BatchID, err)
 		}
 		if receipt.Accepted != len(events) {
-			return audit.ExportHeader{}, fmt.Errorf(
+			return audit.ExportHeader{}, nil, fmt.Errorf(
 				"audit batch %s stored receipt accepted %d events, claim has %d; refusing to write a partial batch",
 				claim.Batch.BatchID, receipt.Accepted, len(events))
 		}
 		for _, rejection := range receipt.Rejected {
 			if rejection.Code != "VALIDATION_FAILED" {
-				return audit.ExportHeader{}, fmt.Errorf(
+				return audit.ExportHeader{}, nil, fmt.Errorf(
 					"audit batch %s receipt rejects event %s with code %q, want VALIDATION_FAILED",
 					claim.Batch.BatchID, rejection.EventID, rejection.Code)
 			}
@@ -356,29 +503,25 @@ func exportHeader(claim *domain.AuditExportClaim) (audit.ExportHeader, error) {
 		}
 	}
 	if header.EventCount != len(events) {
-		return audit.ExportHeader{}, fmt.Errorf(
+		return audit.ExportHeader{}, nil, fmt.Errorf(
 			"audit batch %s event_count is %d, claim has %d events; refusing to write a partial batch",
 			claim.Batch.BatchID, header.EventCount, len(events))
 	}
 	exportedIDs := make([]string, 0, len(events))
 	exportedIdentities := make([][]byte, 0, len(events))
-	for _, event := range events {
-		projected, err := audit.ProjectEvent(event)
+	projectedRecords := make([][]byte, len(events))
+	projectionCache := audit.NewEventProjectionCache()
+	for i, event := range events {
+		projected, identity, eventID, err := projectionCache.ProjectEventWithIdentity(event)
 		if err != nil {
-			return audit.ExportHeader{}, fmt.Errorf("project audit event %s: %w", event.EventID, err)
+			return audit.ExportHeader{}, nil, err
 		}
-		identity, eventID, err := audit.ExportEventIdentity(projected)
-		if err != nil {
-			return audit.ExportHeader{}, fmt.Errorf("normalize audit event %s: %w", event.EventID, err)
-		}
-		if eventID == "" {
-			eventID = event.EventID
-		}
+		projectedRecords[i] = projected
 		exportedIDs = append(exportedIDs, eventID)
 		exportedIdentities = append(exportedIdentities, identity)
 	}
 	if err := membership.ValidateExportMembership(rejectedIDs, exportedIDs, exportedIdentities); err != nil {
-		return audit.ExportHeader{}, fmt.Errorf(
+		return audit.ExportHeader{}, nil, fmt.Errorf(
 			"audit batch %s rejected/accepted membership is invalid: %w", claim.Batch.BatchID, err)
 	}
 	header.RecordType = audit.ExportRecordTypeBatchHeader
@@ -394,7 +537,7 @@ func exportHeader(claim *domain.AuditExportClaim) (audit.ExportHeader, error) {
 	header.CanonicalBytes = base64.StdEncoding.EncodeToString(claim.Batch.CanonicalBytes)
 	header.Signature = &signature
 	header.ReceivedAt = claim.Batch.ReceivedAt.UTC().Format(time.RFC3339Nano)
-	return header, nil
+	return header, projectedRecords, nil
 }
 
 // shrinkClaim narrows a claim to the chain range an already existing immutable
