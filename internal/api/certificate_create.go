@@ -16,9 +16,36 @@ import (
 )
 
 func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts CertificateOptions) {
-	device, ok := requireDevice(w, r, opts)
-	if !ok {
-		return
+	var (
+		device     *domain.Device
+		subject    *domain.Subject
+		subjectErr error
+	)
+	if auth, ok := opts.Devices.(DeviceSubjectAuthenticator); ok {
+		token, fingerprint, ok := requireBearerMTLS(w, r, opts, "a device token is required")
+		if !ok {
+			return
+		}
+		var err error
+		device, subject, err = auth.AuthenticateDeviceWithSubject(r.Context(), token, fingerprint)
+		if err != nil {
+			if subject == nil {
+				if device == nil {
+					writeDomainProblem(w, r, err, problemDevice)
+					return
+				}
+				subjectErr = err
+			} else {
+				writeDomainProblem(w, r, err, problemDevice)
+				return
+			}
+		}
+	} else {
+		var ok bool
+		device, ok = requireDevice(w, r, opts)
+		if !ok {
+			return
+		}
 	}
 	idempotencyKey, ok := requireIdempotencyKey(w, r)
 	if !ok {
@@ -72,10 +99,14 @@ func handleCreateCertificate(w http.ResponseWriter, r *http.Request, opts Certif
 	// The authenticated device and its stored Subject are authoritative. A
 	// TransportHop is only a declared hop; it can never stand in for the
 	// Initiator or authenticate the caller.
-	subject, err := opts.Devices.GetSubject(r.Context(), device.SubjectUUID)
-	if err != nil {
-		writeProblem(w, r, http.StatusForbidden, "DEVICE_MISMATCH", "authenticated device has no stored Subject")
-		return
+	if subject == nil {
+		if subjectErr == nil {
+			subject, subjectErr = opts.Devices.GetSubject(r.Context(), device.SubjectUUID)
+		}
+		if subjectErr != nil {
+			writeProblem(w, r, http.StatusForbidden, "DEVICE_MISMATCH", "authenticated device has no stored Subject")
+			return
+		}
 	}
 	if !requestSubjectMatches(body.Audit, subject) {
 		writeProblem(w, r, http.StatusForbidden, "DEVICE_MISMATCH", "Subject_UUID and Subject_Account must match the authenticated device's stored Subject")

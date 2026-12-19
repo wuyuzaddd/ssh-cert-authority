@@ -97,6 +97,12 @@ func newTLSHarnessWithOptions(t *testing.T, rejectRevokedAtHandshake bool) *tlsH
 
 func newTLSHarnessWithDeps(t *testing.T, rejectRevokedAtHandshake bool, deps tlsCertificateDeps) *tlsHarness {
 	t.Helper()
+	return newTLSHarnessWithDepsAndLogger(t, rejectRevokedAtHandshake, deps,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+func newTLSHarnessWithDepsAndLogger(t *testing.T, rejectRevokedAtHandshake bool, deps tlsCertificateDeps, logger *slog.Logger) *tlsHarness {
+	t.Helper()
 	ca, err := deviceca.NewEphemeral()
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +115,9 @@ func newTLSHarnessWithDeps(t *testing.T, rejectRevokedAtHandshake bool, deps tls
 	clock := &testClock{now: time.Now().UTC()}
 	service := domain.NewDeviceService(store, domain.DefaultDeviceConfig(), ca, tokens).WithClock(clock.Now)
 	requests := domain.NewService(store, domain.DefaultConfig()).WithClock(clock.Now)
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	breakGlass := domain.NewBreakGlassService(store, logger).WithClock(clock.Now)
 	adminAuth := func(token string) (string, error) {
 		claims, err := tokens.VerifyAdminToken(token)

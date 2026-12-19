@@ -153,6 +153,7 @@ func t63RequireNoAuditWrite(t *testing.T, store *postgres.Store, ctx context.Con
 
 func t63ChainHead(t *testing.T, store *postgres.Store, ctx context.Context) (int64, string) {
 	t.Helper()
+	t162WaitAuditChainLinked(t, store)
 	var seq int64
 	var hash string
 	if err := store.Pool().QueryRow(ctx,

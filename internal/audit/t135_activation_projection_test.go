@@ -37,6 +37,22 @@ func t135ProjectionEvent(payload string, version int) audit.Event {
 
 const t135ActivationPayload = `{
 	"Subject_UUID": "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+	"Subject_Account": "alice@example.com",
+	"Subject_Type": "HUMAN",
+	"ConnectionMode": "DIRECT",
+	"Initiator_UUID": "c0000000-0000-4000-8000-000000000001",
+	"Initiator_Hostname": "cli-alice",
+	"Initiator_IP": "10.0.0.10",
+	"Target_UUID": "80000000-0000-4000-8000-000000000001",
+	"Target_Hostname": "prod-db",
+	"Target_IP": "10.0.0.20",
+	"App_Context": "ssh",
+	"App_Context_Source": "DECLARED",
+	"Principals": ["alice"],
+	"TTL_Seconds": 300,
+	"Request_Origin": "BREAK_GLASS",
+	"Certificate_Purpose": "BREAK_GLASS_CACHE",
+	"PublicKey_Fingerprint_SHA256": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
 	"Approval_Assertion_Verified": true,
 	"Approval_Authenticated_At": "2026-12-15T08:00:09Z",
 	"Auto_Sign": true,
@@ -186,7 +202,16 @@ func mustProjectV3(t *testing.T, payload string) []byte {
 
 func TestT135ExportPreservesBreakGlassActivationFields(t *testing.T) {
 	at := time.Date(2026, 12, 15, 8, 0, 9, 0, time.UTC)
-	event := t135ProjectionEvent(t135ActivationPayload, audit.ProjectionVersionCurrent)
+	validActivationPayload := strings.Replace(t135ActivationPayload,
+		`"Activation_Result": "SUCCEEDED"`, `"Activation_Result": "FAILED"`, 1)
+	validActivationPayload = strings.Replace(validActivationPayload,
+		`"Auto_Sign": true`, `"Auto_Sign": false`, 1)
+	if validActivationPayload == t135ActivationPayload ||
+		strings.Contains(validActivationPayload, `"Activation_Result": "SUCCEEDED"`) ||
+		strings.Contains(validActivationPayload, `"Auto_Sign": true`) {
+		t.Fatal("test activation payload replacement did not apply")
+	}
+	event := t135ProjectionEvent(validActivationPayload, audit.ProjectionVersionCurrent)
 	event.EventTime = at
 	event.RecordedAt = at
 	event.PrevRecordHash = audit.GenesisHash

@@ -1,0 +1,1234 @@
+# CA load harness and performance acceptance runbook (S13 / T154)
+
+This runbook covers the repeatable CA load harness delivered by
+`wuyuzaddd/ssh-ca-center#173` (T154 / S13-9). The normative thresholds,
+reference environment, fixed workload profile, measurement method and storage
+budgets are owned by the contract repository's
+[`docs/performance-baseline.md`](https://github.com/wuyuzaddd/ssh-ca-center/blob/main/docs/performance-baseline.md)
+at `contract-v1.5.2`, which defines staged S0–S4 profiles (current target S2 =
+50,000 devices; CI profile 50k/batch 500) and local ZFS `/data` evidence with
+no NAS. This document explains how to run and operate the CA implementation.
+T160 (`wuyuzaddd/ssh-ca-center#180`) aligned the harness profile table with
+the contract-v1.5.2 staged S0–S4 profiles (`stage0-5k`, `stage1-20k`,
+`stage2-50k`, `stage3-100k`), the 50k/batch-500 `ci` profile, PR `smoke` and
+the legacy 200k `full` stretch. The measurement-correctness fixes in T160
+(anchored ≥1s rolling CPU windows, measurement-window-only component budgets
+with phase-separated warmup/export/cleanup reporting, decoupled storage
+sampling, bounded open-loop dispatch slots with explicit `dispatch_timeout`
+instead of silent `scheduler_queue_full` drops, endpoint×phase×error-class
+aggregation, and measurement-only audit integrity with separate warmup
+accounting) are implemented, but **staged acceptance execution is still owned
+by T164 and has not yet passed**; report `BaselineContract: contract-v1.5.2`
+records the contract version pin, not a capacity-pass claim. The harness does
+not relax thresholds or change the frozen wire contract.
+
+## Components
+
+- `cmd/ca-loadtest` + `internal/loadtest` — external HTTP/mTLS harness:
+  deterministic dataset seeding per fixed profile (5k/20k/50k/100k/200k/1k;
+  bulk Postgres COPY, streaming, no dump files), pre-seeded pending-approval
+  and status-poll pools, open-loop mixed workload at the fixed profile rate
+  with per-endpoint bounded dispatch slots sized for
+  `ceil(rate * MaxRequestTimeout) + headroom` (exhausted capacity is an
+  explicit `dispatch_timeout` failure, never a silent queue drop),
+  device-signed audit batch uploads (batch size from the profile, ≤500;
+  ledger add at send-time so never-sent dispatch-dropped batches reconcile
+  separately from sent-unaccepted batches), controlled mid-measurement bundle
+  ETag change with 200→304 verification through the external `ca-admin` CLI
+  process (never an in-process domain call), process/cgroup sampling with
+  CPU/RSS counters anchored to their read instant, ≥1 s rolling CPU windows,
+  measurement-window-only component budgets, decoupled storage probe and
+  warmup/post_window/export_verify/cleanup phase reporting, fail-closed
+  sampling errors, endpoint×phase×error-class failure aggregation with bounded
+  per-endpoint+phase samples, streamed WORM export verification (reusing
+  `worm.VerifyDirectoryFromWithKeys` for sidecars/manifest/chain/batch
+  signatures plus exact measurement sent-event/batch membership while warmup
+  and post-window accounting is reported separately), per-round transient-state
+  cleanup/vacuum/checkpoint and local staging removal, deterministic per-round
+  archive manifests, and machine-readable `report.json` output.
+- `scripts/loadtest.sh` — runbook entrypoint. It validates the contract pin,
+  builds the CA binaries, starts an ephemeral local-disk Postgres container and
+  the T148-compatible dev services (`ca-dev-init` runtime secrets/certs,
+  `ca-mock-openbao`, `ca-mock-idp`, `deploy/compose/policy.yaml`), migrates and
+  imports the mock CA public key with `ca-admin`, starts the real `ca-service`
+  process over TLS, runs the harness with `--admin-bin` and per-round log
+  archiving, archives per-round evidence, and cleans up containers/processes/local state
+  on success, failure and interrupt. Local (non-CI) runs default the work and
+  evidence roots to the tuned local volume (`SSHCA_LOADTEST_LOCAL_ROOT`,
+  default `/data/sshca-loadtest`): work under `work/<profile>.XXXXXX` and
+  evidence (report/summary/WORM/sliced logs) under
+  `evidence/<profile>-<stamp>`. Default local setup fails closed with a clear
+  error if `/data` is unavailable or not writable; it never falls back to
+  `/var/tmp` or a NAS mount. CI runs (`GITHUB_ACTIONS=true`/`CI`) keep using
+  runner temp directories and the workspace evidence directory uploaded as an
+  artifact. Explicit `--workdir`/`--evidence-dir` paths are always respected
+  and, if off the tuned local volume, are recorded as warnings in
+  `report.notes`/stdout. The script reuses the T147
+  `ca-admin` bootstrap/CLI path, the T148 `ca-dev-init`/mock service binaries
+  and `deploy/compose/policy.yaml`; it runs the CA/mocks as local binaries
+  (not Compose) so the fixed CPU/memory budgets apply on the 12-core/8 GiB
+  workstation and in CI. The harness still drives the real CA over external
+  HTTPS + mTLS and invokes `ca-admin` as an external process for the controlled
+  bundle change.
+- `.github/workflows/load-harness.yml` — shared reusable workflow used by the
+  smoke and CI-scale callers; it records runner hardware into the evidence
+  directory as well as the machine-readable report.
+- `.github/workflows/load-smoke.yml` — PR CI lightweight smoke (`smoke` profile)
+  on **every push and pull_request** (no path filters) plus the real CA
+  HTTP/mTLS integration E2E/failure-path Go test job; it never silently skips.
+- `.github/workflows/load-baseline.yml` — CI scale profile (`ci`: 50,000
+  devices, 250 req/s, 1,250 audit events/s, batch 500 per contract-v1.5.2
+  §2.2), run on pushes to `main`/`integration/s13`, nightly schedule and manual
+  dispatch; legacy 200k `full` profile is a non-blocking stretch under
+  T158/T164, not a release gate.
+
+The load traffic uses only external HTTPS + mTLS endpoints against a real CA
+process and real Postgres. No internal function micro-benchmark is used as
+performance evidence.
+
+## Fixed profiles and assertions
+
+The process reads the fixed profiles from `internal/loadtest/profile.go`, which
+mirrors `docs/performance-baseline.md` at `contract-v1.5.2`:
+
+| Profile | Devices / subjects / targets | HTTP rate | Warmup / measure | Rounds | Audit | Thresholds / use |
+|---|---|---:|---|---:|---|---|
+| `smoke` | 1,000 / 100 / 100 | 50 req/s | 5 s / 15 s | 1 | 50 events/batch, 100 events/s | §2.3 PR smoke (no §4 p95/throughput gates) |
+| `stage0-5k` | 5,000 / 500 / 250 | 250 req/s | 30 s / 120 s | 1 | 500 events/batch, 1,250 events/s | S0 ≥247.5 req/s / ≥1,237.5 events/s; local `/data` budgets |
+| `stage1-20k` | 20,000 / 2,000 / 1,000 | 500 req/s | 30 s / 120 s | 1 | 500 events/batch, 2,500 events/s | S1 ≥495 req/s / ≥2,475 events/s; local `/data` budgets |
+| `stage2-50k` | 50,000 / 5,000 / 2,500 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | S2 current target ≥990 req/s / ≥4,950 events/s; local `/data` budgets |
+| `stage3-100k` | 100,000 / 10,000 / 5,000 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | S3 only after S2 pass + user confirmation; local `/data` budgets |
+| `ci` | 50,000 / 5,000 / 2,500 | 250 req/s | 30 s / 120 s | 1 | 500 events/batch, 1,250 events/s | §2.2 CI scale ≥247.5 req/s / ≥1,237.5 events/s; PG ≤2 GiB, temp ≤0.5 GiB |
+| `full` | 200,000 / 20,000 / 10,000 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | legacy S4 non-blocking stretch (same §4 thresholds) |
+
+All staged profiles and `ci` use batch size 500 and the §1.2 local/CI
+component budgets (Postgres 4 CPU/3.0 GiB, CA 4 CPU/1.5 GiB, mocks 1 CPU/0.5
+GiB, harness 2 CPU/1.5 GiB); staged S0–S4 local storage budgets are Postgres
+data+WAL ≤4 GiB, temp ≤1 GiB, total local peak ≤5 GiB, free reserve ≥2 GiB.
+The CI profile keeps its §2.2 storage budgets (Postgres data+WAL ≤2 GiB, temp
+≤0.5 GiB; total peak derived as Postgres+temp ≤2.5 GiB, free reserve ≥2 GiB).
+`smoke` keeps its 0.5 GiB local peak budget and component limits.
+
+Audit POST rate = `AuditEventsPerSec / AuditBatchSize`; the remaining
+interactive rate = `HTTPRate - audit POST rate`; the six interactive endpoints
+are split by relative weights `30:30:15:10:10:4` (sum 99) normalized over the
+interactive rate. Derived rates: S0/CI audit 2.5 + 75/75/37.5/25/25/10 req/s;
+S1 audit 5 + 150/150/75/50/50/20; S2/S3/S4/full audit 10 +
+300/300/150/100/100/40; smoke audit 2 + 14.545…/14.545…/7.273…/4.848…/4.848…/1.939…
+(interactive total 48 req/s).
+
+Throughput is legal requests completed **within the measured window** (audit
+batches included) divided by the actual measured-window elapsed seconds
+(`actual_seconds`, measured from the warmup end to the actual window close;
+warmup excluded); audit event throughput is the measurement-window `accepted`
+receipt events divided by that same actual elapsed time. A measured request
+that completes after the fixed window closes is classified `post_window`
+(`metrics.post_window`) and excluded from measured legal/success/latency/
+throughput statistics, so a slow drain cannot pass by keeping the configured
+denominator. `wall_seconds` records the total time including post-window drain,
+and post-window unexpected 5xx responses still fail the round.
+
+### Measurement correctness and report fields (T160)
+
+- **Latency denominator:** interactive/audit latency percentiles are computed
+  over **dispatched measurement-window requests** (legal and failed attempts,
+  including timeout errors) and exclude never-sent `dispatch_timeout`
+  observations, warmup and post-window completions. `metrics.latency_denominator`
+  records this basis. Dispatch lag (`request_flow[].dispatch_lag_max_ms/avg_ms`)
+  is reported separately and noted in diagnostics when ≥1 ms.
+- **Failure aggregation:** `metrics.error_counts[]` is a deterministic
+  endpoint × phase (`warmup`/`measure`/`post_window`) × error-class aggregate
+  using classes `timeout`, `connection`, `dispatch_timeout`, `http_status`,
+  `audit_receipt`, `validation`, `harness_error`. `metrics.request_flow[]`
+  records `offered`, `scheduled`, `sent`, `completed`, `legal`, `failed`,
+  `timeout`, `dispatch_timeout`, `dropped` (always 0 — no silent scheduler
+  drops) and dispatch-lag stats per endpoint × phase. `failure_samples` is
+  bounded at 10 per endpoint+phase so warmup failures cannot starve
+  measurement samples.
+- **Scheduler capacity:** each endpoint gets
+  `ceil(rate * MaxRequestTimeout) + 64` bounded dispatch slots. Arrivals stay
+  open-loop fixed-rate; an arrival waits at most until its own request deadline
+  for a slot. If the service stalls long enough to exhaust the real timeout
+  window, the overflow is counted as `dispatch_timeout` (endpoint/phase/class),
+  fails the round (`DISPATCH_TIMEOUT`), and for audit batches increments
+  `never_sent_dispatch_timeout_*` without a ledger add. No
+  `scheduler_queue_full` silent drop path remains.
+- **Audit accounting:** `audit_integrity.measurement_accounting`,
+  `.warmup_accounting` and `.post_window_accounting` separately track
+  `scheduled_batches/events`, `never_sent_dispatch_timeout_batches/events`,
+  `sent_batches/events`, `receipt_accepted/duplicates/rejected/errors` and
+  `sent_unaccepted_events`. Audit ledger add occurs after batch build and
+  before the HTTP attempt: never-sent dispatch timeouts never enter the ledger,
+  sent-unaccepted batches do (so measurement loss is visible). §4
+  loss/duplicate/rejected/receipt-error and exact export/chain membership
+  assertions apply to the measurement phase only; warmup receipt
+  errors/loss/unaccepted counts are reported separately and do not fail
+  measurement integrity. Warmup and post-window events accepted by the server
+  are still chain/export verified as part of the WORM stream.
+- **Resource sampling:** CPU/RSS counter reads are timestamped at their
+  read-instant midpoint; raw CPU peaks (`raw_peak_cpu_cores`) use cumulative
+  counters over ≥1 s rolling windows and are never clamped to a budget or
+  cgroup CFS quota. The display `peak_cpu_cores` is clamped only to the true
+  physical process affinity/online CPU cap; a raw value above that cap is
+  recorded in `resources.sampling_anomalies` and fails with
+  `RESOURCE_SAMPLING_ANOMALY`, while budget evaluation always uses the raw
+  value (so raw 4.2 cores against a 4-core budget fails even if display is
+  clamped to 4.0). Cgroup RSS samples use `memory.current` for each sample and
+  phase; `full_round_peak_rss_bytes` is the per-round peak of those
+  `memory.current` samples (warmup + measure + post-window/export/cleanup),
+  while kernel cumulative/container-lifetime `memory.peak` is tracked
+  separately as `cumulative_memory_peak_bytes` for full-round context only and
+  never leaks warmup/previous-round/export peaks into measurement or phase
+  peaks or the per-round peak. Counter-resolution tolerance
+  (`raw_peak_cpu_tolerance_cores`) accounts for quantization at an exact
+  budget/cap boundary while preserving the raw peak: USER_HZ jiffy fallback
+  scales by the number of independently quantized process counters (`N`
+  processes × 10ms tick / elapsed, e.g. a 2-process mocks tree has 0.02 cores
+  tolerance over 1s); high-resolution schedstat/usage_usec sampling counts
+  threads/one counter and has only nanosecond/microsecond tolerance.
+  `resources.window` states the measurement window scope
+  (`warmup end → measure end`); each component's `peak_rss_bytes`/
+  `raw_peak_cpu_cores`/`peak_cpu_cores`/`measurement_samples` are the
+  measurement-window values used for §1.2 budgets, while
+  `phases.{warmup,post_window,export_verify,cleanup}` are reported separately
+  (not used for component RSS/CPU budget failures). OOM/restart flags and
+  storage budgets (sampled by a separate goroutine over the full round,
+  including the storage `docker exec du` probe decoupled from the CPU/RSS
+  loop) remain fail-closed. Report JSON schema is **1.1** (additive over 1.0;
+  new flow/error/phase/anomaly/raw-peak fields are added without breaking
+  existing fields).
+
+Assertions implement §4 of the baseline for every staged profile and `ci`
+(`full` is the same §4 non-blocking legacy stretch): zero unexpected 5xx,
+legal success rate ≥99.9%, interactive p95/p99 ≤250/500 ms and audit-batch
+p95/p99 ≤500/1,000 ms, throughput ≥99% of the configured request/audit target,
+measurement audit zero loss/duplicate/rejected/receipt-error with export/chain/
+batch-signature verification, 100% ETag/304 correctness, measurement-window
+component CPU/RSS budgets, full-round storage budgets, and cleanup. PR
+`smoke` executes only the §2.3 assertions (no §4 p95/p99 or throughput gates;
+it skips the controlled-ETag-change gate too) but still exercises and reports
+those values so a slow drain is visible. Any failure leaves a non-zero exit
+status, a report with `findings` and bounded `failure_samples`, and logs in the
+evidence directory.
+
+### Interpretation notes / contract-to-implementation alignment
+
+- `GET /v1/approvals/pending` is a 200 list snapshot in the frozen
+  `contract-v1.5.0` OpenAPI surface and CA handler; it has no ETag/304
+  semantics. The contract baseline (`docs/performance-baseline.md` §2.1/§3/§4
+  docs-only erratum) now documents this explicitly, and the harness sends no
+  `If-None-Match` for that endpoint, asserts a 200 JSON snapshot with
+  `server_time`, and counts 304 correctness strictly for the endpoints that
+  define conditional requests (`GET /v1/ca/public-keys`,
+  `GET /v1/revocations/krl`, `GET /v1/certificates/{request_id}`).
+- Device mTLS certificates and audit migrations use the real CA mTLS/JWT/API
+  code paths. The profile-sized dataset (5k/20k/50k/100k/200k/1k) is
+  bulk-loaded with deterministic device keys, X.509 certificates and Postgres
+  `COPY`; all active load devices are real registered devices that authenticate
+  over TLS and upload device-signed audit batches. No private keys or database
+  dumps are written to the repository or evidence directory.
+- The CA service and mocks run with the reference component budgets:
+  Postgres `--memory=3g --cpus=4` with local bind-mounted PGDATA/WAL,
+  `GOMAXPROCS=4`/`GOMEMLIMIT=1280MiB` for CA, `GOMAXPROCS=2` for the harness.
+  The CA process also defaults its Postgres pool to a bounded 64 connections
+  (`SSHCA_DATABASE_MAX_CONNS`, 1–200) so its 4-CPU/1.5GiB budget is not starved
+  behind audit ingestion or transaction commits. `scripts/loadtest.sh` starts
+  the ephemeral Postgres container with the reference container limits and
+  tuned checkpoint/WAL settings derived from production tuning
+  (`checkpoint_timeout=30min`, `checkpoint_completion_target=0.9`,
+  `wal_compression=zstd`, `wal_buffers=16MB`, `effective_io_concurrency=32`,
+  `random_page_cost=1.1`, `commit_delay=1000`/`commit_siblings=5`,
+  `maintenance_work_mem=512MB`, `work_mem=8MB`, `max_connections=200`,
+  `autovacuum=off`, explicitly `fsync=on`, `full_page_writes=on`,
+  `synchronous_commit=on`) while sizing shared buffers and WAL per profile to
+  stay inside the contract storage budgets: `smoke` 512MB shared/256MB max
+  WAL/64MB min WAL, `ci` (50k, 2 GiB budget) 2GB/768MB/192MB, and staged
+  `stage0-5k`/`stage1-20k`/`stage2-50k`/`stage3-100k` plus legacy `full`
+  (4 GiB local budget) 2GB/1GB/256MB. T163 tightened the staged `max_wal_size`
+  from 2GB to 1GB / `min_wal_size` from 512MB to 256MB (CI 1GB→768MB /
+  256MB→192MB) after compact row/export measurements; durability settings are
+  unchanged and explicitly asserted. Because background
+  autovacuum/autoanalyze bursts do not compete with the measured window,
+  per-round cleanup runs explicit `VACUUM (ANALYZE)` and the harness runs an
+  explicit `ANALYZE` after each round's dataset/pending seed (before resource
+  sampling and workload start) so planner statistics are fresh and
+  deterministic. The production-tuned 2GB shared
+  buffers/8GB max WAL/1GB min WAL would exceed the local/CI ephemeral storage
+  budgets (and `smoke`'s 0.5 GiB budget), so the harness bounds them rather
+  than copying those values blindly; profiles, thresholds and assertions are
+  unchanged.
+  Locally on 12+ CPUs `taskset` splits CA (4), mocks (1), harness (2) and
+  Postgres (4, preferring distinct SMT siblings from the remaining CPUs)
+  across the reference cores with the 4-CPU cgroup quota also applied to
+  Postgres so a CFS quota period cannot burst above 4 cores between samples;
+  in CI (and on smaller hosts) both mock services are still pinned to
+  **one shared allowed CPU** with `taskset` when available, and each mock has
+  `GOMAXPROCS=1`/`GOMEMLIMIT=192MiB` (combined 384MiB soft target). The sampler
+  monitors both mock PIDs as one `mocks` component and asserts combined peak
+  RSS ≤ 512MiB and CPU ≤ 1 core; CI otherwise leaves CA/harness CPU
+  unrestricted per repository CI rules, while Postgres keeps its 4-CPU cgroup
+  quota. Postgres data/WAL live in the local work directory on the tuned local
+  volume (`/data` for local non-CI runs, runner disk in CI) and are measured
+  through the running container via
+  `docker exec <container> du -sb /var/lib/postgresql/data` (configured with
+  `--postgres-data-container`, with a host-directory fallback) so non-root CI
+  runners never walk container-owned (`uid 999`, `0700`) bind-mounted PGDATA.
+  `--temp-dir` covers local temporary runtime keys/mTLS certificates/token
+  secrets, live process logs, mock state and scratch/staging under `$WORK`.
+  Evidence/WORM/report/log archives under `--evidence-dir` are retained
+  archive output, not temporary scratch, and are not passed as `--temp-dir`;
+  the free-space path still samples the local work filesystem (`/data`
+  locally), enforcing the `≥2 GiB` free reserve while the evidence archive is
+  retained on the tuned volume. Explicit off-volume evidence/work paths are
+  recorded in `report.notes`. NAS paths are never passed to the storage
+  sampler or Postgres.
+- Storage sampling is fail-closed: a `WalkDir`/`Info` error, missing directory,
+  container `docker exec`/parse error, empty container name, `statfs` error, or
+  missing/zero available-space reading is recorded as a violation
+  (`storage.errors`/`storage.free_bytes_valid=false`) and fails the round
+  rather than being ignored. The container `du -sb` output must be a single
+  non-negative integer byte count with an optional path.
+- The controlled bundle ETag change invokes the external `ca-admin bundle
+  generate` process with the harness database URL and a per-round local staging
+  output file; it does not call `domain.NewTrustService` in-process as workload
+  behavior. The T148 compose services are the same binaries/config/assets used
+  here, and the T147 `ca-admin` bootstrap path imports the initial mock CA key.
+- Local work/evidence storage and reference-storage note: local non-CI runs
+  put Postgres data/WAL, secrets, logs and staging under
+  `/data/sshca-loadtest/work/<profile>.XXXXXX` and evidence under
+  `/data/sshca-loadtest/evidence/<profile>-<stamp>` (configurable with
+  `SSHCA_LOADTEST_LOCAL_ROOT`) on the tuned local `/data` volume. The runner
+  removes the entire per-run work directory (including container-owned
+  `uid 999` PGDATA via a one-shot root helper when needed) and records
+  `runner_cleanup` status; evidence is retained under `--evidence-dir`. The
+  contract baseline reference row expects a local SSD (`ext4`) with ≥20 GiB
+  free; this host's tuned local `/data` volume is 40 GiB ZFS, so the storage
+  format/environment deviation is recorded in docs/handoff rather than
+  changing the fixed profile, budgets or assertions. The `--work-dir` local
+  staging root is per-run ephemeral state: per-round controlled-change outputs
+  are created there and the directory is removed and verified gone at round
+  end (`cleanup.local_stage_removed`); it is not evidence storage. Evidence/
+  log/WORM paths are under `--evidence-dir` only.
+- Environment assessment: `report.json` records actual CPU cores, memory, swap,
+  kernel, CI/runner identity and an `environment` block comparing them with the
+  12C/8GiB/no-swap reference (`hardware_deviations`, per-axis deviation flags,
+  unchanged-threshold policy). CI hardware differences are therefore visible in
+  the machine-readable report and summary, not only workflow logs.
+- Per-round cleanup and shared-runtime exception (contract baseline §1.3
+  docs-only erratum, no wire change, `contract-v1.5.1` tag not moved):
+  `scripts/loadtest.sh` generates the shared runtime keys/TLS certificates
+  once per invocation under the private local `$WORK/runtime` and mock secret
+  directories (mode `0600`, never in the repo/evidence). CA, mocks and
+  Postgres reuse those shared keys across all rounds, so there are no
+  per-round key files to delete after an individual round; they are removed
+  when the run exits and `$WORK` is deleted (verified as `workdir_removed` in
+  `runner_cleanup`; `SSHCA_LOADTEST_KEEP=1` is an explicit debug opt-out).
+  Live CA/mock logs in `$WORK/logs` are likewise append-only per-run files.
+  At each round end the harness records per-file offsets, copies that round's
+  appended byte range to `round-N/logs/<name>` with byte counts and SHA-256 in
+  the round report and `archive.json`, truncates/cleans transient DB rows plus
+  `VACUUM`/checkpoint, removes per-round local staging (`local_stage_removed`)
+  and checks disk headroom; it does not truncate the live log files mid-run.
+  The runbook copies the full live `$WORK/logs` (including Postgres/migration/
+  bootstrap logs) to the evidence `logs/` directory and removes `$WORK` at
+  exit. The accepted per-round implementation is therefore log slicing and
+  per-round hashed archiving plus transient-state/staging cleanup, with shared
+  runtime logs/keys retained only for the duration of the run and removed at
+  final cleanup — not per-round deletion of shared runtime keys or logs.
+- **T151 `MarkIssued` issuance hot-path deviation (production semantic
+  change):** `MarkIssued` now acquires the per-device authority advisory lock
+  (`LockDeviceAuthority`) on every standard/BreakGlass issuance, reloads the
+  request under the lock, and for standard issuance revalidates the initiating
+  device (additional `GetDevice` query/reload) before committing terminal
+  `FAILED`/`ISSUANCE_FAILED` when the device is missing or revoked. This is a
+  deliberate correctness/fail-closed change with no wire/error-code change,
+  but it adds transaction lock/query work to the `POST /v1/certificates`
+  signing/issue path measured by `docs/performance-baseline.md` §2.1 (30%
+  issuance weight) and is a performance-sensitive change under §5. T151 also
+  wraps the signer-key guard check plus the signer call in a trust-advisory-
+  lock transaction so CA-key deprecate/revoke cannot commit between check and
+  sign; this adds trust-lock/transaction work to the issuance/signer path.
+  **T151 explicitly does NOT satisfy the contract baseline §5 rerun/cite
+  requirement.** The historical T154 smoke/CI-scale reports below and any
+  not-yet-rerun full profile predate this T151 change; they must not be cited
+  as evidence for the T151 code. Under contract-v1.5.2 staged acceptance, a
+  fresh stage-profile run (current target S2 50k; profiles aligned by T160,
+  staged acceptance tracked by T164) must pass on merged final code before any
+  capacity claim;
+  the legacy S4 200k full profile is a non-blocking stretch. The baseline is
+  still NOT met and no T151-only performance pass is claimed here.
+
+### T157 audit-batch performance remediation and equivalence scope
+
+T157 (`wuyuzaddd/ssh-ca-center#177`) addresses the audit-batch fan-out and
+transaction contention observed by the full/CI profiles without changing the
+frozen wire/API/JSON-schema/event/error/receipt semantics (`contract-v1.5.2`
+docs-only pin; wire unchanged):
+
+> **T162 follow-up (`wuyuzaddd/ssh-ca-center#182`):** the synchronous
+> per-request linker wait and the batch-ingest chain-head critical section
+> described in the historical T157 bullets below were superseded by T162.
+> `Store.WithTx` now commits the durable outbox row (same transaction,
+> `synchronous_commit=on`/`fsync=on`/`full_page_writes=on` unchanged) and only
+> wakes a background single-writer linker after commit; both CA events and
+> signed device batches (`append_seq` shared per batch with `append_pos` wire
+> order) are linked asynchronously in bounded deterministic batches, with
+> projection/hash work outside the `audit_chain` head lock and only a short
+> optimistic-checked row/head UPDATE holding it. Request-context cancellation
+> or a linker failure after commit does not fail the committed mutation or lose
+> the pending link; the linker retries transient failures with bounded
+> exponential backoff that notifications cannot bypass, plus a one-second
+> safety sweep for missed/ambiguous commit wakeups. Export and hot purge wait
+> outside their transactions using short pool queries that release connections
+> between polls (safe for `SSHCA_DATABASE_MAX_CONNS=1`, pre-0019 schemas, and
+> context cancellation; fail-closed via existing context/storage semantics, no
+> new wire error) before reading or deleting chain ranges; crash
+> restart/startup drain `BackfillAuditChain` links
+> pending rows deterministically in `(append_seq, append_pos, event_id)` order
+> with unchanged chain hashes, anchors and export formats. No migration was
+> added: migration `0019` already supplies `append_seq`/`append_pos` and the
+> partial unlinked index (T163 later adds `0026` for compact storage/export
+> ranges; `0025` stays reserved).
+> This is a correctness/lock-convoy change only: **no T162 performance
+> acceptance pass is claimed, and T164 staged-profile acceptance remains
+> pending.**
+
+- **Bulk audit ingest (historical T157; bypassed by T162 deferred
+  linking):** `IngestBatch` resolves all event IDs in one
+  `FindExistingAuditEvents` query (hot rows + tombstones) and appends accepted
+  events through `AppendAuditBatch`: one chain-head `FOR UPDATE`, one
+  in-memory sequential hash pass, one `COPY` of the batch rows with final
+  `chain_seq`/hashes, one chain-head update, and the batch receipt stored
+  atomically with the batch row. Existing per-event behavior is preserved for
+  replay/conflict precedence, in-batch duplicates, tombstoned IDs,
+  timing-based `rejected_event_ids`, rollback on receipt failure, and
+  concurrent no-fork/contiguous batch ordering; memory and Postgres golden
+  chain/export hashes are tested identical, and repositories without the
+  optional bulk capabilities keep the per-event fallback.
+- **Deferred CA audit outbox linking (historical T157; synchronous wait
+  removed by T162):** state-changing transactions still
+  insert their audit outbox row in the same transaction as the business write
+  (fail-closed: no state change without the durable outbox row). Derived chain
+  fields are then assigned by `auditChainLinker`, which coalesces concurrent
+  committed outbox groups into one serialized chain-head splice instead of
+  holding the chain lock for the whole business transaction. Each caller waits
+  until its rows are linked before the transaction returns; `append_seq`
+  preserves deterministic insertion order and the partial unique index keeps
+  positive `chain_seq` unique. Both the outbox/business transaction and the
+  derived link transaction commit synchronously (`synchronous_commit=on`,
+  `fsync=on`, `full_page_writes=on`; no link-path weakening); if a crash occurs
+  before a row is linked, it remains `chain_seq=0` and `BackfillAuditChain`
+  (run by `Migrate` on the next startup) links it deterministically before
+  verification. No event is dropped or reordered within a device batch, and
+  concurrent tests cover no-fork/conflict/receipt rollback and crash-recovery
+  linking.
+- **Query/round-trip and lock changes:** secondary approver routes are
+  materialized in `certificate_request_secondary_routes` with pending indexes;
+  request/idempotency/audit writes are combined per statement (approval
+  decisions, creation, issuance, purge paths keep optimistic revision,
+  idempotency replay/conflict and fail-closed rollback semantics); lock-and-get
+  PL/pgSQL helpers acquire the same trust/device/idempotency/audit-batch
+  advisory locks and use a fresh READ COMMITTED snapshot for the follow-up
+  read; device auth/heartbeat and approval activity throttle only the
+  best-effort timestamp writes (1 minute/1 hour freshness bounds preserve the
+  lifecycle rules); the KRL steady-state fast path reads pending revocations
+  before the latest version so a concurrent rebuild cannot be missed, with a
+  regression test. Superseded/hot-insert-only indexes are dropped while the
+  chain/claim/membership queries stay indexed; `audit_events`/`audit_chain`
+  verification and export contracts are unchanged.
+- **Canonicalization/export/verifier fast paths:** strict JSON parser,
+  timestamp cache, precomputed RFC 8785 hash preimages, streamed WORM
+  directory verification and batched manifest upserts are covered by
+  independent-reference equivalence tests and golden chain/export fixtures;
+  malformed input, rollback, signature, membership, projection-version and
+  purge-anchor behavior remain fail-closed.
+- **Harness (T157 scope):** deterministic dataset/workload bytes, profiles,
+  thresholds and assertions were unchanged by T157; faster deterministic
+  key/JSON generation, prebuilt target descriptors, complete multi-thread
+  child-process accounting, accurate sampler timestamps and fail-closed storage
+  checks are behavior-equivalent harness optimizations. Ephemeral Postgres
+  tuning stays within the profile storage budgets as documented above.
+
+### T160 staged profiles and measurement-correctness fixes
+
+T160 (`wuyuzaddd/ssh-ca-center#180`, S13-fix-4) implements the T158 staged
+profile table and fixes the measurement artifacts diagnosed in T157 without
+changing server/API/wire/contract semantics:
+
+- **Profiles:** `stage0-5k`, `stage1-20k`, `stage2-50k`, `stage3-100k` added
+  exactly per contract-v1.5.2 §1.1/§2.1; `ci` redefined to the §2.2 50k
+  devices / 250 req/s / 1,250 events/s / batch 500 profile with PG ≤2 GiB and
+  temp ≤0.5 GiB; `smoke` (§2.3) and legacy 200k `full` parameters/budgets are
+  unchanged; all profiles report `BaselineContract: contract-v1.5.2`. Endpoint
+  rates follow the explicit audit/interactive arithmetic above.
+- **Sampler:** CPU/RSS counter timestamps are anchored to the read instant
+  (before/after midpoint); peaks use cumulative counters over ≥1 s rolling
+  windows and clamp to the detected affinity/cgroup cap; storage sampling runs
+  in a separate goroutine from the CPU/RSS monitor loop; component CPU/RSS
+  budgets use only the fixed measurement window (`warmup end → measure end`)
+  while warmup/post-window/export-verify/cleanup peaks are reported separately
+  and storage/OOM/restart checks still cover the full round.
+- **Scheduler:** fixed-rate open-loop arrivals use bounded per-endpoint
+  dispatch slots (`ceil(rate * MaxRequestTimeout) + 64`) and record an explicit
+  `dispatch_timeout` (fail-closed finding, per-endpoint/phase/class count)
+  instead of the old silent `scheduler_queue_full` drop when genuine capacity
+  is exhausted past the request deadline; offered/scheduled/sent/completed/
+  failed/timeout/dispatch_timeout/dropped and dispatch-lag diagnostics are in
+  `request_flow`. A canceled scheduler before the window closes records all
+  remaining offered arrivals as `unscheduled`/`dropped`/failed with
+  `context_cancelled` error counts, returns the cancellation error, and fails
+  the round with `CONTEXT_CANCELLED`/`SCHEDULER_INCOMPLETE`; `Evaluate` asserts
+  `offered == scheduled + unscheduled`, per-row `completed == sent +
+  dispatch_timeout`, and total `scheduled == completed`.
+- **Reporting/audit:** endpoint×phase×error-class counts and bounded
+  per-endpoint+phase failure samples are in report JSON; latency denominator is
+  documented; warmup and post-window audit receipt accounting is separate from
+  the measurement integrity/export/chain assertions; never-sent dispatch
+  timeouts are distinguished from sent-unaccepted batches (ledger add timing).
+- **CI:** the reusable `load-baseline.yml` workflow now runs the contract §2.2
+  50k `ci` profile; PR smoke remains the §2.3 lightweight profile. Staged
+  acceptance runs (S0→S1→S2, S3 only after S2 pass + user confirmation) and
+  their stage reports remain T164 work; legacy 200k `full` remains a
+  non-blocking stretch.
+
+## Commands
+
+Prerequisites: Go 1.24, Docker Engine + Compose v2, `curl`, Python 3, and a
+contract checkout at `contract-v1.5.2` (set `SSHCA_CONTRACT_DIR` if it is not
+the sibling `../sshCA-center`, which must be linked to the pinned checkout for
+the Go `replace` used by all CA builds).
+
+```bash
+# PR CI lightweight smoke (1k devices, 50 req/s, 15s window; §2.3 assertions:
+# no unexpected 5xx, legal statuses, ETag/304, audit export/chain, cleanup; no
+# p95/p99 or ETag-change gate). Safe to run often; cleans up state.
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+  scripts/loadtest.sh --profile smoke --evidence-dir /data/sshca-loadtest/evidence/smoke
+
+# CI scale profile (§2.2): 50k devices, 250 req/s, 1,250 audit events/s,
+# batch 500, 30s warmup + 120s measure, 1 round; PG <=2 GiB/temp <=0.5 GiB.
+# In CI, --evidence-dir points at the workspace artifact directory; local
+# runs default to /data/sshca-loadtest/{work,evidence}.
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+  scripts/loadtest.sh --profile ci
+
+# Staged S0/S1 regression ladder (local /data budgets; 30s warmup + 120s
+# measure, 1 round; run S0 then S1 before attempting S2).
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+  scripts/loadtest.sh --profile stage0-5k
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+  scripts/loadtest.sh --profile stage1-20k
+
+# Current acceptance target S2 (50k devices, 1,000 req/s, 5,000 audit
+# events/s, batch 500, 60s warmup + 300s measure, 3 independently-judged
+# rounds; local /data budgets). Acceptance runs and stage reports are T164;
+# this ticket only validated the harness/profile behavior with smoke/S0.
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+  scripts/loadtest.sh --profile stage2-50k
+
+# S3 (100k/1,000 req/s/5,000 events/s, 3 rounds) only after S2 passes all 3
+# rounds with no waiver and the user explicitly confirms.
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+  scripts/loadtest.sh --profile stage3-100k
+
+# Legacy 200k full profile (non-blocking stretch; NOT a release gate and not
+# claimed as passed). 12 cores / 8 GiB, 3 rounds of 300s after 60s warmup.
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+  scripts/loadtest.sh --profile full
+
+# Local short sanity check of the full-profile rate for debugging only (one
+# round; NOT a 3-round release full-profile claim; the report records the
+# override in notes):
+scripts/loadtest.sh --profile full --rounds 1 --evidence-dir /data/sshca-loadtest/evidence/full-short
+```
+
+The script prints the evidence path and exits non-zero on any assertion or
+infrastructure failure. `report.json` (and `round-N/report.json`) is the
+machine-readable evidence; `summary.txt` is a human summary; `logs/` holds CA,
+mock, migration and Postgres logs. Each round is archived independently under
+`round-N/`:
+
+- `round-N/worm/` — streamed WORM JSONL export, sidecars and manifest verified
+  by the harness;
+- `round-N/logs/` — per-round slice of the live CA/mock log files with byte
+  counts and SHA-256 in the report/archive;
+- `round-N/report.json` — round metrics/findings/resources/cleanup;
+- `round-N/archive.json` — deterministic manifest with report/WORM/log hashes,
+  WORM file count/bytes, local-stage-removal and transient-row-cleanup fields.
+
+Between rounds the harness archives that round's per-file log slice (byte
+counts + SHA-256 in `round-N/report.json` and `round-N/archive.json`), truncates
+transient DB tables, vacuums/checkpoints, removes per-round local staging
+(temporary controlled-bundle outputs), and verifies local disk headroom.
+Live CA/mock logs and the shared runtime TLS/token/mock keys are per-run
+resources under `$WORK` shared across rounds; they are not deleted per round
+because no per-round key files exist, and are removed at final run exit after
+the full logs are copied to evidence. Evidence is only written under the
+evidence directory (tuned local `/data` volume for local runs, workspace
+artifact for CI, or an explicit archive path). `ca-loadtest finalize` merges
+the runner's container/workdir cleanup status and any off-volume path notes
+into `report.json` after the script stops services and removes local state.
+
+Sample post-run checks:
+
+```bash
+jq '.passed, .baseline_contract, .findings, .notes,
+    .rounds[] | {round, passed,
+      flow: .metrics.request_flow,
+      errors: .metrics.error_counts,
+      audit_measurement: .metrics.audit_integrity.measurement_accounting,
+      audit_warmup: .metrics.audit_integrity.warmup_accounting,
+      resources: {passed: .metrics.resources.passed, window: .metrics.resources.window, components: .metrics.resources.components},
+      cleanup: .metrics.cleanup.passed}' \
+  /data/sshca-loadtest/evidence/stage2-50k-*/report.json
+```
+
+### T161 shared issuance trust lock (performance observation)
+
+T161 (`wuyuzaddd/ssh-ca-center#181`) changes ordinary issuance from the
+exclusive trust advisory transaction lock to the shared lock on the same key
+(`pg_advisory_xact_lock_shared(1397966915)`, migration `0024`), held across key
+validation and the signer call; CA-key/bundle/KRL mutations keep the exclusive
+`pg_advisory_xact_lock(1397966915)`. Wire/API/error/certificate/audit semantics,
+thresholds, and durable transaction settings (`synchronous_commit`/`fsync`/
+`full_page_writes`) are unchanged.
+
+Local same-host observation on an isolated temp Postgres 16 container using
+the real HTTP approval-decision handler, real Postgres store and a mock signer
+with a fixed 31 ms signing latency, 48 decisions at concurrency 8 (local
+`scripts/agent-test.sh` 4-CPU `taskset` limits; not a T164 stage run). Saved
+diagnostic logs from the temporary benchmark test:
+`/tmp/opencode/t161-perf-baseline.log` and
+`/tmp/opencode/t161-perf-shared.log` (not committed evidence).
+
+- Exclusive 0023 helper baseline (3 saved runs): 24.79 req/s, p50 313 ms, p95
+  464 ms; 28.42 req/s, p50 261 ms, p95 317 ms; 27.92 req/s, p50 257 ms, p95
+  360 ms.
+- Shared 0024 helper (3 saved runs): 73.78 req/s, p50 94 ms, p95 145 ms;
+  48.78 req/s, p50 118 ms, p95 345 ms; 37.10 req/s, p50 151 ms, p95 542 ms.
+  The later runs show host-load variance (a concurrent test process on the
+  shared host); all three shared runs stayed above the exclusive baseline
+  throughput and had 0 failed decisions.
+- The barrier regression tests also prove two decision/auto-sign/BreakGlass
+  issuance transactions reach the signer concurrently under the shared lock
+  (the exclusive helper times out with only 1 of 2 arriving).
+
+This supports the T157/T161 diagnosis that the global exclusive trust lock
+serialized ~31 ms signer latency at ~30 req/s. It is supporting local
+observation only and does **not** replace the T164 staged-profile acceptance or
+the contract §5 rerun/cite requirement; the performance baseline remains NOT
+met until T164 runs on merged final code.
+
+### Local staged/full-profile runbook (12 cores / 8 GiB, no swap)
+
+1. Confirm no other heavy processes are running (`uptime`/`free -m`); the
+   reference measurement assumes an otherwise idle 12C/8G host. Local non-CI
+   runs store Postgres data/WAL and temp state under
+   `/data/sshca-loadtest/work/<profile>.XXXXXX` and evidence under
+   `/data/sshca-loadtest/evidence/<profile>-<stamp>` on the tuned local
+   `/data` volume (fail closed if `/data` is unavailable; no `/var/tmp` or NAS
+   fallback). Confirm `/data` has at least ~8 GiB free; the script still
+   enforces the profile storage budget (`≤4 GiB Postgres+WAL`, `≤1 GiB`
+   temporary files, total `≤5 GiB` and `≥2 GiB` free for staged profiles;
+   `≤2 GiB`/`≤0.5 GiB` for `ci`; 0.5 GiB local peak for `smoke`). The staged
+   baseline targets local `/data` ZFS storage; legacy ext4 SSD reference is
+   optional/future, and the actual storage/IO deviation is recorded in the
+   report/handoff without relaxing data, budgets or thresholds.
+2. Put the contract checkout at `contract-v1.5.2` outside the CA repo and set
+   `SSHCA_CONTRACT_DIR`.
+3. No NAS mount is required or auto-detected: evidence defaults under
+   `/data/sshca-loadtest/evidence/`; CI writes to its workspace artifact
+   directory and uploads it. Never place secrets/NAS credentials in the repo.
+   Explicit `--workdir`/`--evidence-dir` overrides remain supported and are
+   respected; any path off the tuned `/data` volume is logged and recorded in
+   `report.notes`.
+4. Run stages strictly in order: `stage0-5k`, `stage1-20k`, then `stage2-50k`
+   (3 rounds). `stage3-100k` only after all S2 rounds pass with no waiver and
+   explicit user confirmation. `full` 200k is a non-blocking legacy stretch
+   and must not be claimed passed unless all 3 rounds pass. Use `--rounds 1`
+   only for a non-release diagnostic.
+5. Verify `report.json` has `passed: true`, each round passed independently
+   (3/3 for S2/S3/full), `request_flow[].dropped == 0` and no
+   `dispatch_timeout`/findings, `audit_integrity.measurement_accounting` has
+   `sent == accepted` with zero duplicates/rejected/errors/never-sent and
+   `export_verified: true` (warmup accounting separate), `resources.window`
+   identifies the measurement window and component measurement peaks are
+   within budgets, each `round-N/archive.json` exists with matching hashes/
+   logs/WORM, `environment` records actual hardware/storage deviations,
+   `report.notes` records any off-volume paths, `runner_cleanup` shows
+   container/workdir removed and zero leftover processes, and archive the
+   evidence path/SHA-256 in the ticket/handoff record.
+
+On failure the script prints component log tails, stops services, removes the
+container and workdir (unless `SSHCA_LOADTEST_KEEP=1` is set explicitly for
+debugging), merges cleanup into the report, and exits non-zero. Do not edit
+thresholds or durations to make a run pass; any environment/hardware deviation
+must be recorded in the report/issue and a contract docs-only revision is
+required before changing the baseline.
+
+### Current evidence status (honest, not a release baseline claim)
+
+**The performance baseline is NOT met.** Historical T154/T156 artifacts below
+were archived on the S13 NAS (`/mnt/sshca-nas/tmp/sshca-s13/`, now unmounted);
+current local runs store evidence under `/data/sshca-loadtest/evidence/`
+(tuned local volume; hashes are SHA-256 unless stated otherwise). Historical
+runs below at earlier commits predate T160's staged-profile/measurement fixes
+and are retained for traceability only; they are not T160 evidence or a
+contract-v1.5.2 staged-profile capacity pass. T160 smoke/stage0 evidence (on
+`/data`) and T164 staged acceptance (S0→S1→S2; S3 only after S2 + user
+confirmation) are tracked separately below/issue `wuyuzaddd/ssh-ca-center#180`.
+
+#### T160 harness/profile validation evidence on `/data` (commit `3cb77050390cddcc5c040d3d792a3b4ab48ea7c8`)
+
+Host: 12 vCPU, 8192 MiB RAM, swap 0, `meets_reference=true`; `/data` is the
+40 GiB ZFS tuned local volume (recorded environment/storage deviation; no
+thresholds/budgets relaxed). Work/evidence used the tuned local `/data`
+defaults; both runs finalized with `postgres_container_removed=true`,
+`workdir_removed=true`, `leftover_processes=0` and `/data` free reserve well
+above 2 GiB. Runs are at the T160 implementation commit listed above; the T157
+full/smoke/CI artifacts below predate T160 and are historical only.
+
+| Profile | Result | Evidence directory on `/data/sshca-loadtest/evidence/` | `report.json` SHA-256 | `summary.txt` SHA-256 | `round-1/archive.json` SHA-256 |
+|---|---|---|---|---|---|
+| `smoke` | **PASS** | `t160-smoke-20261219T080954Z` | `9ad1a7f89bbc46f9caf42b864b21ee8adfe80362dc4a143f54501389282c27e4` | `ee884b3f1ae086b98946ea81867ecca44c11a8046d94b1301e8feb72a3d37c66` | `398d439ab372f83320b8b0f840742a1a913031ba59145e109e7d17d135b48323` |
+| `stage0-5k` | **FAIL (latency findings only)** | `t160-stage0-5k-20261219T081047Z` | `f2ca071d40715eec83b133f7f772ffaeb22d16d648d73fa7cb47a5d1f181b7b0` | `e28e74df75959fd97f00ae072277352219e2c98afcd0509b5d513879a872539a` | `6a057a099d8fe24133b102e7585a05784262093ca3fb747d4eca96a6bd889d24` |
+
+- `smoke`: 750/750 legal, 0 5xx, interactive p50/p95/p99
+  6.66/87.48/145.93 ms, audit p95/p99 96.64/96.86 ms, audit 2,000/2,000
+  accepted verified; measurement accounting scheduled 30/1,500, sent 30/1,500,
+  accepted 1,500, never-sent 0, errors 0; warmup accounting separate
+  (10/500 accepted); ETag 304 201/201, 200 119/119 with bundle-1→bundle-2
+  change; `request_flow` all endpoints has `dropped=0`, no dispatch_timeout;
+  measurement-window resources passed (Postgres 0.94/4 cores 133 MiB/3 GiB,
+  CA 0.55/4 37 MiB/1.5 GiB, mocks 0.02/1 18 MiB/0.5 GiB, harness
+  0.28/2 53 MiB/1.5 GiB; warmup/export/cleanup peaks reported separately);
+  storage 66.6 MB/512 MiB peak, free 39.9 GB; cleanup PASS.
+- `stage0-5k` evidence (1 round, 30 s warmup / 120 s measure, 5k devices,
+  250 req/s target): legal success **1.000000** (29,975/29,975), 0 unexpected
+  5xx, throughput **249.79 req/s** (target ≥247.5), audit throughput
+  **1,250.00 events/s** (target ≥1,237.5), ETag/304 8,280/8,280 and
+  4,920/4,920 with bundle change, audit measurement 300 batches/150,000
+  events sent = accepted, 0 duplicate/rejected/receipt errors/never-sent,
+  export/WORM chain verified (740 files), cleanup PASS. **Findings:**
+  `LATENCY_INTERACTIVE_P95` (p95 276.63 ms >250), `LATENCY_INTERACTIVE_P99`
+  (p99 689.06 ms >500), `LATENCY_AUDIT_P95` (557.72 ms >500); audit p99
+  834.39 ms. No harness/scheduler artifact was observed: all error_counts
+  empty, `request_flow` dropped=0/dispatch_timeout=0 across endpoints,
+  dispatch lag avg ~1–2 ms (max under ~110 ms), 25 post-window completions
+  excluded; measurement-window resources passed (Postgres 3.93/4 cores 819 MiB/3 GiB, CA 2.18/4 108 MiB/1.5 GiB, mocks 0.17/1
+  26 MiB/0.5 GiB, harness 1.01/2 143 MiB/1.5 GiB; storage Postgres 1.41 GB/
+  4 GiB, temp 0.97 MB/1 GiB, total 1.41 GB/5 GiB, free 39.58 GB). This is a
+  genuine stage threshold FAIL on this branch/base commit (not a contract
+  staged acceptance pass); T164 stage acceptance remains pending, and the
+  remaining server/lock performance tickets and/or further remediation must be
+  evaluated before S0/S1/S2 can pass.
+
+#### T160 review-fix revalidation on `/data` (commit `55b29b746deb982f3971226d0fb94099fa077f1e`)
+
+The first review of T160 identified blocking/medium findings in the harness:
+cgroup RSS used cumulative `memory.peak` for phase samples, raw CPU peaks were
+silently clamped to a cap/budget and could hide real over-budget usage,
+scheduler cancellation before window close could leave arrivals unscheduled
+without failing the round, and some docs still carried pre-T160 caveats.
+Fixes are in commits `94e07a1` and `55b29b7` (on top of `e6ffe60`):
+
+- Cgroup RSS phase samples now read `memory.current`; kernel cumulative
+  `memory.peak` is tracked separately as `cumulative_memory_peak_bytes`
+  (container-lifetime), while `full_round_peak_rss_bytes` is the per-round
+  peak of `memory.current` samples. Regression uses fake cgroup files with
+  `memory.peak` > every phase `memory.current` and verifies
+  warmup/measure/export/cleanup phase isolation and measurement-window budget
+  behavior.
+- `raw_peak_cpu_cores` is preserved per phase and component; display
+  `peak_cpu_cores` clamps only to the physical affinity/online CPU cap, and
+  raw values above that cap produce `resources.sampling_anomalies` plus the
+  `RESOURCE_SAMPLING_ANOMALY` finding. Budget evaluation uses raw peaks (so
+  e.g. raw 4.2 cores against a 4-core budget fails instead of becoming 4.0);
+  CFS quota is not used as a clamp for ≥1 s windows.
+- Canceled/incomplete scheduling records remaining offered arrivals as
+  `unscheduled`/`dropped`/failed with `context_cancelled` error counts,
+  returns the cancellation error, and fails the round with
+  `CONTEXT_CANCELLED`/`SCHEDULER_INCOMPLETE`; `Evaluate` checks
+  `offered == scheduled + unscheduled`, `completed == sent + dispatch_timeout`,
+  and total `scheduled == completed`.
+- CPU sampling restores high-resolution per-thread schedstat (nanoseconds)
+  after process-tree discovery and RSS/thread enumeration, with a tight
+  midpoint timestamp around just the sorted counter reads so thread-scan read
+  skew cannot reproduce the old impossible-peak artifact; USER_HZ jiffy
+  fallback reads only `/proc/<pid>/stat` ticks inside the weighted timestamp
+  window (RSS/statm is pre-collected) and carries the number of independently
+  quantized process counters so tolerance scales by `N` (2-process 1.02
+  passes at a 1-core budget/cap, 1.03 fails). Tests cover single- and
+  multi-process tick-quantized boundary samples, high-res boundary samples,
+  multi-process/multi-thread accounting, and the prior anchored-window
+  artifact regression.
+- Report `schema_version` bumped to **1.1** (additive over 1.0; 1.0 readers
+  keep existing fields). Pre-T160 caveats in `docs/deployment.md`,
+  `docs/performance-testing.md` and `CA-SERVICE.md` were corrected to say
+  profiles are aligned by T160 and staged acceptance remains T164.
+
+Fail-before evidence: temporary reproducible probes run against pre-fix
+commit `e6ffe60` in an isolated archive (not committed; log
+`/tmp/opencode/t160-review-fail-before.log`) failed:
+`readCgroupMemory` returned cumulative `memory.peak` 943,718,400 instead of
+`memory.current` 104,857,600, and canceled scheduling returned nil error with
+no `SCHEDULER_INCOMPLETE` finding. Earlier baseline probes against `ad4f7a4`
+(log `/tmp/opencode/t160-fail-before.log`) failed staged profile lookup/CI
+50k, warmup audit leakage (`AUDIT_LOSS 7500 vs 5000`, `AUDIT_RECEIPT 5`),
+failure-sample starvation (`50/50` warmup), `scheduler_queue_full` drops
+(50 samples) and sampler 23.38/12-core overreport. Pass-after targeted tests
+and the end-to-end warmup-audit-failure real-CA/WORM test are green
+(latest third-re-review pass-after log
+`/tmp/opencode/t160-rereview4-pass-after.log`; full/race logs
+`/tmp/opencode/t160-rereview4-full-test.log`,
+`/tmp/opencode/t160-rereview4-race-loadtest.log`; earlier second-re-review
+logs `/tmp/opencode/t160-rereview-*.log` including the contract wrapper log
+are retained).
+
+Validation at `55b29b7`:
+
+| Profile | Result | Evidence directory on `/data/sshca-loadtest/evidence/` | `report.json` SHA-256 | `summary.txt` SHA-256 | `round-1/archive.json` SHA-256 |
+|---|---|---|---|---|---|
+| `smoke` | **PASS** | `t160-review-smoke-20261219T085737Z` | `7f23719d92850996de293692aee7add86c655df9852104e7e1e160b9f7940f9a` | `7d8acaa2abb01fc141ba49dc2b9ab7ce06bdcfb6b55e2b8283574346ad18caae` | `929811b27e70baa7b0922c22896dfb24dd56d2c0a9fd5b30afe997852ca21f21` |
+| `stage0-5k` | **PASS** (1 round; near latency limits) | `t160-review-stage0-5k-20261219T085822Z` | `30cf65ec33026af857e84ea1e99540d6c8d46a0004a566ed64f7e6de001bfbb7` | `abf67ebbb5ce42338fd825eca063f779536bb1d2a54dc31d1a18c957221ab915` | `7af77629c0cd1f912046e6ce0c54a0d6dc072411dce7b73072c81d5d71187da4` |
+
+- Both reports record `schema_version: "1.1"`, `passed: true`, clean
+  `runner_cleanup` (container/workdir removed, 0 leftover processes, free
+  space ~39.5 GB), and `/data` work directory empty after runs.
+- `smoke`: 750/750 legal, 0 5xx, interactive p95/p99 48.12/180.07 ms, audit
+  p95/p99 90.63/311.94 ms, audit measurement 30 batches/1,500 events
+  sent=accepted with export verified (80 files), warmup accounting separate,
+  flow `dropped=0`/`dispatch_timeout=0`, resources PASS with
+  `raw_peak_cpu_cores` matching display and no sampling anomalies; measurement
+  peaks Postgres 0.36/4 cores 129 MiB, CA 0.21/4 36.5 MiB, mocks 0.01/1
+  18.5 MiB, harness 0.06/2 39.5 MiB; full-round RSS peak tracked separately.
+- `stage0-5k`: 1 round (30 s warmup / 120 s measure), legal success
+  **1.000000** (29,994/29,994; 6 post-window completions excluded), 0 5xx,
+  throughput **249.95 req/s** (target ≥247.5), audit **1,250 events/s**
+  (target ≥1,237.5), interactive p50/p95/p99 15.79/228.56/486.05 ms
+  (thresholds 250/500), audit p50/p95/p99 138.82/480.50/657.23 ms (thresholds 500/1,000), ETag 304 8,280/8,280 and 200
+  4,920/4,920 with bundle change, audit measurement 300 batches/150,000 events
+  sent=accepted, 0 duplicate/rejected/errors/never-sent, export/WORM verified
+  (741 files), cleanup PASS, flow all endpoints `dropped=0` and no
+  `dispatch_timeout`. Resources PASS with no sampling anomalies: measurement
+  peaks Postgres 3.86/4 cores 809 MiB, CA 2.31/4 101 MiB, mocks 0.16/1
+  25.7 MiB, harness 0.93/2 144 MiB; full-round RSS peaks tracked separately
+  (Postgres 1.03 GiB, harness 323 MiB); storage Postgres 1.41 GB/4 GiB, temp
+  0.97 MB/1 GiB, total 1.41 GB/5 GiB, free 39.48 GB. Latency is close to the
+  thresholds (audit p95 480.5 ms vs 500 ms); this is a single-round validation
+  run, not S2/T164 staged acceptance, and earlier pre-fix run at `3cb7705`
+  failed latency thresholds (p95/p99 276.63/689.06, audit p95 557.72 ms), so
+  full staged S0→S1→S2 acceptance and margin remain T164 work.
+
+#### T160 second re-review fixes and merged-T161 validation (commit `b789e974af93438348c5ac363372bd0351fccd94`)
+
+After the review-fix revalidation above, a second re-review found one MED and
+four LOW items; all were fixed before final validation:
+
+- **High-resolution CPU sampling restored:** per-thread `schedstat` runtime
+  (nanoseconds) is summed after process-tree discovery and RSS/thread
+  enumeration, with the timestamp anchored tightly to the sorted counter read
+  (slow children/thread scans are excluded). USER_HZ jiffy fallback reads only
+  `/proc/<pid>/stat` ticks inside the weighted window and carries per-sample
+  quantized-counter count/resolution metadata so tolerance is
+  `N/(USER_HZ*elapsed)` (`raw_peak_cpu_tolerance_cores`); raw peaks stay
+  authoritative and unclamped. Boundary tests verify 2-process fallback ticks
+  at 1.02 cores over 1 s pass at a 1-core budget/cap while 1.03 fails,
+  single-process 4.01/4-core passes while 4.02/4.2 fails, and high-resolution
+  4.000 cores passes without anomaly;
+  multi-process tree discovery and multi-thread CPU advancement are tested,
+  and the prior anchored-window short-interval artifact regression remains
+  green.
+- **RSS peak naming fixed:** `full_round_peak_rss_bytes` is now the per-round
+  peak of `memory.current` samples; container-lifetime kernel `memory.peak` is
+  reported separately as `cumulative_memory_peak_bytes` and never used as the
+  per-round peak or for measurement budgets.
+- **Summary completeness:** `summary.txt` `request_flow` lines now include
+  `unscheduled=%d`.
+- **Docs/log references:** replaced stale pre-review pass-after citations with
+  regenerated rereview logs and corrected remaining pre-T160 wording.
+- **Integrated T161 merged:** fetched and merged `origin/integration/s13`
+  (`8fb4e16`, T161 shared issuance trust lock, migration `0024`, T161 docs/
+  tests) into the T160 branch at merge commit
+  `b789e974af93438348c5ac363372bd0351fccd94`, preserving both T161 section/
+  caveats and T160 staged-profile/evidence content. Full suite including the
+  0024 migration/fixture/T161 tests and race loadtest package passed.
+
+Third re-review fix (post-`a4779dc`): the USER_HZ fallback tolerance is now
+scaled by the number of independently quantized process counters carried in
+`resourceSample` metadata (`counterCount`/`resolutionNanos`, propagated from
+tree discovery through `collectProcTree`/`sampleComponent`), and the fallback
+reads only `/proc/<pid>/stat` ticks inside the weighted timestamp window
+(RSS/`statm` is collected beforehand); dead `readCgroupCPUQuota` was removed.
+Regression tests validate a 2-process `mode=proc` tree at 1.02 cores over 1s
+passes at a 1-core budget/cap while 1.03 fails, single-process 4.01/4 passes
+while 4.02 fails, high-resolution boundary accounting still passes, and
+`readProcTreeTickSnapshot` reports the live per-process counter count.
+Post-fix `/data` smoke PASS at commit `418e1ec3ec703ef42ab7cf86ab6dabd39500998b`:
+`/data/sshca-loadtest/evidence/t160-thirdreview-smoke-20261219T094338Z`
+(`report.json` SHA-256
+`de2e4d509b3133cb27a663ec928cf0b2cd6ab77477393df894fcb744b9cf584e`,
+`summary.txt` `b042e3570bab9ea4ba9ba8680880f9e69c82d3a492ffbbbfbc9a4b555afcfe84`,
+`round-1/archive.json` `f85c381d6046592f01c29f706151d4607e24d96b1027fe7c499ef93267cdff05`):
+750/750 legal, 0 5xx, audit 2,000/2,000 verified, resources PASS/no anomalies,
+flow `unscheduled=0`/`dropped=0`/`dispatch_timeout=0`, cleanup PASS.
+
+Validation at merged commit `b789e974af93438348c5ac363372bd0351fccd94`:
+
+| Profile | Result | Evidence directory on `/data/sshca-loadtest/evidence/` | `report.json` SHA-256 | `summary.txt` SHA-256 | `round-1/archive.json` SHA-256 |
+|---|---|---|---|---|---|
+| `smoke` | **PASS** | `t160-rereview-smoke-20261219T092537Z` | `f820869002e24971623095b4b4773eaed45cd1baa71420e941ee7b6f9bee8c2a` | `31cdc4f3e5c182137cf1404f77ad01de9d1f4e48f5e6ad67428974f8a4a6d867` | `8814a0802462aa03b24bd68a44918a7899f38ffa6269ebd8cd92adf47e84921c` |
+| `stage0-5k` | **FAIL (latency findings only)** | `t160-rereview-stage0-5k-20261219T092629Z` | `683e2c35b360aa115c113ef2d00af5f40ea64984ccb5e375f4928abfba33a1f5` | `911ad3e7cf78c9932f6755d8238526f728a2848216d469706dbf20f3eeff15de` | `0bc8eff86d7d7e8992d19cc83e186ab863af88d1bcda10fb56d2b38a591e746c` |
+
+- `smoke`: 750/750 legal, 0 5xx, audit 2,000/2,000 verified, resources PASS
+  with high-resolution raw CPU peaks (Postgres tolerance ~1e-6, CA/mocks/
+  harness ~1e-9), per-round full-round RSS and separate cumulative memory peak
+  fields, flow `unscheduled=0`/`dropped=0`/`dispatch_timeout=0`, cleanup PASS
+  (container/workdir removed, 0 leftovers, free ~39.7 GB).
+- `stage0-5k`: 1 round (30 s warmup / 120 s measure): legal success 1.0
+  (29,974/29,974; 26 post-window completions excluded), 0 5xx, throughput
+  249.78 req/s, audit 1,245.83 events/s, audit measurement 300 batches/
+  150,000 events sent=accepted with export verified, resources PASS with no
+  sampling anomalies (Postgres raw peak 3.83/4 cores, CA 2.14/4, harness
+  1.02/2; measurement RSS Postgres 821 MiB, CA 118 MiB, harness 156 MiB;
+  per-round full-round RSS and cumulative memory peaks reported separately),
+  cleanup PASS. **Findings:** interactive p95/p99 311.11/736.77 ms
+  (>250/500), audit p95/p99 605.12/1,216.90 ms (>500/1,000). This is a
+  latency-only FAIL on this run (no harness/drop/anomaly/audit errors); the
+  earlier single-round PASS at `55b29b7` remains a separate evidence point,
+  not a waiver. Another host container (`sshca-t162-fix-pg`) was present
+  during this validation; the reference environment requires an idle host,
+  but the result is recorded unchanged and T164 owns full staged acceptance.
+- Full/race/contract tests after merge: `SSHCA_TEST_DATABASE_URL=...
+  scripts/agent-test.sh ./...` PASS; `-race -count=5 ./internal/loadtest/...`
+  PASS (`253.1s`); `SSHCA_CONTRACT_DIR=... scripts/agent-test.sh` with the
+  isolated database PASS; fail-before temporary probes remain documented
+  above and the final pass-after targeted/E2E log is
+  `/tmp/opencode/t160-rereview-pass-after.log`.
+
+#### T157 remediation evidence on `/data` (commit `37c663ab26186b8f07a000c73e041f890e91f3cd`)
+
+Host: 12 vCPU (allowed `0-7,9-12`), 8192 MiB RAM, swap 0, `meets_reference=true`;
+storage: `/data` is the 40 GiB ZFS tuned local volume (`rpool/apps/subvol-131-disk-0`),
+not the baseline reference ext4 local SSD; recorded as a storage-environment
+deviation without changing profiles, budgets or thresholds. Local non-CI
+defaults used `/data/sshca-loadtest/work/<profile>.XXXXXX` and
+`/data/sshca-loadtest/evidence/<profile>-<stamp>`.
+
+| Profile | Result | Evidence directory on `/data/sshca-loadtest/evidence/` | `report.json` SHA-256 | `summary.txt` SHA-256 | `round-1/archive.json` SHA-256 |
+|---|---|---|---|---|---|
+| `smoke` | **PASS** | `smoke-20261219T022313Z` | `e0b54366352207ae981248721e56d77882bd247b1539e785cbc455f013aebe3b` | `a5c681fbd96f3277d0be1288b3eb4411dff210a8285fddd59378c0603fb6520b` | `6c7394d49356c552adfe49d59200223576bf55e618c2a00135ed07c68af24ad1` |
+| `ci` | **PASS** | `ci-20261219T022354Z` | `4211f5def4103bbc3752bff14b0a70093a69247c859915ee08eea1bf14276f22` | `3e51af3fe694f61a05e4a8abfab6ad18d4d805d13fa3c3a1f8b54080a36cecac` | `c00a178b2e94218200b2c4360b3eb1c290e4cb6f1ed05027b9315a7fc315e54e` |
+| `full` (3 rounds) | **FAIL (0/3 rounds)** | `full-20261219T023151Z` | `b7128d2a85a5089af440369fe61881cbd8f9f786bf5abafcd0f0462ff9afee6b` | `3f9ec08c95454dba47aee73bedf54f7aba3e5e0225f87edae17bfe1987c36cb2` | `ae32f9812e0aeb40d1533fec7176731228389eadeeb2383a6372c9da145bd2b5` |
+
+- `smoke`: 750/750 legal, 0 5xx, interactive p50/p95/p99 1.56/23.92/27.49 ms,
+  audit p95/p99 10.95/11.84 ms, audit 2,000/2,000 accepted verified, resources
+  and cleanup PASS, `/data` temp 28,797 B, total local peak 66,609,858 B.
+- `ci`: 29,983 measured legal requests (18 legal post-window drained/excluded),
+  success 1.000000, throughput 249.86 req/s (target ≥247.50), audit 187,500
+  accepted unique verified (1,247.92 events/s, target ≥1,237.50), interactive
+  p50/p95/p99 10.56/169.45/399.56 ms, audit p95/p99 274.41/681.85 ms, ETag
+  304/200 8197/8197 and 4870/4870 with bundle-1→bundle-2 change PASS; resources
+  PASS (Postgres 3.99/4 cores, CA 2.39/4, harness 1.27/2, mocks 0.19/1; PG
+  data+WAL 1.62 GB/2 GiB, temp 959 KB/512 MiB, total 1.63 GB/2.5 GiB, free
+  42.4 GB), cleanup PASS.
+- **`full` FAIL 0/3 on tuned `/data`.** Each round measured 300 s at the fixed
+  1,000 req/s + 5,000 audit events/s profile; thresholds unchanged:
+  - R1: success 0.8297 (247,913/298,786 legal), 826.38 req/s, audit 4,993.33
+    events/s, interactive p95/p99 2,276/3,836 ms, audit p95/p99 2,061/2,892 ms,
+    audit accepted 1,797,500/1,800,000 (5 receipt errors, 2,500 events/5 batches
+    missing, export incomplete). Resources FAIL: reported CA peak 8.507/4,
+    harness 2.344/2, Postgres data+WAL 7.74 GB/4 GiB, total 7.75 GB/5 GiB.
+  - R2: success 0.8078 (241,321/298,727), 803.77 req/s, audit 4,882.82
+    events/s, interactive p95/p99 2,480/4,790 ms, audit p95/p99 2,239/3,877 ms,
+    accepted 1,793,500/1,800,000 (13 receipt errors, 6,000 events/12 batches
+    missing). Resources FAIL: PG 4.242/4, harness 2.121/2, storage 7.73 GB/4
+    GiB and 7.74 GB/5 GiB.
+  - R3: success 0.8225 (245,491/298,461), 818.30 req/s, audit 4,848.33
+    events/s, interactive p95/p99 2,430/4,161 ms, audit p95/p99 2,097/3,221 ms,
+    accepted 1,771,500/1,791,000 (57 receipt errors, 19,000 events/38 batches
+    missing). Resources FAIL: PG 5.510/4, CA 4.584/4, mocks 1.306/1, harness
+    2.871/2, storage 7.64 GB/4 GiB and 7.65 GB/5 GiB.
+  - Round report hashes: `round-1/report.json`
+    `ae32f9812e0aeb40d1533fec7176731228389eadeeb2383a6372c9da145bd2b5`,
+    `round-2/report.json`
+    `84e77aac43e4f3ae4149ec202e99fa7c0678e091b41a46a5da5329c0d2a2298a`,
+    `round-3/report.json`
+    `370cee800f20cd2a28bceb45f9e2f1ddd4b76711949576caa0cb61f7f6e99e4d`;
+    archives `round-1/archive.json`
+    `fd82628d69188691d36c779ec61424f632e379562354bd265454f04a4a52feb9`,
+    `round-2/archive.json`
+    `23db1ba83305aa9925071104708f773807c6e00f67cf5ea6ec08689ff62c2cb4`,
+    `round-3/archive.json`
+    `1bdf8653bb31df4e540908dd80f5c1e9e75b93f9802bfb320235a8418f4f92a7`.
+  - Failure pattern and residual blockers: all non-mutating GET endpoints
+    remained legal (p95 ~290–600 ms) while `POST /v1/certificates` (auto-sign
+    create) and `POST /v1/approvals/{id}/decision` timed out/canceled
+    (~5 s client deadline; status 0, no 5xx), producing `mark request
+    issued/failed: context canceled` and `scheduler_queue_full` warmup failures;
+    Postgres logs show transactions queued on `audit_chain ... FOR UPDATE` and
+    canceled during the audit-batch/outbox-link critical section. At 5,000
+    audit events/s the 4-CPU CA and 4-CPU Postgres budgets saturate (audit
+    batch requests p50 ~0.9 s), starving the serialized outbox chain linker that
+    mutation transactions wait on, so legal success/latency/throughput and audit
+    batch delivery fail. Separately, full-round Postgres data+WAL peaked
+    ~7.6–7.7 GB against the 4 GiB budget (after cleanup DB size drops to
+    ~90 MB) and `/data` ZFS checkpoints during each 15–38-minute export/verify
+    phase logged 445–618 s write time per ~1.1 GB, far outside the reference
+    ext4 SSD behavior. Cleanup passed every round (container/workdir removed,
+    0 leftover processes, local staging removed, vacuum/checkpoint, evidence
+    retained on `/data`); the full profile is **not** a baseline pass and the
+    performance baseline remains NOT met pending further CA/Postgres hot-path
+    and chain-contention remediation plus an adequate reference-storage run.
+
+#### T157 final branch smoke/CI evidence at merge HEAD `7349d0d` (contract-v1.5.2 pin)
+
+After merging T159's `contract-v1.5.2` pin sync into the T157 branch, smoke and
+the pre-T160 CI profile were rerun on `/data` at commit
+`7349d0df289696bf8f0eea24a8f14501b6d1ae0c`:
+
+| Profile | Result | Evidence directory on `/data/sshca-loadtest/evidence/` | `report.json` SHA-256 | `summary.txt` SHA-256 |
+|---|---|---|---|---|
+| `smoke` | **PASS** | `t157-smoke-7349d0d` | `31a320497d08c96ca6af3db7012b8c2f2f01723b737124b876bd5b277df8970b` | `6b9835705205fbe395619ce4c1fa2283c2f6bddd51b01702fbd985d99d8a596e` |
+| `ci` (pre-T160 200k/batch250 profile) | **PASS** | `t157-ci-7349d0d` | `18777ce1916ef70d03b09fc72f71b2295f8f3bb2da36ffc288807729eee94318` | `1d0b9b92878aadf0d91a34213c4ceb93a81c5beb7b7f7f15bb6b6899746ebd73` |
+
+- `smoke`: 750/750 legal, 0 5xx, interactive p50/p95/p99 1.55/48.06/59.22 ms,
+  audit p95/p99 21.10/22.67 ms, audit 2,000/2,000 accepted/export verified,
+  resources/cleanup PASS.
+- `ci` (historical pre-T160 profile set at that commit; T160 has since aligned
+  `ci` to the contract-v1.5.2 50k/batch-500 profile, so this is not a 50k
+  profile or staged-capacity pass): 29,999 requests / 29,999 legal, 0 5xx, 249.99 req/s
+  (target ≥247.50), audit 187,500 accepted unique verified (1,250.00 events/s),
+  interactive p50/p95/p99 14.62/226.41/445.94 ms, audit p95/p99 326.99/533.04
+  ms, ETag 304/200 8197/8197 and 4870/4870 with bundle-1→bundle-2 change PASS,
+  resources PASS (Postgres 4.00/4, CA 2.43/4, harness 1.82/2, mocks 0.18/1;
+  PG data+WAL 1.62 GB/2 GiB, temp 959 KB/512 MiB, total 1.63 GB/2.5 GiB), cleanup
+  PASS. This is not a contract-v1.5.2 staged-profile or full-profile capacity
+  pass; T164 owns staged acceptance.
+
+Historical pre-review artifacts (superseded by the reviewed runs below; kept
+for traceability):
+
+- Pre-review smoke at `5c92cfa5b9ff5830e8d81ad6f6f9b55720dff917`:
+  `T154-smoke/report.json` (SHA-256
+  `66baf908ed7e325b4e63cbfa598b6d7540f3a341b03e60010dc564f093d85ffd`)
+  reported PASS under the then-current smoke assertions (p95 1,237.7 ms was
+  reported but smoke does not enforce §4 latency gates).
+- Historical CI-scale at `5a558276e9e634b533bdf862f1ecc76df91993dc`:
+  `T154-ci/report.json` (SHA-256
+  `a2ef0cb27d08c59481df4464ce7cd4185c16229acd3a7d9ee5ba4fb2bcedbf41`)
+  **FAIL** — legal success 0.1337 (4,010/30,001), HTTP throughput 33.42 req/s
+  (target ≥247.50), audit 56.25 events/s (target ≥1,237.50), interactive p95
+  5,026.6 ms, harness peak CPU 2.671 cores over the 2.0-core budget, audit
+  accepted 16,250/66,500 events (missing 49,750, export incomplete). These are
+  the observed threshold-failure deviations recorded in the report; the report
+  does not evidence host contention (earlier notes that attributed this report
+  to `5c92cfa` and asserted contention are corrected).
+
+Post-review reviewed evidence on NAS:
+
+- `T154-smoke-review-20261216T145346Z/report.json` — commit
+  `f35f60b4dba093ec47f6b37e03e11e364ab3be83`, smoke PASS, SHA-256
+  `7df0d0e385c3caf00925328c54a90d0e1cc20eff4ae35c9ccf04cbc4fff9dcd8`.
+- `T154-smoke-ci-review-20261216T145444Z/report.json` — commit
+  `f35f60b4dba093ec47f6b37e03e11e364ab3be83`, smoke PASS, SHA-256
+  `eae604c8e0bd8a3598eed9b02b80ba814278ed528090aed2314b301b4bdec35d`.
+- `T154-smoke-review-postmerge-20261216T150754Z/report.json` — merge HEAD
+  `008347b43c2f756c0d89ffb7966d16a392b42bf0`, smoke PASS, SHA-256
+  `3fa6c8fd0ca1ed697148c83d60824adff943929ff0e840a334520a82732b1808`;
+  `round-1/archive.json` SHA-256
+  `fa52141f361836898cd3e97b936a30f9b00fdc3c445f5c534a871b2ab8bf251b`.
+- `T154-ci-review-20261216T145552Z/report.json` — commit
+  `f35f60b4dba093ec47f6b37e03e11e364ab3be83`, CI-scale **FAIL**, SHA-256
+  `b2ff8a0b6375ff30af6ad43190c7e83cc4e0a7b0924307e7dbcbbc1caef46fd2`:
+  legal success 0.1658 (4,827/29,117), HTTP throughput 40.23 req/s (target
+  ≥247.50), audit 125.00 events/s (target ≥1,237.50), interactive p95
+  5,005.1 ms, audit accepted 29,750/68,750 events (missing 37,750, export
+  incomplete), harness peak CPU 2.354 cores over the 2.0-core budget, cleanup
+  PASS. This is a threshold failure (the report records reference hardware
+  with no hardware deviations); it is not a baseline pass.
+- Historical release full-profile note: T154/T156 had not produced a passing
+  full profile; the T157 full profile above ran 3 rounds on `/data` and FAILED
+  0/3. Under contract-v1.5.2 the current staged target is S2 50k (profiles
+  aligned by T160; T164 runs staged acceptance) and S4 200k legacy full is a
+  non-blocking stretch. Do not claim the capacity baseline is met until
+  reviewed staged acceptance passes and is archived.
+
+### T163 audit/idempotency storage compaction and range export state
+
+T163 (`wuyuzaddd/ssh-ca-center#183`, S13-fix-7) reduces audit/request storage
+and WAL amplification without changing the frozen wire API/Schema, export
+JSONL/header/manifest/sidecar format, chain `Record_Hash` preimage,
+purge-anchor/head semantics or offline verification. It adds migration
+`0026_s13_audit_storage_compaction.sql` (immutable; `0025` remains unused):
+
+- **Compact internal payload storage:** new `audit_events` rows store the
+  event payload in `payload_compact` with `payload_encoding` (raw DEFLATE or
+  raw bytes) instead of JSONB; `audit_batches` canonical bytes and
+  `idempotency_keys` response bodies use the same compact representation.
+  Legacy JSONB/bytea columns remain readable/fallback-compatible for mixed
+  versions, and `postgres.BackfillAuditStorage` idempotently compacts existing
+  rows after migrations (interrupted runs resume atomically per batch; an
+  old-schema/legacy row can still be read and exported). On a pre-0026 schema,
+  reads/claims/marks/purge/export for CA and device-batch rows, idempotency
+  reads and the deferred linker/`BackfillAuditChain` paths (schema 0019–0024
+  with `append_seq` but no 0026 objects) use legacy payload/column branches
+  without touching 0026 columns/range tables; writes return the explicit
+  `postgres.ErrAuditStorageMigrationRequired` ("run Migrate") error instead of
+  raw missing-column failures. `audit_event_tombstones` and the high-frequency
+  `audit_events` hash text columns were deliberately kept in their existing
+  representation because legacy/mixed-version SQL inserts and the tombstone
+  path are not hot-storage bottlenecks; the compact payload/idempotency/batch
+  columns give the measured reduction. Wire/export projection decodes either
+  encoding to identical bytes, and `BackfillAuditChain`/linker hashes
+  unchanged.
+- **Export state ranges:** `audit_export_ranges` holds one row per device
+  batch or contiguous CA/legacy range with `PENDING|PUBLISHED|FAILED`,
+  `published_at`, attempts/backoff/error. `MarkAuditExportPublished`/
+  `MarkAuditExportFailed` update or split one range row instead of issuing
+  per-event `audit_events` UPDATEs; `ClaimPendingAuditExport` still claims
+  exactly one complete batch or bounded contiguous CA unit, preserves
+  partial-batch safety (`Problem`), retry/backoff and concurrency (advisory
+  lock); purge walks contiguous published ranges, writes the same tombstones
+  and advances the same anchor/head. Legacy rows not yet in the ledger are
+  materialized from the old outbox columns (and `GetAuditEvent` derives logical
+  state), keeping mixed-version/pre-0026 read/export paths workable. Direct
+  public `Store` claim/mark mutations self-wrap in one transaction and share
+  the `audit_export` advisory lock, so concurrent/cancelled/failed direct calls
+  roll back range splits instead of orphaning rows; lock-and-get helpers on
+  pre-0026 schemas also self-wrap their lock+read fallback. The unused
+  `audit_events_batch_idx` was dropped (claim/purge use chain ranges and the
+  range ledger's batch index); primary key, unique partial `chain_seq` and the
+  unlinked partial index remain.
+- **PG tuning/durability:** `scripts/loadtest.sh`'s PG tune block now sets
+  `fsync=on`, `full_page_writes=on`, `synchronous_commit=on` explicitly and
+  tightened staged `max_wal_size` 2GB→1GB / `min_wal_size` 512MB→256MB (CI
+  1GB→768MB / 256MB→192MB) after compact row measurements, keeping durability
+  fully synchronous and thresholds unchanged.
+- **Migration/rollback:** `scripts/upgrade-rollback-smoke.sh` verifies latest
+  `0026`, converts compact rows back via `ca-admin storage-legacy`, reverts
+  the schema to `0018`, then runs real forward migrations through `0026` with
+  compact/range backfill assertions and backup restore/rollback. Go migration
+  integration tests cover `0018→0026` backfill, legacy/mixed-version writes,
+  idempotent migration, conversion/forward cycle, and fail-closed chain
+  checks.
+- **Tests:** `internal/store/postgres/t163_audit_storage_compaction_integration_test.go`
+  covers live compact bytes/event (real Postgres relation/index sizes),
+  zero `audit_events` row updates/dead tuples during export, migration/
+  backfill/mixed-version/rollback/offline export equivalence, compact
+  idempotency replay/conflict/legacy fallback, and concurrent export/linker/
+  purge; existing T57/T58/T60/T61/T65/T121/T135/T153/T157/T162/T165 tests were
+  updated only for the new internal storage/state representation and remain
+  green (including legacy schema 0018 fallback).
+
+**T163 measurement evidence (single-round/partial; not S2 acceptance — T164 owns final staged acceptance):**
+
+- **Single-round harness on `/data` (`stage2-50k --rounds 1`, report recorded
+  on top of base `6baf6733` working tree):** evidence
+  `/data/sshca-loadtest/evidence/stage2-50k-20261219T114344Z/report.json`
+  SHA-256 `cbb0028937c85527a1b5857f1bbabd2efc3b06e422a8034a3ed396ba0362c71a`
+  (summary `efe86818…`), `round-1/archive.json` SHA-256
+  `3185978ae2825ba76338b094cd4c7cb940de195892495c50f2fa5abcca50a675`.
+  Result **FAIL** on capacity/measurement assertions: success 0.067626,
+  65.4 req/s, audit 85.7 events/s, interactive p95 8,550.96 ms and audit p95
+  8,196.84 ms, `DISPATCH_TIMEOUT` 121,532, 2,551 audit receipt errors; CA raw
+  CPU 4.59/4 (cap 4), Postgres 5.99/4, harness 3.75/2 cores. Storage stayed
+  inside budget: Postgres data+WAL peak **1,073,156,907 B** (1.073 GB < 4 GiB),
+  temp **4,291,734 B** (<1 GiB), total 1,077,448,641 B (<5 GiB), cleanup PASS
+  (container/workdir removed, 0 leftover processes, free 39.18 GB). This is a
+  failed partial single round, not a performance pass. Its `chain_head_seq`
+  was 184,134 `audit_events` rows at measurement end — **not** 184k accepted
+  device audit events: `receipt_accepted` was 36,000 total device events
+  (27,000 measurement + 9,000 warmup of 1,584,500 sent), and the remaining
+  rows were CA-originated audit events from the ~293k HTTP requests and
+  pending/auth traffic.
+- **Direct S2-relevant load on `/data` (1.5M device + 100k CA audit events):**
+  evidence `/data/sshca-loadtest/evidence/t163-direct-1.5m-20261219T115656Z/`
+  `report.json` SHA-256
+  `c6a092c84a8082a62300c5adf808d7bb2176c1605cda09e0bc6ecbf4cc4fc230`,
+  `table_sizes.txt` `4958094f35dd1512607665876e789e13fde3b698f0da642165882e807677510f`,
+  `db_stats.txt` `11234ef8fd248d8d4c1dd8d5e2a30ee6e8287a1ba5bf7e23d3fef2c0dccd5222`,
+  `postgres.log` `90989f2da1d2d682f80d4abe4202a2cb2e6a325d68a181abf6b8b730469033e6`.
+  The same stage-profile PG tune (`max_wal_size=1GB`, `min_wal_size=256MB`,
+  `fsync=on`, `full_page_writes=on`, `synchronous_commit=on`,
+  `wal_compression=zstd`, `autovacuum=off`) was used; 50k devices, 90k
+  certificate requests and 120k compact idempotency rows approximated S2
+  auxiliary storage. All 1.6M events were ingested and linked in 383.4 s
+  (4,173 events/s direct repository path). Post-ingest Postgres data directory
+  (heap/index/TOAST + WAL) was **3,926,985,941 B = 3.657 GiB < 4 GiB**, with
+  `pg_wal` at its 1 GiB `max_wal_size` cap; `pg_database_size` 2,829,745,175 B.
+  `audit_events` = 2,560,335,872 B total for 1.6M rows (heap 2,368,962,560 B,
+  indexes 190,758,912 B; 1.6M live + 1.6M dead tuples, one deferred-linker
+  UPDATE per row; summed live row `pg_column_size` 1,244,778,233 B ≈ 778 B/event
+  live vs compact payload average 470 B); `audit_batches` 118,398,976 B,
+  `audit_export_ranges` 802,816 B (3001 ranges), so audit tables ≈ 1,674.7
+  B/event including linker dead copies. WAL generated 4,168,843,959 B
+  (≈2.61 KB/event including requests/idempotency/linker/full page writes),
+  wal_fpi 173,991; 8 forced checkpoints totaling 277,109 ms write / 8,661 ms
+  sync on `/data` ZFS. The WORM export was started (124 files written before
+  stopping the direct exporter because per-file fsync on ZFS was slow) and
+  `audit_events.n_tup_upd` stayed at exactly 1,600,000 (one per linked row,
+  **zero** export row updates; range ledger updates only). Temp staging stayed
+  well under 1 GiB; container/workdir were removed and evidence retained.
+  This is direct-load storage/WAL evidence, not an HTTP capacity or 3-round S2
+  acceptance run. No threshold or durability setting was relaxed.
+- **Fail-before/pass-after probe:** a temporary non-committed copy of the
+  pre-T163 commit (`6baf6733`, exported to `/tmp/opencode/t163-base` and
+  removed afterward) ran a temporary non-committed `t163_base_probe_test.go`
+  against an isolated temp Postgres database; log
+  `/tmp/opencode/t163-fail-before.log` measured **2,356.2 B/event** storage and
+  **2,020 export row UPDATEs / 2,020 new dead tuples**. The committed
+  regression test measures compact live storage **803 B/event** and zero
+  `audit_events` UPDATEs/dead-tuple changes during export (probe trigger count
+  0 + unchanged tuple/xmin fingerprint).
+- **Direct-load provenance:** the 1.6M-event direct measurement used a
+  temporary non-committed `cmd/t163-measure` harness (deleted before commit)
+  against an isolated temp Postgres container on `/data`; the retained
+  evidence `report.json` was compiled from captured psql/du/pg_stat/log
+  outputs after stopping the exporter mid-export (it does not claim a full
+  direct WORM export), while the committed integration tests cover export
+  equivalence, no-row-update behavior and migration paths.
+- **Test commands/evidence:** `SSHCA_TEST_DATABASE_URL=<isolated temp PG>
+  scripts/agent-test.sh ./...` PASS (log
+  `/tmp/opencode/t163-review2-agent-test.log`); Postgres verbose integration
+  116 PASS / 0 SKIP / 0 FAIL
+  (`/tmp/opencode/t163-review2-postgres-verbose.log`); `go test -race
+  -count=5 ./internal/store/postgres` targeted T163/T162 concurrency/export/
+  purge/linker tests PASS (`/tmp/opencode/t163-review2-race-count5.log`) and
+  `-race -count=5 ./internal/worm ./internal/audit` PASS
+  (`/tmp/opencode/t163-review1-race-worm-audit.log`);
+  `gofmt`/`go vet`/`bash -n` green via the wrapper; first-review fixes add
+  schema-0018 device-batch/idempotency/export tests, direct-Store
+  concurrency/cancellation/failure atomicity tests, actual drop-0026
+  rollback/re-Migrate and mid-failure BackfillAuditStorage resume tests,
+  bounded/trailing-data/expansion-bomb decoder tests, `storage-legacy`
+  dry-run/conversion tests, and schema-0019–0024 unlinked-row
+  linker/backfill/export/claim/purge legacy-path coverage. `scripts/upgrade-rollback-smoke.sh`
+  was updated for 0026/`storage-legacy`/0018→0026 assertions but could not be
+  executed locally because the Docker Compose build could not download Go
+  modules (proxy timeout); its migration/fixture SQL is covered by the new Go
+  integration test and `deploy/compose` asset tests. The S2 baseline remains
+  NOT met and no S2/S3/S4 pass is claimed; T164 owns staged acceptance.
+
+
+
+## Performance-sensitive rerun rule
+
+Per contract `docs/agents/review-checklist.md` and the baseline §5, changes to
+issuance/signer, Postgres persistence/transactions/queries, audit chain/batch
+ingestion/export, CA public-key bundle/KRL/ETag, auth/token/mTLS paths, or this
+load harness itself must rerun or cite the baseline before merge/release:
+
+- at minimum the applicable stage/CI profile for affected changes/PRs that
+  touch those paths (use the contract-v1.5.2 staged `stage0-5k`/`stage1-20k`/
+  `stage2-50k` profiles as applicable, or the §2.2 `ci` 50k profile for light
+  verification), with the report/evidence cited in the PR/issue;
+- the current target staged profile (S2 50k, 3 rounds; staged acceptance
+  execution/reporting owned by T164) before an S13/release capacity claim and
+  for any change to the fixed data/load/environment/threshold specification
+  (which additionally requires a reviewed contract docs-only change first);
+  the S4 200k legacy full profile is a non-blocking stretch.
+
+Changes that alter the dataset size, workload mix, reference environment,
+measurement method or thresholds must not be landed by editing the harness
+alone. Record any failure or deviation in the PR/issue with the report path.

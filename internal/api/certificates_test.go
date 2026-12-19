@@ -221,6 +221,16 @@ func newS5HarnessWithOptions(t *testing.T, requiredApprovals int, mutate func(*C
 		}
 		device.SigningPublicKeyPEM = publicKeyPEM(t, pub)
 		keys[uuid] = priv
+		// MarkIssued revalidates the initiating device against the repository
+		// (so revocation races fail closed); seed the same fixture devices.
+		if device.Revision == 0 {
+			device.Revision = 1
+			device.CreatedAt = now
+			device.UpdatedAt = now
+		}
+		if err := store.CreateDevice(context.Background(), device); err != nil {
+			t.Fatalf("seed device %s: %v", uuid, err)
+		}
 	}
 	issuer := &fakeIssuer{}
 	pol := &fakePolicy{decision: policy.Decision{

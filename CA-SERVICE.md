@@ -29,7 +29,7 @@ signed-batch WORM export are implemented (T135/T139/T140).
 ```text
 cmd/ca-service        process entrypoint: migrate, HTTP/TLS server, expiry/device workers
 cmd/ca-migrate        apply embedded migrations and exit
-cmd/ca-admin          S6 management CLI: CA keys, bundles and KRL export
+cmd/ca-admin          management CLI: CA keys, bundles/KRL export and one-time enrollment tokens
 cmd/ca-audit-verify   offline verifier for the S7 audit hash chain JSONL export
 internal/admin        S6 management planner and dry-run checks
 cmd/ca-audit-export   S7 audit WORM export/retry, retention purge and verification worker
@@ -85,6 +85,14 @@ rejected. The CSR's requested subject is ignored: the internal device CA fixes
 the certificate CN to the server-supplied device UUID and binds the device token
 to the SHA-256 of the DER certificate.
 
+One-time enrolment tokens are provisioned out of band by
+`ca-admin enrollment-token issue` (see “Enrollment token bootstrap” below).
+The frozen contract exposes **no HTTP admin endpoint** for token issuance.
+`enrollment_tokens.created_by` records the operator/automation that issued the
+token; the plaintext token is never stored, logged, audited or included in
+error messages. Production issuance remains an MDM/CMDB responsibility delivered
+through the same out-of-band operator path.
+
 - Subject binding (`HUMAN`/`SERVICE`, owner rule) and `client_type` come from
   the enrolment token (the MDM/CMDB pre-provision record), not from the client
   request. The body values may only confirm them; any mismatch is
@@ -129,6 +137,59 @@ to the SHA-256 of the DER certificate.
 - S2 only records KRL intent; S6 generates the OpenSSH KRL binary. S12/T134
   populates `break_glass_cache` on real break-glass issuance; S2 clears it on
   device revocation.
+- Standard issuance (initial and renewal requests alike) acquires the same
+  per-device authority lock as revocation inside the `MarkIssued` transaction,
+  reloads the request and revalidates the initiating device. If the initiating
+  device is missing or revoked (or revocation commits first), an approved
+  request (including one approved after revocation) becomes terminal `FAILED`
+  with the contract `INTERNAL_ERROR` failure (`retryable=false`) and an
+  `ISSUANCE_FAILED` audit event, writing no certificate and no KRL queue row.
+  If issuance commits
+  first, the revocation transaction runs afterwards and queues the new serial
+  for the KRL. This closes the concurrent issuance/renewal-vs-revocation gap;
+  BreakGlass cache issuance already had the same lock/revalidation ordering
+  (T134). There is no wire/error-code change; the semantic change affects only
+  the internal `MarkIssued` commit path (including an added advisory lock and
+  reload/device lookup on the issuance hot path on real Postgres). The
+  performance deviation is recorded in `docs/performance-testing.md` against
+  `contract-v1.5.2` `docs/performance-baseline.md` and requires the baseline
+  rerun before a performance claim.
+- The configured signer-key guard (`internal/trustguard`, wired in
+  `cmd/ca-service`) checks that the configured key is registered `ACTIVE`, is
+  within its `not_before`/`not_after` trust window, and matches the signer
+  public key material in `ca_keys` both for `/readyz` and before every issuer
+  call. Issuance performs the guard check and signer call inside one
+  transaction holding the **shared** trust advisory lock
+  (`pg_advisory_xact_lock_shared(1397966915)` via
+  `sshca_lock_trust_and_get_ca_key`, migration `0024`), while `TrustService`
+  CA-key/bundle/KRL/trust mutations keep the exclusive
+  `pg_advisory_xact_lock(1397966915)` (`LockTrust`). The same transaction-scoped
+  lock stays held through key validation, the signer call and commit/rollback:
+  concurrent issuance transactions overlap instead of serializing on one global
+  queue, an exclusive deprecate/revoke/rotation still waits for every in-flight
+  signer to finish before committing, and after it commits new issuance reads
+  the new key state and fails closed for the old/revoked/deprecated key.
+  Migration `0024_s13_shared_trust_lock.sql` replaces only the body of the
+  existing helper with the same signature/return shape/single-call snapshot
+  semantics; published `0023` is unchanged. No wire/API/error/certificate/
+  audit semantics or thresholds changed. The sign transaction takes only the
+  trust lock, while `MarkIssued` takes device/entitlement locks separately
+  afterwards, so there is no lock-order inversion or deadlock. Signer
+  failure/timeout/context cancellation/DB error rolls back and releases the
+  shared lock without writing issuance state. This lock/transaction work still
+  means T151/T161 explicitly do **not** satisfy the contract
+  `docs/performance-baseline.md` §5 rerun/cite gate. The historical T154
+  reports predate T151/T161, the baseline remains NOT met, and fresh staged-profile
+  runs on merged code (contract-v1.5.2 S0-S4 current target S2 50k; profiles
+  aligned by T160, staged acceptance executed by T164; S4 200k legacy stretch
+  non-blocking) are required before any performance claim. T161's local same-host
+  decision microbenchmark (fixed 31 ms signer, 48 decisions, 8 concurrent clients;
+  saved diagnostic logs `/tmp/opencode/t161-perf-baseline.log` and
+  `/tmp/opencode/t161-perf-shared.log`) recorded exclusive 0023 baseline runs
+  at 24.79/28.42/27.92 req/s and shared 0024 runs at
+  73.78/48.78/37.10 req/s (host-load variance; 0 failures, every shared run
+  above baseline, first clean run ~2.6-3.0x baseline); this is supporting
+  evidence only, not a replacement for T164.
 
 Device-management audit events (`DEVICE_ENROLLED`, `DEVICE_REVOKED`,
 `APPROVAL_CAPABILITY_REVOKED`) are stored in `device_events`, not in the frozen
@@ -367,6 +428,27 @@ record_hash = lowercase_hex(SHA256(JCS(projected_event + {"Prev_Record_Hash": pr
 order, verifies already-hashed rows, and fails closed if the chain is not
 contiguous or the stored head shows a deleted tail.
 
+Migration `0026_s13_audit_storage_compaction.sql` (T163) stores new event
+payloads, audit-batch canonical bytes and idempotency responses in compact
+`bytea` columns with an encoding marker (raw DEFLATE or raw bytes) while the
+legacy JSONB/bytea columns stay readable; `postgres.BackfillAuditStorage`
+idempotently compacts pre-0026 rows after migrations. The repository decodes
+both encodings, so `AuditEvent`/projection/record hashes, exports, offline
+verification, idempotency replay/conflict/status semantics and mixed-version
+legacy rows are unchanged. On a pre-0026 schema, reads/claim/mark/purge/export
+(CA and device batches) and idempotency reads use legacy fallbacks while writes
+return the explicit `ErrAuditStorageMigrationRequired` ("run Migrate") error.
+`ca-admin storage-legacy` uses a conversion-only plain pool (no background
+linker; dry-run is side-effect free, unlinked rows are refused) and reverses the
+data representation for the upgrade-rollback smoke fixture (normal rollback
+remains backup/restore). Export publication/failure/retry bookkeeping now lives in
+`audit_export_ranges` (one range per device batch or contiguous CA/legacy run)
+so export updates one range row instead of every `audit_events` row; legacy
+per-row outbox columns remain as a fallback for pre-0026/mixed rows and are
+copied back on conversion. The unused `audit_events_batch_idx` was dropped;
+`event_id` primary key, partial chain-sequence uniqueness and the unlinked
+index remain.
+
 T66 makes the signed payload the authority for UUID envelope text. **T68 release
 note:** audit rows or WORM files written before T66 that carried uppercase
 signed UUIDs may have hashed the lowercase `uuid`-column spelling; their record
@@ -388,8 +470,50 @@ the anchor from `min(chain_seq)` and that row's `prev_record_hash`, or from
 and the verifiers start at this anchor, so a chain whose oldest rows were
 purged still verifies. `PurgePublishedAuditEvents` deletes only the contiguous
 `PUBLISHED` prefix (a `PENDING`/`FAILED` row or a `chain_seq` gap stops it),
-locks `audit_chain` so it cannot race an append, advances the anchor to the
-first survivor, and never resets `last_seq`/`last_hash`.
+locks `audit_chain` so it cannot race a link/anchor update, waits for any
+unlinked outbox rows first, advances the anchor to the first survivor, and never
+resets `last_seq`/`last_hash`.
+
+**T162 audit-chain linker decoupling (`wuyuzaddd/ssh-ca-center#182`).** State-
+changing transactions and `POST /v1/audit/events` batches insert their durable
+`audit_events` outbox rows (`chain_seq=0`) in the business transaction and
+return without synchronously waiting for chain assignment; the same commit
+keeps `synchronous_commit=on`, `fsync=on` and `full_page_writes=on` (no
+durability weakening). A background single-writer `auditChainLinker` starts
+with `Store`, drains pending rows on startup, is woken without blocking after
+each commit, and also runs a one-second safety sweep to recover committed rows
+whose notification was missed or ambiguous. Failed link attempts use bounded
+exponential backoff; notifications during backoff do not bypass or shorten the
+retry timer (the buffered wakeup is consumed after recovery). It batches up to
+1000 rows in deterministic
+`(append_seq, append_pos, event_id)` order, prepares/validates projections and
+computes record hashes before taking the `audit_chain` head lock, then verifies
+the head is unchanged and applies the row/head UPDATE in one short transaction;
+optimistic head races and transient DB errors retry with bounded backoff.
+`AppendAuditBatch` allocates one `append_seq` for the whole signed batch and
+orders its rows with `append_pos`, so concurrent single events cannot interleave
+inside a batch and the wire order is preserved without holding the
+`audit_chain` lock across JSONB/COPY/index work. `WithTx` only wakes the linker
+after commit: a request context cancellation or linker failure after commit
+never turns a committed transaction into a false failure and never drops the
+pending link. Export (`worm.Exporter.ExportPending`, through
+`Store.WaitForAuditChainLinked`) and `PurgePublishedAuditEvents` wait/retry for
+unlinked rows observed at entry before opening their claim/purge transaction,
+notifying the linker once and honoring context cancellation/fail-closed
+context/storage semantics. Wait polls use short pool queries that release the
+connection between sleeps, so `SSHCA_DATABASE_MAX_CONNS=1` cannot deadlock the
+background linker; a caller-owned transaction with unlinked rows fails closed
+instead of waiting on a pinned connection. Pre-0019 schemas without
+`append_seq` report nothing to wait for (no deferred outbox representation).
+An incomplete chain is never presented as complete. Startup
+`BackfillAuditChain`/`Migrate` and the linker startup pass deterministically
+link any `chain_seq=0` rows left by a crash or failed/canceled linker using the
+same `append_seq, append_pos, event_id` order and unchanged hash preimages,
+anchors and heads. This needs no new schema migration: migration `0019`
+already provides `append_seq`, `append_pos` and the partial unlinked index
+(migration `0025` remains reserved and is not created in this branch;
+current latest is T163's `0026`, so future migrations sort after `0026`). No wire,
+export-format, error or hash semantics changed.
 
 `cmd/ca-audit-verify -input export.jsonl -device-public-key device.pub.pem`
 verifies the S7 JSONL export offline. Two formats are accepted.
@@ -427,11 +551,16 @@ Every following line is one event and never repeats the batch payload:
 
 CA-originated events (`batch_id IS NULL`) have no batch provenance, so they are
 written to their own file with `"record_type":"anchor_header","source":"CA"` and
-no signature. Verification starts from the header's `start_seq`/
-`prev_record_hash` anchor, checks sequence contiguity, every predecessor link and
-record hash, `event_count`, the header `head_hash`, each record's `batch_id`
-membership, and (with a device key) the canonical bytes, `batch_hash` and
-detached Ed25519/ECDSA-P256 batch signature. For a device batch it also parses
+no signature. The header's `start_seq`/`prev_record_hash` anchor is not trusted
+as a starting point: by default verification starts only from the implicit
+`{1, genesis}` anchor and rejects a non-genesis file. A stream whose prefix was
+purged must be verified with explicit `-start-seq`/`-start-hash` taken from the
+independently persisted `audit_chain` anchor, and the header's `start_seq`/
+`prev_record_hash` must match that supplied anchor. Verification then checks
+sequence contiguity, every predecessor link and record hash, `event_count`, the
+header `head_hash`, each record's `batch_id` membership, and (with a device key)
+the canonical bytes, `batch_hash` and detached Ed25519/ECDSA-P256 batch
+signature. For a device batch it also parses
 the signed canonical events and proves each one appears exactly once in the file
 with the same normalized content (chain fields removed, database timestamps at
 microsecond precision); a valid signature attached to an unrelated event, a
@@ -506,8 +635,10 @@ resolve to one stored record instead of racing to a database constraint error.
 
 Migration `0012_s7_audit_ingest.sql` adds `audit_batches` (canonical bytes,
 signature and stored receipt) plus `audit_events.batch_id/source/worm_attempts/
-next_attempt_at/last_error`. Accepted events are appended through the existing
-`AppendAudit` hash-chain path. Every `event_id` is unique across the audit
+next_attempt_at/last_error`. Accepted events are inserted as durable outbox rows in the same transaction
+and linked into the hash chain in wire order by the background single-writer
+linker described above (with export/purge waiting for unlinked rows rather than
+exposing a partial chain). Every `event_id` is unique across the audit
 stream: a repeated `event_id` inside one batch, or one already stored in a hot
 audit row or an `audit_event_tombstones` row under any batch, rejects the whole
 batch with `422 IDEMPOTENCY_CONFLICT`. The service classifies every event before
@@ -582,17 +713,98 @@ produces byte-identical content), and given a detached SHA-256 sidecar.
 the same `.audit-export.lock` `flock` around every manifest load-modify-save, so
 a concurrent purge or a second exporter can never drop an entry (a lost
 update); the Postgres advisory lock does not cover the pure filesystem helper.
-Success marks exactly that unit's
-rows `PUBLISHED`; a failed write marks them `FAILED` with an incremented attempt
-count, `last_error` and `next_attempt_at`, so a later run retries them without
-duplicating a chain sequence. `-action purge` removes published hot rows after
+Success marks that unit's
+range `PUBLISHED`; a failed write marks it `FAILED` with an incremented attempt
+count, `last_error` and `next_attempt_at`, so a later run retries it without
+duplicating a chain sequence (no per-event `audit_events` UPDATE on the T163
+path; logical state is derived from the range ledger and legacy rows remain
+compatible). `-action purge` removes published hot rows after
 the one-year hot window and JSONL files after the seven-year WORM window.
-`-worm-retention 0` (or any non-positive value) disables WORM file purge,
+**Known pre-existing gap (not fixed by T153):** `internal/worm.PurgeFiles`
+deletes any `*.jsonl` file in the export directory whose mtime is older than
+the cutoff (except `manifest.jsonl`) without verifying that the deleted files
+form a contiguous published chain prefix in manifest order. A prefix-order- and
+anchor-aware purge is required before relying on file purge alone to preserve a
+verifiable WORM tail; see `TODO.md`. `-worm-retention 0` (or any non-positive
+value) disables WORM file purge,
 matching ca-service's `AuditWORMRetention > 0` guard: the command prints an
 explicit disabled message, still applies hot-row retention, and deletes no WORM
 files. `-action verify` rechecks sidecars, headers, the cross-file chain and
 batch signatures offline. The per-line scanner limit is above 4/3 of
 `MaxAuditBatchBytes`, so a maximum-size batch header reads back.
+
+T153 adds the S13 end-to-end audit export/verification evidence and hardens the
+offline verifier against the normative T146 rules without changing any wire
+API, field, event type or receipt code:
+- `TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E` drives the real
+  HTTPS/mTLS CA handler over Postgres: a CA-originated `REQUEST_RECEIVED`
+  event, two device-signed batches (multi-device, RFC3339 offset
+  canonicalization, BreakGlass activation `SUCCEEDED`/`FAILED` plus two
+  timing-invalid activations rejected per event), exact replay idempotency,
+  same-`batch_id` and cross-batch `event_id` conflicts, deterministic export
+  (`ca-audit-export`), independent structural/hash-chain checks, device key
+  directory verification, tamper matrix (`record`/`event` chain fields,
+  header metadata, signature, `rejected_event_ids`, member order/omission,
+  manifest/sidecar noise and missing keys), WORM purge anchor/head and
+  hot-row purge anchor/head verification.
+- The offline verifier now fails closed on non-canonical/duplicate JSON keys,
+  trailing data or unknown header/record/signature/manifest fields, with
+  per-record-type header allowlists (`anchor_header` accepts only anchor fields
+  and rejects batch/provenance fields such as `device_uuid`, `batch_hash`,
+  `received_at` and `rejected_event_ids`; `batch_header` retains its declared
+  fields); validates exported events against the frozen AuditEvent schema and
+  normalized UTC microsecond `EventTime`/`RecordedAt`; requires batch-header
+  `received_at` and `signature.signed_at` to be canonical normalized UTC
+  RFC3339Nano (offset and non-canonical fractional precision rejected); requires
+  exported event `Prev_Record_Hash`/`Record_Hash` to equal the record chain
+  columns; validates the exact `{batch_id, device_uuid, sent_at, events}`
+  canonical root shape, signed canonical batch event schema/timestamps, and
+  requires accepted batch members to preserve signed wire order after filtering
+  rejected events; rejects unsorted/duplicate/unknown manifest entries,
+  unsafe manifest `file_name` values (must be a plain `audit-v1-*.jsonl`
+  basename) and manifest/files mismatch; and rejects sidecars that are not
+  lowercase 64-hex. `ca-audit-verify` and single-file verification require the
+  implicit `{1, genesis}` anchor when `-start-seq`/`-start-hash` are omitted;
+  any non-genesis T61 file requires the explicit persisted anchor, so an
+  attacker re-anchoring the unauthenticated header fails.
+- Existing T121/T135 Postgres projection compatibility tests remain green:
+  historical v1.3 `projection_version=1` and v1.4 `projection_version=2` rows
+  keep their original allowlists and frozen `record_hash` values through
+  upgrade, while new rows persist v1.5 `projection_version=3` and mixed-version
+  chains export and verify offline.
+- `scripts/audit-export-e2e.sh` runs the same T153 flow against the T148
+  compose stack (real CA, Postgres, mock OpenBao/IdP, Target sshd) using
+  `ca-admin` enrollment, real mTLS upload, `ca-audit-export` export to a 0700
+  local temporary directory, independent host-side Python structural/hash-chain
+  checks (manifest ordering and SHA-256 sidecars, headers/anchor/head,
+  canonical bytes and batch_hash/signature metadata fields, record-hash
+  recomputation, accepted event ID order/exclusion and activation projection),
+  and both offline verifier commands (which recompute device signatures, batch
+  membership and `rejected_event_ids` legality) with explicit anchors for
+  non-genesis files, an independent expected-chain-head check and fail-closed
+  tamper failures. The temporary directory (keys, tokens, audit JSONL/sidecars)
+  is removed on exit and only local temp directories are used for
+  Postgres/export data; operators may copy reports/exports to the NAS evidence
+  share, never Postgres data/WAL or credentials.
+- Performance baseline/deviation note (contract `docs/performance-baseline.md`
+  §5 and review checklist): T153 changes the offline audit
+  export/verification parse path, not the online request/issuance hot path. The
+  exporter now also validates every signed canonical event against the frozen
+  AuditEvent schema and timestamp canonicalization before writing, and the
+  offline verifier performs strict JSON decoding, per-record-type header
+  allowlists, event-schema validation and timestamp checks per record line. The
+  work remains linear in export bytes under the unchanged line cap
+  `MaxExportLineBytes = 4/3 * MaxAuditBatchBytes + 256 KiB`. The large-batch
+  proportionality test bound is `4/3*len(canonical) + len(canonical) + 2 MiB`
+  (widened from `4/3*len(canonical) + 2 MiB`) because the legal large-batch
+  fixture now carries padding inside schema-valid projected events: the
+  canonical bytes appear once base64-encoded in the header and each event line
+  carries its own projected event, never a per-event copy of the whole
+  canonical batch. A full/CI-scale load profile was not rerun for this
+  offline-only T153 change; this is a recorded deviation from the §5 rerun
+  expectation, with the targeted T153/export tests and large-batch
+  proportionality test as local evidence, and the release baseline remains
+  required before release.
 
 ## Run
 
@@ -612,6 +824,7 @@ service refuses to start without them. Environment variables:
 | Variable | Default |
 |---|---|
 | `SSHCA_LISTEN_ADDR` | `127.0.0.1:8443` |
+| `SSHCA_DATABASE_MAX_CONNS` | `64` (1–200; bounded Postgres connection pool) |
 | `SSHCA_DEFAULT_TTL_SECONDS` | `300` |
 | `SSHCA_MAX_TTL_SECONDS` | `3600` |
 | `SSHCA_BREAK_GLASS_MAX_TTL_SECONDS` | `604800` |
@@ -656,11 +869,31 @@ service refuses to start without them. Environment variables:
 | `SSHCA_OPENBAO_ADDRESS` / `SSHCA_OPENBAO_TOKEN` / `SSHCA_OPENBAO_MOUNT` / `SSHCA_OPENBAO_KEY_NAME` / `SSHCA_OPENBAO_NAMESPACE` | OpenBao Transit inputs |
 | `SSHCA_GCP_KMS_KEY_NAME` | GCP KMS key resource |
 
-`/healthz` is liveness; `/readyz` checks Postgres. S2 device, S5
-certificate/approval, S6 trust/KRL, S7 audit ingestion/WORM and S12 BreakGlass
-entitlement routes are implemented; unconfigured services (including the S12
-entitlement routes when no `BreakGlassOptions` service is wired) return the
-contract `501` stub.
+`ca-service` does not override Go's garbage-collector setting: when `GOGC` is
+unset the Go runtime default (`GOGC=100`) applies, and an operator can set
+`GOGC` explicitly to tune the CPU/heap tradeoff (a higher value such as
+`GOGC=400` reduces GC cycles but increases live heap/RSS headroom, which must
+fit the container memory budget, for example the compose CA `mem_limit` of
+256 MiB). The load harness `cmd/ca-loadtest` alone defaults to `GOGC=400`
+when unset so its measurement is not dominated by GC; production `ca-service`
+startups do not inherit that hidden override.
+
+`/healthz` is liveness only: it returns `200 ok` while the process is running,
+regardless of dependency state. `/readyz` is fail-closed readiness and requires
+**both** a working Postgres connection (`store.Ping`) and a successful live
+signer/KMS probe (`signer.ProbeSigning`: sign a fresh random challenge and
+verify the signature against the current signer public key). If either check
+fails, returns an error or is unconfigured (`nil`), `/readyz` returns `503`
+with the contract `Problem` envelope `code=SERVICE_UNAVAILABLE` and a generic
+detail; dependency errors, tokens, keys and internal configuration details are
+never returned or logged by the probe. `/healthz` and `/readyz` are internal
+operational endpoints and are intentionally absent from the client OpenAPI
+contract. No `/metrics` listener is implemented in this ticket; if added it
+must listen on an internal address only and must not be anonymously exposed.
+S2 device, S5 certificate/approval, S6 trust/KRL, S7 audit ingestion/WORM and
+S12 BreakGlass entitlement routes are implemented; unconfigured services
+(including the S12 entitlement routes when no `BreakGlassOptions` service is
+wired) return the contract `501` stub.
 
 An `EXPIRED` request remains readable through `SSHCA_REQUEST_RETENTION_SECONDS`;
 after the cleanup worker purges it, polling returns `410 REQUEST_EXPIRED`.
@@ -675,6 +908,54 @@ its one-time token without mTLS) and rejects revoked device certificates during
 the handshake. Revocation additionally requires a peer certificate. Production
 must terminate TLS at a proxy only if that proxy forwards and verifies the
 client certificate; see `TODO.md`.
+
+## Compose integration environment (S13/T148)
+
+The repository-root `compose.yaml` and `deploy/compose/` provide a
+one-command Docker Compose development/acceptance stack with Postgres, the real `ca-service` process over HTTPS/TLS 1.3 and device
+mTLS, a mock OpenBao Transit KMS, a mock IdP/CMDB attribute endpoint and a
+Linux Target sshd trusting the CA public key. Runtime-only secrets and dev
+certificates are generated at startup into separate least-privilege local
+Docker volumes (CA keys/certs only in the CA container, each mock receives
+only its own token, Postgres only its password); `ca.env` and `policy.yaml`
+contain no secrets or private keys. The T147
+`ca-admin enrollment-token issue` CLI bootstraps one-time tokens over the same
+operator path, and `scripts/compose-smoke.sh` runs the zero-to-deploy smoke
+(readiness, token issuance, enrollment, mTLS bundle/KRL, Target sshd trust)
+with fail-fast diagnostics and full container/volume cleanup. Reusing a
+`key_id` with different key material from stale/mixed volumes is rejected and
+fails the smoke (the trust bundle and Target key mismatch) rather than
+succeeding; reset all volumes with `down -v` and see
+`deploy/compose/README.md` troubleshooting for conflict causes. Postgres data
+and WAL stay in the local `postgres-data` Docker volume, never on NAS/SMB. The
+mock components and generated dev credentials are explicitly development-only
+and not production security boundaries. See `deploy/compose/README.md` for
+start/config/cleanup/mock boundaries/troubleshooting and the minimal
+upgrade/rollback path; production release upgrade/rollback documentation is
+owned by S13/T155. T151 adds `scripts/trust-lifecycle-e2e.sh` and
+`deploy/compose/policy-trust-lifecycle.yaml` for device-revocation cascade/race
+(including real POST renewal/BreakGlass renewal workers), KRL ETag/304 +
+`ssh-keygen -Q` + real Target sshd connection rejection with a mandatory
+revoked-key log assertion, and the four-phase CA public-key rotation/rollback
+drill through `ca-admin` and the HTTP bundle/KRL endpoints; Target sshd checks
+`RevokedKeys` against a synced KRL and initializes a valid empty KRL before
+first sync. The drill proves the production premature-contraction refusal
+(`ErrCAKeyGraceActive`; explicit `--emergency` is covered by unit/CLI tests),
+then ages only the local fixture `grace_period_ends_at` for deterministic
+post-grace contraction. The mock OpenBao holds two development keys so the CA
+is actually switched between signer keys via compose overrides: the configured
+old DEPRECATED/REVOKED signer fails `/readyz` and issuance closed, and the new
+ACTIVE signer signs a certificate verified by `ca_key_id` and OpenSSH
+`Signing CA:` fingerprint; the guard serializes check+sign with the trust
+advisory lock used by `ca-admin` deprecate/revoke. Target sshd revocation-log
+evidence is asserted against the exact `Authentication key ... revoked by file
+/etc/ssh/revoked_keys` phrase (whitespace-tolerant). Target trust
+convergence/contraction is an operator check on bundle-derived artifacts (no
+client bundle-watermark report API exists in the frozen contract); production
+KMS/HSM automatic key swap remains an external operator follow-up (see
+`TODO.md`). T151 does not claim the contract performance baseline is met; §5
+rerun/cite and staged S2 50k acceptance (profiles aligned by T160; staged
+acceptance T164) remain required before a performance claim.
 
 ## Tests
 
@@ -694,6 +975,44 @@ go test ./internal/api -run 'Trust|CAPublicKeys|RevocationsKRL|KRLUpdate' -v
 # S6 management CLI: dry-run no writes, private key rejection, last-ACTIVE
 # rotation rejection, atomic bundle/KRL export and ssh-keygen -Q parsing.
 go test ./internal/admin ./cmd/ca-admin -v
+
+# S13/T147: enrollment-token bootstrap CLI, readiness probes and signer probe.
+go test ./internal/signer ./internal/api ./internal/admin ./cmd/ca-admin -run 'ProbeSigning|Readyz|Healthz|EnrollmentToken' -v
+
+# S13/T153: strict WORM/offline verifier hardening, projection compatibility
+# and offline CLI anchor checks.
+go test ./internal/audit ./internal/worm ./cmd/ca-audit-verify -run 'T153|T121|T135|T61|T62|T65' -v
+
+# S13/T153: real CA HTTPS/mTLS + Postgres e2e export/offline verify/tamper test
+# (also covered by the CI Integration suite with 0 skips).
+SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
+  go test ./internal/store/postgres -run '^TestIntegrationT153' -count=1 -v
+
+# S13/T153: compose stack audit hash-chain/WORM/offline verifier E2E
+# (uses local temp directories; requires Docker and the pinned contract checkout).
+SSHCA_CONTRACT_DIR=../sshCA-center scripts/audit-export-e2e.sh
+
+# S13/T151: device revocation/issuance race, signer-key guard serialization
+# (domain + real Postgres), and compose trust-lifecycle E2E (revocation,
+# KRL/sshd, rotation/rollback).
+go test ./internal/trustguard ./internal/domain -run 'Guard|T151' -count=1 -v
+SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
+  go test -race ./internal/trustguard ./internal/domain ./internal/store/postgres -run 'T151|Guard' -count=3 -v
+SSHCA_CONTRACT_DIR=../sshCA-center scripts/trust-lifecycle-e2e.sh
+
+# S13/T161: shared issuance trust lock (migration 0024), concurrent issuance
+# barrier over decision/LocalGrant/BreakGlass, exclusive mutation ordering and
+# fail-closed errors on real Postgres.
+SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
+  scripts/agent-test.sh -race -count=5 ./internal/trustguard ./internal/store/postgres ./internal/domain -run 'T161|T151|Guard|Trust'
+SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
+  scripts/agent-test.sh ./...
+
+# S13/T152: security negative/fail-closed suite, redaction and exposure checks.
+go test ./internal/devicetoken ./internal/api ./internal/policy ./internal/signer ./cmd/ca-service ./deploy/compose -run 'T152' -v
+SSHCA_TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/sshca?sslmode=disable' \
+  go test ./internal/store/postgres -run 'T152|Integration' -v
+scripts/compose-smoke.sh
 
 # Postgres integration tests (migrations, concurrent revision, duplicate
 # approval, idempotency conflict, expiry outbox, request options, pending
@@ -940,6 +1259,59 @@ check and version allocation cannot race.
   of the hash-chained audit stream; it is protected by Postgres permissions and
   backup/retention controls only.
 
+### Enrollment token bootstrap (`ca-admin enrollment-token issue`)
+
+`ca-admin enrollment-token issue` provisions a one-time enrollment token via the
+S2 `DeviceService` mechanism. It is the scriptable bootstrap/ops path used by
+compose/E2E and release deployments; there is no enrollment-token HTTP API.
+
+```bash
+export SSHCA_DATABASE_URL='postgres://...'
+ca-admin --dry-run enrollment-token issue \
+  --device-uuid 22222222-2222-4222-8222-222222222222 \
+  --client-type LINUX_HEADLESS \
+  --subject-uuid 11111111-1111-4111-8111-111111111111 \
+  --subject-account alice@corp.example.com \
+  --subject-type HUMAN --ttl 1h --actor ca-operator
+
+ca-admin enrollment-token issue \
+  --device-uuid 22222222-2222-4222-8222-222222222222 \
+  --client-type LINUX_HEADLESS \
+  --subject-uuid 11111111-1111-4111-8111-111111111111 \
+  --subject-account alice@corp.example.com \
+  --subject-type HUMAN --ttl 1h --actor ca-operator \
+  | sed -n 's/^token: //p'
+```
+
+- Required binding flags: `--device-uuid`, `--client-type` (`WINDOWS_GUI`,
+  `LINUX_GUI`, `LINUX_HEADLESS` or `ANDROID_GUI`), `--subject-uuid`,
+  `--subject-account`, `--subject-type` (`HUMAN` default, or `SERVICE`) and
+  `--owner-subject-uuid` for `SERVICE` subjects (forbidden for `HUMAN`).
+- `--ttl` defaults to `SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS` or `24h`; the token
+  is bound to the provisioned device, client capability, Subject binding and
+  operator (`--actor` / `SSHCA_ADMIN_ACTOR` / `USER` / `LOGNAME`) and expires
+  at `created_at + ttl`.
+- Only the SHA-256 token hash and metadata are stored in `enrollment_tokens`.
+  The plaintext token is printed **exactly once** as `token: <value>` on
+  stdout; it is never written to stderr, logs, audit events or error messages.
+  Scripts should capture stdout and avoid persisting it. `--dry-run` validates
+  the binding, prints the planned metadata without a token and writes nothing.
+- The CLI requires direct Postgres access (`SSHCA_DATABASE_URL` or
+  `--database-url`). In production, enrollment-token issuance stays an
+  MDM/CMDB responsibility delivered through this same operator path (or an
+  equivalent seed tool calling `DeviceService.IssueEnrollmentToken`); the CA
+  service itself never exposes a token-issuance endpoint.
+- **Performance baseline note (T147):** token issuance is an operator-only,
+  low-volume bootstrap path (`ca-admin`, one row per provisioned device), not
+  on the per-request certificate or audit hot paths. Migration `0018` adds a
+  single `created_by` column with a constant default to the low-volume
+  `enrollment_tokens` table (no new index, join or scan); `CreateEnrollmentToken`
+  still does one `INSERT` and `/readyz` runs one sign+verify probe per
+  readiness request, not per client request. The reusable load/performance
+  profile is T154 (`wuyuzaddd/ssh-ca-center#173`), which drives the real CA over
+  HTTP/mTLS and consumes this bootstrap path; reviewers can re-run the focused
+  token test with `go test ./internal/store/postgres -run TestIntegrationT147`.
+
 ### Management CLI (`cmd/ca-admin`)
 
 `ca-admin` is the only supported write path for CA trust state outside the
@@ -979,7 +1351,8 @@ ca-admin krl export --output revoked_keys
 
 ## BreakGlass entitlement management (S12 / T133)
 
-The CA CI contract pin is `contract-v1.5.0`. Migration
+The CA CI contract pin is `contract-v1.5.2` (docs-only tag; the wire contract
+baseline remains `contract-v1.5.0`, OpenAPI/Schema/Go models unchanged). Migration
 `0016_s12_break_glass_entitlements.sql` adds
 `break_glass_entitlements.reason` / `revocation_reason` and
 `break_glass_cache.entitlement_id` with a partial uncleared index. Entitlement
@@ -1092,6 +1465,19 @@ records are retained indefinitely and are never auto-deleted.
 - Device revocation invalidates both the device token (DB state check) and the
   mTLS certificate (TLS `VerifyConnection`), and queues unexpired certificate
   serials for the next KRL.
+- Bearer JWT claims follow the T146 security baseline: device tokens carry
+  `role=cli`, approver tokens carry `auth_time` plus the device UUID/AMR, and
+  admin/device/approver roles/audiences/issuers are not interchangeable.
+  Admin management calls still require mTLS. Device/approver tokens are bound
+  to the registered device mTLS fingerprint (empty or corrupt stored
+  fingerprints fail closed), and non-self device queries return the same 404 as
+  a missing device.
+- Signer, policy-provider and storage failures fail closed with stable problem
+  messages; raw KMS/OPA/Postgres error text (which may contain internal URLs or
+  credentials) is not returned to clients or written to audit events. Postgres
+  connection loss maps to `503 SERVICE_UNAVAILABLE` and `/readyz` returns 503;
+  caller cancellation/request deadlines are propagated and mapped explicitly
+  (408/504) instead of being reported as a storage outage.
 - Offline issuance remains forbidden. `BREAK_GLASS_CACHE` still requires the
   online CA, an ACTIVE entitlement, policy `break_glass_allowed=true`, and the
   entitlement Subject/Target/TTL/window constraints; entitlement approval

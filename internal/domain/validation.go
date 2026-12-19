@@ -1,13 +1,24 @@
 package domain
 
 import (
+	"fmt"
 	"regexp"
+	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
 // MaxDecisionReasonRunes is the Decision_Reason/ApprovalDecisionRequest.reason
 // maxLength from the frozen contract. The limit counts Unicode code points.
 const MaxDecisionReasonRunes = 1024
+
+// MaxSubjectAccountRunes is the contract Subject_Account maxLength. The limit
+// counts Unicode code points.
+const MaxSubjectAccountRunes = 256
+
+// MaxEnrollmentActorRunes bounds the operator/automation identifier recorded
+// with an issued enrollment token.
+const MaxEnrollmentActorRunes = 256
 
 var (
 	principalPattern   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9._-]{0,63}$`)
@@ -30,6 +41,39 @@ func ValidMachineCode(value string) bool {
 // non-emptiness remains a state-machine rule.
 func ValidDecisionReason(reason string) bool {
 	return utf8.RuneCountInString(reason) <= MaxDecisionReasonRunes
+}
+
+// validSingleLineText reports whether value is valid UTF-8, contains no
+// control characters (including NUL, CR, LF, TAB, DEL and C1 controls), and
+// fits within maxRunes code points. Token metadata and operator identifiers
+// are persisted and printed, so they must never carry terminal/record control
+// characters.
+func validSingleLineText(value string, maxRunes int) bool {
+	if !utf8.ValidString(value) || utf8.RuneCountInString(value) > maxRunes {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidSubjectAccount reports whether account fits the contract Subject_Account
+// bounds: non-blank, at most 256 code points and free of control characters.
+func ValidSubjectAccount(account string) bool {
+	return strings.TrimSpace(account) != "" && validSingleLineText(account, MaxSubjectAccountRunes)
+}
+
+// ValidateSubjectAccount validates a Subject account name and returns a stable
+// ErrSubjectInvalid-wrapped error. Enrollment token issuance and enrollment
+// binding share this single validation path.
+func ValidateSubjectAccount(account string) error {
+	if !ValidSubjectAccount(account) {
+		return fmt.Errorf("%w: subject_account must be 1-%d characters without control characters", ErrSubjectInvalid, MaxSubjectAccountRunes)
+	}
+	return nil
 }
 
 // ValidPrincipalAccount reports whether name is a syntactically valid SSH

@@ -85,6 +85,13 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       has no production caller today. Wiring it into startup, export or purge
       needs an independently persisted expected head; defer the decision and
       integration to S8 rather than adding a test-only helper call.
+- [ ] **S7 prefix-order-aware WORM file purge** — pre-existing gap, not fixed by
+      T153: `internal/worm.PurgeFiles` deletes any `*.jsonl` older than the
+      mtime cutoff (except `manifest.jsonl`) without checking contiguous
+      manifest/published chain-prefix order. A file purge must verify the
+      deleted files form a contiguous chain prefix from the current anchor and
+      update the persisted anchor/head accordingly before it can be trusted not
+      to leave an unverifiable WORM tail.
 - [x] **S12 BreakGlass entitlement management (T133)** — contract-v1.5.0 pin,
       migration `0016_s12_break_glass_entitlements.sql`, Postgres/memory
       entitlement persistence and status derivation, and the three management
@@ -146,9 +153,331 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
 - [ ] **Device attestation** — the enrolment schema accepts `attestation`, but
       S2 does not verify TPM/device attestation. Add verification and risk
       flags before relying on it for approval capability.
-- [ ] **Enrolment token provisioning** — the contract has no HTTP endpoint for
-      issuing one-time tokens. S2 exposes `DeviceService.IssueEnrollmentToken`
-      for bootstrap/tests; integrate MDM/CMDB provisioning before production.
+- [x] **Enrolment token provisioning CLI (S13/T147)** — the contract has no
+      HTTP endpoint for issuing one-time tokens; `ca-admin enrollment-token
+      issue` is the scriptable out-of-band bootstrap/admin path (binding
+      validation, hash-only storage, `created_by` operator metadata, plaintext
+      printed once and never logged). Production issuance remains an MDM/CMDB
+      responsibility delivered through the same operator path; integrating a
+      specific MDM/CMDB connector is deployment-specific and not part of the
+      frozen contract. (2026-12-16 T147)
+- [x] **Readiness probes (S13/T147)** — `/healthz` stays liveness; `/readyz`
+      now checks Postgres and performs a live signer/KMS sign+verify probe,
+      failing closed with `503 SERVICE_UNAVAILABLE` Problem without leaking
+      errors or secrets. Both remain internal ops endpoints outside the client
+      OpenAPI contract; no `/metrics` listener was added. (2026-12-16 T147)
+- [x] **Compose trust-lifecycle E2E (S13/T151)** — `scripts/trust-lifecycle-e2e.sh`
+      covers device revocation linkage/concurrency (mTLS/token invalidation,
+      pending-request fail-closed issuance, BreakGlass cache clearance, KRL
+      queueing, device/audit events, real POST renewal and BreakGlass renewal
+      workers; real-Postgres renewal/expiry-retention-purge race in T151
+      integration tests), KRL ETag/304/`X-KRL-*`/`ssh-keygen -Q` and real Target
+      sshd revoked-certificate rejection with mandatory revoked-key log
+      assertion, and the four-phase CA public-key rotation/rollback drill via
+      `ca-admin` + HTTP bundle/KRL with the production premature-contraction
+      refusal (`ErrCAKeyGraceActive`), deterministic post-grace fixture
+      (applied only after the refusal is proved), operator Target-trust
+      convergence/contraction check, KRL safety, and a real two-key mock
+      OpenBao signer switch proving old DEPRECATED/REVOKED signer fail-closed
+      readiness/issuance and new ACTIVE signer issuance with CA key-id/
+      fingerprint verification, with check+sign serialized against trust
+      mutations on the same trust advisory lock. Standard `MarkIssued` now
+      locks/revalidates the initiating device on the per-device authority lock
+      and fails closed terminally (`FAILED INTERNAL_ERROR`/`ISSUANCE_FAILED`,
+      no certificate) when the device is missing/revoked first. No wire
+      contract change. **Performance gate:** T151 does NOT satisfy the contract
+      `docs/performance-baseline.md` §5 rerun/cite requirement; the historical
+      T154 evidence predates T151 and remains NOT met, and a fresh CI-scale run
+      plus the release full-profile rerun on merged final code is a mandatory
+      release gate in T156 before any capacity/performance claim.
+      (2026-12-16/17 T151)
+- [x] **Compose integration stack and zero-to-deploy smoke (S13/T148)** —
+      root `compose.yaml` + `deploy/compose/` start Postgres, the real CA
+      service, mock OpenBao Transit KMS, mock IdP/CMDB attributes and a Linux
+      Target sshd with runtime-generated secrets/dev certs in least-privilege
+      local volumes, `ca.env`/`policy.yaml` samples free of secrets, T147
+      `ca-admin enrollment-token issue` bootstrap and
+      `scripts/compose-smoke.sh` (readiness, enrollment, mTLS bundle/KRL,
+      Target sshd trust, fail-fast diagnostics and cleanup) wired into public
+      CI. Postgres data/WAL stay in the local Docker volume; mock components are
+      development-only boundaries documented in `deploy/compose/README.md`.
+      (2026-12-16 T148)
+- [x] **Release deployment docs, production config sample and upgrade/rollback smoke (S13/T155)** — added `docs/deployment.md` with prerequisites, secret/KMS/IdP boundaries, Postgres local data/WAL vs NAS, zero-to-deploy, live-stack post-upgrade verification commands **distinct from isolated smoke scripts**, backup/upgrade/rollback limits (no automatic rollback, forward-only migrations), honest performance NOT met/T156 pending and unexecuted manual gates; added non-secret `deploy/production/ca.env.example` (production `openbao-transit`, no mock endpoints/secrets); linked from `deploy/compose/README.md`; added `scripts/upgrade-rollback-smoke.sh` (isolated fresh per-run project/unique image tags, enrollment, deterministic previous-schema fixture [initially 0017 with migration 0018 omitted; updated by T165 to the 0018 boundary with migrations 0019–0023 reverted; now 0019–0024 reverted by T161, including `append_seq`, secondary-route and shared-lock function backfill checks], `pg_dump` backup with DSN mounted via 0600 temp file rather than host args/inspect env, current-image real forward migrations through `0024` preserving device/bundle/KRL/audit state, pre/post-upgrade audit events verified offline with `ca-audit-verify`/`ca-audit-export -action verify`, scratch + live backup-restore rollback; does not claim previous-binary image rollback or arbitrary schema downgrade) wired into `compose-smoke.yml` and asset tests. Verified locally: `scripts/agent-test.sh`, `scripts/compose-smoke.sh`, `scripts/upgrade-rollback-smoke.sh`. (2026-12-17 T155)
+- [ ] **Load harness and performance acceptance (S13/T154)** —
+  Implementation delivered: `cmd/ca-loadtest` + `internal/loadtest` +
+  `scripts/loadtest.sh` drive the real CA over HTTPS/mTLS with deterministic
+  bulk seeding and the contract-v1.5.2 staged profiles (`smoke`,
+  `stage0-5k`, `stage1-20k`, `stage2-50k`, `stage3-100k`, CI 50k `ci`;
+  T160 aligned the profile table, mixed workload, audit batches ≤500,
+  controlled bundle ETag change via external `ca-admin`, bundle/KRL/status
+  conditional requests, pending 200 snapshot requests), streamed WORM export
+  verification via the shared `worm.VerifyDirectoryFromWithKeys` verifier plus
+  exact membership/chain-head checks, fail-closed resource/storage budgets,
+  per-round WORM/report/sliced-log archives, local staging/transient cleanup,
+  environment/hardware-deviation reporting, and external HTTP/mTLS E2E +
+  failure-path tests. PR CI runs the lightweight smoke workflow on every PR and
+  the real CA E2E job; the CI workflow runs the contract §2.2 50k
+  medium-load `ci` profile;
+  local/release runbook is `docs/performance-testing.md` (local non-CI
+  work/evidence default to the tuned local `/data` volume; CI uploads evidence
+  artifacts; explicit off-volume paths are recorded in `report.notes`; no NAS
+  fallback; Postgres/WAL local; T160 measurement-correctness fixes in place).
+  **Status: performance baseline NOT met — historical CI-scale FAIL; T157 full
+  profile on `/data` FAIL 0/3; staged S0–S4/S2 50k acceptance execution and
+  stage reports remain pending T164.** Historical
+  pre-review artifacts: smoke PASS at
+  `5c92cfa5b9ff5830e8d81ad6f6f9b55720dff917`
+  (`/mnt/sshca-nas/tmp/sshca-s13/T154-smoke/report.json`, SHA-256
+  `66baf908ed7e325b4e63cbfa598b6d7540f3a341b03e60010dc564f093d85ffd`);
+  historical CI-scale report at
+  `5a558276e9e634b533bdf862f1ecc76df91993dc`
+  (`/mnt/sshca-nas/tmp/sshca-s13/T154-ci/report.json`, SHA-256
+  `a2ef0cb27d08c59481df4464ce7cd4185c16229acd3a7d9ee5ba4fb2bcedbf41`) **FAILED**
+  with observed deviations: legal success 0.1337 (4,010/30,001), HTTP
+  throughput 33.42 req/s (target ≥247.50), audit 56.25 events/s (target
+  ≥1,237.50), p95 5,026.6 ms, harness peak CPU 2.671/2.0 cores, audit accepted
+  16,250/66,500 events (missing 49,750, export incomplete). The report records
+  these threshold failures and does not evidence host contention (earlier
+  attribution to `5c92cfa`/contention corrected). Post-review NAS evidence:
+  smoke PASS at `f35f60b4dba093ec47f6b37e03e11e364ab3be83`
+  (`T154-smoke-review-20261216T145346Z/report.json` SHA-256
+  `7df0d0e385c3caf00925328c54a90d0e1cc20eff4ae35c9ccf04cbc4fff9dcd8`;
+  `T154-smoke-ci-review-20261216T145444Z/report.json` SHA-256
+  `eae604c8e0bd8a3598eed9b02b80ba814278ed528090aed2314b301b4bdec35d`);
+  post-merge smoke PASS at `008347b43c2f756c0d89ffb7966d16a392b42bf0`
+  (`T154-smoke-review-postmerge-20261216T150754Z/report.json` SHA-256
+  `3fa6c8fd0ca1ed697148c83d60824adff943929ff0e840a334520a82732b1808`,
+  `round-1/archive.json` SHA-256
+  `fa52141f361836898cd3e97b936a30f9b00fdc3c445f5c534a871b2ab8bf251b`);
+  post-review CI-scale **FAIL** at `f35f60b4dba093ec47f6b37e03e11e364ab3be83`
+  (`T154-ci-review-20261216T145552Z/report.json` SHA-256
+  `b2ff8a0b6375ff30af6ad43190c7e83cc4e0a7b0924307e7dbcbbc1caef46fd2`: legal
+  success 0.1658, HTTP throughput 40.23 req/s, audit 125 events/s, p95
+  5,005 ms, audit accepted 29,750/68,750, export incomplete, harness peak CPU
+  2.354/2.0 cores, cleanup PASS). T154/T156 did not produce a passing release
+  full profile; the T157 full profile on `/data` later ran 3 rounds and FAILED
+  0/3 (see T157 below). Do not claim the performance baseline is met until a
+  reviewed full profile passes on an adequate reference environment.
+  Contract docs-only errata (no wire/API/schema change; `contract-v1.5.1` tag
+  not moved): `GET /v1/approvals/pending` is a 200 snapshot with no ETag/304
+  semantics; baseline §2.1/§3/§4 and the harness assert 200-only and the
+  misleading pending conditional metrics/gap were removed; baseline §1.3 now
+  explicitly documents the shared-runtime exception (shared runtime TLS/token/
+  mock keys are run-scoped, no per-round key files exist, per-round cleanup
+  archives sliced live logs with hashes, truncates/vacuums transient DB state
+  and removes local staging, and shared runtime keys/logs are removed at run
+  exit). (2026-12-16 T154)
+- [ ] **Staged harness profiles and measurement-correctness fixes (S13-fix-4 / T160)** —
+  Implemented on `fix/t160-harness-staged-profiles`: contract-v1.5.2 staged
+  profiles `stage0-5k`/`stage1-20k`/`stage2-50k`/`stage3-100k`, CI 50k
+  `ci` profile (250 req/s, 1,250 events/s, batch 500, PG ≤2 GiB/temp ≤0.5 GiB),
+  unchanged `smoke`/legacy `full`, explicit endpoint-rate arithmetic; CPU/RSS
+  sampler timestamps anchored to read instant with ≥1 s rolling cumulative
+  windows, detected affinity/cgroup cap clamp, measurement-window-only
+  component budgets with warmup/post-window/export/cleanup phase reporting and
+  storage probe decoupled into its own goroutine; open-loop scheduler with
+  `ceil(rate * MaxRequestTimeout) + 64` bounded per-endpoint slots and explicit
+  `dispatch_timeout` failure classification (no silent `scheduler_queue_full`
+  drops, `request_flow.dropped == 0`); machine-readable
+  endpoint×phase×error-class error counts and bounded per-endpoint+phase
+  failure samples; explicit latency denominator; measurement-only audit
+  integrity/export assertions with separate warmup/post-window accounting and
+  distinct never-sent dispatch timeouts vs sent-unaccepted batches (ledger add
+  before HTTP); docs/runbook updated. Regression tests cover profile table,
+  sampler artifact/cap, blocking-storage isolation, scheduler capacity/drops,
+  warmup audit leakage, failure aggregation/sample bounds, audit accounting/
+  report JSON. Review fixes (`94e07a1`, `55b29b7`) also use `memory.current`
+  for cgroup per-phase RSS with cumulative `memory.peak` only as separate
+  `full_round_peak_rss_bytes` (per-round) and `cumulative_memory_peak_bytes`
+  (container-lifetime), preserve `raw_peak_cpu_cores` for budget evaluation
+  and `RESOURCE_SAMPLING_ANOMALY` above physical affinity cap,
+  fail closed on scheduler cancellation (`unscheduled`/`context_cancelled`,
+  `CONTEXT_CANCELLED`/`SCHEDULER_INCOMPLETE` flow reconciliation), read
+  process-wide `/proc/<pid>/stat` after tree discovery to avoid read-skew CPU
+  peaks, bump report schema to `1.1`, and correct stale pre-T160 caveats;
+  added fake-cgroup phase-isolation, raw CPU over-budget/anomaly, late
+  cancellation and real-CA/WORM warmup-audit-failure E2E tests. Verified
+  locally: full `scripts/agent-test.sh ./...` with isolated Postgres,
+  `scripts/agent-test.sh -race -count=5 ./internal/loadtest/...` (green),
+  and `/data` evidence at commit
+  `55b29b746deb982f3971226d0fb94099fa077f1e`:
+  `t160-review-smoke-20261219T085737Z` **PASS** (`report.json` SHA-256
+  `7f23719d92850996de293692aee7add86c655df9852104e7e1e160b9f7940f9a`) and
+  `t160-review-stage0-5k-20261219T085822Z` **PASS** (1 round; `report.json`
+  SHA-256
+  `30cf65ec33026af857e84ea1e99540d6c8d46a0004a566ed64f7e6de001bfbb7`;
+  success 1.0, 0 5xx, 249.95 req/s, 1,250 events/s, audit 150k/150k verified,
+  resources/cleanup PASS, no anomalies/dispatch_timeout/dropped; p95/p99
+  228.56/486.05 ms near 250/500, audit p95 480.50 ms near 500). Earlier
+  pre-fix evidence at `3cb7705` had smoke PASS and stage0 FAIL latency only
+  (reports retained on `/data` and documented in docs/performance-testing.md).
+  Staged S0–S4/S2 acceptance remains T164; legacy 200k `full` is a
+  non-blocking stretch. Fail-before temporary probes at `ad4f7a4` and
+  review baseline `e6ffe60` failed staged profiles/CI 50k, warmup audit
+  leakage, failure-sample starvation, `scheduler_queue_full` drops, sampler
+  23.38/12-core overreport, cgroup `memory.peak` leak and cancellation
+  fail-open; pass-after targeted/E2E tests green (logs
+  `/tmp/opencode/t160-fail-before.log`,
+  `/tmp/opencode/t160-review-fail-before.log`,
+  `/tmp/opencode/t160-review3-full-test.log`,
+  `/tmp/opencode/t160-review3-race-loadtest.log`,
+  `/tmp/opencode/t160-final-agent-test.log`). Second re-review fixes
+  (`0e98480`) restore per-thread schedstat ns CPU sampling with tight counter
+  anchoring and mode-resolution tolerance (tick-quantized 4.01 boundary
+  passes, 4.02/4.2 fail), rename/separate per-round
+  `full_round_peak_rss_bytes` from container-lifetime
+  `cumulative_memory_peak_bytes`, include `unscheduled` in summary flow lines,
+  and refresh stale logs/docs. Third re-review fix: fallback `/proc/<pid>/stat`
+  jiffy tolerance now scales with the number of independently quantized
+  process counters carried in `resourceSample` metadata (2-process 1.02
+  passes at 1-core budget/cap, 1.03 fails; statm/RSS excluded from the weighted
+  tick window; dead `readCgroupCPUQuota` removed; latest targeted/full/race
+  logs `/tmp/opencode/t160-rereview4-pass-after.log`,
+  `t160-rereview4-full-test.log`, `t160-rereview4-race-loadtest.log`;
+  smoke PASS at commit `418e1ec` in
+  `/data/sshca-loadtest/evidence/t160-thirdreview-smoke-20261219T094338Z`,
+  `report.json` SHA-256
+  `de2e4d509b3133cb27a663ec928cf0b2cd6ab77477393df894fcb744b9cf584e`).
+  Merged `origin/integration/s13` (`8fb4e16`,
+  T161 shared trust lock migration `0024` and docs) at merge commit
+  `b789e974af93438348c5ac363372bd0351fccd94`, preserving T161/T160 docs.
+  Final validation: full `scripts/agent-test.sh ./...` with isolated
+  Postgres PASS, `-race -count=5 ./internal/loadtest/...` PASS (253.1s),
+  contract wrapper (with isolated DB) PASS, logs under
+  `/tmp/opencode/t160-rereview-*.log` including
+  `t160-rereview-pass-after.log`; `/data` smoke PASS
+  (`t160-rereview-smoke-20261219T092537Z`, `report.json` SHA-256
+  `f820869002e24971623095b4b4773eaed45cd1baa71420e941ee7b6f9bee8c2a`) and
+  stage0-5k single-round latency-only FAIL
+  (`t160-rereview-stage0-5k-20261219T092629Z`, `report.json` SHA-256
+  `683e2c35b360aa115c113ef2d00af5f40ea64984ccb5e375f4928abfba33a1f5`;
+  success 1.0, 249.78 req/s, 1,245.83 audit events/s, resources PASS/no
+  anomalies, no dropped/dispatch_timeout; p95/p99 311.11/736.77 ms, audit
+  p95/p99 605.12/1,216.90 ms). Earlier `55b29b7` smoke/stage0 PASS evidence
+  remains separately documented in docs/performance-testing.md. T164 staged
+  S2 acceptance remains pending; S4 legacy full is non-blocking.
+  (2026-12-19 T160)
+- [ ] **Audit batch performance remediation (S13-fix-1 / T157)** —
+  Implemented bulk audit ingest/outbox-link/query-canonicalization/harness
+  performance work on `fix/t157-s13-audit-batch-performance` with unchanged
+  wire/API/schema/event/error/receipt semantics, profile and thresholds, and
+  local harness data now defaults to the tuned `/data` volume (CI keeps runner
+  temp/artifact paths; explicit off-volume paths recorded in `report.notes`;
+  NAS auto-detection/fallback removed). Verified at commit
+  `37c663ab26186b8f07a000c73e041f890e91f3cd` on `/data`: full Go suite + race
+  targeted green, local smoke PASS (`smoke-20261219T022313Z`), CI-scale PASS
+  (`ci-20261219T022354Z`), and release full profile **FAIL 0/3**
+  (`full-20261219T023151Z`, `report.json` SHA-256
+  `b7128d2a85a5089af440369fe61881cbd8f9f786bf5abafcd0f0462ff9afee6b`):
+  legal success 0.808–0.830, HTTP throughput 804–826 req/s (target ≥990),
+  audit 4,848–4,993 events/s, interactive p95 2.28–2.48 s, audit p95 2.06–2.24 s,
+  timed-out audit requests missing 2.5k–19k events/batches, Postgres data+WAL
+  7.64–7.74 GB (budget 4 GiB), resource budget violations, and ZFS checkpoints
+  taking 445–618 s per ~1.1 GB during each 15–39-minute export/verify phase.
+  Cleanup passed all rounds (0 leftovers, workdir/container removed). Blocker:
+  mutation-path starvation on `audit_chain`/outbox-linker under 5k events/s
+  against the fixed 4-CPU CA/Postgres budgets plus storage budget/checkpoint
+  behavior on ZFS `/data` vs reference ext4 SSD; full baseline remains NOT met.
+  (2026-12-19 T157)
+- [x] **Shared issuance trust lock (S13-fix-5 / T161)** — migration
+  `0024_s13_shared_trust_lock.sql` replaces the body of
+  `sshca_lock_trust_and_get_ca_key` with `pg_advisory_xact_lock_shared` on the
+  trust advisory key `1397966915` (published `0023` unchanged). Ordinary
+  issuance paths funnel through the guarded issuer (`LockTrustAndGetCAKey`,
+  with no exclusive `LockTrust` fallback) so decision, LocalGrant auto-sign and
+  BreakGlass signing transactions overlap concurrently while CA-key/bundle/KRL/
+  trust mutations keep exclusive `LockTrust` and wait for all in-flight
+  signers; after the exclusive commit, old/revoked/deprecated or out-of-window
+  keys fail closed before signing. Signer failure/cancel/timeout/DB error rolls
+  back and releases the lock with no issued certificate or issued audit event.
+  Real-Postgres barrier/ordering/invalid-state/source-guard tests cover all
+  issuance entry points; saved local decision microbenchmark logs
+  (`/tmp/opencode/t161-perf-baseline.log`,
+  `/tmp/opencode/t161-perf-shared.log`; 48 decisions, 8 concurrent, fixed
+  31 ms signer) recorded exclusive 0023 runs 24.79/28.42/27.92 req/s vs shared
+  0024 runs 73.78/48.78/37.10 req/s (host-load variance; 0 failures; every
+  shared run above baseline; supporting only). No wire/API/schema change;
+  T164 staged acceptance still required and baseline remains NOT met.
+  (2026-12-19 T161)
+- [x] **Audit-chain linker decoupling / lock convoy fix (S13-fix-6 / T162)** —
+  `wuyuzaddd/ssh-ca-center#182` on `fix/t162-audit-chain-linker`: removed the
+  post-commit synchronous linker wait from `Store.WithTx` (mutations and signed
+  audit batches now commit durable `chain_seq=0` outbox rows with
+  `synchronous_commit=on`/`fsync=on`/`full_page_writes=on` and wake a
+  background single-writer linker after commit), decoupled batch ingestion from
+  the `audit_chain` head lock via one shared per-batch `append_seq` plus
+  `append_pos` wire ordering, moved projection/hashing outside the short
+  optimistic-checked head UPDATE/commit critical section, added bounded retry
+  and startup drain for crash/backfill recovery in deterministic
+  `(append_seq, append_pos, event_id)` order, and made export claims/hot purge
+  wait/retry for unlinked rows with existing fail-closed context/storage
+  semantics. Tests include deterministic blocked-linker barrier (WithTx/service
+  mutation returns before link; durable outbox row then verifies via export),
+  commit-then-context-cancel safety, injected linker failure/retry and
+  fail-closed export/purge, export/purge unlinked-row waiting, deterministic
+  backfill/restart recovery, and concurrent mutation+audit ingest+linker+export
+  +purge with `-race -count=5`; regression tests failed on base before the fix.
+  Review fixes add bounded backoff under continuous notifications, wait-outside-
+  transaction behavior with maxConns=1/2 + context cancellation, periodic
+  sweep recovery, pre-0019 schema-0018 wait/claim/purge compatibility, and a
+  deterministic two-linker optimistic head-move retry barrier. No new migration
+  (0019 already provides `append_seq`/`append_pos`/partial index; current
+  latest is `0024` from T161, `0025` reserved), no
+  wire/API/export-format/hash change, no durability weakening, and **no performance acceptance pass is
+  claimed** — T164 staged-profile acceptance remains pending.
+  (2026-12-19 T162)
+- [x] **Audit/idempotency storage compaction and range export state
+  (S13-fix-7 / T163)** — `wuyuzaddd/ssh-ca-center#183` on
+  `fix/t163-audit-storage-compaction`: migration `0026_s13_audit_storage_compaction.sql`
+  adds compact internal `payload_compact`/`response_compact`/`canonical_compact`
+  encodings (raw DEFLATE or raw bytes) with legacy JSONB/bytea fallback and
+  idempotent `BackfillAuditStorage`, and `audit_export_ranges` range state so
+  publish/fail update one batch/CA range row instead of per-event
+  `audit_events` UPDATEs; drops unused `audit_events_batch_idx`; updates
+  `ca-admin storage-legacy` / `Migrate` / upgrade-rollback fixture for
+  `0018→0026` backfill/conversion/rollback; tightens `scripts/loadtest.sh` PG
+  tune (`max_wal_size` staged 2GB→1GB/`min_wal_size` 512MB→256MB, CI
+  1GB→768MB/256MB→192MB, explicit `fsync=on`/`full_page_writes=on`/
+  `synchronous_commit=on`); updates harness cleanup/transient lists for the
+  new range table without changing profiles/sampler/scheduler logic. Wire API,
+  Schema, export JSONL/header/manifest/sidecar, chain hashes, offline verifier
+  and idempotency semantics are unchanged; mixed-version legacy rows remain
+  readable/exportable. Pre-0026 schema reads/claim/mark/purge/export and
+  idempotency reads have legacy fallbacks; writes return an explicit
+  `ErrAuditStorageMigrationRequired` ("run Migrate") error. Direct public
+  Store claim/mark mutations self-wrap transactionally under the audit_export
+  advisory lock; decoder bounds/UTF-8/JSON/trailing-data checks, actual
+  drop-0026 rollback/re-Migrate and mid-failure backfill resume, schema-0018
+  device-batch/idempotency/export, and storage-legacy dry-run/conversion tests
+  are covered (first review fixes also added range-mutation atomicity and
+  decoder hardening; residual MED-1 fixed linker/BackfillAuditChain legacy
+  branches for schema 0019–0024 unlinked rows without 0026 objects,
+  verified by schema-0024 unlinked-row/export/purge integration test). Evidence:
+  `scripts/agent-test.sh ./...` PASS with isolated temp PG, targeted
+  `-race -count=5` PASS, fail-before probe
+  `/tmp/opencode/t163-fail-before.log` (2,356 B/event + 2,020 export row
+  updates/dead tuples) vs compact 803 B/event + 0 updates; direct 1.6M-event
+  `/data` measurement at
+  `/data/sshca-loadtest/evidence/t163-direct-1.5m-20261219T115656Z/`
+  (`report.json` SHA-256
+  `c6a092c84a8082a62300c5adf808d7bb2176c1605cda09e0bc6ecbf4cc4fc230`):
+  3.657 GiB Postgres data+WAL <4 GiB with durability on, 1.6M live/1.6M
+  linker dead tuples, 0 export row updates; single-round `stage2-50k` harness
+  evidence `/data/sshca-loadtest/evidence/stage2-50k-20261219T114344Z/` FAILS
+  capacity/latency (CPU saturation/dispatch timeouts) while storage peak
+  1.073 GB <4 GiB, cleanup PASS, not S2 acceptance; its `chain_head_seq`
+  184,134 rows include CA-originated audit rows and only 36,000 accepted
+  device audit events (27,000 measurement + 9,000 warmup), not 184k accepted
+  device events. Fail-before probe and direct-load harness were temporary
+  non-committed tools (logs/evidence provenance in docs/performance-testing.md). `scripts/upgrade-rollback-smoke.sh`
+  fixture/assertions updated for 0026 but Docker Compose build could not run
+  locally due module-download proxy timeout; migration SQL covered by Go
+  integration/asset tests. S2 baseline remains NOT met; T164 owns staged
+  acceptance. (2026-12-19 T163)
+- [x] **Approvals pending conditional semantics** — resolved by the T154
+  contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
+  `GET /v1/approvals/pending` returns a 200 snapshot and does not define
+  `ETag`/`If-None-Match`/304; no wire/API change was made.
 - [ ] **Reverse-proxy mTLS** — revocation requires a peer certificate and
       `cmd/ca-service` verifies it directly. If TLS terminates at a trusted
       reverse proxy, the proxy must forward the verified client certificate and
@@ -198,6 +527,18 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
 - [ ] **OpenBao key refresh** — the OpenBao signer caches the latest key version
       at startup. Define restart or hot-refresh behaviour before CA key rotation
       automation (S6) is enabled.
+- [ ] **Production signer-key swap during CA key rotation** — T151's compose
+      drill covers the trust-metadata lifecycle (ACTIVE/DEPRECATED/REVOKED,
+      monotonic bundle versions, grace/TTL floor, rollback, KRL safety and
+      Target trust contraction) through `ca-admin` and HTTP bundle/KRL, plus a
+      manual/operator two-key mock OpenBao signer switch (CA recreated with
+      `SSHCA_COMPOSE_SIGNER_KEY_ID`/`SSHCA_COMPOSE_OPENBAO_KEY_NAME`, old
+      DEPRECATED/REVOKED signer fail-closed, new ACTIVE signer issuance). It
+      does not automate production KMS/HSM key creation/rotation or live
+      multi-key signing overlap; that remains a KMS/HSM operations follow-up
+      outside the frozen wire contract and T151 scope. Client bundle-watermark
+      convergence stays an operator Target-trust check because the frozen
+      contract has no client-report API.
 - [ ] **BreakGlass entitlement enforcement** — the issuer enforces TTL, single
       principal and no-forwarding, but entitlement validity/approval belongs to
       S5/S12 and is not checked in S4.

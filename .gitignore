@@ -25,3 +25,12 @@ _testmain.go
 *.gz
 
 ssh-cert-authority
+
+# T154 load harness report/evidence output (reports/WORM/logs are not committed)
+loadtest-evidence/
+loadtest-report/
+.loadtest-work/
+
+# Python bytecode
+__pycache__/
+*.pyc

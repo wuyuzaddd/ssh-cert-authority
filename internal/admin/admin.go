@@ -74,13 +74,15 @@ type DeprecateKeyRequest struct {
 	DryRun            bool
 }
 
-// RevokeKeyRequest removes a CA key from the trust bundle.
+// RevokeKeyRequest removes a CA key from the trust bundle. Emergency is the
+// explicit override for contracting a DEPRECATED key before its grace end.
 type RevokeKeyRequest struct {
 	KeyID     string
 	RevokedAt time.Time
 	Reason    string
 	Actor     string
 	DryRun    bool
+	Emergency bool
 }
 
 // GenerateBundleRequest forces a new immutable bundle version.
@@ -303,13 +305,9 @@ func (s *Service) previewDeprecate(ctx context.Context, req DeprecateKeyRequest,
 	}
 	cfg := s.trust.Config()
 	floor := deprecatedAt.Add(cfg.MaxTTL).Add(cfg.ClockSkew)
-	grace := req.GracePeriodEndsAt.UTC()
-	if req.GracePeriodEndsAt.IsZero() {
-		grace = floor
-	}
-	if grace.Before(floor) {
-		return nil, nil, 0, fmt.Errorf("%w: grace_period_ends_at %s is before %s",
-			domain.ErrCAKeyGraceTooShort, grace.Format(time.RFC3339), floor.Format(time.RFC3339))
+	grace, err := domain.ResolveCAKeyGracePeriod(cfg, deprecatedAt, req.GracePeriodEndsAt)
+	if err != nil {
+		return nil, nil, 0, err
 	}
 	planned := *key
 	planned.Status = domain.CAKeyDeprecated
@@ -360,6 +358,7 @@ func (s *Service) RevokeKey(ctx context.Context, req RevokeKeyRequest) (*Change,
 		RevokedAt: revokedAt,
 		Reason:    req.Reason,
 		Actor:     req.Actor,
+		Emergency: req.Emergency,
 	})
 	if err != nil {
 		return nil, err
@@ -390,16 +389,13 @@ func (s *Service) previewRevoke(ctx context.Context, req RevokeKeyRequest, now t
 	if err != nil {
 		return nil, "", nil, 0, err
 	}
-	if !key.CanTransitionTo(domain.CAKeyRevoked) {
-		return nil, "", nil, 0, fmt.Errorf("%w: %s -> REVOKED", domain.ErrCAKeyStateTransition, key.Status)
+	if err := domain.ValidateCAKeyRevocation(key, keys, now, req.Emergency); err != nil {
+		return nil, "", nil, 0, err
 	}
 	fromStatus := key.Status
 	activeAfter := countActive(keys)
 	if key.Status == domain.CAKeyActive {
 		activeAfter--
-		if activeAfter <= 0 {
-			return nil, "", nil, 0, fmt.Errorf("%w: cannot revoke the last ACTIVE key", domain.ErrCAKeyLastActive)
-		}
 	}
 	planned := *key
 	planned.Status = domain.CAKeyRevoked
@@ -409,11 +405,22 @@ func (s *Service) previewRevoke(ctx context.Context, req RevokeKeyRequest, now t
 	if err != nil {
 		return nil, "", nil, 0, err
 	}
+	graceCheck := Check{Name: "grace period elapsed", Detail: "not applicable to an ACTIVE key"}
+	if key.Status == domain.CAKeyDeprecated {
+		emergencyOverride := req.Emergency &&
+			(key.GracePeriodEndsAt == nil || now.Before(*key.GracePeriodEndsAt))
+		if emergencyOverride {
+			graceCheck.Detail = "explicit emergency override"
+		} else if key.GracePeriodEndsAt != nil {
+			graceCheck.Detail = fmt.Sprintf("now >= %s", key.GracePeriodEndsAt.UTC().Format(time.RFC3339))
+		}
+	}
 	checks := []Check{
 		{Name: "key exists", Detail: key.KeyID},
 		{Name: "state transition", Detail: fmt.Sprintf("%s -> REVOKED", key.Status)},
 		{Name: "revocation reason present", Detail: req.Reason},
 		{Name: "at least one ACTIVE key", Detail: fmt.Sprintf("%d ACTIVE after revoke", activeAfter)},
+		graceCheck,
 	}
 	return &planned, fromStatus, checks, bundleVersion, nil
 }

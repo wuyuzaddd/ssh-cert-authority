@@ -2,19 +2,20 @@ name: S3 policy CI
 
 on:
   push:
-    paths:
+    paths: &policy-paths
       - "**/*.go"
       - "go.mod"
       - "go.sum"
       - "internal/store/postgres/migrations/**"
+      - "compose.yaml"
+      - "deploy/compose/**"
+      - "scripts/check_contract_pin.py"
+      - "scripts/**"
+      - ".dockerignore"
+      - ".github/workflows/compose-smoke.yml"
       - ".github/workflows/policy-ci.yml"
   pull_request:
-    paths:
-      - "**/*.go"
-      - "go.mod"
-      - "go.sum"
-      - "internal/store/postgres/migrations/**"
-      - ".github/workflows/policy-ci.yml"
+    paths: *policy-paths
 
 permissions:
   contents: read
@@ -49,12 +50,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: wuyuzaddd/ssh-ca-center
-          ref: contract-v1.5.0
+          ref: contract-v1.5.2
           path: .contract
       - name: Link frozen contract models
         run: ln -sfn "$GITHUB_WORKSPACE/.contract" "$GITHUB_WORKSPACE/../sshCA-center"
       - name: Verify contract checkout pin
         run: python3 scripts/check_contract_pin.py --contract-dir .contract
+      - name: Contract pin checker regression tests
+        run: python3 scripts/test_check_contract_pin.py
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24.x"

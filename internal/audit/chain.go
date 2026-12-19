@@ -138,11 +138,16 @@ func RecordHash(projectedEvent []byte, prev string) (string, error) {
 	if !ok {
 		return "", errors.New("projected audit event is not a JSON object")
 	}
-	delete(object, "Record_Hash")
-	object["Prev_Record_Hash"] = prev
-	preimage, err := CanonicalizeValue(object)
+	return recordHashObject(object, prev)
+}
+
+func recordHashObject(object map[string]any, prev string) (string, error) {
+	if object == nil {
+		return "", errors.New("projected audit event is not a JSON object")
+	}
+	preimage, err := canonicalizeEventObjectWithPrev(object, prev)
 	if err != nil {
-		return "", fmt.Errorf("canonicalize audit record preimage: %w", err)
+		return "", err
 	}
 	digest := sha256.Sum256(preimage)
 	return hex.EncodeToString(digest[:]), nil
