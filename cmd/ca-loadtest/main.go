@@ -1,11 +1,14 @@
 // Command ca-loadtest is the repeatable S13/T154 CA load harness.
 //
 // It drives the real CA service over HTTPS+mTLS, prepares the deterministic
-// 200k-device dataset in Postgres, applies the fixed mixed workload and audit
-// throughput from contract-v1.5.2 docs/performance-baseline.md, verifies the
-// exported audit hash chain/batch signatures and writes a machine-readable
-// pass/fail report with diagnostics. It is normally invoked through
-// scripts/loadtest.sh, which starts the local Postgres/mock/CA services.
+// dataset for the selected profile (current pre-T158 profiles seed 200k
+// devices for ci/full; staged S0–S4/CI 50k alignment is tracked by T160),
+// applies the fixed mixed workload and audit throughput, verifies the exported
+// audit hash chain/batch signatures and writes a machine-readable pass/fail
+// report with diagnostics. Reports pin contract-v1.5.2 as BaselineContract but
+// are not a claim that the staged profiles are implemented yet. It is normally
+// invoked through scripts/loadtest.sh, which starts the local Postgres/mock/CA
+// services.
 package main
 
 import (

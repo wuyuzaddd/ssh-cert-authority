@@ -5,14 +5,20 @@ This runbook covers the repeatable CA load harness delivered by
 reference environment, fixed workload profile, measurement method and storage
 budgets are owned by the contract repository's
 [`docs/performance-baseline.md`](https://github.com/wuyuzaddd/ssh-ca-center/blob/main/docs/performance-baseline.md)
-at `contract-v1.5.2`; this document explains how to run and operate the CA
-implementation against that baseline. The harness never relaxes or substitutes
-those values, and it does not change the frozen wire contract.
+at `contract-v1.5.2`, which defines staged S0–S4 profiles (current target S2 =
+50,000 devices; CI profile 50k/batch 500) and local ZFS `/data` evidence with
+no NAS. This document explains how to run and operate the CA implementation.
+The harness profile set in `internal/loadtest/profile.go` remains the pre-T158
+`smoke`/`ci`/`full` set (including 200k-device `ci`/`full` and `ci` batch 250)
+until T160 (`wuyuzaddd/ssh-ca-center#180`) aligns it with the staged profiles;
+report `BaselineContract: contract-v1.5.2` records the contract version pin and
+is not a claim that staged profiles are implemented yet. The harness does not
+relax thresholds or change the frozen wire contract.
 
 ## Components
 
 - `cmd/ca-loadtest` + `internal/loadtest` — external HTTP/mTLS harness:
-  deterministic 200k-device dataset seeding (bulk Postgres COPY, streaming, no
+  deterministic dataset seeding (pre-T160 profiles seed 200k devices for ci/full; staged sizes pending T160; bulk Postgres COPY, streaming, no
   dump files), pre-seeded pending-approval and status-poll pools, open-loop
   mixed workload at the fixed profile rate, device-signed audit batch uploads
   (batch size from the profile, ≤500), controlled mid-measurement bundle ETag
@@ -44,9 +50,10 @@ those values, and it does not change the frozen wire contract.
 - `.github/workflows/load-smoke.yml` — PR CI lightweight smoke (`smoke` profile)
   on **every push and pull_request** (no path filters) plus the real CA
   HTTP/mTLS integration E2E/failure-path Go test job; it never silently skips.
-- `.github/workflows/load-baseline.yml` — CI 200k-device scale profile (`ci`
-  profile), run on pushes to `main`/`integration/s13`, nightly schedule and
-  manual dispatch; it never replaces the release full-profile gate.
+- `.github/workflows/load-baseline.yml` — pre-T160 CI 200k-device scale profile
+  (`ci` profile; staged CI 50k alignment lands in T160), run on pushes to
+  `main`/`integration/s13`, nightly schedule and manual dispatch; legacy full
+  profile is a non-blocking stretch under T158/T164, not a release gate.
 
 The load traffic uses only external HTTPS + mTLS endpoints against a real CA
 process and real Postgres. No internal function micro-benchmark is used as
@@ -63,8 +70,8 @@ already synced to `contract-v1.5.2`:
 | Profile | Devices / subjects / targets | HTTP rate | Warmup / measure | Rounds | Audit | Use |
 |---|---|---:|---|---:|---|---|
 | `smoke` | 1,000 / 100 / 100 | 50 req/s | 5 s / 15 s | 1 | 50 events/batch, 100 events/s | PR CI smoke |
-| `ci` | 200,000 / 20,000 / 10,000 | 250 req/s | 30 s / 120 s | 1 | 250 events/batch, 1,250 events/s | CI scale profile |
-| `full` | 200,000 / 20,000 / 10,000 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | Release full profile |
+| `ci` | 200,000 / 20,000 / 10,000 | 250 req/s | 30 s / 120 s | 1 | 250 events/batch, 1,250 events/s | Pre-T160 CI scale profile |
+| `full` | 200,000 / 20,000 / 10,000 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | Legacy full stretch (non-blocking) |
 
 Audit request rates are computed from the profile's audit event target and
 batch size (for example `full` = 10 audit POST/s; `ci` = 5 POST/s; `smoke` = 2
@@ -203,7 +210,7 @@ the Go `replace` used by all CA builds).
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
   scripts/loadtest.sh --profile smoke --evidence-dir ./loadtest-evidence/smoke
 
-# CI 200k-device scale profile (medium load + integrity assertions + budget).
+# Pre-T160 CI 200k-device scale profile (medium load + integrity assertions + budget); staged CI 50k pending T160.
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
   scripts/loadtest.sh --profile ci --evidence-dir ./loadtest-evidence/ci
 

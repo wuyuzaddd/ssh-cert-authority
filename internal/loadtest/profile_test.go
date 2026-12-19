@@ -5,6 +5,8 @@ import (
 	"time"
 )
 
+// These cases cover the pre-T160 profile set; staged S0-S4/CI 50k alignment
+// is tracked by T160 (wuyuzaddd/ssh-ca-center#180).
 func TestProfilesMatchContractBaseline(t *testing.T) {
 	cases := []struct {
 		name      string
