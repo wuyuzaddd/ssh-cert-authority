@@ -111,6 +111,11 @@ func (e *Exporter) ExportPending(ctx context.Context) (Result, error) {
 	type claimAfterRepository interface {
 		ClaimPendingAuditExportAfter(context.Context, time.Time, int, int64) (*domain.AuditExportClaim, error)
 	}
+	// auditChainLinkWaiter is implemented by the production Postgres store.
+	// Wrapper repositories must forward WaitForAuditChainLinked (or wait via
+	// the store before calling ExportPending); otherwise unlinked rows are only
+	// retried by the store's periodic sweep/next call and no incomplete chain
+	// is exposed, but export progress is delayed.
 	type auditChainLinkWaiter interface {
 		WaitForAuditChainLinked(context.Context) error
 	}
