@@ -2,9 +2,12 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 )
@@ -13,130 +16,178 @@ const (
 	defaultAuditLinkWindow = 5 * time.Millisecond
 	auditLinkTargetBatch   = 300
 	auditLinkMaxRows       = 1000
+	auditLinkRetryMin      = 5 * time.Millisecond
+	auditLinkRetryMax      = 500 * time.Millisecond
 )
 
-// auditChainLinker batches outbox rows committed by concurrent transactions
-// into one serialized audit_chain extension. Each caller waits until its rows
-// are linked, so after WithTx returns the row is indistinguishable from the old
-// synchronous append path, while the chain-head row lock is held only for the
-// batched UPDATE + head advance + commit instead of once per request commit.
+// auditChainLinker is the single background writer that assigns derived chain
+// fields (chain_seq, prev_record_hash, record_hash) and advances the
+// audit_chain head. Business transactions commit their durable outbox rows
+// without holding the audit_chain row lock or waiting for link completion; they
+// only notify this worker after commit. The worker batches committed rows in
+// deterministic (append_seq, append_pos, event_id) order, computes hashes
+// before taking the chain-head row lock, and verifies the head was unchanged
+// before extending it. Transient failures retry with bounded backoff; the
+// durable unlinked rows remain available to export/purge waiters and startup
+// BackfillAuditChain recovery.
 type auditChainLinker struct {
 	store  *Store
 	window time.Duration
+	ctx    context.Context
+	cancel context.CancelFunc
 
-	mu      sync.Mutex
-	cond    *sync.Cond
-	waiters []linkWaiter
-	running bool
-}
-
-type linkWaiter struct {
-	ids  []string
-	done chan error
+	notifyCh  chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
 }
 
 func newAuditChainLinker(store *Store, window time.Duration) *auditChainLinker {
-	linker := &auditChainLinker{store: store, window: window}
-	linker.cond = sync.NewCond(&linker.mu)
-	return linker
+	ctx, cancel := context.WithCancel(context.Background())
+	return &auditChainLinker{
+		store:    store,
+		window:   window,
+		ctx:      ctx,
+		cancel:   cancel,
+		notifyCh: make(chan struct{}, 1),
+	}
+}
+
+func (l *auditChainLinker) start() {
+	l.wg.Add(1)
+	go l.run()
 }
 
 func (l *auditChainLinker) close() {
-	l.mu.Lock()
-	for l.running {
-		l.cond.Wait()
+	if l == nil {
+		return
 	}
-	l.mu.Unlock()
+	l.closeOnce.Do(func() {
+		l.cancel()
+		l.wg.Wait()
+	})
 }
 
-// Link queues the event IDs for chain assignment and waits until the linker has
-// committed them (or the caller context is canceled).
-func (l *auditChainLinker) Link(ctx context.Context, ids []string) error {
-	if len(ids) == 0 {
-		return nil
+// Notify wakes the background linker after a durable commit. It never blocks
+// the caller and never depends on the caller's request context.
+func (l *auditChainLinker) Notify() {
+	if l == nil {
+		return
 	}
-	done := make(chan error, 1)
-	l.mu.Lock()
-	l.waiters = append(l.waiters, linkWaiter{ids: ids, done: done})
-	if !l.running {
-		l.running = true
-		go l.run()
-	}
-	l.mu.Unlock()
 	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
+	case l.notifyCh <- struct{}{}:
+	default:
 	}
 }
 
 func (l *auditChainLinker) run() {
+	defer l.wg.Done()
+	startup := true
+	retry := time.Duration(0)
 	for {
-		l.mu.Lock()
-		if len(l.waiters) == 0 {
-			l.running = false
-			l.cond.Broadcast()
-			l.mu.Unlock()
+		if !startup {
+			if retry > 0 {
+				timer := time.NewTimer(retry)
+				select {
+				case <-l.ctx.Done():
+					timer.Stop()
+					return
+				case <-l.notifyCh:
+					timer.Stop()
+				case <-timer.C:
+				}
+			} else {
+				select {
+				case <-l.ctx.Done():
+					return
+				case <-l.notifyCh:
+				}
+			}
+		}
+		startup = false
+		if l.ctx.Err() != nil {
 			return
 		}
-		total := 0
-		for _, waiter := range l.waiters {
-			total += len(waiter.ids)
+		// Coalesce a short burst of concurrent commits into one chain extension
+		// transaction. No caller waits for this window.
+		if l.window > 0 {
+			timer := time.NewTimer(l.window)
+			select {
+			case <-l.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
-		l.mu.Unlock()
-
-		// A large batch (for example a 500-event device upload) links at once;
-		// small CA events coalesce briefly so concurrent requests share one
-		// serialized chain transaction.
-		if total < auditLinkTargetBatch {
-			time.Sleep(l.window)
+		if err := l.drain(); err != nil {
+			if l.ctx.Err() != nil {
+				return
+			}
+			if retry == 0 {
+				retry = auditLinkRetryMin
+			} else {
+				retry *= 2
+				if retry > auditLinkRetryMax {
+					retry = auditLinkRetryMax
+				}
+			}
+			continue
 		}
+		retry = 0
+	}
+}
 
-		l.mu.Lock()
-		batch := l.waiters
-		l.waiters = nil
-		l.mu.Unlock()
-
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+// drain links committed pending rows in bounded batches until none remain or
+// an error occurs. A notification arriving while draining remains buffered and
+// triggers another pass.
+func (l *auditChainLinker) drain() error {
+	for {
+		if l.ctx.Err() != nil {
+			return l.ctx.Err()
+		}
+		ctx, cancel := context.WithTimeout(l.ctx, 30*time.Second)
 		linked, err := l.store.linkUnlinkedAuditBatch(ctx)
 		cancel()
-
-		l.mu.Lock()
-		all := append(batch, l.waiters...)
-		l.waiters = nil
-		remaining := make([]linkWaiter, 0, len(all))
-		for _, waiter := range all {
-			if err != nil {
-				waiter.done <- err
-				continue
-			}
-			if err == nil && (len(linked) == 0 || containsAll(linked, waiter.ids)) {
-				waiter.done <- nil
-				continue
-			}
-			remaining = append(remaining, waiter)
+		if err != nil {
+			return err
 		}
-		l.waiters = remaining
-		l.mu.Unlock()
-
-		if err != nil && len(remaining) > 0 {
-			select {
-			case <-time.After(l.window):
-			}
+		if len(linked) == 0 {
+			return nil
 		}
 	}
 }
 
-func containsAll(linked map[string]struct{}, ids []string) bool {
-	for _, id := range ids {
-		if _, ok := linked[id]; !ok {
-			return false
+// readAuditChainHead reads the current head without taking the row lock so
+// hashing can happen before the critical section. Migration 0011 seeds the row;
+// the fallback only exists for legacy or test databases that removed it.
+func readAuditChainHead(ctx context.Context, b *baseRepo) (int64, string, error) {
+	var (
+		lastSeq  int64
+		lastHash string
+	)
+	err := b.q.QueryRow(ctx, `SELECT last_seq, last_hash FROM audit_chain WHERE id = 1`).
+		Scan(&lastSeq, &lastHash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if _, initErr := b.q.Exec(ctx, `
+			INSERT INTO audit_chain (id, last_seq, last_hash)
+			VALUES (1, 0, $1)
+			ON CONFLICT (id) DO NOTHING`, audit.GenesisHash); initErr != nil {
+			return 0, "", fmt.Errorf("initialize audit chain: %w", initErr)
 		}
+		err = b.q.QueryRow(ctx, `SELECT last_seq, last_hash FROM audit_chain WHERE id = 1`).
+			Scan(&lastSeq, &lastHash)
 	}
-	return true
+	if err != nil {
+		return 0, "", fmt.Errorf("read audit chain head: %w", err)
+	}
+	return lastSeq, lastHash, nil
 }
 
+// linkUnlinkedAuditBatch links one bounded batch (up to auditLinkMaxRows) of
+// committed outbox rows. Projection/JSON decoding and hash computation happen
+// before taking the audit_chain head lock; the lock is taken only to verify the
+// head seen during hashing is still current and apply the row/head update in
+// one statement. Any concurrent linker/backfill head advance makes the
+// optimistic attempt retry from a fresh snapshot.
 func (s *Store) linkUnlinkedAuditBatch(ctx context.Context) (map[string]struct{}, error) {
 	hasAppendSeq, err := s.auditAppendSeqColumn(ctx)
 	if err != nil {
@@ -157,8 +208,9 @@ func (s *Store) linkUnlinkedAuditBatch(ctx context.Context) (map[string]struct{}
 		// BackfillAuditChain deterministically re-links it in append_seq order
 		// before verification.
 		b := &baseRepo{q: unavailableQuerier{q: tx}, inTx: true}
-		// Fetch and project the pending rows before taking the chain-head row
-		// lock. The lock is then held only for the final hash splice and UPDATE.
+		// Fetch and project pending rows, read the expected head and compute
+		// hashes before taking the chain-head row lock. The lock is then held
+		// only for the head verification, row/head UPDATE and commit.
 		pending, err := fetchUnlinkedAuditRows(ctx, b, auditLinkMaxRows, false)
 		if err != nil {
 			_ = tx.Rollback(ctx)
@@ -168,11 +220,12 @@ func (s *Store) linkUnlinkedAuditBatch(ctx context.Context) (map[string]struct{}
 			_ = tx.Rollback(ctx)
 			return map[string]struct{}{}, nil
 		}
-		lastSeq, lastHash, err := b.lockAuditChainHead(ctx)
+		headSeq, headHash, err := readAuditChainHead(ctx, b)
 		if err != nil {
 			_ = tx.Rollback(ctx)
 			return nil, err
 		}
+		lastSeq, lastHash := headSeq, headHash
 		ids := make([]string, len(pending))
 		seqs := make([]int64, len(pending))
 		prevs := make([]string, len(pending))
@@ -192,6 +245,21 @@ func (s *Store) linkUnlinkedAuditBatch(ctx context.Context) (map[string]struct{}
 			linked[pending[i].eventID] = struct{}{}
 			lastHash = recordHash
 		}
+
+		lockedSeq, lockedHash, err := b.lockAuditChainHead(ctx)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		if lockedSeq != headSeq || lockedHash != headHash {
+			// Another linker/backfill process advanced the head between our
+			// optimistic read and the lock; retry with fresh rows/head.
+			_ = tx.Rollback(ctx)
+			lastErr = fmt.Errorf("link audit events: audit chain head moved from (%d,%s) to (%d,%s)",
+				headSeq, headHash, lockedSeq, lockedHash)
+			continue
+		}
+
 		var updatedCount, headCount int64
 		if err := b.q.QueryRow(ctx, `
 			WITH updated AS (
@@ -212,8 +280,8 @@ func (s *Store) linkUnlinkedAuditBatch(ctx context.Context) (map[string]struct{}
 			return nil, fmt.Errorf("link audit events: %w", err)
 		}
 		if updatedCount != int64(len(pending)) || headCount != 1 {
-			// Another process linked some of the rows between our snapshot and
-			// the head lock; retry from a fresh snapshot.
+			// A concurrent writer linked some of the rows between our snapshot
+			// and update; retry from a fresh snapshot.
 			_ = tx.Rollback(ctx)
 			lastErr = fmt.Errorf("link audit events: updated %d rows and %d chain heads, want %d/1",
 				updatedCount, headCount, len(pending))
@@ -223,6 +291,9 @@ func (s *Store) linkUnlinkedAuditBatch(ctx context.Context) (map[string]struct{}
 			return nil, wrapStorageError(err)
 		}
 		return linked, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("link audit events: retry attempts exhausted")
 	}
 	return nil, lastErr
 }
@@ -402,4 +473,70 @@ func linkUnlinkedRowsTx(ctx context.Context, b *baseRepo, lastSeq int64, lastHas
 		return nil, lastSeq, lastHash, fmt.Errorf("link audit events: updated %d rows, want %d", tag.RowsAffected(), len(pending))
 	}
 	return linked, lastSeq, lastHash, nil
+}
+
+// pendingUnlinkedAuditWatermark captures the highest append_seq among
+// unlinked rows currently visible. Waiters drain at least those rows so a
+// stream of later commits cannot starve export/purge while still preventing an
+// incomplete chain from being exposed.
+func (b *baseRepo) pendingUnlinkedAuditWatermark(ctx context.Context) (int64, bool, error) {
+	var maxSeq *int64
+	if err := b.q.QueryRow(ctx, `SELECT max(append_seq) FROM audit_events WHERE chain_seq = 0`).
+		Scan(&maxSeq); err != nil {
+		return 0, false, fmt.Errorf("read unlinked audit watermark: %w", err)
+	}
+	if maxSeq == nil {
+		return 0, false, nil
+	}
+	return *maxSeq, true, nil
+}
+
+// waitAuditChainLinked blocks until every unlinked outbox row observed at the
+// call has been linked by the background writer (or ctx ends/fails). Export
+// claim and hot purge call this before reading/deleting chain ranges so they
+// never expose an incomplete chain. Context cancellation/deadline semantics are
+// preserved; an unlinked chain with no linker fails closed as storage
+// unavailable.
+func (b *baseRepo) waitAuditChainLinked(ctx context.Context) error {
+	if b == nil {
+		return nil
+	}
+	if b.linker != nil {
+		b.linker.Notify()
+	}
+	watermark, pendingAtStart, err := b.pendingUnlinkedAuditWatermark(ctx)
+	if err != nil {
+		return err
+	}
+	if !pendingAtStart {
+		return nil
+	}
+	delay := time.Millisecond
+	for {
+		var pending bool
+		if err := b.q.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM audit_events
+				WHERE chain_seq = 0 AND append_seq <= $1
+			)`, watermark).Scan(&pending); err != nil {
+			return fmt.Errorf("check unlinked audit rows: %w", err)
+		}
+		if !pending {
+			return nil
+		}
+		if b.linker == nil {
+			return wrapStorageError(fmt.Errorf("audit chain has unlinked outbox rows and no background linker"))
+		}
+		b.linker.Notify()
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if delay < 25*time.Millisecond {
+			delay *= 2
+		}
+	}
 }

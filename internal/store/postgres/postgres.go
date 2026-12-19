@@ -29,9 +29,8 @@ type Store struct {
 	linker *auditChainLinker
 	*baseRepo
 
-	linkColumnOnce   sync.Once
+	linkColumnMu     sync.Mutex
 	linkHasAppendSeq bool
-	linkColumnErr    error
 }
 
 func auditAppendSeqColumnExists(ctx context.Context, b *baseRepo) (bool, error) {
@@ -49,17 +48,33 @@ func auditAppendSeqColumnExists(ctx context.Context, b *baseRepo) (bool, error) 
 }
 
 func (s *Store) auditAppendSeqColumn(ctx context.Context) (bool, error) {
-	s.linkColumnOnce.Do(func() {
-		var b *baseRepo
-		pool, ok := unwrapPool(s.baseRepo.q)
-		if ok {
-			b = &baseRepo{q: unavailableQuerier{q: pool}}
-		} else {
-			b = s.baseRepo
-		}
-		s.linkHasAppendSeq, s.linkColumnErr = auditAppendSeqColumnExists(ctx, b)
-	})
-	return s.linkHasAppendSeq, s.linkColumnErr
+	// Cache only the positive result. A store can be opened before Migrate runs
+	// (cmd/ca-service and integration fixtures do), so an early probe may find
+	// the pre-0019 schema; later linker passes must re-check instead of caching
+	// false forever.
+	s.linkColumnMu.Lock()
+	if s.linkHasAppendSeq {
+		s.linkColumnMu.Unlock()
+		return true, nil
+	}
+	s.linkColumnMu.Unlock()
+	var b *baseRepo
+	pool, ok := unwrapPool(s.baseRepo.q)
+	if ok {
+		b = &baseRepo{q: unavailableQuerier{q: pool}}
+	} else {
+		b = s.baseRepo
+	}
+	has, err := auditAppendSeqColumnExists(ctx, b)
+	if err != nil {
+		return false, err
+	}
+	if has {
+		s.linkColumnMu.Lock()
+		s.linkHasAppendSeq = true
+		s.linkColumnMu.Unlock()
+	}
+	return has, nil
 }
 
 type querier interface {
@@ -70,11 +85,26 @@ type querier interface {
 }
 
 type baseRepo struct {
-	q    querier
-	inTx bool
-	// pendingAuditIDs are outbox rows inserted in this transaction whose chain
-	// sequence/hash must be assigned after commit by the batched chain linker.
-	pendingAuditIDs []string
+	q      querier
+	inTx   bool
+	linker *auditChainLinker
+	// auditWritten records that this transaction inserted audit outbox rows
+	// whose chain fields must be linked after commit. The commit path only
+	// wakes the background linker and never waits for it.
+	auditWritten bool
+}
+
+// noteAuditWritten records a durable audit outbox insert. Inside a transaction
+// the linker is notified only after commit; for an autocommit statement on the
+// pool-backed Store it is already durable, so it is notified immediately.
+func (b *baseRepo) noteAuditWritten() {
+	if b.inTx {
+		b.auditWritten = true
+		return
+	}
+	if b.linker != nil {
+		b.linker.Notify()
+	}
 }
 
 // storageUnavailableError marks a raw driver/connection error as a
@@ -193,16 +223,21 @@ func OpenWithMaxConns(ctx context.Context, dsn string, maxConns int) (*Store, er
 	}
 	store := &Store{pool: pool, baseRepo: &baseRepo{q: unavailableQuerier{q: pool}}}
 	store.linker = newAuditChainLinker(store, defaultAuditLinkWindow)
+	store.baseRepo.linker = store.linker
+	store.linker.start()
 	return store, nil
 }
 
-// Close waits for any in-flight audit chain link batch and releases all pooled
-// connections.
+// Close stops the background audit chain linker and releases all pooled
+// connections. Rows that were committed but not yet linked are recovered by
+// the startup linker pass or BackfillAuditChain on the next start.
 func (s *Store) Close() {
 	if s.linker != nil {
 		s.linker.close()
 	}
-	s.pool.Close()
+	if s.pool != nil {
+		s.pool.Close()
+	}
 }
 
 // Pool exposes the underlying pool to migration/bootstrap commands. Callers
@@ -221,7 +256,7 @@ func (s *Store) WithTx(ctx context.Context, fn func(domain.Repository) error) er
 	if err != nil {
 		return wrapStorageError(err)
 	}
-	repo := &baseRepo{q: unavailableQuerier{q: tx}, inTx: true}
+	repo := &baseRepo{q: unavailableQuerier{q: tx}, inTx: true, linker: s.linker}
 	if err := fn(repo); err != nil {
 		_ = tx.Rollback(ctx)
 		return err
@@ -229,10 +264,13 @@ func (s *Store) WithTx(ctx context.Context, fn func(domain.Repository) error) er
 	if err := tx.Commit(ctx); err != nil {
 		return wrapStorageError(err)
 	}
-	if len(repo.pendingAuditIDs) > 0 {
-		if err := s.linker.Link(ctx, repo.pendingAuditIDs); err != nil {
-			return err
-		}
+	// The business change and its audit outbox row are already durably
+	// committed (synchronous_commit remains on). Wake the background linker
+	// after commit without waiting for chain assignment, and never let a
+	// request context cancellation or linker failure turn this committed
+	// transaction into a false error.
+	if repo.auditWritten {
+		s.linker.Notify()
 	}
 	return nil
 }
@@ -502,7 +540,7 @@ func (b *baseRepo) UpdateRequestWithAudit(ctx context.Context, r *domain.Request
 		}
 		return domain.ErrRevisionConflict
 	}
-	b.pendingAuditIDs = append(b.pendingAuditIDs, event.EventID)
+	b.noteAuditWritten()
 	return nil
 }
 
@@ -1179,7 +1217,7 @@ func (b *baseRepo) PutIdempotencyAndAppendAudit(ctx context.Context, rec *domain
 	if insertedCount == 0 {
 		return false, nil
 	}
-	b.pendingAuditIDs = append(b.pendingAuditIDs, arrays.eventIDs...)
+	b.noteAuditWritten()
 	return true, nil
 }
 
@@ -1277,7 +1315,7 @@ func (b *baseRepo) CreateRequestWithIdempotencyAndAudit(ctx context.Context, r *
 	if idemCount == 0 {
 		return false, nil
 	}
-	b.pendingAuditIDs = append(b.pendingAuditIDs, arrays.eventIDs...)
+	b.noteAuditWritten()
 	return true, nil
 }
 
@@ -1363,13 +1401,14 @@ func (b *baseRepo) UpdateRequestWithApprovalAndIdempotencyAndAudit(ctx context.C
 		}
 		return false, domain.ErrRevisionConflict
 	}
-	b.pendingAuditIDs = append(b.pendingAuditIDs, arrays.eventIDs...)
+	b.noteAuditWritten()
 	return true, nil
 }
 
-// AppendAudit writes to the audit outbox and serializes on the single
-// audit_chain row, so every transaction sees the same predecessor. Direct calls
-// on Store are wrapped in a transaction; calls inside WithTx reuse it.
+// AppendAudit writes the durable audit outbox row in the current transaction.
+// Chain sequence/hash assignment is completed asynchronously by the background
+// linker after commit. Direct calls on Store are wrapped in a transaction;
+// calls inside WithTx reuse it.
 func (s *Store) AppendAudit(ctx context.Context, event audit.Event) error {
 	if s.baseRepo.inTx {
 		return s.baseRepo.appendAudit(ctx, event)
@@ -1406,9 +1445,10 @@ func (b *baseRepo) appendAudit(ctx context.Context, event audit.Event) error {
 		return err
 	}
 
-	// Insert the outbox row in the caller's transaction without the audit_chain
-	// row lock. The batched linker assigns chain_seq/prev_record_hash/record_hash
-	// before WithTx returns, keeping commit group-commit friendly.
+	// Insert the durable outbox row in the caller's transaction without the
+	// audit_chain head lock or chain fields. The background single-writer
+	// linker assigns chain_seq/prev_record_hash/record_hash after commit; export
+	// and purge wait for unlinked rows instead of exposing an incomplete chain.
 	if _, err := b.q.Exec(ctx, `
 		INSERT INTO audit_events
 			(event_id, schema_version, request_id, event_type, event_time, recorded_at,
@@ -1428,7 +1468,7 @@ func (b *baseRepo) appendAudit(ctx context.Context, event audit.Event) error {
 		}
 		return fmt.Errorf("append audit outbox: %w", err)
 	}
-	b.pendingAuditIDs = append(b.pendingAuditIDs, event.EventID)
+	b.noteAuditWritten()
 	return nil
 }
 

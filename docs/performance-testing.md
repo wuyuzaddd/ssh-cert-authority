@@ -258,7 +258,31 @@ transaction contention observed by the full/CI profiles without changing the
 frozen wire/API/JSON-schema/event/error/receipt semantics (`contract-v1.5.2`
 docs-only pin; wire unchanged):
 
-- **Bulk audit ingest:** `IngestBatch` resolves all event IDs in one
+> **T162 follow-up (`wuyuzaddd/ssh-ca-center#182`):** the synchronous
+> per-request linker wait and the batch-ingest chain-head critical section
+> described in the historical T157 bullets below were superseded by T162.
+> `Store.WithTx` now commits the durable outbox row (same transaction,
+> `synchronous_commit=on`/`fsync=on`/`full_page_writes=on` unchanged) and only
+> wakes a background single-writer linker after commit; both CA events and
+> signed device batches (`append_seq` shared per batch with `append_pos` wire
+> order) are linked asynchronously in bounded deterministic batches, with
+> projection/hash work outside the `audit_chain` head lock and only a short
+> optimistic-checked row/head UPDATE holding it. Request-context cancellation
+> or a linker failure after commit does not fail the committed mutation or lose
+> the pending link; the linker retries transient failures with bounded backoff.
+> Export claims and hot purge wait/retry for unlinked rows (fail-closed via
+> existing context/storage semantics, no new wire error) before reading or
+> deleting chain ranges; crash restart/startup drain `BackfillAuditChain` links
+> pending rows deterministically in `(append_seq, append_pos, event_id)` order
+> with unchanged chain hashes, anchors and export formats. No migration was
+> added: migration `0019` already supplies `append_seq`/`append_pos` and the
+> partial unlinked index (migration `0025` stays reserved; T161 owns `0024`).
+> This is a correctness/lock-convoy change only: **no T162 performance
+> acceptance pass is claimed, and T164 staged-profile acceptance remains
+> pending.**
+
+- **Bulk audit ingest (historical T157; bypassed by T162 deferred
+  linking):** `IngestBatch` resolves all event IDs in one
   `FindExistingAuditEvents` query (hot rows + tombstones) and appends accepted
   events through `AppendAuditBatch`: one chain-head `FOR UPDATE`, one
   in-memory sequential hash pass, one `COPY` of the batch rows with final
@@ -269,7 +293,8 @@ docs-only pin; wire unchanged):
   concurrent no-fork/contiguous batch ordering; memory and Postgres golden
   chain/export hashes are tested identical, and repositories without the
   optional bulk capabilities keep the per-event fallback.
-- **Deferred CA audit outbox linking:** state-changing transactions still
+- **Deferred CA audit outbox linking (historical T157; synchronous wait
+  removed by T162):** state-changing transactions still
   insert their audit outbox row in the same transaction as the business write
   (fail-closed: no state change without the durable outbox row). Derived chain
   fields are then assigned by `auditChainLinker`, which coalesces concurrent

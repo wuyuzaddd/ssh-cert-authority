@@ -206,6 +206,7 @@ func t157GoldenBatch(t *testing.T, device *domain.Device, private ed25519.Privat
 
 func t157ReadEvents(t *testing.T, store *postgres.Store) []audit.Event {
 	t.Helper()
+	t162WaitAuditChainLinked(t, store)
 	rows, err := store.Pool().Query(context.Background(), `
 		SELECT event_id, schema_version, request_id, event_type, event_time, recorded_at,
 		       payload, chain_seq, prev_record_hash, record_hash, batch_id, source,
@@ -743,6 +744,7 @@ func TestIntegrationT157BulkBatchStaysContiguousUnderConcurrentAppends(t *testin
 	for err := range errs {
 		t.Fatal(err)
 	}
+	t162WaitAuditChainLinked(t, store)
 	rows, err := store.Pool().Query(ctx, `
 		SELECT batch_id::text, count(*), min(chain_seq), max(chain_seq)
 		FROM audit_events WHERE batch_id IS NOT NULL

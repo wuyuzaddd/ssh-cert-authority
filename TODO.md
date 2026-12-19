@@ -288,6 +288,29 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   against the fixed 4-CPU CA/Postgres budgets plus storage budget/checkpoint
   behavior on ZFS `/data` vs reference ext4 SSD; full baseline remains NOT met.
   (2026-12-19 T157)
+- [x] **Audit-chain linker decoupling / lock convoy fix (S13-fix-6 / T162)** —
+  `wuyuzaddd/ssh-ca-center#182` on `fix/t162-audit-chain-linker`: removed the
+  post-commit synchronous linker wait from `Store.WithTx` (mutations and signed
+  audit batches now commit durable `chain_seq=0` outbox rows with
+  `synchronous_commit=on`/`fsync=on`/`full_page_writes=on` and wake a
+  background single-writer linker after commit), decoupled batch ingestion from
+  the `audit_chain` head lock via one shared per-batch `append_seq` plus
+  `append_pos` wire ordering, moved projection/hashing outside the short
+  optimistic-checked head UPDATE/commit critical section, added bounded retry
+  and startup drain for crash/backfill recovery in deterministic
+  `(append_seq, append_pos, event_id)` order, and made export claims/hot purge
+  wait/retry for unlinked rows with existing fail-closed context/storage
+  semantics. Tests include deterministic blocked-linker barrier (WithTx/service
+  mutation returns before link; durable outbox row then verifies via export),
+  commit-then-context-cancel safety, injected linker failure/retry and
+  fail-closed export/purge, export/purge unlinked-row waiting, deterministic
+  backfill/restart recovery, and concurrent mutation+audit ingest+linker+export
+  +purge with `-race -count=5`; regression tests failed on base before the fix.
+  No new migration (0019 already provides `append_seq`/`append_pos`/partial
+  index; `0025` reserved, T161 owns `0024`), no wire/API/export-format/hash
+  change, no durability weakening, and **no performance acceptance pass is
+  claimed** — T164 staged-profile acceptance remains pending.
+  (2026-12-19 T162)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define

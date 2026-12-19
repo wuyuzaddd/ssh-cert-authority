@@ -205,12 +205,13 @@ func (b *baseRepo) FindExistingAuditEvents(ctx context.Context, eventIDs []strin
 	return hot, tombstoned, nil
 }
 
-// AppendAuditBatch appends a contiguous batch of events in one chain-head
-// critical section. Direct calls on Store outside a transaction are wrapped in
-// one so an error never leaves a partial batch; calls inside WithTx reuse it.
-// The batch is projected/hashed before taking the audit_chain row lock and is
-// written directly with its final chain fields in one multi-row INSERT, which
-// avoids a second row version/WAL copy for the bulk device-event stream.
+// AppendAuditBatch appends a contiguous batch of durable outbox rows in one
+// transaction. Direct calls on Store outside a transaction are wrapped in one
+// so an error never leaves a partial batch; calls inside WithTx reuse it. The
+// batch rows are inserted with chain_seq=0 and one shared append_seq (ordered
+// by append_pos) so the background single-writer linker assigns contiguous
+// chain fields in wire order after commit instead of holding the audit_chain
+// head lock across JSONB/COPY/index work.
 func (s *Store) AppendAuditBatch(ctx context.Context, events []audit.Event) error {
 	if s.baseRepo.inTx {
 		return s.baseRepo.appendAuditBatch(ctx, events)
@@ -230,18 +231,10 @@ func (b *baseRepo) AppendAuditBatch(ctx context.Context, events []audit.Event) e
 	return b.appendAuditBatch(ctx, events)
 }
 
-type preparedAuditEvent struct {
-	event audit.Event
-	seq   int64
-	prev  string
-	hash  string
-}
-
 func (b *baseRepo) appendAuditBatch(ctx context.Context, events []audit.Event) error {
 	if len(events) == 0 {
 		return nil
 	}
-	preparedEvents := make([]*audit.PreparedEvent, len(events))
 	normalized := make([]audit.Event, len(events))
 	for i, event := range events {
 		version, err := audit.NormalizeProjectionVersion(event.ProjectionVersion)
@@ -249,57 +242,47 @@ func (b *baseRepo) appendAuditBatch(ctx context.Context, events []audit.Event) e
 			return err
 		}
 		event.ProjectionVersion = audit.ProjectionVersionCurrent
-		prepared := event.PreparedProjection
-		if prepared == nil || version != audit.ProjectionVersionCurrent {
-			prepared, err = audit.PrepareEvent(event)
-			if err != nil {
+		if event.PreparedProjection == nil || version != audit.ProjectionVersionCurrent {
+			if _, err = audit.PrepareEvent(event); err != nil {
 				return err
 			}
 		}
 		event.PreparedProjection = nil
-		preparedEvents[i] = prepared
 		normalized[i] = event
 	}
 
-	lastSeq, lastHash, err := b.lockAuditChainHead(ctx)
-	if err != nil {
-		return err
+	// A device batch is one contiguous chain unit. Allocate one append_seq for
+	// the whole batch in this transaction and order its rows by append_pos so a
+	// concurrent single CA event cannot interleave between batch members before
+	// the background linker assigns chain_seq in append order. The outbox rows
+	// stay durable in the same transaction; chain fields are assigned after
+	// commit, leaving the audit_chain head lock out of batch ingestion.
+	var appendSeq int64
+	if err := b.q.QueryRow(ctx,
+		`SELECT nextval(pg_get_serial_sequence('audit_events', 'append_seq'))`).
+		Scan(&appendSeq); err != nil {
+		return fmt.Errorf("allocate audit batch append_seq: %w", err)
 	}
 
-	prepared := make([]preparedAuditEvent, len(events))
-	for i, event := range normalized {
-		recordHash, err := preparedEvents[i].RecordHash(lastHash)
-		if err != nil {
-			return err
-		}
-		lastSeq++
-		prepared[i] = preparedAuditEvent{event: event, seq: lastSeq, prev: lastHash, hash: recordHash}
-		lastHash = recordHash
-	}
-
-	// COPY keeps the serialized audit_chain critical section short even for a
-	// 500-event device batch, and reduces PostgreSQL bind/JSONB CPU versus a
-	// multi-row parameterized INSERT.
 	columns := []string{
 		"event_id", "schema_version", "request_id", "event_type", "event_time", "recorded_at",
 		"payload", "chain_seq", "prev_record_hash", "record_hash", "outbox_state", "batch_id",
 		"source", "projection_version", "append_seq", "append_pos",
 	}
 	const copyChunk = 500
-	for start := 0; start < len(prepared); start += copyChunk {
+	for start := 0; start < len(normalized); start += copyChunk {
 		end := start + copyChunk
-		if end > len(prepared) {
-			end = len(prepared)
+		if end > len(normalized) {
+			end = len(normalized)
 		}
 		rows := make([][]any, 0, end-start)
 		for i := start; i < end; i++ {
-			entry := prepared[i]
-			event := entry.event
+			event := normalized[i]
 			rows = append(rows, []any{
 				event.EventID, event.SchemaVersion, event.RequestID, string(event.EventType),
-				event.EventTime, event.RecordedAt, event.Payload, entry.seq, entry.prev, entry.hash,
+				event.EventTime, event.RecordedAt, event.Payload, 0, "", "",
 				"PENDING", nullableText(event.BatchID), auditSource(event.Source),
-				event.ProjectionVersion, entry.seq, 0,
+				event.ProjectionVersion, appendSeq, int32(i),
 			})
 		}
 		n, err := b.q.CopyFrom(ctx, pgx.Identifier{"audit_events"}, columns, pgx.CopyFromRows(rows))
@@ -310,11 +293,7 @@ func (b *baseRepo) appendAuditBatch(ctx context.Context, events []audit.Event) e
 			return fmt.Errorf("append audit outbox: copied %d rows, want %d", n, len(rows))
 		}
 	}
-	if _, err := b.q.Exec(ctx, `
-		UPDATE audit_chain SET last_seq = $1, last_hash = $2, updated_at = now() WHERE id = 1`,
-		lastSeq, lastHash); err != nil {
-		return fmt.Errorf("advance audit chain head: %w", err)
-	}
+	b.noteAuditWritten()
 	return nil
 }
 
@@ -396,6 +375,12 @@ func (b *baseRepo) ClaimPendingAuditExportAfter(ctx context.Context, now time.Ti
 func (b *baseRepo) claimPendingAuditExportAfter(ctx context.Context, now time.Time, limit int, afterSeq int64) (*domain.AuditExportClaim, error) {
 	if limit <= 0 {
 		limit = 1000
+	}
+	// Never expose/claim a partial chain: wait until unlinked outbox rows
+	// observed at claim time have been assigned their chain fields by the
+	// background linker (or fail closed via ctx/storage semantics).
+	if err := b.waitAuditChainLinked(ctx); err != nil {
+		return nil, err
 	}
 	if err := b.LockIdempotency(ctx, "audit_export", "claim"); err != nil {
 		return nil, err
@@ -634,7 +619,7 @@ func (b *baseRepo) PurgePublishedAuditEvents(ctx context.Context, publishedBefor
 	if err != nil {
 		return 0, wrapStorageError(err)
 	}
-	removed, err := (&baseRepo{q: unavailableQuerier{q: tx}, inTx: true}).purgeAuditPrefix(ctx, publishedBefore, limit)
+	removed, err := (&baseRepo{q: unavailableQuerier{q: tx}, inTx: true, linker: b.linker}).purgeAuditPrefix(ctx, publishedBefore, limit)
 	if err != nil {
 		_ = tx.Rollback(ctx)
 		return 0, err
@@ -646,6 +631,12 @@ func (b *baseRepo) PurgePublishedAuditEvents(ctx context.Context, publishedBefor
 }
 
 func (b *baseRepo) purgeAuditPrefix(ctx context.Context, publishedBefore time.Time, limit int) (int, error) {
+	// Never purge/advance the anchor around unlinked outbox rows: wait for the
+	// background linker to finish them first (or fail closed via ctx/storage
+	// semantics) before taking the audit_chain head lock.
+	if err := b.waitAuditChainLinked(ctx); err != nil {
+		return 0, err
+	}
 	var (
 		head   audit.ChainHead
 		anchor audit.ChainAnchor
