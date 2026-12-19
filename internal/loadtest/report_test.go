@@ -55,7 +55,7 @@ func TestWriteAndFinalizeReport(t *testing.T) {
 	if err := WriteAggregateReport(dir, report); err != nil {
 		t.Fatal(err)
 	}
-	if err := FinalizeReport(dir, RunnerCleanup{PostgresContainerRemoved: true, WorkdirRemoved: true, FreeBytesAtEnd: 123}); err != nil {
+	if err := FinalizeReport(dir, RunnerCleanup{PostgresContainerRemoved: true, WorkdirRemoved: true, FreeBytesAtEnd: 123, Notes: []string{"explicit evidence directory /tmp/example is not on the tuned local volume /data"}}); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "report.json"))
@@ -68,6 +68,9 @@ func TestWriteAndFinalizeReport(t *testing.T) {
 	}
 	if got.Cleanup == nil || !got.Cleanup.PostgresContainerRemoved || !got.Cleanup.WorkdirRemoved {
 		t.Fatalf("cleanup not merged: %+v", got.Cleanup)
+	}
+	if len(got.Notes) != 1 || !strings.Contains(got.Notes[0], "tuned local volume") {
+		t.Fatalf("runner notes not merged: %+v", got.Notes)
 	}
 	summaryBytes, _ := os.ReadFile(filepath.Join(dir, "summary.txt"))
 	if !strings.Contains(string(summaryBytes), "overall: PASS") {

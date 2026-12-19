@@ -216,8 +216,10 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   environment/hardware-deviation reporting, and external HTTP/mTLS E2E +
   failure-path tests. PR CI runs the lightweight smoke workflow on every PR and
   the real CA E2E job; CI scale runs the 200k medium-load workflow;
-  local/release runbook is `docs/performance-testing.md` (evidence to NAS,
-  Postgres/WAL local).
+  local/release runbook is `docs/performance-testing.md` (local non-CI
+  work/evidence default to the tuned local `/data` volume; CI uploads evidence
+  artifacts; explicit off-volume paths are recorded in `report.notes`; no NAS
+  fallback).
   **Status: performance baseline NOT met — CI-scale FAIL, release full profile
   not run.** Historical pre-review artifacts: smoke PASS at
   `5c92cfa5b9ff5830e8d81ad6f6f9b55720dff917`

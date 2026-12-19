@@ -171,8 +171,9 @@ func runFinalize(args []string) int {
 	workdirRemoved := fs.Bool("workdir-removed", false, "runner removed the local work directory")
 	leftover := fs.Int("leftover-processes", 0, "leftover CA/mock/harness processes")
 	freeBytes := fs.Uint64("free-bytes", 0, "free bytes on the local work filesystem after cleanup")
-	degraded := fs.String("evidence-degraded", "", "non-empty if NAS evidence storage was unavailable and a local fallback was used")
+	var runnerNotes stringList
 	var cleanupErrors stringList
+	fs.Var(&runnerNotes, "note", "runner note recorded in report notes (e.g. explicit path off the tuned volume; repeatable)")
 	fs.Var(&cleanupErrors, "error", "runner cleanup error (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -186,7 +187,7 @@ func runFinalize(args []string) int {
 		WorkdirRemoved:           *workdirRemoved,
 		LeftoverProcesses:        *leftover,
 		FreeBytesAtEnd:           *freeBytes,
-		EvidenceDegraded:         *degraded,
+		Notes:                    runnerNotes,
 		Errors:                   cleanupErrors,
 	}
 	if err := loadtest.FinalizeReport(*evidenceDir, cleanup); err != nil {

@@ -99,7 +99,7 @@ type RunnerCleanup struct {
 	WorkdirRemoved           bool      `json:"workdir_removed"`
 	LeftoverProcesses        int       `json:"leftover_processes"`
 	FreeBytesAtEnd           uint64    `json:"free_bytes_at_end"`
-	EvidenceDegraded         string    `json:"evidence_degraded,omitempty"`
+	Notes                    []string  `json:"notes,omitempty"`
 	Errors                   []string  `json:"errors,omitempty"`
 }
 
@@ -284,6 +284,11 @@ func FinalizeReport(evidenceDir string, cleanup RunnerCleanup) error {
 	if len(cleanup.Errors) > 0 {
 		report.Passed = false
 		report.Findings = append(report.Findings, Finding{Code: "RUNNER_CLEANUP", Message: strings.Join(cleanup.Errors, "; ")})
+	}
+	for _, note := range cleanup.Notes {
+		if note != "" {
+			report.Notes = append(report.Notes, note)
+		}
 	}
 	report.Cleanup = &cleanup
 	return WriteAggregateReport(evidenceDir, &report)

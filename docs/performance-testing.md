@@ -31,7 +31,17 @@ those values, and it does not change the frozen wire contract.
   imports the mock CA public key with `ca-admin`, starts the real `ca-service`
   process over TLS, runs the harness with `--admin-bin` and per-round log
   archiving, archives per-round evidence, and cleans up containers/processes/local state
-  on success, failure and interrupt. It reuses the T147
+  on success, failure and interrupt. Local (non-CI) runs default the work and
+  evidence roots to the tuned local volume (`SSHCA_LOADTEST_LOCAL_ROOT`,
+  default `/data/sshca-loadtest`): work under `work/<profile>.XXXXXX` and
+  evidence (report/summary/WORM/sliced logs) under
+  `evidence/<profile>-<stamp>`. Default local setup fails closed with a clear
+  error if `/data` is unavailable or not writable; it never falls back to
+  `/var/tmp` or a NAS mount. CI runs (`GITHUB_ACTIONS=true`/`CI`) keep using
+  runner temp directories and the workspace evidence directory uploaded as an
+  artifact. Explicit `--workdir`/`--evidence-dir` paths are always respected
+  and, if off the tuned local volume, are recorded as warnings in
+  `report.notes`/stdout. The script reuses the T147
   `ca-admin` bootstrap/CLI path, the T148 `ca-dev-init`/mock service binaries
   and `deploy/compose/policy.yaml`; it runs the CA/mocks as local binaries
   (not Compose) so the fixed CPU/memory budgets apply on the 12-core/8 GiB
@@ -141,12 +151,21 @@ leaves a non-zero exit status, a report with `findings` and bounded
   monitors both mock PIDs as one `mocks` component and asserts combined peak
   RSS ≤ 512MiB and CPU ≤ 1 core; CI otherwise leaves CA/harness CPU
   unrestricted per repository CI rules, while Postgres keeps its 4-CPU cgroup
-  quota. Postgres data/WAL are measured from the local work directory by
-  default and, when `--postgres-data-container` is configured (as
-  `scripts/loadtest.sh` does with the running Postgres container), through
-  `docker exec <container> du -sb /var/lib/postgresql/data` so non-root CI
+  quota. Postgres data/WAL live in the local work directory on the tuned local
+  volume (`/data` for local non-CI runs, runner disk in CI) and are measured
+  through the running container via
+  `docker exec <container> du -sb /var/lib/postgresql/data` (configured with
+  `--postgres-data-container`, with a host-directory fallback) so non-root CI
   runners never walk container-owned (`uid 999`, `0700`) bind-mounted PGDATA.
-  NAS paths are never passed to the storage sampler or Postgres.
+  `--temp-dir` covers local temporary runtime keys/mTLS certificates/token
+  secrets, live process logs, mock state and scratch/staging under `$WORK`.
+  Evidence/WORM/report/log archives under `--evidence-dir` are retained
+  archive output, not temporary scratch, and are not passed as `--temp-dir`;
+  the free-space path still samples the local work filesystem (`/data`
+  locally), enforcing the `≥2 GiB` free reserve while the evidence archive is
+  retained on the tuned volume. Explicit off-volume evidence/work paths are
+  recorded in `report.notes`. NAS paths are never passed to the storage
+  sampler or Postgres.
 - Storage sampling is fail-closed: a `WalkDir`/`Info` error, missing directory,
   container `docker exec`/parse error, empty container name, `statfs` error, or
   missing/zero available-space reading is recorded as a violation
@@ -158,11 +177,22 @@ leaves a non-zero exit status, a report with `findings` and bounded
   output file; it does not call `domain.NewTrustService` in-process as workload
   behavior. The T148 compose services are the same binaries/config/assets used
   here, and the T147 `ca-admin` bootstrap path imports the initial mock CA key.
-- `--work-dir` is the local temporary staging root for each round (owned by the
-  harness/runbook): per-round controlled-change outputs are created there and
-  the directory is removed and verified gone at round end (`cleanup.
-  local_stage_removed`); it is not evidence storage and never receives Postgres
-  data/WAL secrets. Evidence/log/WORM paths are under `--evidence-dir` only.
+- Local work/evidence storage and reference-storage note: local non-CI runs
+  put Postgres data/WAL, secrets, logs and staging under
+  `/data/sshca-loadtest/work/<profile>.XXXXXX` and evidence under
+  `/data/sshca-loadtest/evidence/<profile>-<stamp>` (configurable with
+  `SSHCA_LOADTEST_LOCAL_ROOT`) on the tuned local `/data` volume. The runner
+  removes the entire per-run work directory (including container-owned
+  `uid 999` PGDATA via a one-shot root helper when needed) and records
+  `runner_cleanup` status; evidence is retained under `--evidence-dir`. The
+  contract baseline reference row expects a local SSD (`ext4`) with ≥20 GiB
+  free; this host's tuned local `/data` volume is 40 GiB ZFS, so the storage
+  format/environment deviation is recorded in docs/handoff rather than
+  changing the fixed profile, budgets or assertions. The `--work-dir` local
+  staging root is per-run ephemeral state: per-round controlled-change outputs
+  are created there and the directory is removed and verified gone at round
+  end (`cleanup.local_stage_removed`); it is not evidence storage. Evidence/
+  log/WORM paths are under `--evidence-dir` only.
 - Environment assessment: `report.json` records actual CPU cores, memory, swap,
   kernel, CI/runner identity and an `environment` block comparing them with the
   12C/8GiB/no-swap reference (`hardware_deviations`, per-axis deviation flags,
@@ -285,19 +315,23 @@ SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.1 \
   scripts/loadtest.sh --profile smoke --evidence-dir ./loadtest-evidence/smoke
 
 # CI 200k-device scale profile (medium load + integrity assertions + budget).
+# In CI, --evidence-dir points at the workspace artifact directory; local runs
+# default to /data/sshca-loadtest/work and /data/sshca-loadtest/evidence.
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.1 \
-  scripts/loadtest.sh --profile ci --evidence-dir ./loadtest-evidence/ci
+  scripts/loadtest.sh --profile ci
 
 # Local/release full profile runbook (12 cores / 8 GiB, 3 measured rounds of
-# 300 s after 60 s warmup at 1,000 req/s and 5,000 audit events/s).
+# 300 s after 60 s warmup at 1,000 req/s and 5,000 audit events/s). Work and
+# evidence default to /data/sshca-loadtest/{work,evidence} (tuned local
+# volume); pass --evidence-dir /workdir explicitly to archive elsewhere (off-
+# volume paths are recorded in report.notes).
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.1 \
-  scripts/loadtest.sh --profile full \
-    --evidence-dir /mnt/sshca-nas/tmp/sshca-s13/T154-full-$(date -u +%Y%m%dT%H%M%SZ)
+  scripts/loadtest.sh --profile full
 
 # Local short sanity check of the full-property rate for debugging only (one
 # round; NOT a 3-round release full-profile claim; the report records the
 # override in notes):
-scripts/loadtest.sh --profile full --rounds 1 --evidence-dir /tmp/t154-full-short
+scripts/loadtest.sh --profile full --rounds 1 --evidence-dir /data/sshca-loadtest/evidence/full-short
 ```
 
 The script prints the evidence path and exits non-zero on any assertion or
@@ -322,42 +356,50 @@ Live CA/mock logs and the shared runtime TLS/token/mock keys are per-run
 resources under `$WORK` shared across rounds; they are not deleted per round
 because no per-round key files exist, and are removed at final run exit after
 the full logs are copied to evidence. Evidence is only written under the
-evidence directory (NAS or CI artifact for release/CI runs). `ca-loadtest
-finalize` merges the runner's container/workdir cleanup status into
-`report.json` after the script stops services and removes local state.
+evidence directory (tuned local `/data` volume for local runs, workspace
+artifact for CI, or an explicit archive path). `ca-loadtest finalize` merges
+the runner's container/workdir cleanup status and any off-volume path notes
+into `report.json` after the script stops services and removes local state.
 
 Sample post-run checks:
 
 ```bash
-jq '.passed, .findings, .rounds[] | {round, passed, metrics: {requests: .metrics.total_requests, success_rate: .metrics.success_rate, p95: .metrics.interactive_latency_ms.p95_ms, audit: .metrics.audit_integrity, resources: .metrics.resources.passed, cleanup: .metrics.cleanup.passed}}' \
-  /mnt/sshca-nas/tmp/sshca-s13/T154-full-*/report.json
+jq '.passed, .findings, .notes, .rounds[] | {round, passed, metrics: {requests: .metrics.total_requests, success_rate: .metrics.success_rate, p95: .metrics.interactive_latency_ms.p95_ms, audit: .metrics.audit_integrity, resources: .metrics.resources.passed, cleanup: .metrics.cleanup.passed}}' \
+  /data/sshca-loadtest/evidence/full-*/report.json
 ```
 
 ### Local full-profile runbook (12 cores / 8 GiB, no swap)
 
 1. Confirm no other heavy processes are running (`uptime`/`free -m`); the
-   reference measurement assumes an otherwise idle 12C/8G host. Confirm the
-   local root disk has at least ~8 GiB free (Postgres data+WAL stay on local
-   disk under `/var/tmp`; the script enforces `≤4 GiB Postgres+WAL`,
-   `≤1 GiB` temporary files, total `≤5 GiB` and `≥2 GiB` free in the report).
+   reference measurement assumes an otherwise idle 12C/8G host. Local non-CI
+   runs store Postgres data/WAL and temp state under
+   `/data/sshca-loadtest/work/<profile>.XXXXXX` and evidence under
+   `/data/sshca-loadtest/evidence/<profile>-<stamp>` on the tuned local
+   `/data` volume (fail closed if `/data` is unavailable; no `/var/tmp` or NAS
+   fallback). Confirm `/data` has at least ~8 GiB free; the script still
+   enforces `≤4 GiB Postgres+WAL`, `≤1 GiB` temporary files, total `≤5 GiB`
+   and `≥2 GiB` free in the report. The contract reference row calls for a
+   local SSD (`ext4`) with ≥20 GiB free; `/data` here is a 40 GiB ZFS tuned
+   local volume, so record that storage-format deviation in the handoff (it
+   does not alter profiled data, budgets or thresholds).
 2. Put the contract checkout at `contract-v1.5.1` outside the CA repo and set
    `SSHCA_CONTRACT_DIR`.
-3. Ensure the SMB NAS is mounted at `/mnt/sshca-nas` with writable
-   `/mnt/sshca-nas/tmp/sshca-s13`. The script writes reports/logs/WORM only to
-   that evidence directory, never Postgres data/WAL. NAS credentials remain in
-   an operator-owned 0600 file outside the repo (the runbook does not read or
-   log them). If the NAS mount is unavailable, the script falls back to
-   `loadtest-evidence/` locally and records the degradation in
-   `runner_cleanup.evidence_degraded`; the core smoke is never blocked by SMB.
+3. No NAS mount is required or auto-detected: evidence defaults under
+   `/data/sshca-loadtest/evidence/`; CI writes to its workspace artifact
+   directory and uploads it. Never place secrets/NAS credentials in the repo.
+   Explicit `--workdir`/`--evidence-dir` overrides remain supported and are
+   respected; any path off the tuned `/data` volume is logged and recorded in
+   `report.notes`.
 4. Run the full command above (3 rounds are required for a release full-profile
    claim). For a shorter local sanity run use `--rounds 1` and label the report
    as non-release evidence.
 5. Verify `report.json` has `passed: true`, all three rounds pass
    independently, each `round-N/archive.json` exists with matching hashes/logs/
    WORM, `environment` records actual hardware/deviations (reference should be
-   `meets_reference: true` on the release reference host), `runner_cleanup`
-   shows container/workdir removed and zero leftover processes, and archive the
-   NAS evidence path in the ticket/handoff record.
+   `meets_reference: true` on the release reference host), `report.notes`
+   records any off-volume paths, `runner_cleanup` shows container/workdir
+   removed and zero leftover processes, and archive the evidence path/SHA-256
+   in the ticket/handoff record.
 
 On failure the script prints component log tails, stops services, removes the
 container and workdir (unless `SSHCA_LOADTEST_KEEP=1` is set explicitly for
@@ -368,10 +410,11 @@ required before changing the baseline.
 
 ### Current evidence status (honest, not a release baseline claim)
 
-**The performance baseline is NOT met:** the CI-scale profile failed its
-thresholds and the release full profile has not been run. All paths below are
-under `/mnt/sshca-nas/tmp/sshca-s13/`; hashes are SHA-256 of each `report.json`
-(unless stated otherwise).
+**The performance baseline is NOT met:** historical T154/T156 artifacts below
+were archived on the S13 NAS (`/mnt/sshca-nas/tmp/sshca-s13/`, now unmounted),
+after which local runs moved to the tuned `/data/sshca-loadtest/evidence/`
+volume; hashes are SHA-256 of each `report.json` (unless stated otherwise).
+T157 evidence on `/data` is recorded below as runs complete.
 
 Historical pre-review artifacts (superseded by the reviewed runs below; kept
 for traceability):
