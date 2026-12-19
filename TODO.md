@@ -321,8 +321,30 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   `/tmp/opencode/t160-review-fail-before.log`,
   `/tmp/opencode/t160-review3-full-test.log`,
   `/tmp/opencode/t160-review3-race-loadtest.log`,
-  `/tmp/opencode/t160-final-agent-test.log`; rereview logs cited in
-  docs/performance-testing.md).
+  `/tmp/opencode/t160-final-agent-test.log`). Second re-review fixes
+  (`0e98480`) restore per-thread schedstat ns CPU sampling with tight counter
+  anchoring and mode-resolution tolerance (tick-quantized 4.01 boundary
+  passes, 4.02/4.2 fail), rename/separate per-round
+  `full_round_peak_rss_bytes` from container-lifetime
+  `cumulative_memory_peak_bytes`, include `unscheduled` in summary flow lines,
+  and refresh stale logs/docs. Merged `origin/integration/s13` (`8fb4e16`,
+  T161 shared trust lock migration `0024` and docs) at merge commit
+  `b789e974af93438348c5ac363372bd0351fccd94`, preserving T161/T160 docs.
+  Final validation: full `scripts/agent-test.sh ./...` with isolated
+  Postgres PASS, `-race -count=5 ./internal/loadtest/...` PASS (253.1s),
+  contract wrapper (with isolated DB) PASS, logs under
+  `/tmp/opencode/t160-rereview-*.log` including
+  `t160-rereview-pass-after.log`; `/data` smoke PASS
+  (`t160-rereview-smoke-20261219T092537Z`, `report.json` SHA-256
+  `f820869002e24971623095b4b4773eaed45cd1baa71420e941ee7b6f9bee8c2a`) and
+  stage0-5k single-round latency-only FAIL
+  (`t160-rereview-stage0-5k-20261219T092629Z`, `report.json` SHA-256
+  `683e2c35b360aa115c113ef2d00af5f40ea64984ccb5e375f4928abfba33a1f5`;
+  success 1.0, 249.78 req/s, 1,245.83 audit events/s, resources PASS/no
+  anomalies, no dropped/dispatch_timeout; p95/p99 311.11/736.77 ms, audit
+  p95/p99 605.12/1,216.90 ms). Earlier `55b29b7` smoke/stage0 PASS evidence
+  remains separately documented in docs/performance-testing.md. T164 staged
+  S2 acceptance remains pending; S4 legacy full is non-blocking.
   (2026-12-19 T160)
 - [ ] **Audit batch performance remediation (S13-fix-1 / T157)** —
   Implemented bulk audit ingest/outbox-link/query-canonicalization/harness

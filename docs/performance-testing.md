@@ -739,10 +739,14 @@ no `SCHEDULER_INCOMPLETE` finding. Earlier baseline probes against `ad4f7a4`
 failure-sample starvation (`50/50` warmup), `scheduler_queue_full` drops
 (50 samples) and sampler 23.38/12-core overreport. Pass-after targeted tests
 and the end-to-end warmup-audit-failure real-CA/WORM test are green
-(review logs `/tmp/opencode/t160-review3-full-test.log`,
+(regenerated on the final merged commit at
+`/tmp/opencode/t160-rereview-pass-after.log`; full/race/contract logs
+`/tmp/opencode/t160-rereview-full-test.log`,
+`/tmp/opencode/t160-rereview-race-loadtest.log`,
+`/tmp/opencode/t160-rereview-contract-test.log`; earlier review-fix logs
+`/tmp/opencode/t160-review3-full-test.log`,
 `/tmp/opencode/t160-review3-race-loadtest.log`,
-`/tmp/opencode/t160-final-agent-test.log`, plus rereview logs generated on the
-final merged commit).
+`/tmp/opencode/t160-final-agent-test.log` are retained).
 
 Validation at `55b29b7`:
 
@@ -778,6 +782,70 @@ Validation at `55b29b7`:
   run, not S2/T164 staged acceptance, and earlier pre-fix run at `3cb7705`
   failed latency thresholds (p95/p99 276.63/689.06, audit p95 557.72 ms), so
   full staged S0→S1→S2 acceptance and margin remain T164 work.
+
+#### T160 second re-review fixes and merged-T161 validation (commit `b789e974af93438348c5ac363372bd0351fccd94`)
+
+After the review-fix revalidation above, a second re-review found one MED and
+four LOW items; all were fixed before final validation:
+
+- **High-resolution CPU sampling restored:** per-thread `schedstat` runtime
+  (nanoseconds) is summed after process-tree discovery and RSS/thread
+  enumeration, with the timestamp anchored tightly to the sorted counter read
+  (slow children/thread scans are excluded). USER_HZ jiffy fallback carries a
+  mode-specific quantum-resolution tolerance (`raw_peak_cpu_tolerance_cores`);
+  raw peaks stay authoritative and unclamped. Boundary tests verify
+  tick-quantized 4.01 cores over 1 s passes at a 4-core budget/cap while
+  4.02/4.2 fails; high-resolution 4.000 cores passes without anomaly;
+  multi-process tree discovery and multi-thread CPU advancement are tested,
+  and the prior anchored-window short-interval artifact regression remains
+  green.
+- **RSS peak naming fixed:** `full_round_peak_rss_bytes` is now the per-round
+  peak of `memory.current` samples; container-lifetime kernel `memory.peak` is
+  reported separately as `cumulative_memory_peak_bytes` and never used as the
+  per-round peak or for measurement budgets.
+- **Summary completeness:** `summary.txt` `request_flow` lines now include
+  `unscheduled=%d`.
+- **Docs/log references:** replaced stale pre-review pass-after citations with
+  regenerated rereview logs and corrected remaining pre-T160 wording.
+- **Integrated T161 merged:** fetched and merged `origin/integration/s13`
+  (`8fb4e16`, T161 shared issuance trust lock, migration `0024`, T161 docs/
+  tests) into the T160 branch at merge commit
+  `b789e974af93438348c5ac363372bd0351fccd94`, preserving both T161 section/
+  caveats and T160 staged-profile/evidence content. Full suite including the
+  0024 migration/fixture/T161 tests and race loadtest package passed.
+
+Validation at merged commit `b789e974af93438348c5ac363372bd0351fccd94`:
+
+| Profile | Result | Evidence directory on `/data/sshca-loadtest/evidence/` | `report.json` SHA-256 | `summary.txt` SHA-256 | `round-1/archive.json` SHA-256 |
+|---|---|---|---|---|---|
+| `smoke` | **PASS** | `t160-rereview-smoke-20261219T092537Z` | `f820869002e24971623095b4b4773eaed45cd1baa71420e941ee7b6f9bee8c2a` | `31cdc4f3e5c182137cf1404f77ad01de9d1f4e48f5e6ad67428974f8a4a6d867` | `8814a0802462aa03b24bd68a44918a7899f38ffa6269ebd8cd92adf47e84921c` |
+| `stage0-5k` | **FAIL (latency findings only)** | `t160-rereview-stage0-5k-20261219T092629Z` | `683e2c35b360aa115c113ef2d00af5f40ea64984ccb5e375f4928abfba33a1f5` | `911ad3e7cf78c9932f6755d8238526f728a2848216d469706dbf20f3eeff15de` | `0bc8eff86d7d7e8992d19cc83e186ab863af88d1bcda10fb56d2b38a591e746c` |
+
+- `smoke`: 750/750 legal, 0 5xx, audit 2,000/2,000 verified, resources PASS
+  with high-resolution raw CPU peaks (Postgres tolerance ~1e-6, CA/mocks/
+  harness ~1e-9), per-round full-round RSS and separate cumulative memory peak
+  fields, flow `unscheduled=0`/`dropped=0`/`dispatch_timeout=0`, cleanup PASS
+  (container/workdir removed, 0 leftovers, free ~39.7 GB).
+- `stage0-5k`: 1 round (30 s warmup / 120 s measure): legal success 1.0
+  (29,974/29,974; 26 post-window completions excluded), 0 5xx, throughput
+  249.78 req/s, audit 1,245.83 events/s, audit measurement 300 batches/
+  150,000 events sent=accepted with export verified, resources PASS with no
+  sampling anomalies (Postgres raw peak 3.83/4 cores, CA 2.14/4, harness
+  1.02/2; measurement RSS Postgres 821 MiB, CA 118 MiB, harness 156 MiB;
+  per-round full-round RSS and cumulative memory peaks reported separately),
+  cleanup PASS. **Findings:** interactive p95/p99 311.11/736.77 ms
+  (>250/500), audit p95/p99 605.12/1,216.90 ms (>500/1,000). This is a
+  latency-only FAIL on this run (no harness/drop/anomaly/audit errors); the
+  earlier single-round PASS at `55b29b7` remains a separate evidence point,
+  not a waiver. Another host container (`sshca-t162-fix-pg`) was present
+  during this validation; the reference environment requires an idle host,
+  but the result is recorded unchanged and T164 owns full staged acceptance.
+- Full/race/contract tests after merge: `SSHCA_TEST_DATABASE_URL=...
+  scripts/agent-test.sh ./...` PASS; `-race -count=5 ./internal/loadtest/...`
+  PASS (`253.1s`); `SSHCA_CONTRACT_DIR=... scripts/agent-test.sh` with the
+  isolated database PASS; fail-before temporary probes remain documented
+  above and the final pass-after targeted/E2E log is
+  `/tmp/opencode/t160-rereview-pass-after.log`.
 
 #### T157 remediation evidence on `/data` (commit `37c663ab26186b8f07a000c73e041f890e91f3cd`)
 
