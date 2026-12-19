@@ -327,7 +327,14 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   passes, 4.02/4.2 fail), rename/separate per-round
   `full_round_peak_rss_bytes` from container-lifetime
   `cumulative_memory_peak_bytes`, include `unscheduled` in summary flow lines,
-  and refresh stale logs/docs. Merged `origin/integration/s13` (`8fb4e16`,
+  and refresh stale logs/docs. Third re-review fix: fallback `/proc/<pid>/stat`
+  jiffy tolerance now scales with the number of independently quantized
+  process counters carried in `resourceSample` metadata (2-process 1.02
+  passes at 1-core budget/cap, 1.03 fails; statm/RSS excluded from the weighted
+  tick window; dead `readCgroupCPUQuota` removed; latest targeted/full/race
+  logs `/tmp/opencode/t160-rereview4-pass-after.log`,
+  `t160-rereview4-full-test.log`, `t160-rereview4-race-loadtest.log`).
+  Merged `origin/integration/s13` (`8fb4e16`,
   T161 shared trust lock migration `0024` and docs) at merge commit
   `b789e974af93438348c5ac363372bd0351fccd94`, preserving T161/T160 docs.
   Final validation: full `scripts/agent-test.sh ./...` with isolated

@@ -907,6 +907,57 @@ func TestTickQuantizedBoundaryToleranceAndHighResolutionAccounting(t *testing.T)
 		t.Fatalf("raw 4.02 over 4-core budget passed: %v", m.Violations)
 	}
 
+	// Multi-process USER_HZ fallback: each process tick counter is independently
+	// quantized, so a 2-process tree at ~1.02 cores over 1s is within its
+	// 2-tick (0.02-core) tolerance at a 1-core budget/cap, while 1.03 fails.
+	twoProc := []resourceSample{
+		{at: t0, cpu: 0, mode: "proc", counterCount: 2, resolutionNanos: procTickResolutionNanos},
+		{at: t0.Add(time.Second), cpu: 102, mode: "proc", counterCount: 2, resolutionNanos: procTickResolutionNanos},
+	}
+	raw2, tol2 := computeRawPeakCPUWithTolerance(twoProc, time.Second)
+	if raw2 < 1.019 || raw2 > 1.021 || tol2 < 0.0199 || tol2 > 0.0201 {
+		t.Fatalf("2-process tick raw/tol = %v/%v, want 1.02/0.02", raw2, tol2)
+	}
+	if display, anomaly := clampPeakCPUWithTolerance(raw2, tol2, 1); display != 1 || anomaly {
+		t.Fatalf("2-process tick 1.02 boundary clamp = %v/%v, want 1/false", display, anomaly)
+	}
+	procProfile, _ := ProfileSpec("smoke")
+	procProfile.Budgets.MocksCPUCores = 1
+	procMetrics := &ResourceMetrics{}
+	for _, name := range []string{"postgres", "ca", "mocks", "harness"} {
+		comp := ComponentResource{Name: name, PeakRSSBytes: 1, MaxRSSBytes: 1 << 30, PeakCPUCores: 0.1, RawPeakCPUCores: 0.1, MaxCPUCores: 2}
+		if name == "mocks" {
+			comp.MaxCPUCores = 1
+			comp.PeakCPUCores = display
+			comp.RawPeakCPUCores = raw2
+			comp.RawPeakCPUToleranceCores = tol2
+		}
+		procMetrics.Components = append(procMetrics.Components, comp)
+	}
+	procMetrics.Storage = &StorageMetrics{FreeBytes: 10 << 30, FreeBytesValid: true}
+	EvaluateResourceBudgets(procProfile, procMetrics)
+	if !procMetrics.Passed {
+		t.Fatalf("2-process 1.02/1 tick boundary falsely failed: %v", procMetrics.Violations)
+	}
+	twoOver := []resourceSample{
+		{at: t0, cpu: 0, mode: "proc", counterCount: 2, resolutionNanos: procTickResolutionNanos},
+		{at: t0.Add(time.Second), cpu: 103, mode: "proc", counterCount: 2, resolutionNanos: procTickResolutionNanos},
+	}
+	raw2Over, tol2Over := computeRawPeakCPUWithTolerance(twoOver, time.Second)
+	if raw2Over < 1.029 || raw2Over > 1.031 || tol2Over < 0.0199 || tol2Over > 0.0201 {
+		t.Fatalf("2-process over tick raw/tol = %v/%v, want 1.03/0.02", raw2Over, tol2Over)
+	}
+	if display, anomaly := clampPeakCPUWithTolerance(raw2Over, tol2Over, 1); display != 1 || !anomaly {
+		t.Fatalf("2-process tick 1.03 clamp = %v/%v, want 1/true", display, anomaly)
+	}
+	procMetrics.Components[2].PeakCPUCores = display
+	procMetrics.Components[2].RawPeakCPUCores = raw2Over
+	procMetrics.Components[2].RawPeakCPUToleranceCores = tol2Over
+	EvaluateResourceBudgets(procProfile, procMetrics)
+	if procMetrics.Passed {
+		t.Fatalf("2-process 1.03/1 over-budget passed: %v", procMetrics.Violations)
+	}
+
 	// High-resolution schedstat samples at exactly 4 cores over 1s stay <=4
 	// with only nanosecond-scale resolution tolerance.
 	nsSamples := []resourceSample{
@@ -936,9 +987,9 @@ func TestTickQuantizedBoundaryToleranceAndHighResolutionAccounting(t *testing.T)
 			t.Fatalf("discoverProcTree missing pid %d in %v", want, pids)
 		}
 	}
-	cpu1, mode, rss, ok, at1 := collectProcTree([]int{os.Getpid()})
-	if !ok || mode != "proc_ns" || at1.IsZero() || rss == 0 {
-		t.Fatalf("collectProcTree self = mode=%q rss=%d ok=%v at=%v, want proc_ns multicore sample", mode, rss, ok, at1)
+	cpu1, meta, rss, ok, at1 := collectProcTree([]int{os.Getpid()})
+	if !ok || meta.mode != "proc_ns" || meta.counterCount < 1 || at1.IsZero() || rss == 0 {
+		t.Fatalf("collectProcTree self = meta=%+v rss=%d ok=%v at=%v, want proc_ns multicore sample", meta, rss, ok, at1)
 	}
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
@@ -963,8 +1014,34 @@ func TestTickQuantizedBoundaryToleranceAndHighResolutionAccounting(t *testing.T)
 	close(stop)
 	wg.Wait()
 	time.Sleep(5 * time.Millisecond)
-	cpu2, mode2, _, ok2, _ := collectProcTree([]int{os.Getpid()})
-	if !ok2 || mode2 != "proc_ns" || cpu2 <= cpu1 {
-		t.Fatalf("multi-thread CPU did not advance in proc_ns mode: %d -> %d mode=%q", cpu1, cpu2, mode2)
+	cpu2, meta2, _, ok2, _ := collectProcTree([]int{os.Getpid()})
+	if !ok2 || meta2.mode != "proc_ns" || cpu2 <= cpu1 {
+		t.Fatalf("multi-thread CPU did not advance in proc_ns mode: %d -> %d meta=%+v", cpu1, cpu2, meta2)
+	}
+}
+
+func TestReadProcTreeTickSnapshotCarriesPerProcessCounterCount(t *testing.T) {
+	child1 := sleepComponentSpec(t, "mocks")
+	child2 := sleepComponentSpec(t, "mocks")
+	pids := []int{os.Getpid(), child1.PIDs[0], child2.PIDs[0]}
+	ticks1, count, at1 := readProcTreeTickSnapshot(pids)
+	if count != 3 || at1.IsZero() {
+		t.Fatalf("tick snapshot count=%d at=%v, want 3 live process tick counters and non-zero anchored time", count, at1)
+	}
+	// The fallback helper must expose one resolution unit per quantized process
+	// counter so a 2-process tree tolerance is 2 ticks, not 1.
+	sample2 := resourceSample{mode: "proc", counterCount: 2, resolutionNanos: procTickResolutionNanos}
+	if got := counterResolutionToleranceCores(sample2, time.Second); got < 0.0199 || got > 0.0201 {
+		t.Fatalf("2-process proc tolerance over 1s = %v, want 0.02", got)
+	}
+	sampleNS := resourceSample{mode: "proc_ns", counterCount: 12, resolutionNanos: 1}
+	if got := counterResolutionToleranceCores(sampleNS, time.Second); got <= 0 || got > 1e-6 {
+		t.Fatalf("high-res 12-thread ns tolerance = %v, want tiny positive <1e-6", got)
+	}
+	if t2, _, _ := readProcTreeTickSnapshot(pids); t2 < ticks1 {
+		t.Fatalf("process tick counters moved backwards: %d -> %d", ticks1, t2)
+	}
+	if _, alive := readProcTicks(os.Getpid()); !alive {
+		t.Fatal("readProcTicks failed for self process")
 	}
 }

@@ -181,9 +181,11 @@ and post-window unexpected 5xx responses still fail the round.
   never leaks warmup/previous-round/export peaks into measurement or phase
   peaks or the per-round peak. Counter-resolution tolerance
   (`raw_peak_cpu_tolerance_cores`) accounts for quantization at an exact
-  budget/cap boundary (e.g. one 10ms USER_HZ tick over 1s = +0.01 cores) while
-  preserving the raw peak; high-resolution schedstat/usage_usec sampling has
-  only nanosecond/microsecond tolerance.
+  budget/cap boundary while preserving the raw peak: USER_HZ jiffy fallback
+  scales by the number of independently quantized process counters (`N`
+  processes × 10ms tick / elapsed, e.g. a 2-process mocks tree has 0.02 cores
+  tolerance over 1s); high-resolution schedstat/usage_usec sampling counts
+  threads/one counter and has only nanosecond/microsecond tolerance.
   `resources.window` states the measurement window scope
   (`warmup end → measure end`); each component's `peak_rss_bytes`/
   `raw_peak_cpu_cores`/`peak_cpu_cores`/`measurement_samples` are the
@@ -719,10 +721,13 @@ Fixes are in commits `94e07a1` and `55b29b7` (on top of `e6ffe60`):
   after process-tree discovery and RSS/thread enumeration, with a tight
   midpoint timestamp around just the sorted counter reads so thread-scan read
   skew cannot reproduce the old impossible-peak artifact; USER_HZ jiffy
-  fallback reports its tick-resolution tolerance. Tests cover tick-quantized
-  boundary samples (4.01 cores pass at a 4-core budget, 4.02 fails), high-res
-  boundary samples, multi-process/multi-thread accounting, and the prior
-  anchored-window artifact regression.
+  fallback reads only `/proc/<pid>/stat` ticks inside the weighted timestamp
+  window (RSS/statm is pre-collected) and carries the number of independently
+  quantized process counters so tolerance scales by `N` (2-process 1.02
+  passes at a 1-core budget/cap, 1.03 fails). Tests cover single- and
+  multi-process tick-quantized boundary samples, high-res boundary samples,
+  multi-process/multi-thread accounting, and the prior anchored-window
+  artifact regression.
 - Report `schema_version` bumped to **1.1** (additive over 1.0; 1.0 readers
   keep existing fields). Pre-T160 caveats in `docs/deployment.md`,
   `docs/performance-testing.md` and `CA-SERVICE.md` were corrected to say
@@ -739,14 +744,12 @@ no `SCHEDULER_INCOMPLETE` finding. Earlier baseline probes against `ad4f7a4`
 failure-sample starvation (`50/50` warmup), `scheduler_queue_full` drops
 (50 samples) and sampler 23.38/12-core overreport. Pass-after targeted tests
 and the end-to-end warmup-audit-failure real-CA/WORM test are green
-(regenerated on the final merged commit at
-`/tmp/opencode/t160-rereview-pass-after.log`; full/race/contract logs
-`/tmp/opencode/t160-rereview-full-test.log`,
-`/tmp/opencode/t160-rereview-race-loadtest.log`,
-`/tmp/opencode/t160-rereview-contract-test.log`; earlier review-fix logs
-`/tmp/opencode/t160-review3-full-test.log`,
-`/tmp/opencode/t160-review3-race-loadtest.log`,
-`/tmp/opencode/t160-final-agent-test.log` are retained).
+(latest third-re-review pass-after log
+`/tmp/opencode/t160-rereview4-pass-after.log`; full/race logs
+`/tmp/opencode/t160-rereview4-full-test.log`,
+`/tmp/opencode/t160-rereview4-race-loadtest.log`; earlier second-re-review
+logs `/tmp/opencode/t160-rereview-*.log` including the contract wrapper log
+are retained).
 
 Validation at `55b29b7`:
 
@@ -791,11 +794,14 @@ four LOW items; all were fixed before final validation:
 - **High-resolution CPU sampling restored:** per-thread `schedstat` runtime
   (nanoseconds) is summed after process-tree discovery and RSS/thread
   enumeration, with the timestamp anchored tightly to the sorted counter read
-  (slow children/thread scans are excluded). USER_HZ jiffy fallback carries a
-  mode-specific quantum-resolution tolerance (`raw_peak_cpu_tolerance_cores`);
-  raw peaks stay authoritative and unclamped. Boundary tests verify
-  tick-quantized 4.01 cores over 1 s passes at a 4-core budget/cap while
-  4.02/4.2 fails; high-resolution 4.000 cores passes without anomaly;
+  (slow children/thread scans are excluded). USER_HZ jiffy fallback reads only
+  `/proc/<pid>/stat` ticks inside the weighted window and carries per-sample
+  quantized-counter count/resolution metadata so tolerance is
+  `N/(USER_HZ*elapsed)` (`raw_peak_cpu_tolerance_cores`); raw peaks stay
+  authoritative and unclamped. Boundary tests verify 2-process fallback ticks
+  at 1.02 cores over 1 s pass at a 1-core budget/cap while 1.03 fails,
+  single-process 4.01/4-core passes while 4.02/4.2 fails, and high-resolution
+  4.000 cores passes without anomaly;
   multi-process tree discovery and multi-thread CPU advancement are tested,
   and the prior anchored-window short-interval artifact regression remains
   green.
@@ -813,6 +819,17 @@ four LOW items; all were fixed before final validation:
   `b789e974af93438348c5ac363372bd0351fccd94`, preserving both T161 section/
   caveats and T160 staged-profile/evidence content. Full suite including the
   0024 migration/fixture/T161 tests and race loadtest package passed.
+
+Third re-review fix (post-`a4779dc`): the USER_HZ fallback tolerance is now
+scaled by the number of independently quantized process counters carried in
+`resourceSample` metadata (`counterCount`/`resolutionNanos`, propagated from
+tree discovery through `collectProcTree`/`sampleComponent`), and the fallback
+reads only `/proc/<pid>/stat` ticks inside the weighted timestamp window
+(RSS/`statm` is collected beforehand); dead `readCgroupCPUQuota` was removed.
+Regression tests validate a 2-process `mode=proc` tree at 1.02 cores over 1s
+passes at a 1-core budget/cap while 1.03 fails, single-process 4.01/4 passes
+while 4.02 fails, high-resolution boundary accounting still passes, and
+`readProcTreeTickSnapshot` reports the live per-process counter count.
 
 Validation at merged commit `b789e974af93438348c5ac363372bd0351fccd94`:
 

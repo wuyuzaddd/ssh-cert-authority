@@ -102,13 +102,24 @@ type ResourceWindow struct {
 }
 
 type resourceSample struct {
-	at        time.Time
-	phase     string
-	cpu       uint64
-	mode      string
-	rss       uint64
-	oom       bool
-	restarted bool
+	at              time.Time
+	phase           string
+	cpu             uint64
+	mode            string
+	counterCount    int     // independently quantized cumulative counters summed
+	resolutionNanos float64 // quantization step per counter in nanoseconds
+	rss             uint64
+	oom             bool
+	restarted       bool
+}
+
+// cpuSampleMeta carries per-sample CPU counter resolution metadata so
+// tolerance is computed from the actual collection mode/counter count rather
+// than a fixed single-counter assumption.
+type cpuSampleMeta struct {
+	mode            string
+	counterCount    int
+	resolutionNanos float64
 }
 
 type componentMonitor struct {
@@ -637,7 +648,7 @@ func directorySize(root string) (uint64, error) {
 
 func (s *ResourceSampler) sampleMonitor(monitor *componentMonitor) {
 	monitor.totalSamples++
-	mode, cpuValue, rss, oom, restarted, capCores, readAt := sampleComponent(monitor)
+	meta, cpuValue, rss, oom, restarted, capCores, readAt := sampleComponent(monitor)
 	now := readAt
 	if now.IsZero() {
 		now = time.Now()
@@ -648,7 +659,9 @@ func (s *ResourceSampler) sampleMonitor(monitor *componentMonitor) {
 	phase := s.currentPhase(now)
 	s.mu.Lock()
 	monitor.samples = append(monitor.samples, resourceSample{
-		at: now, phase: phase, cpu: cpuValue, mode: mode, rss: rss, oom: oom, restarted: restarted,
+		at: now, phase: phase, cpu: cpuValue, mode: meta.mode,
+		counterCount: meta.counterCount, resolutionNanos: meta.resolutionNanos,
+		rss: rss, oom: oom, restarted: restarted,
 	})
 	if oom {
 		monitor.oom = true
@@ -670,18 +683,54 @@ func cpuUnitsPerSecond(mode string) float64 {
 	}
 }
 
+const procTickResolutionNanos = 1_000_000_000.0 / 100.0 // USER_HZ=100 => 10ms jiffy
+
+// sampleCounterResolution resolves the quantization step metadata for a
+// sample. Synthetic/legacy samples that only populate mode default to one
+// counter at that mode's native resolution.
+func sampleCounterResolution(sample resourceSample) (count int, resolutionNanos float64) {
+	count = sample.counterCount
+	if count < 1 {
+		count = 1
+	}
+	resolutionNanos = sample.resolutionNanos
+	if resolutionNanos > 0 {
+		return count, resolutionNanos
+	}
+	switch sample.mode {
+	case "proc_ns":
+		return count, 1
+	case "cgroup":
+		return count, 1_000 // usage_usec
+	case "proc":
+		return count, procTickResolutionNanos
+	default:
+		units := cpuUnitsPerSecond(sample.mode)
+		if units <= 0 {
+			return count, 0
+		}
+		return count, 1_000_000_000.0 / units
+	}
+}
+
 // counterResolutionToleranceCores returns the maximum over-report caused by
-// cumulative counter quantization over an elapsed interval. proc_ns (schedstat)
-// and cgroup usage_usec have sub-microsecond resolution; proc (USER_HZ jiffies)
-// is tick-quantized (10ms on Linux) so one tick over a >=1s window can appear
-// as +0.01 cores at an exact budget/cap boundary. The raw peak is never
-// reduced; this resolution tolerance is reported and applied only when
-// deciding whether a raw boundary value is a real budget/cap overrun.
-func counterResolutionToleranceCores(mode string, elapsed time.Duration) float64 {
+// summing independently quantized cumulative counters over an elapsed
+// interval: counterCount steps of resolutionNanos each, converted to cores.
+// proc_ns (schedstat, 1ns/thread) and cgroup usage_usec (1us) have tiny
+// tolerance even across threads; the USER_HZ jiffy fallback (10ms per process
+// tick counter) scales by the number of independently quantized process
+// counters, e.g. a 2-process mocks tree has 2 ticks over ~1s => 0.02 cores.
+// The raw peak is never reduced; tolerance is used only to distinguish a
+// boundary quantization artifact from a real budget/cap overrun.
+func counterResolutionToleranceCores(sample resourceSample, elapsed time.Duration) float64 {
 	if elapsed <= 0 {
 		return 0
 	}
-	return 1.0 / (cpuUnitsPerSecond(mode) * elapsed.Seconds())
+	count, resolutionNanos := sampleCounterResolution(sample)
+	if resolutionNanos <= 0 {
+		return 0
+	}
+	return float64(count) * resolutionNanos / (elapsed.Seconds() * 1_000_000_000.0)
 }
 
 // computeRawPeakCPUWithTolerance derives the raw CPU peak from cumulative
@@ -717,7 +766,7 @@ func computeRawPeakCPUWithTolerance(samples []resourceSample, minWindow time.Dur
 				break
 			}
 			rate := float64(sj.cpu-si.cpu) / (elapsed.Seconds() * cpuUnitsPerSecond(sj.mode))
-			tol := counterResolutionToleranceCores(sj.mode, elapsed)
+			tol := counterResolutionToleranceCores(sj, elapsed)
 			if rate > best || (rate == best && tol > bestTol) {
 				best = rate
 				bestTol = tol
@@ -766,7 +815,7 @@ func computePeakCPU(samples []resourceSample, minWindow time.Duration, physicalC
 	return display
 }
 
-func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss uint64, oom bool, restarted bool, physicalCap float64, readAt time.Time) {
+func sampleComponent(monitor *componentMonitor) (meta cpuSampleMeta, cpu uint64, rss uint64, oom bool, restarted bool, physicalCap float64, readAt time.Time) {
 	pids := monitor.spec.PIDs
 	if monitor.spec.Self || len(pids) == 0 {
 		pids = []int{os.Getpid()}
@@ -782,7 +831,7 @@ func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss ui
 		alive = append(alive, pid)
 	}
 	if len(alive) == 0 {
-		return "", 0, 0, false, restarted, 0, time.Time{}
+		return cpuSampleMeta{}, 0, 0, false, restarted, 0, time.Time{}
 	}
 	physicalCap = componentPhysicalCPUCap(alive)
 	if monitor.cgroupPath == "" {
@@ -814,14 +863,14 @@ func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss ui
 					oom = true
 				}
 			}
-			return "cgroup", usage, mem, oom, restarted, physicalCap, readAt
+			return cpuSampleMeta{mode: "cgroup", counterCount: 1, resolutionNanos: 1_000}, usage, mem, oom, restarted, physicalCap, readAt
 		}
 	}
-	cpuValue, mode, rssSum, ok, readAt := collectProcTree(alive)
+	cpuValue, meta, rssSum, ok, readAt := collectProcTree(alive)
 	if !ok && len(alive) == 0 {
-		return "", 0, 0, false, true, physicalCap, readAt
+		return cpuSampleMeta{}, 0, 0, false, true, physicalCap, readAt
 	}
-	return mode, cpuValue, rssSum, false, restarted, physicalCap, readAt
+	return meta, cpuValue, rssSum, false, restarted, physicalCap, readAt
 }
 
 // componentPhysicalCPUCap detects the process affinity union and any cgroup
@@ -871,23 +920,6 @@ func parseCPUList(value string) []int {
 		}
 	}
 	return out
-}
-
-func readCgroupCPUQuota(path string) float64 {
-	data, err := os.ReadFile(filepath.Join(path, "cpu.max"))
-	if err != nil {
-		return 0
-	}
-	fields := strings.Fields(string(data))
-	if len(fields) < 2 || fields[0] == "max" {
-		return 0
-	}
-	quota, err1 := strconv.ParseUint(fields[0], 10, 64)
-	period, err2 := strconv.ParseUint(fields[1], 10, 64)
-	if err1 != nil || err2 != nil || period == 0 || quota == 0 {
-		return 0
-	}
-	return float64(quota) / float64(period)
 }
 
 func readDockerCgroupPath(pid int) string {
@@ -1032,10 +1064,10 @@ type procThreadRef struct {
 	tid string
 }
 
-func collectProcTree(roots []int) (cpu uint64, mode string, rssTotal uint64, ok bool, readAt time.Time) {
+func collectProcTree(roots []int) (cpu uint64, meta cpuSampleMeta, rssTotal uint64, ok bool, readAt time.Time) {
 	pids := discoverProcTree(roots)
 	if len(pids) == 0 {
-		return 0, "", 0, false, time.Time{}
+		return 0, cpuSampleMeta{}, 0, false, time.Time{}
 	}
 	// RSS and thread-directory discovery happen before the CPU counter read so
 	// they cannot widen the timestamp window.
@@ -1084,25 +1116,30 @@ func collectProcTree(roots []int) (cpu uint64, mode string, rssTotal uint64, ok 
 	after := time.Now()
 	readAt = before.Add(after.Sub(before) / 2)
 	if readCount > 0 {
-		return totalNanos, "proc_ns", rssTotal, true, readAt
+		return totalNanos, cpuSampleMeta{mode: "proc_ns", counterCount: readCount, resolutionNanos: 1}, rssTotal, true, readAt
 	}
-	// Fallback only if schedstat is unavailable: process-wide jiffy counters,
-	// with their tick-resolution tolerance accounted for in evaluation.
-	before = time.Now()
-	var totalTicks uint64
-	anyAlive := false
+	// Fallback only if schedstat is unavailable: process-wide jiffy counters.
+	// Read only /proc/<pid>/stat between the weighted timestamps (RSS/statm was
+	// already collected above), and count each independently quantized process
+	// tick counter for the tolerance bound.
+	totalTicks, tickCount, tickReadAt := readProcTreeTickSnapshot(pids)
+	if tickCount == 0 {
+		return 0, cpuSampleMeta{}, 0, false, tickReadAt
+	}
+	return totalTicks, cpuSampleMeta{mode: "proc", counterCount: tickCount, resolutionNanos: procTickResolutionNanos}, rssTotal, true, tickReadAt
+}
+
+func readProcTreeTickSnapshot(pids []int) (ticks uint64, counterCount int, readAt time.Time) {
+	before := time.Now()
 	for _, pid := range pids {
-		if info, alive := readProcInfo(pid); alive {
-			anyAlive = true
-			totalTicks += info.ticks
+		t, alive := readProcTicks(pid)
+		if alive {
+			ticks += t
+			counterCount++
 		}
 	}
-	after = time.Now()
-	readAt = before.Add(after.Sub(before) / 2)
-	if !anyAlive {
-		return 0, "", 0, false, readAt
-	}
-	return totalTicks, "proc", rssTotal, true, readAt
+	after := time.Now()
+	return ticks, counterCount, before.Add(after.Sub(before) / 2)
 }
 
 func readTaskCPUNs(pid int, tid string) (uint64, bool) {
@@ -1121,35 +1158,28 @@ func readTaskCPUNs(pid int, tid string) (uint64, bool) {
 	return nanos, true
 }
 
-func readProcInfo(pid int) (procInfo, bool) {
+// readProcTicks reads only the process-wide utime+stime fields from
+// /proc/<pid>/stat so the tick fallback's weighted timestamp window is not
+// widened by statm/RSS reads (already collected before counters).
+func readProcTicks(pid int) (uint64, bool) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return procInfo{}, false
+		return 0, false
 	}
 	closeIdx := bytes.LastIndexByte(data, ')')
 	if closeIdx < 0 || closeIdx+2 >= len(data) {
-		return procInfo{}, false
+		return 0, false
 	}
 	fields := bytes.Fields(data[closeIdx+2:])
 	if len(fields) < 13 {
-		return procInfo{}, false
+		return 0, false
 	}
-	ppid, err1 := strconv.Atoi(string(fields[1]))
-	utime, err2 := strconv.ParseUint(string(fields[11]), 10, 64)
-	stime, err3 := strconv.ParseUint(string(fields[12]), 10, 64)
-	if err1 != nil || err2 != nil || err3 != nil {
-		return procInfo{}, false
+	utime, err1 := strconv.ParseUint(string(fields[11]), 10, 64)
+	stime, err2 := strconv.ParseUint(string(fields[12]), 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, false
 	}
-	var rss uint64
-	if statm, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", pid)); err == nil {
-		parts := strings.Fields(string(statm))
-		if len(parts) >= 2 {
-			if pages, err := strconv.ParseUint(parts[1], 10, 64); err == nil {
-				rss = pages * uint64(os.Getpagesize())
-			}
-		}
-	}
-	return procInfo{pid: pid, ppid: ppid, ticks: utime + stime, rss: rss}, true
+	return utime + stime, true
 }
 
 // HostInfo records the measured runtime hardware and runner identity for the
