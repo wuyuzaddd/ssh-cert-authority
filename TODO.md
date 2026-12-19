@@ -300,10 +300,14 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   keys fail closed before signing. Signer failure/cancel/timeout/DB error rolls
   back and releases the lock with no issued certificate or issued audit event.
   Real-Postgres barrier/ordering/invalid-state/source-guard tests cover all
-  issuance entry points; local decision microbenchmark improved ~2.6x
-  throughput (24.8–28.4 -> 65.5–73.8 req/s at 8 concurrent, 31 ms signer).
-  No wire/API/schema change; T164 staged acceptance still required. (2026-12-19
-  T161)
+  issuance entry points; saved local decision microbenchmark logs
+  (`/tmp/opencode/t161-perf-baseline.log`,
+  `/tmp/opencode/t161-perf-shared.log`; 48 decisions, 8 concurrent, fixed
+  31 ms signer) recorded exclusive 0023 runs 24.79/28.42/27.92 req/s vs shared
+  0024 runs 73.78/48.78/37.10 req/s (host-load variance; 0 failures; every
+  shared run above baseline; supporting only). No wire/API/schema change;
+  T164 staged acceptance still required and baseline remains NOT met.
+  (2026-12-19 T161)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define

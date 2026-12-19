@@ -5,17 +5,19 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// T165 A2: exercise the real 0018 -> 0019-0023 forward migration path in a
-// scratch schema: existing audit rows get append_seq backfilled from chain_seq,
-// the new sequence continues forward, existing pending secondary routes are
-// backfilled, and the lock-and-get helpers are installed.
-func TestIntegrationT165Migrations0018To0023Backfill(t *testing.T) {
+// T165 A2 + T161: exercise the real 0018 -> 0019-0024 forward migration path
+// in a scratch schema: existing audit rows get append_seq backfilled from
+// chain_seq, the new sequence continues forward, existing pending secondary
+// routes are backfilled, the lock-and-get helpers are installed, and 0024
+// replaces the trust issuance helper with the shared lock mode.
+func TestIntegrationT165Migrations0018To0024Backfill(t *testing.T) {
 	dsn := os.Getenv("SSHCA_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("SSHCA_TEST_DATABASE_URL not set")
@@ -121,6 +123,20 @@ func TestIntegrationT165Migrations0018To0023Backfill(t *testing.T) {
 	} {
 		apply(name)
 	}
+	// Preserve backward compatibility of the published 0023 helper before
+	// applying 0024: it still exists exactly once with the exclusive lock.
+	var trustFunctionDef string
+	if err := pool.QueryRow(ctx, `
+		SELECT pg_get_functiondef('sshca_lock_trust_and_get_ca_key(text)'::regprocedure)`).
+		Scan(&trustFunctionDef); err != nil {
+		t.Fatalf("read 0023 trust lock helper: %v", err)
+	}
+	if !strings.Contains(trustFunctionDef, "PERFORM pg_advisory_xact_lock(1397966915);") ||
+		strings.Contains(trustFunctionDef, "pg_advisory_xact_lock_shared") {
+		t.Fatalf("0023 trust lock helper lost its exclusive lock:\n%s", trustFunctionDef)
+	}
+
+	apply("0024_s13_shared_trust_lock.sql")
 
 	var appendSeq, chainSeq int64
 	if err := pool.QueryRow(ctx, `
@@ -167,6 +183,28 @@ func TestIntegrationT165Migrations0018To0023Backfill(t *testing.T) {
 	}
 	if functions != 4 {
 		t.Fatalf("lock-and-get functions = %d, want 4", functions)
+	}
+	var trustFunctions int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+		WHERE n.nspname = current_schema()
+		  AND p.proname = 'sshca_lock_trust_and_get_ca_key'`).Scan(&trustFunctions); err != nil {
+		t.Fatal(err)
+	}
+	if trustFunctions != 1 {
+		t.Fatalf("sshca_lock_trust_and_get_ca_key functions = %d, want exactly 1 after 0024", trustFunctions)
+	}
+	trustFunctionDef = ""
+	if err := pool.QueryRow(ctx, `
+		SELECT pg_get_functiondef('sshca_lock_trust_and_get_ca_key(text)'::regprocedure)`).
+		Scan(&trustFunctionDef); err != nil {
+		t.Fatalf("read 0024 trust lock helper: %v", err)
+	}
+	if !strings.Contains(trustFunctionDef, "PERFORM pg_advisory_xact_lock_shared(1397966915);") {
+		t.Fatalf("0024 trust lock helper is not shared-locked:\n%s", trustFunctionDef)
+	}
+	if strings.Contains(trustFunctionDef, "PERFORM pg_advisory_xact_lock(1397966915);") {
+		t.Fatalf("0024 trust lock helper still takes the exclusive lock:\n%s", trustFunctionDef)
 	}
 	var expiredIndexes int
 	if err := pool.QueryRow(ctx, `

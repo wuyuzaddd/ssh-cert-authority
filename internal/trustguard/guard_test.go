@@ -304,6 +304,64 @@ func TestGuardRejectsKeysOutsideValidityWindow(t *testing.T) {
 	}
 }
 
+func TestGuardValidityWindowBoundaries(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC)
+	atBoundary := now
+	cases := []struct {
+		name       string
+		notBefore  time.Time
+		notAfter   *time.Time
+		wantReject bool
+	}{
+		{
+			name:      "now equals not_before is allowed",
+			notBefore: now,
+		},
+		{
+			name:      "nil not_after is allowed",
+			notBefore: now.Add(-time.Hour),
+		},
+		{
+			name:       "now equals not_after is rejected",
+			notBefore:  now.Add(-time.Hour),
+			notAfter:   &atBoundary,
+			wantReject: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, store := guardTestKey(t, "ca-boundary", domain.CAKeyActive)
+			key, err := store.GetCAKey(ctx, "ca-boundary")
+			if err != nil {
+				t.Fatal(err)
+			}
+			key.NotBefore = tc.notBefore
+			if tc.notAfter != nil {
+				na := *tc.notAfter
+				key.NotAfter = &na
+			} else {
+				key.NotAfter = nil
+			}
+			if err := store.UpdateCAKey(ctx, key); err != nil {
+				t.Fatal(err)
+			}
+			guard := trustguard.New(store, s, "ca-boundary").WithClock(func() time.Time { return now })
+			err = guard.Check(ctx)
+			if tc.wantReject {
+				if err == nil || signer.CodeOf(err) != signer.CodeSigningFailed || signer.IsRetryable(err) {
+					t.Fatalf("boundary rejection err=%v code=%s retryable=%v, want non-retryable SIGNING_FAILED",
+						err, signer.CodeOf(err), signer.IsRetryable(err))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("boundary allowed check failed: %v", err)
+			}
+		})
+	}
+}
+
 func TestGuardErrorPrecedenceChecksStatusBeforeSigner(t *testing.T) {
 	ctx := context.Background()
 	s, store := guardTestKey(t, "ca-deprecated", domain.CAKeyDeprecated)

@@ -183,10 +183,13 @@ through the same out-of-band operator path.
   staged-profile runs on merged code (contract-v1.5.2 S0-S4 current target S2
   50k after T160, acceptance T164; S4 200k legacy stretch non-blocking) are
   required before any performance claim. T161's local same-host decision
-  microbenchmark (blocking 31 ms signer, 8 concurrent clients) observed
-  ~2.6x decision throughput and lower latency with the shared lock versus the
-  exclusive 0023 helper; this is supporting evidence only, not a replacement
-  for T164.
+  microbenchmark (fixed 31 ms signer, 48 decisions, 8 concurrent clients;
+  saved diagnostic logs `/tmp/opencode/t161-perf-baseline.log` and
+  `/tmp/opencode/t161-perf-shared.log`) recorded exclusive 0023 baseline runs
+  at 24.79/28.42/27.92 req/s and shared 0024 runs at
+  73.78/48.78/37.10 req/s (host-load variance; 0 failures, every shared run
+  above baseline, first clean run ~2.6-3.0x baseline); this is supporting
+  evidence only, not a replacement for T164.
 
 Device-management audit events (`DEVICE_ENROLLED`, `DEVICE_REVOKED`,
 `APPROVAL_CAPABILITY_REVOKED`) are stored in `device_events`, not in the frozen
