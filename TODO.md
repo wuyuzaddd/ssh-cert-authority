@@ -202,7 +202,7 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       CI. Postgres data/WAL stay in the local Docker volume; mock components are
       development-only boundaries documented in `deploy/compose/README.md`.
       (2026-12-16 T148)
-- [x] **Release deployment docs, production config sample and upgrade/rollback smoke (S13/T155)** — added `docs/deployment.md` with prerequisites, secret/KMS/IdP boundaries, Postgres local data/WAL vs NAS, zero-to-deploy, live-stack post-upgrade verification commands **distinct from isolated smoke scripts**, backup/upgrade/rollback limits (no automatic rollback, forward-only migrations), honest performance NOT met/T156 pending and unexecuted manual gates; added non-secret `deploy/production/ca.env.example` (production `openbao-transit`, no mock endpoints/secrets); linked from `deploy/compose/README.md`; added `scripts/upgrade-rollback-smoke.sh` (isolated fresh per-run project/unique image tags, enrollment, deterministic previous-schema fixture [initially 0017 with migration 0018 omitted; updated by T165 to the 0018 boundary with migrations 0019–0023 reverted, including `append_seq` and secondary-route backfill checks], `pg_dump` backup with DSN mounted via 0600 temp file rather than host args/inspect env, current-image real forward migrations through `0023` preserving device/bundle/KRL/audit state, pre/post-upgrade audit events verified offline with `ca-audit-verify`/`ca-audit-export -action verify`, scratch + live backup-restore rollback; does not claim previous-binary image rollback or arbitrary schema downgrade) wired into `compose-smoke.yml` and asset tests. Verified locally: `scripts/agent-test.sh`, `scripts/compose-smoke.sh`, `scripts/upgrade-rollback-smoke.sh`. (2026-12-17 T155)
+- [x] **Release deployment docs, production config sample and upgrade/rollback smoke (S13/T155)** — added `docs/deployment.md` with prerequisites, secret/KMS/IdP boundaries, Postgres local data/WAL vs NAS, zero-to-deploy, live-stack post-upgrade verification commands **distinct from isolated smoke scripts**, backup/upgrade/rollback limits (no automatic rollback, forward-only migrations), honest performance NOT met/T156 pending and unexecuted manual gates; added non-secret `deploy/production/ca.env.example` (production `openbao-transit`, no mock endpoints/secrets); linked from `deploy/compose/README.md`; added `scripts/upgrade-rollback-smoke.sh` (isolated fresh per-run project/unique image tags, enrollment, deterministic previous-schema fixture [initially 0017 with migration 0018 omitted; updated by T165 to the 0018 boundary with migrations 0019–0023 reverted; now 0019–0024 reverted by T161, including `append_seq`, secondary-route and shared-lock function backfill checks], `pg_dump` backup with DSN mounted via 0600 temp file rather than host args/inspect env, current-image real forward migrations through `0024` preserving device/bundle/KRL/audit state, pre/post-upgrade audit events verified offline with `ca-audit-verify`/`ca-audit-export -action verify`, scratch + live backup-restore rollback; does not claim previous-binary image rollback or arbitrary schema downgrade) wired into `compose-smoke.yml` and asset tests. Verified locally: `scripts/agent-test.sh`, `scripts/compose-smoke.sh`, `scripts/upgrade-rollback-smoke.sh`. (2026-12-17 T155)
 - [ ] **Load harness and performance acceptance (S13/T154)** —
   Implementation delivered: `cmd/ca-loadtest` + `internal/loadtest` +
   `scripts/loadtest.sh` drive the real CA over HTTPS/mTLS with deterministic
@@ -288,6 +288,26 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   against the fixed 4-CPU CA/Postgres budgets plus storage budget/checkpoint
   behavior on ZFS `/data` vs reference ext4 SSD; full baseline remains NOT met.
   (2026-12-19 T157)
+- [x] **Shared issuance trust lock (S13-fix-5 / T161)** — migration
+  `0024_s13_shared_trust_lock.sql` replaces the body of
+  `sshca_lock_trust_and_get_ca_key` with `pg_advisory_xact_lock_shared` on the
+  trust advisory key `1397966915` (published `0023` unchanged). Ordinary
+  issuance paths funnel through the guarded issuer (`LockTrustAndGetCAKey`,
+  with no exclusive `LockTrust` fallback) so decision, LocalGrant auto-sign and
+  BreakGlass signing transactions overlap concurrently while CA-key/bundle/KRL/
+  trust mutations keep exclusive `LockTrust` and wait for all in-flight
+  signers; after the exclusive commit, old/revoked/deprecated or out-of-window
+  keys fail closed before signing. Signer failure/cancel/timeout/DB error rolls
+  back and releases the lock with no issued certificate or issued audit event.
+  Real-Postgres barrier/ordering/invalid-state/source-guard tests cover all
+  issuance entry points; saved local decision microbenchmark logs
+  (`/tmp/opencode/t161-perf-baseline.log`,
+  `/tmp/opencode/t161-perf-shared.log`; 48 decisions, 8 concurrent, fixed
+  31 ms signer) recorded exclusive 0023 runs 24.79/28.42/27.92 req/s vs shared
+  0024 runs 73.78/48.78/37.10 req/s (host-load variance; 0 failures; every
+  shared run above baseline; supporting only). No wire/API/schema change;
+  T164 staged acceptance still required and baseline remains NOT met.
+  (2026-12-19 T161)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define

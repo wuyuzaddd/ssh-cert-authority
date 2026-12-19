@@ -383,6 +383,42 @@ jq '.passed, .findings, .notes, .rounds[] | {round, passed, metrics: {requests: 
   /data/sshca-loadtest/evidence/full-*/report.json
 ```
 
+### T161 shared issuance trust lock (performance observation)
+
+T161 (`wuyuzaddd/ssh-ca-center#181`) changes ordinary issuance from the
+exclusive trust advisory transaction lock to the shared lock on the same key
+(`pg_advisory_xact_lock_shared(1397966915)`, migration `0024`), held across key
+validation and the signer call; CA-key/bundle/KRL mutations keep the exclusive
+`pg_advisory_xact_lock(1397966915)`. Wire/API/error/certificate/audit semantics,
+thresholds, and durable transaction settings (`synchronous_commit`/`fsync`/
+`full_page_writes`) are unchanged.
+
+Local same-host observation on an isolated temp Postgres 16 container using
+the real HTTP approval-decision handler, real Postgres store and a mock signer
+with a fixed 31 ms signing latency, 48 decisions at concurrency 8 (local
+`scripts/agent-test.sh` 4-CPU `taskset` limits; not a T164 stage run). Saved
+diagnostic logs from the temporary benchmark test:
+`/tmp/opencode/t161-perf-baseline.log` and
+`/tmp/opencode/t161-perf-shared.log` (not committed evidence).
+
+- Exclusive 0023 helper baseline (3 saved runs): 24.79 req/s, p50 313 ms, p95
+  464 ms; 28.42 req/s, p50 261 ms, p95 317 ms; 27.92 req/s, p50 257 ms, p95
+  360 ms.
+- Shared 0024 helper (3 saved runs): 73.78 req/s, p50 94 ms, p95 145 ms;
+  48.78 req/s, p50 118 ms, p95 345 ms; 37.10 req/s, p50 151 ms, p95 542 ms.
+  The later runs show host-load variance (a concurrent test process on the
+  shared host); all three shared runs stayed above the exclusive baseline
+  throughput and had 0 failed decisions.
+- The barrier regression tests also prove two decision/auto-sign/BreakGlass
+  issuance transactions reach the signer concurrently under the shared lock
+  (the exclusive helper times out with only 1 of 2 arriving).
+
+This supports the T157/T161 diagnosis that the global exclusive trust lock
+serialized ~31 ms signer latency at ~30 req/s. It is supporting local
+observation only and does **not** replace the T164 staged-profile acceptance or
+the contract §5 rerun/cite requirement; the performance baseline remains NOT
+met until T164 runs on merged final code.
+
 ### Local full-profile runbook (12 cores / 8 GiB, no swap)
 
 1. Confirm no other heavy processes are running (`uptime`/`free -m`); the

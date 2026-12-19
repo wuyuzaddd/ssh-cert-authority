@@ -6,7 +6,7 @@
 #   1. zero-to-deploy start, readiness, enrollment and a real CA-originated
 #      REQUEST_RECEIVED audit event via POST /v1/certificates;
 #   2. deterministic previous-schema fixture: stop the CA, verify the schema is
-#      at the latest embedded migration (0023), then remove the 0019-0023
+#      at the latest embedded migration (0024), then remove the 0019-0024
 #      schema changes/records so the database is exactly at the previous
 #      release boundary (0018) while existing data (device, bundle, KRL,
 #      audit chain, pending request with secondary routes) stays intact. This
@@ -14,14 +14,14 @@
 #      built/run;
 #   3. upgrade: pre-upgrade pg_dump backup (0600, never on NAS/in repo), then
 #      start the current CA image on the existing volumes so its real forward
-#      migrations (0019-0023) run, including append_seq/append_pos backfill,
+#      migrations (0019-0024) run, including append_seq/append_pos backfill,
 #      secondary-route backfill and lock-and-get functions; verify migration
 #      application plus device/bundle/KRL/audit-chain preservation, create a
 #      post-upgrade audit event and independently verify the exported chain
 #      offline with ca-audit-verify / ca-audit-export -action verify;
 #   4. rollback: restore the pre-upgrade dump into a scratch database (pre-
 #      upgrade schema/data check) and then into the live database, restart the
-#      current CA image (re-applying forward migrations 0019-0023) and verify
+#      current CA image (re-applying forward migrations 0019-0024) and verify
 #      state/audit chain match the pre-upgrade snapshot; post-upgrade events
 #      are discarded by the restore by design.
 #
@@ -456,12 +456,12 @@ pre_secondary_routes="$(db_value "SELECT count(*) FROM certificate_request_secon
   fail "pre-upgrade pending request has no secondary approver routes to backfill"
 capture_state pre
 
-# --- deterministic previous-schema fixture (schema at 0018, 0019-0023 removed)
+# --- deterministic previous-schema fixture (schema at 0018, 0019-0024 removed)
 latest_before_fixture="$(db_value "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1")"
-[ "$latest_before_fixture" = "0023_s13_lock_and_get_issuance.sql" ] ||
+[ "$latest_before_fixture" = "0024_s13_shared_trust_lock.sql" ] ||
   fail "unexpected latest migration before fixture: $latest_before_fixture"
 fixture_version="0018_s13_enrollment_token_created_by.sql"
-forward_latest="0023_s13_lock_and_get_issuance.sql"
+forward_latest="0024_s13_shared_trust_lock.sql"
 compose stop ca >/dev/null || fail "unable to stop ca before previous-schema fixture"
 db_value "
   BEGIN;
@@ -470,7 +470,8 @@ db_value "
     '0020_s13_request_secondary_routes.sql',
     '0021_s13_drop_hot_insert_indexes.sql',
     '0022_s13_lock_and_get_functions.sql',
-    '0023_s13_lock_and_get_issuance.sql'
+    '0023_s13_lock_and_get_issuance.sql',
+    '0024_s13_shared_trust_lock.sql'
   );
   DROP FUNCTION IF EXISTS sshca_lock_device_and_get_request(uuid);
   DROP FUNCTION IF EXISTS sshca_lock_trust_and_get_ca_key(text);
@@ -508,7 +509,7 @@ fixture_secondary_table="$(db_value "SELECT count(*) FROM information_schema.tab
   fail "previous-schema fixture still has certificate_request_secondary_routes table"
 fixture_functions="$(db_value "SELECT count(*) FROM pg_proc WHERE proname IN ('sshca_lock_and_get_idempotency','sshca_lock_and_get_audit_batch','sshca_lock_trust_and_get_ca_key','sshca_lock_device_and_get_request')")"
 [ "$fixture_functions" = "0" ] ||
-  fail "previous-schema fixture still has 0022/0023 lock-and-get functions"
+  fail "previous-schema fixture still has 0022/0023/0024 lock-and-get functions"
 fixture_pending_indexes="$(db_value "SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND indexname IN ('certificate_requests_pending_owner_idx','certificate_requests_pending_approver_idx')")"
 [ "$fixture_pending_indexes" = "0" ] ||
   fail "previous-schema fixture still has 0019 pending-request indexes"
@@ -523,7 +524,7 @@ compose exec -T postgres sh -c '
 chmod 600 "$TMP/pre-upgrade.sql"
 [ -s "$TMP/pre-upgrade.sql" ] || fail "pg_dump backup is empty"
 
-# --- upgrade: current image applies real forward migrations 0019-0023 -------
+# --- upgrade: current image applies real forward migrations 0019-0024 -------
 compose up -d --no-build --force-recreate --no-deps ca
 wait_ready /healthz ok || fail "CA /healthz failed after upgrade"
 wait_ready /readyz ready || fail "CA /readyz failed after upgrade"
@@ -535,7 +536,8 @@ for migration in \
   0020_s13_request_secondary_routes.sql \
   0021_s13_drop_hot_insert_indexes.sql \
   0022_s13_lock_and_get_functions.sql \
-  0023_s13_lock_and_get_issuance.sql; do
+  0023_s13_lock_and_get_issuance.sql \
+  0024_s13_shared_trust_lock.sql; do
   applied="$(db_value "SELECT count(*) FROM schema_migrations WHERE version = '$migration'")"
   [ "$applied" = "1" ] ||
     fail "forward migration $migration was not recorded"
@@ -557,7 +559,10 @@ migrated_secondary_routes="$(db_value "SELECT count(*) FROM certificate_request_
   fail "forward migration 0020 backfilled $migrated_secondary_routes secondary route(s), want $pre_secondary_routes"
 migrated_functions="$(db_value "SELECT count(*) FROM pg_proc WHERE proname IN ('sshca_lock_and_get_idempotency','sshca_lock_and_get_audit_batch','sshca_lock_trust_and_get_ca_key','sshca_lock_device_and_get_request')")"
 [ "$migrated_functions" = "4" ] ||
-  fail "forward migrations 0022/0023 created $migrated_functions lock-and-get function(s), want 4"
+  fail "forward migrations 0022/0023/0024 created $migrated_functions lock-and-get function(s), want 4"
+migrated_shared_trust_lock="$(db_value "SELECT position('pg_advisory_xact_lock_shared(1397966915)' in pg_get_functiondef('sshca_lock_trust_and_get_ca_key(text)'::regprocedure)) > 0")"
+[ "$migrated_shared_trust_lock" = "t" ] ||
+  fail "forward migration 0024 did not replace the issuance trust helper with shared lock mode"
 migrated_pending_indexes="$(db_value "SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND indexname IN ('certificate_requests_pending_owner_idx','certificate_requests_pending_approver_idx')")"
 [ "$migrated_pending_indexes" = "2" ] ||
   fail "forward migration 0019 created $migrated_pending_indexes pending-request index(es), want 2"
@@ -608,7 +613,7 @@ pre_events="$(cat "$TMP/pre-audit-events.txt")"
 [ "$restored_column" = "1" ] || fail "restored backup unexpectedly lost the 0018 enrollment token column"
 [ "$restored_append_columns" = "0" ] || fail "restored backup unexpectedly has 0019 append_seq/append_pos columns"
 [ "$restored_secondary_table" = "0" ] || fail "restored backup unexpectedly has the 0020 secondary routes table"
-[ "$restored_functions" = "0" ] || fail "restored backup unexpectedly has 0022/0023 lock-and-get functions"
+[ "$restored_functions" = "0" ] || fail "restored backup unexpectedly has 0022/0023/0024 lock-and-get functions"
 [ "$restored_pending_indexes" = "0" ] || fail "restored backup unexpectedly has 0019 pending-request indexes"
 compose exec -T postgres sh -c '
   export PGPASSWORD="$(cat /run/sshca-postgres/postgres-password)"
@@ -642,6 +647,9 @@ rollback_secondary_routes="$(db_value "SELECT count(*) FROM certificate_request_
 rollback_functions="$(db_value "SELECT count(*) FROM pg_proc WHERE proname IN ('sshca_lock_and_get_idempotency','sshca_lock_and_get_audit_batch','sshca_lock_trust_and_get_ca_key','sshca_lock_device_and_get_request')")"
 [ "$rollback_functions" = "4" ] ||
   fail "rollback restart created $rollback_functions lock-and-get function(s), want 4"
+rollback_shared_trust_lock="$(db_value "SELECT position('pg_advisory_xact_lock_shared(1397966915)' in pg_get_functiondef('sshca_lock_trust_and_get_ca_key(text)'::regprocedure)) > 0")"
+[ "$rollback_shared_trust_lock" = "t" ] ||
+  fail "rollback restart did not apply migration 0024 shared issuance trust lock"
 capture_state rollback
 assert_state_preserved pre rollback
 export_audit rollback
