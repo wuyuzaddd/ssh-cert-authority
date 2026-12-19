@@ -505,6 +505,30 @@ defaults used `/data/sshca-loadtest/work/<profile>.XXXXXX` and
     performance baseline remains NOT met pending further CA/Postgres hot-path
     and chain-contention remediation plus an adequate reference-storage run.
 
+#### T157 final branch smoke/CI evidence at merge HEAD `7349d0d` (contract-v1.5.2 pin)
+
+After merging T159's `contract-v1.5.2` pin sync into the T157 branch, smoke and
+the pre-T160 CI profile were rerun on `/data` at commit
+`7349d0df289696bf8f0eea24a8f14501b6d1ae0c`:
+
+| Profile | Result | Evidence directory on `/data/sshca-loadtest/evidence/` | `report.json` SHA-256 | `summary.txt` SHA-256 |
+|---|---|---|---|---|
+| `smoke` | **PASS** | `t157-smoke-7349d0d` | `31a320497d08c96ca6af3db7012b8c2f2f01723b737124b876bd5b277df8970b` | `6b9835705205fbe395619ce4c1fa2283c2f6bddd51b01702fbd985d99d8a596e` |
+| `ci` (pre-T160 200k/batch250 profile) | **PASS** | `t157-ci-7349d0d` | `18777ce1916ef70d03b09fc72f71b2295f8f3bb2da36ffc288807729eee94318` | `1d0b9b92878aadf0d91a34213c4ceb93a81c5beb7b7f7f15bb6b6899746ebd73` |
+
+- `smoke`: 750/750 legal, 0 5xx, interactive p50/p95/p99 1.55/48.06/59.22 ms,
+  audit p95/p99 21.10/22.67 ms, audit 2,000/2,000 accepted/export verified,
+  resources/cleanup PASS.
+- `ci` (pre-T160 profile set; contract-v1.5.2 staged CI 50k/batch 500 alignment
+  is pending T160): 29,999 requests / 29,999 legal, 0 5xx, 249.99 req/s
+  (target ≥247.50), audit 187,500 accepted unique verified (1,250.00 events/s),
+  interactive p50/p95/p99 14.62/226.41/445.94 ms, audit p95/p99 326.99/533.04
+  ms, ETag 304/200 8197/8197 and 4870/4870 with bundle-1→bundle-2 change PASS,
+  resources PASS (Postgres 4.00/4, CA 2.43/4, harness 1.82/2, mocks 0.18/1;
+  PG data+WAL 1.62 GB/2 GiB, temp 959 KB/512 MiB, total 1.63 GB/2.5 GiB), cleanup
+  PASS. This is not a contract-v1.5.2 staged-profile or full-profile capacity
+  pass; T164 owns staged acceptance.
+
 Historical pre-review artifacts (superseded by the reviewed runs below; kept
 for traceability):
 
