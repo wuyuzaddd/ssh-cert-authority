@@ -208,10 +208,11 @@ func t157ReadEvents(t *testing.T, store *postgres.Store) []audit.Event {
 	t.Helper()
 	t162WaitAuditChainLinked(t, store)
 	rows, err := store.Pool().Query(context.Background(), `
-		SELECT event_id, schema_version, request_id, event_type, event_time, recorded_at,
-		       payload, chain_seq, prev_record_hash, record_hash, batch_id, source,
-		       outbox_state, projection_version
-		FROM audit_events ORDER BY chain_seq`)
+		SELECT e.event_id, e.schema_version, e.request_id, e.event_type, e.event_time, e.recorded_at,
+		       e.payload, e.payload_compact, e.payload_encoding, e.chain_seq,
+		       e.prev_record_hash, e.record_hash, e.batch_id, e.source,
+		       `+t163LogicalStateSQL("e")+`, e.projection_version
+		FROM audit_events e ORDER BY e.chain_seq`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,15 +220,19 @@ func t157ReadEvents(t *testing.T, store *postgres.Store) []audit.Event {
 	var out []audit.Event
 	for rows.Next() {
 		var (
-			event   audit.Event
-			batchID *string
+			event          audit.Event
+			batchID        *string
+			legacyPayload  []byte
+			compactPayload []byte
+			payloadEnc     int16
 		)
 		if err := rows.Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
-			&event.EventTime, &event.RecordedAt, &event.Payload, &event.ChainSeq,
-			&event.PrevRecordHash, &event.RecordHash, &batchID, &event.Source,
+			&event.EventTime, &event.RecordedAt, &legacyPayload, &compactPayload, &payloadEnc,
+			&event.ChainSeq, &event.PrevRecordHash, &event.RecordHash, &batchID, &event.Source,
 			&event.OutboxState, &event.ProjectionVersion); err != nil {
 			t.Fatal(err)
 		}
+		event.Payload = t163DecodePayload(t, legacyPayload, compactPayload, payloadEnc)
 		if batchID != nil {
 			event.BatchID = *batchID
 		}

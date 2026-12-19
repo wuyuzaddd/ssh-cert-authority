@@ -286,7 +286,8 @@ func (s *Store) linkUnlinkedAuditBatch(ctx context.Context) (map[string]struct{}
 		if err := b.q.QueryRow(ctx, `
 			WITH updated AS (
 				UPDATE audit_events AS e
-				SET chain_seq = v.seq, prev_record_hash = v.prev, record_hash = v.hash
+				SET chain_seq = v.seq, prev_record_hash = v.prev,
+				    record_hash = v.hash, export_tracked = true
 				FROM unnest($1::text[], $2::bigint[], $3::text[], $4::text[])
 				     AS v(event_id, seq, prev, hash)
 				WHERE e.event_id = v.event_id::uuid AND e.chain_seq = 0
@@ -309,6 +310,15 @@ func (s *Store) linkUnlinkedAuditBatch(ctx context.Context) (map[string]struct{}
 				updatedCount, headCount, len(pending))
 			continue
 		}
+		linkedRows, err := b.linkedAuditExportRowsAfterUpdate(ctx, ids, seqs, pending)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		if err := recordAuditExportRangesTx(ctx, b, linkedRows); err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return nil, wrapStorageError(err)
 		}
@@ -321,8 +331,14 @@ func (s *Store) linkUnlinkedAuditBatch(ctx context.Context) (map[string]struct{}
 }
 
 type pendingAuditLink struct {
-	eventID  string
-	prepared *audit.PreparedEvent
+	eventID       string
+	batchID       string
+	state         string
+	publishedAt   *time.Time
+	attempts      int32
+	nextAttemptAt *time.Time
+	lastError     string
+	prepared      *audit.PreparedEvent
 }
 
 // fetchUnlinkedAuditRows reads and prepares unlinked outbox rows in chain
@@ -334,7 +350,8 @@ func fetchUnlinkedAuditRows(ctx context.Context, b *baseRepo, limit int) ([]pend
 	}
 	rows, err := b.q.Query(ctx, `
 		SELECT event_id, schema_version, request_id, event_type, event_time, recorded_at,
-		       payload, batch_id, source, projection_version
+		       payload, payload_compact, payload_encoding, batch_id, source, projection_version,
+		       outbox_state, published_at, worm_attempts, next_attempt_at, last_error
 		FROM audit_events
 		WHERE chain_seq = 0
 		ORDER BY append_seq, append_pos, event_id
@@ -346,16 +363,27 @@ func fetchUnlinkedAuditRows(ctx context.Context, b *baseRepo, limit int) ([]pend
 	pending := make([]pendingAuditLink, 0, limit)
 	for rows.Next() {
 		var (
-			event   audit.Event
-			payload []byte
-			batchID *string
+			event           audit.Event
+			payload         []byte
+			payloadCompact  []byte
+			payloadEncoding int16
+			batchID         *string
+			publishedAt     *time.Time
+			nextAttemptAt   *time.Time
+			attempts        int32
+			lastError       string
 		)
 		if err := rows.Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
-			&event.EventTime, &event.RecordedAt, &payload, &batchID, &event.Source,
-			&event.ProjectionVersion); err != nil {
+			&event.EventTime, &event.RecordedAt, &payload, &payloadCompact, &payloadEncoding,
+			&batchID, &event.Source, &event.ProjectionVersion,
+			&event.OutboxState, &publishedAt, &attempts, &nextAttemptAt, &lastError); err != nil {
 			return nil, fmt.Errorf("scan unlinked audit event: %w", err)
 		}
-		event.Payload = payload
+		decoded, err := decodeCompactPayload(payloadEncoding, payloadCompact, payload)
+		if err != nil {
+			return nil, err
+		}
+		event.Payload = decoded
 		if batchID != nil {
 			event.BatchID = *batchID
 		}
@@ -363,7 +391,15 @@ func fetchUnlinkedAuditRows(ctx context.Context, b *baseRepo, limit int) ([]pend
 		if err != nil {
 			return nil, err
 		}
-		pending = append(pending, pendingAuditLink{eventID: event.EventID, prepared: prepared})
+		event.PublishedAt = publishedAt
+		event.WORMAttempts = int(attempts)
+		event.NextAttemptAt = nextAttemptAt
+		event.LastError = lastError
+		pending = append(pending, pendingAuditLink{
+			eventID: event.EventID, batchID: event.BatchID, state: event.OutboxState,
+			publishedAt: publishedAt, attempts: attempts, nextAttemptAt: nextAttemptAt,
+			lastError: lastError, prepared: prepared,
+		})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read unlinked audit events: %w", err)
@@ -385,7 +421,8 @@ func linkUnlinkedRowsTx(ctx context.Context, b *baseRepo, lastSeq int64, lastHas
 	}
 	rows, err := b.q.Query(ctx, `
 		SELECT event_id, schema_version, request_id, event_type, event_time, recorded_at,
-		       payload, batch_id, source, projection_version
+		       payload, payload_compact, payload_encoding, batch_id, source, projection_version,
+		       outbox_state, published_at, worm_attempts, next_attempt_at, last_error
 		FROM audit_events
 		WHERE chain_seq = 0
 		ORDER BY append_seq, append_pos, event_id
@@ -403,17 +440,33 @@ func linkUnlinkedRowsTx(ctx context.Context, b *baseRepo, lastSeq int64, lastHas
 	pending := make([]pendingRow, 0, limit)
 	for rows.Next() {
 		var (
-			event   audit.Event
-			payload []byte
-			batchID *string
+			event           audit.Event
+			payload         []byte
+			payloadCompact  []byte
+			payloadEncoding int16
+			batchID         *string
+			publishedAt     *time.Time
+			nextAttemptAt   *time.Time
+			attempts        int32
+			lastError       string
 		)
 		if err := rows.Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
-			&event.EventTime, &event.RecordedAt, &payload, &batchID, &event.Source,
-			&event.ProjectionVersion); err != nil {
+			&event.EventTime, &event.RecordedAt, &payload, &payloadCompact, &payloadEncoding,
+			&batchID, &event.Source, &event.ProjectionVersion,
+			&event.OutboxState, &publishedAt, &attempts, &nextAttemptAt, &lastError); err != nil {
 			rows.Close()
 			return nil, lastSeq, lastHash, fmt.Errorf("scan unlinked audit event: %w", err)
 		}
-		event.Payload = payload
+		event.PublishedAt = publishedAt
+		event.WORMAttempts = int(attempts)
+		event.NextAttemptAt = nextAttemptAt
+		event.LastError = lastError
+		decoded, err := decodeCompactPayload(payloadEncoding, payloadCompact, payload)
+		if err != nil {
+			rows.Close()
+			return nil, lastSeq, lastHash, err
+		}
+		event.Payload = decoded
 		if batchID != nil {
 			event.BatchID = *batchID
 		}
@@ -445,19 +498,26 @@ func linkUnlinkedRowsTx(ctx context.Context, b *baseRepo, lastSeq int64, lastHas
 	prevs := make([]string, len(pending))
 	hashes := make([]string, len(pending))
 	linked := make(map[string]struct{}, len(pending))
+	exportRows := make([]linkedAuditExportRow, len(pending))
 	for i, row := range pending {
 		ids[i] = row.event.EventID
 		seqs[i] = row.seq
 		prevs[i] = row.prev
 		hashes[i] = row.hash
 		linked[row.event.EventID] = struct{}{}
+		exportRows[i] = linkedAuditExportRow{
+			Seq: row.seq, BatchID: row.event.BatchID, State: row.event.OutboxState,
+			PublishedAt: row.event.PublishedAt, Attempts: int32(row.event.WORMAttempts),
+			NextAttemptAt: row.event.NextAttemptAt, LastError: row.event.LastError,
+		}
 	}
 	if advanceHead {
 		var updatedCount, headCount int64
 		if err := b.q.QueryRow(ctx, `
 			WITH updated AS (
 				UPDATE audit_events AS e
-				SET chain_seq = v.seq, prev_record_hash = v.prev, record_hash = v.hash
+				SET chain_seq = v.seq, prev_record_hash = v.prev,
+				    record_hash = v.hash, export_tracked = true
 				FROM unnest($1::text[], $2::bigint[], $3::text[], $4::text[])
 				     AS v(event_id, seq, prev, hash)
 				WHERE e.event_id = v.event_id::uuid AND e.chain_seq = 0
@@ -475,11 +535,15 @@ func linkUnlinkedRowsTx(ctx context.Context, b *baseRepo, lastSeq int64, lastHas
 			return nil, lastSeq, lastHash, fmt.Errorf("link audit events: updated %d rows and %d chain heads, want %d/1",
 				updatedCount, headCount, len(pending))
 		}
+		if err := recordAuditExportRangesTx(ctx, b, exportRows); err != nil {
+			return nil, lastSeq, lastHash, err
+		}
 		return linked, lastSeq, lastHash, nil
 	}
 	tag, err := b.q.Exec(ctx, `
 		UPDATE audit_events AS e
-		SET chain_seq = v.seq, prev_record_hash = v.prev, record_hash = v.hash
+		SET chain_seq = v.seq, prev_record_hash = v.prev,
+		    record_hash = v.hash, export_tracked = true
 		FROM unnest($1::text[], $2::bigint[], $3::text[], $4::text[])
 		     AS v(event_id, seq, prev, hash)
 		WHERE e.event_id = v.event_id::uuid AND e.chain_seq = 0`,
@@ -489,6 +553,9 @@ func linkUnlinkedRowsTx(ctx context.Context, b *baseRepo, lastSeq int64, lastHas
 	}
 	if int(tag.RowsAffected()) != len(pending) {
 		return nil, lastSeq, lastHash, fmt.Errorf("link audit events: updated %d rows, want %d", tag.RowsAffected(), len(pending))
+	}
+	if err := recordAuditExportRangesTx(ctx, b, exportRows); err != nil {
+		return nil, lastSeq, lastHash, err
 	}
 	return linked, lastSeq, lastHash, nil
 }
@@ -596,4 +663,58 @@ func (s *Store) WaitForAuditChainLinked(ctx context.Context) error {
 		return nil
 	}
 	return s.baseRepo.waitAuditChainLinkedObserved(ctx)
+}
+
+// linkedAuditExportRowsAfterUpdate re-reads the legacy export bookkeeping for
+// rows just linked so a concurrent legacy-state update (or direct repository
+// Mark call during the link) is not lost to a pre-update snapshot.
+func (b *baseRepo) linkedAuditExportRowsAfterUpdate(ctx context.Context, ids []string, seqs []int64, pending []pendingAuditLink) ([]linkedAuditExportRow, error) {
+	rows, err := b.q.Query(ctx, `
+		SELECT event_id::text, outbox_state, published_at, worm_attempts, next_attempt_at, last_error
+		FROM audit_events
+		WHERE event_id = ANY($1::uuid[])`, ids)
+	if err != nil {
+		return nil, fmt.Errorf("re-read linked audit export state: %w", err)
+	}
+	type stateRow struct {
+		outboxState   string
+		publishedAt   *time.Time
+		attempts      int32
+		nextAttemptAt *time.Time
+		lastError     string
+	}
+	states := make(map[string]stateRow, len(ids))
+	for rows.Next() {
+		var (
+			id string
+			st stateRow
+		)
+		if err := rows.Scan(&id, &st.outboxState, &st.publishedAt, &st.attempts, &st.nextAttemptAt, &st.lastError); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan linked audit export state: %w", err)
+		}
+		states[id] = st
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("re-read linked audit export state: %w", err)
+	}
+	rows.Close()
+	out := make([]linkedAuditExportRow, len(pending))
+	for i := range pending {
+		st := states[pending[i].eventID]
+		if st.outboxState == "" {
+			st = stateRow{
+				outboxState: pending[i].state, publishedAt: pending[i].publishedAt,
+				attempts: pending[i].attempts, nextAttemptAt: pending[i].nextAttemptAt,
+				lastError: pending[i].lastError,
+			}
+		}
+		out[i] = linkedAuditExportRow{
+			Seq: seqs[i], BatchID: pending[i].batchID, State: st.outboxState,
+			PublishedAt: st.publishedAt, Attempts: st.attempts,
+			NextAttemptAt: st.nextAttemptAt, LastError: st.lastError,
+		}
+	}
+	return out, nil
 }

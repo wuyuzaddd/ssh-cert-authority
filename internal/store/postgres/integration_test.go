@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -42,7 +44,7 @@ func integrationStore(t *testing.T) (*postgres.Store, *domain.Service) {
 	if err := postgres.Migrate(ctx, store.Pool()); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if _, err := store.Pool().Exec(ctx, `TRUNCATE audit_events, audit_batches, audit_event_tombstones,
+	if _, err := store.Pool().Exec(ctx, `TRUNCATE audit_events, audit_export_ranges, audit_batches, audit_event_tombstones,
 		approvals, certificate_request_secondary_routes, idempotency_keys,
 		certificate_requests, devices, subjects, ca_keys, bundles, krl_versions,
 		break_glass_entitlements, enrollment_tokens, device_events, pending_revocations,
@@ -57,6 +59,42 @@ func integrationStore(t *testing.T) (*postgres.Store, *domain.Service) {
 	}
 	svc := domain.NewService(store, domain.DefaultConfig())
 	return store, svc
+}
+
+func t163DecodePayload(t *testing.T, legacy, compact []byte, encoding int16) []byte {
+	t.Helper()
+	raw, err := postgres.DecodeStoredAuditPayload(encoding, compact, legacy)
+	if err != nil {
+		t.Fatalf("decode stored audit payload: %v", err)
+	}
+	return raw
+}
+
+func t163ReadPayloads(t *testing.T, store *postgres.Store, query string, args ...any) [][]byte {
+	t.Helper()
+	rows, err := store.Pool().Query(context.Background(), query, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out [][]byte
+	for rows.Next() {
+		var legacy, compact []byte
+		var encoding int16
+		if err := rows.Scan(&legacy, &compact, &encoding); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, t163DecodePayload(t, legacy, compact, encoding))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func t163LogicalStateSQL(alias string) string {
+	return `COALESCE((SELECT r.state FROM audit_export_ranges r
+		WHERE r.start_seq <= ` + alias + `.chain_seq AND r.end_seq >= ` + alias + `.chain_seq LIMIT 1), ` + alias + `.outbox_state)`
 }
 
 func integrationRequest() *domain.Request {
@@ -533,17 +571,24 @@ func TestIntegrationAuditPersistsObservedIP(t *testing.T) {
 		t.Fatalf("round-trip audit IP = %+v", created.Audit)
 	}
 
-	var observed, declared, effective, resolution, declaredClass, observedClass, purpose string
-	if err := store.Pool().QueryRow(ctx, `
-		SELECT payload->>'Observed_Source_IP', payload->>'Declared_Initiator_IP',
-		       payload->>'Effective_Public_IP', payload->>'IP_Resolution',
-		       payload->>'Declared_IP_Class', payload->>'Observed_IP_Class',
-		       payload->>'Certificate_Purpose'
+	payloads := t163ReadPayloads(t, store, `
+		SELECT payload, payload_compact, payload_encoding
 		FROM audit_events
-		WHERE request_id = $1 AND event_type = 'REQUEST_RECEIVED'`, created.ID).
-		Scan(&observed, &declared, &effective, &resolution, &declaredClass, &observedClass, &purpose); err != nil {
+		WHERE request_id = $1 AND event_type = 'REQUEST_RECEIVED'`, created.ID)
+	if len(payloads) != 1 {
+		t.Fatalf("REQUEST_RECEIVED payloads = %d, want 1", len(payloads))
+	}
+	var payloadBody map[string]any
+	if err := json.Unmarshal(payloads[0], &payloadBody); err != nil {
 		t.Fatal(err)
 	}
+	observed, _ := payloadBody["Observed_Source_IP"].(string)
+	declared, _ := payloadBody["Declared_Initiator_IP"].(string)
+	effective, _ := payloadBody["Effective_Public_IP"].(string)
+	resolution, _ := payloadBody["IP_Resolution"].(string)
+	declaredClass, _ := payloadBody["Declared_IP_Class"].(string)
+	observedClass, _ := payloadBody["Observed_IP_Class"].(string)
+	purpose, _ := payloadBody["Certificate_Purpose"].(string)
 	if observed != "203.0.113.10" {
 		t.Fatalf("Observed_Source_IP = %q, want observed transport fact", observed)
 	}
@@ -749,10 +794,21 @@ func TestIntegrationDeviceEnrollmentAndRevocation(t *testing.T) {
 	if certificateAudits != 2 {
 		t.Fatalf("CERTIFICATE_REVOKED audit events = %d, want 2", certificateAudits)
 	}
-	var auditedSerials string
-	if err := store.Pool().QueryRow(ctx, `SELECT string_agg(payload->>'Certificate_Serial', ',' ORDER BY payload->>'Certificate_Serial') FROM audit_events WHERE event_type = 'CERTIFICATE_REVOKED'`).Scan(&auditedSerials); err != nil {
-		t.Fatal(err)
+	revokedPayloads := t163ReadPayloads(t, store, `
+		SELECT payload, payload_compact, payload_encoding
+		FROM audit_events WHERE event_type = 'CERTIFICATE_REVOKED'`)
+	var serials []string
+	for _, raw := range revokedPayloads {
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatal(err)
+		}
+		if serial, ok := body["Certificate_Serial"].(string); ok {
+			serials = append(serials, serial)
+		}
 	}
+	sort.Strings(serials)
+	auditedSerials := strings.Join(serials, ",")
 	if auditedSerials != "12345,12346" {
 		t.Fatalf("audited certificate serials = %q, want 12345,12346", auditedSerials)
 	}
@@ -846,14 +902,14 @@ func TestIntegrationAutoSignAuditRecordsGrant(t *testing.T) {
 		t.Fatalf("status = %s, want APPROVED", created.Status)
 	}
 
-	var payload []byte
-	if err := store.Pool().QueryRow(ctx,
-		`SELECT payload FROM audit_events WHERE request_id = $1 AND event_type = 'APPROVAL_GRANTED'`,
-		created.ID).Scan(&payload); err != nil {
-		t.Fatalf("load approval audit: %v", err)
+	approvalPayloads := t163ReadPayloads(t, store,
+		`SELECT payload, payload_compact, payload_encoding FROM audit_events
+		WHERE request_id = $1 AND event_type = 'APPROVAL_GRANTED'`, created.ID)
+	if len(approvalPayloads) != 1 {
+		t.Fatalf("approval audit payloads = %d, want 1", len(approvalPayloads))
 	}
 	var body map[string]any
-	if err := json.Unmarshal(payload, &body); err != nil {
+	if err := json.Unmarshal(approvalPayloads[0], &body); err != nil {
 		t.Fatal(err)
 	}
 	if body["Grant_ID"] != req.LocalGrantID {

@@ -41,6 +41,7 @@ func ResetAllData(ctx context.Context, pool *pgxpool.Pool) error {
 		idempotency_keys,
 		audit_batches,
 		audit_events,
+		audit_export_ranges,
 		audit_event_tombstones,
 		device_events,
 		enrollment_tokens,
@@ -64,6 +65,7 @@ func CleanupTransient(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 		idempotency_keys,
 		audit_batches,
 		audit_events,
+		audit_export_ranges,
 		audit_event_tombstones,
 		device_events,
 		enrollment_tokens,
@@ -279,7 +281,7 @@ func AnalyzeLoadTables(ctx context.Context, pool *pgxpool.Pool) error {
 	_, err := pool.Exec(ctx, `ANALYZE
 		subjects, devices, certificate_requests, approvals,
 		certificate_request_secondary_routes, idempotency_keys,
-		audit_batches, audit_events, audit_event_tombstones,
+		audit_batches, audit_events, audit_export_ranges, audit_event_tombstones,
 		ca_keys, bundles, krl_versions, trust_events`)
 	if err != nil {
 		return fmt.Errorf("analyze loadtest tables: %w", err)
@@ -293,7 +295,7 @@ func AnalyzeLoadTables(ctx context.Context, pool *pgxpool.Pool) error {
 func VacuumTransient(ctx context.Context, pool *pgxpool.Pool) error {
 	tables := []string{
 		"approvals", "certificate_requests", "idempotency_keys",
-		"audit_batches", "audit_events", "audit_event_tombstones", "device_events",
+		"audit_batches", "audit_events", "audit_export_ranges", "audit_event_tombstones", "device_events",
 	}
 	_, err := pool.Exec(ctx, `VACUUM (ANALYZE) `+strings.Join(tables, ", "))
 	if err != nil {

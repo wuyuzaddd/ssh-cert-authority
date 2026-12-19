@@ -776,9 +776,16 @@ func TestIntegrationT153AuditChainWORMExportAndOfflineVerifyE2E(t *testing.T) {
 	h.createRequestViaHTTP(t, device1, "t153-ca-create-0002")
 
 	// The CA persisted device2 canonical bytes normalized to UTC Z.
-	var storedCanonical []byte
-	if err := store.Pool().QueryRow(ctx, `SELECT canonical_bytes FROM audit_batches WHERE batch_id = $1`, device2BatchID).
-		Scan(&storedCanonical); err != nil {
+	var storedLegacy, storedCompact []byte
+	var storedEncoding int16
+	if err := store.Pool().QueryRow(ctx, `
+		SELECT canonical_bytes, canonical_compact, canonical_encoding
+		FROM audit_batches WHERE batch_id = $1`, device2BatchID).
+		Scan(&storedLegacy, &storedCompact, &storedEncoding); err != nil {
+		t.Fatal(err)
+	}
+	storedCanonical, err := postgres.DecodeStoredAuditCanonical(storedEncoding, storedCompact, storedLegacy)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(storedCanonical, device2Canonical) || bytes.Contains(storedCanonical, []byte("+08:00")) {

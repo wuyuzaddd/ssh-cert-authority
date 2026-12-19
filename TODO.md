@@ -426,6 +426,40 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   wire/API/export-format/hash change, no durability weakening, and **no performance acceptance pass is
   claimed** — T164 staged-profile acceptance remains pending.
   (2026-12-19 T162)
+- [x] **Audit/idempotency storage compaction and range export state
+  (S13-fix-7 / T163)** — `wuyuzaddd/ssh-ca-center#183` on
+  `fix/t163-audit-storage-compaction`: migration `0026_s13_audit_storage_compaction.sql`
+  adds compact internal `payload_compact`/`response_compact`/`canonical_compact`
+  encodings (raw DEFLATE or raw bytes) with legacy JSONB/bytea fallback and
+  idempotent `BackfillAuditStorage`, and `audit_export_ranges` range state so
+  publish/fail update one batch/CA range row instead of per-event
+  `audit_events` UPDATEs; drops unused `audit_events_batch_idx`; updates
+  `ca-admin storage-legacy` / `Migrate` / upgrade-rollback fixture for
+  `0018→0026` backfill/conversion/rollback; tightens `scripts/loadtest.sh` PG
+  tune (`max_wal_size` staged 2GB→1GB/`min_wal_size` 512MB→256MB, CI
+  1GB→768MB/256MB→192MB, explicit `fsync=on`/`full_page_writes=on`/
+  `synchronous_commit=on`); updates harness cleanup/transient lists for the
+  new range table without changing profiles/sampler/scheduler logic. Wire API,
+  Schema, export JSONL/header/manifest/sidecar, chain hashes, offline verifier
+  and idempotency semantics are unchanged; mixed-version legacy rows remain
+  readable/exportable and pre-0026 schema fallback is covered. Evidence:
+  `scripts/agent-test.sh ./...` PASS with isolated temp PG, targeted
+  `-race -count=5` PASS, fail-before probe
+  `/tmp/opencode/t163-fail-before.log` (2,356 B/event + 2,020 export row
+  updates/dead tuples) vs compact 803 B/event + 0 updates; direct 1.6M-event
+  `/data` measurement at
+  `/data/sshca-loadtest/evidence/t163-direct-1.5m-20261219T115656Z/`
+  (`report.json` SHA-256
+  `c6a092c84a8082a62300c5adf808d7bb2176c1605cda09e0bc6ecbf4cc4fc230`):
+  3.657 GiB Postgres data+WAL <4 GiB with durability on, 1.6M live/1.6M
+  linker dead tuples, 0 export row updates; single-round `stage2-50k` harness
+  evidence `/data/sshca-loadtest/evidence/stage2-50k-20261219T114344Z/` FAILS
+  capacity/latency (CPU saturation/dispatch timeouts) while storage peak
+  1.073 GB <4 GiB, cleanup PASS, not S2 acceptance. `scripts/upgrade-rollback-smoke.sh`
+  fixture/assertions updated for 0026 but Docker Compose build could not run
+  locally due module-download proxy timeout; migration SQL covered by Go
+  integration/asset tests. S2 baseline remains NOT met; T164 owns staged
+  acceptance. (2026-12-19 T163)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define

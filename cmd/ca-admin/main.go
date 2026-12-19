@@ -31,6 +31,9 @@ commands:
   krl generate    [--output FILE]
   krl export      --output FILE
   enrollment-token issue  provision a one-time enrollment token
+  storage-legacy          rewrite compact audit/idempotency storage back to the
+                          pre-0026 legacy columns (rollback/smoke fixture only;
+                          normal rollback is backup/restore)
 
 enrollment-token issue flags:
   --device-uuid UUID       device UUID bound to the token (required)
@@ -105,6 +108,8 @@ func runWithOpener(args []string, stdout, stderr io.Writer, opener repositoryOpe
 		change, output, err = parseKRL(rest[1:], common)
 	case "enrollment-token":
 		tokenResult, err = parseEnrollmentToken(rest[1:], common)
+	case "storage-legacy":
+		err = runStorageLegacy(rest[1:], common)
 	case "help", "-h", "--help":
 		root.Usage()
 		return 0
@@ -704,4 +709,38 @@ func printChange(w io.Writer, change *admin.Change, output string) {
 			fmt.Fprintf(w, "  [ok] %s: %s\n", check.Name, check.Detail)
 		}
 	}
+}
+
+func runStorageLegacy(args []string, common commonFlags) error {
+	fs := flag.NewFlagSet("storage-legacy", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	dsn := fs.String("database-url", common.databaseURL, "Postgres DSN")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("storage-legacy accepts no positional arguments")
+	}
+	dsnValue := *dsn
+	if dsnValue == "" {
+		dsnValue = os.Getenv("SSHCA_DATABASE_URL")
+	}
+	if dsnValue == "" {
+		return errors.New("database URL is required (--database-url or SSHCA_DATABASE_URL)")
+	}
+	ctx := context.Background()
+	store, err := postgres.Open(ctx, dsnValue)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	if common.dryRun {
+		fmt.Fprintln(os.Stdout, "storage-legacy dry-run: no rows modified")
+		return nil
+	}
+	if err := postgres.ConvertAuditStorageToLegacy(ctx, store.Pool()); err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stdout, "storage-legacy complete")
+	return nil
 }

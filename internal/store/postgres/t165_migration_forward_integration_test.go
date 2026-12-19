@@ -10,14 +10,17 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/cloudtools/ssh-cert-authority/internal/store/postgres"
 )
 
-// T165 A2 + T161: exercise the real 0018 -> 0019-0024 forward migration path
-// in a scratch schema: existing audit rows get append_seq backfilled from
+// T165 A2 + T161 + T163: exercise the real 0018 -> 0019-0026 forward migration
+// path in a scratch schema: existing audit rows get append_seq backfilled from
 // chain_seq, the new sequence continues forward, existing pending secondary
-// routes are backfilled, the lock-and-get helpers are installed, and 0024
-// replaces the trust issuance helper with the shared lock mode.
-func TestIntegrationT165Migrations0018To0024Backfill(t *testing.T) {
+// routes are backfilled, the lock-and-get helpers are installed, 0024 replaces
+// the trust issuance helper with the shared lock mode, and 0026 adds compact
+// storage plus range export state/backfill.
+func TestIntegrationT165Migrations0018To0026Backfill(t *testing.T) {
 	dsn := os.Getenv("SSHCA_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("SSHCA_TEST_DATABASE_URL not set")
@@ -215,5 +218,63 @@ func TestIntegrationT165Migrations0018To0024Backfill(t *testing.T) {
 	}
 	if expiredIndexes != 0 {
 		t.Fatalf("0021 left %d dropped expiry index(es)", expiredIndexes)
+	}
+
+	apply("0026_s13_audit_storage_compaction.sql")
+	if err := postgres.BackfillAuditStorage(ctx, pool); err != nil {
+		t.Fatalf("0026 storage backfill: %v", err)
+	}
+	var compactColumns, batchIndex int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = current_schema()
+		  AND table_name IN ('audit_events','idempotency_keys','audit_batches')
+		  AND column_name IN ('payload_compact','payload_encoding','export_tracked',
+		                      'response_compact','response_encoding',
+		                      'canonical_compact','canonical_encoding')`).Scan(&compactColumns); err != nil {
+		t.Fatal(err)
+	}
+	if compactColumns != 7 {
+		t.Fatalf("0026 compact storage columns = %d, want 7", compactColumns)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = current_schema() AND c.relname = 'audit_events_batch_idx'`).Scan(&batchIndex); err != nil {
+		t.Fatal(err)
+	}
+	if batchIndex != 0 {
+		t.Fatalf("0026 left audit_events_batch_idx (%d)", batchIndex)
+	}
+	var legacyPayloads, trackedRows, exportRanges int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM audit_events
+		WHERE payload_encoding = 0 OR payload IS NOT NULL OR payload_compact IS NULL`).Scan(&legacyPayloads); err != nil {
+		t.Fatal(err)
+	}
+	if legacyPayloads != 0 {
+		t.Fatalf("0026 backfill left %d legacy audit payload rows", legacyPayloads)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM audit_events WHERE chain_seq > 0 AND NOT export_tracked`).Scan(&trackedRows); err != nil {
+		t.Fatal(err)
+	}
+	if trackedRows != 0 {
+		t.Fatalf("0026 backfill left %d untracked linked audit rows", trackedRows)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_export_ranges`).Scan(&exportRanges); err != nil {
+		t.Fatal(err)
+	}
+	if exportRanges < 1 {
+		t.Fatalf("0026 export range backfill = %d, want at least 1", exportRanges)
+	}
+	var coveredRows int
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(sum(end_seq - start_seq + 1), 0)
+		FROM audit_export_ranges
+		WHERE state = 'PUBLISHED'`).Scan(&coveredRows); err != nil {
+		t.Fatal(err)
+	}
+	if coveredRows != 2 {
+		t.Fatalf("0026 backfilled PUBLISHED range coverage = %d rows, want 2", coveredRows)
 	}
 }

@@ -239,11 +239,15 @@ evidence directory.
   `wal_compression=zstd`, `wal_buffers=16MB`, `effective_io_concurrency=32`,
   `random_page_cost=1.1`, `commit_delay=1000`/`commit_siblings=5`,
   `maintenance_work_mem=512MB`, `work_mem=8MB`, `max_connections=200`,
-  `autovacuum=off`) while sizing shared buffers and WAL per profile to stay
-  inside the contract storage budgets: `smoke` 512MB shared/256MB max WAL/64MB
-  min WAL, `ci` (50k, 2 GiB budget) 2GB/1GB/256MB, and staged
+  `autovacuum=off`, explicitly `fsync=on`, `full_page_writes=on`,
+  `synchronous_commit=on`) while sizing shared buffers and WAL per profile to
+  stay inside the contract storage budgets: `smoke` 512MB shared/256MB max
+  WAL/64MB min WAL, `ci` (50k, 2 GiB budget) 2GB/768MB/192MB, and staged
   `stage0-5k`/`stage1-20k`/`stage2-50k`/`stage3-100k` plus legacy `full`
-  (4 GiB local budget) 2GB/2GB/512MB. Because background
+  (4 GiB local budget) 2GB/1GB/256MB. T163 tightened the staged `max_wal_size`
+  from 2GB to 1GB / `min_wal_size` from 512MB to 256MB (CI 1GB→768MB /
+  256MB→192MB) after compact row/export measurements; durability settings are
+  unchanged and explicitly asserted. Because background
   autovacuum/autoanalyze bursts do not compete with the measured window,
   per-round cleanup runs explicit `VACUUM (ANALYZE)` and the harness runs an
   explicit `ANALYZE` after each round's dataset/pending seed (before resource
@@ -383,8 +387,8 @@ docs-only pin; wire unchanged):
 > pending rows deterministically in `(append_seq, append_pos, event_id)` order
 > with unchanged chain hashes, anchors and export formats. No migration was
 > added: migration `0019` already supplies `append_seq`/`append_pos` and the
-> partial unlinked index (current latest is T161's `0024`; `0025` stays
-> reserved).
+> partial unlinked index (T163 later adds `0026` for compact storage/export
+> ranges; `0025` stays reserved).
 > This is a correctness/lock-convoy change only: **no T162 performance
 > acceptance pass is claimed, and T164 staged-profile acceptance remains
 > pending.**
@@ -1049,6 +1053,133 @@ Post-review reviewed evidence on NAS:
   aligned by T160; T164 runs staged acceptance) and S4 200k legacy full is a
   non-blocking stretch. Do not claim the capacity baseline is met until
   reviewed staged acceptance passes and is archived.
+
+### T163 audit/idempotency storage compaction and range export state
+
+T163 (`wuyuzaddd/ssh-ca-center#183`, S13-fix-7) reduces audit/request storage
+and WAL amplification without changing the frozen wire API/Schema, export
+JSONL/header/manifest/sidecar format, chain `Record_Hash` preimage,
+purge-anchor/head semantics or offline verification. It adds migration
+`0026_s13_audit_storage_compaction.sql` (immutable; `0025` remains unused):
+
+- **Compact internal payload storage:** new `audit_events` rows store the
+  event payload in `payload_compact` with `payload_encoding` (raw DEFLATE or
+  raw bytes) instead of JSONB; `audit_batches` canonical bytes and
+  `idempotency_keys` response bodies use the same compact representation.
+  Legacy JSONB/bytea columns remain readable/fallback-compatible for mixed
+  versions, and `postgres.BackfillAuditStorage` idempotently compacts existing
+  rows after migrations (interrupted runs resume; an old-schema/legacy row can
+  still be read and exported). `audit_event_tombstones` and the high-frequency
+  `audit_events` hash text columns were deliberately kept in their existing
+  representation because legacy/mixed-version SQL inserts and the tombstone
+  path are not hot-storage bottlenecks; the compact payload/idempotency/batch
+  columns give the measured reduction. Wire/export projection decodes either
+  encoding to identical bytes, and `BackfillAuditChain`/linker hashes
+  unchanged.
+- **Export state ranges:** `audit_export_ranges` holds one row per device
+  batch or contiguous CA/legacy range with `PENDING|PUBLISHED|FAILED`,
+  `published_at`, attempts/backoff/error. `MarkAuditExportPublished`/
+  `MarkAuditExportFailed` update or split one range row instead of issuing
+  per-event `audit_events` UPDATEs; `ClaimPendingAuditExport` still claims
+  exactly one complete batch or bounded contiguous CA unit, preserves
+  partial-batch safety (`Problem`), retry/backoff and concurrency (advisory
+  lock); purge walks contiguous published ranges, writes the same tombstones
+  and advances the same anchor/head. Legacy rows not yet in the ledger are
+  materialized from the old outbox columns (and `GetAuditEvent` derives logical
+  state), keeping mixed-version/pre-0026 schemas workable. The unused
+  `audit_events_batch_idx` was dropped (claim/purge use chain ranges and the
+  range ledger's batch index); primary key, unique partial `chain_seq` and the
+  unlinked partial index remain.
+- **PG tuning/durability:** `scripts/loadtest.sh`'s PG tune block now sets
+  `fsync=on`, `full_page_writes=on`, `synchronous_commit=on` explicitly and
+  tightened staged `max_wal_size` 2GB→1GB / `min_wal_size` 512MB→256MB (CI
+  1GB→768MB / 256MB→192MB) after compact row measurements, keeping durability
+  fully synchronous and thresholds unchanged.
+- **Migration/rollback:** `scripts/upgrade-rollback-smoke.sh` verifies latest
+  `0026`, converts compact rows back via `ca-admin storage-legacy`, reverts
+  the schema to `0018`, then runs real forward migrations through `0026` with
+  compact/range backfill assertions and backup restore/rollback. Go migration
+  integration tests cover `0018→0026` backfill, legacy/mixed-version writes,
+  idempotent migration, conversion/forward cycle, and fail-closed chain
+  checks.
+- **Tests:** `internal/store/postgres/t163_audit_storage_compaction_integration_test.go`
+  covers live compact bytes/event (real Postgres relation/index sizes),
+  zero `audit_events` row updates/dead tuples during export, migration/
+  backfill/mixed-version/rollback/offline export equivalence, compact
+  idempotency replay/conflict/legacy fallback, and concurrent export/linker/
+  purge; existing T57/T58/T60/T61/T65/T121/T135/T153/T157/T162/T165 tests were
+  updated only for the new internal storage/state representation and remain
+  green (including legacy schema 0018 fallback).
+
+**T163 measurement evidence (single-round/partial; not S2 acceptance — T164 owns final staged acceptance):**
+
+- **Single-round harness on `/data` (`stage2-50k --rounds 1`, report recorded
+  on top of base `6baf6733` working tree):** evidence
+  `/data/sshca-loadtest/evidence/stage2-50k-20261219T114344Z/report.json`
+  SHA-256 `cbb0028937c85527a1b5857f1bbabd2efc3b06e422a8034a3ed396ba0362c71a`
+  (summary `efe86818…`), `round-1/archive.json` SHA-256
+  `3185978ae2825ba76338b094cd4c7cb940de195892495c50f2fa5abcca50a675`.
+  Result **FAIL** on capacity/measurement assertions: success 0.067626,
+  65.4 req/s, audit 85.7 events/s, interactive p95 8,550.96 ms and audit p95
+  8,196.84 ms, `DISPATCH_TIMEOUT` 121,532, 2,551 audit receipt errors; CA raw
+  CPU 4.59/4 (cap 4), Postgres 5.99/4, harness 3.75/2 cores. Storage stayed
+  inside budget: Postgres data+WAL peak **1,073,156,907 B** (1.073 GB < 4 GiB),
+  temp **4,291,734 B** (<1 GiB), total 1,077,448,641 B (<5 GiB), cleanup PASS
+  (container/workdir removed, 0 leftover processes, free 39.18 GB). This is a
+  failed partial single round (184k audit rows accepted, not 1.5M), not a
+  performance pass.
+- **Direct S2-relevant load on `/data` (1.5M device + 100k CA audit events):**
+  evidence `/data/sshca-loadtest/evidence/t163-direct-1.5m-20261219T115656Z/`
+  `report.json` SHA-256
+  `c6a092c84a8082a62300c5adf808d7bb2176c1605cda09e0bc6ecbf4cc4fc230`,
+  `table_sizes.txt` `4958094f35dd1512607665876e789e13fde3b698f0da642165882e807677510f`,
+  `db_stats.txt` `11234ef8fd248d8d4c1dd8d5e2a30ee6e8287a1ba5bf7e23d3fef2c0dccd5222`,
+  `postgres.log` `90989f2da1d2d682f80d4abe4202a2cb2e6a325d68a181abf6b8b730469033e6`.
+  The same stage-profile PG tune (`max_wal_size=1GB`, `min_wal_size=256MB`,
+  `fsync=on`, `full_page_writes=on`, `synchronous_commit=on`,
+  `wal_compression=zstd`, `autovacuum=off`) was used; 50k devices, 90k
+  certificate requests and 120k compact idempotency rows approximated S2
+  auxiliary storage. All 1.6M events were ingested and linked in 383.4 s
+  (4,173 events/s direct repository path). Post-ingest Postgres data directory
+  (heap/index/TOAST + WAL) was **3,926,985,941 B = 3.657 GiB < 4 GiB**, with
+  `pg_wal` at its 1 GiB `max_wal_size` cap; `pg_database_size` 2,829,745,175 B.
+  `audit_events` = 2,560,335,872 B total for 1.6M rows (heap 2,368,962,560 B,
+  indexes 190,758,912 B; 1.6M live + 1.6M dead tuples, one deferred-linker
+  UPDATE per row; summed live row `pg_column_size` 1,244,778,233 B ≈ 778 B/event
+  live vs compact payload average 470 B); `audit_batches` 118,398,976 B,
+  `audit_export_ranges` 802,816 B (3001 ranges), so audit tables ≈ 1,674.7
+  B/event including linker dead copies. WAL generated 4,168,843,959 B
+  (≈2.61 KB/event including requests/idempotency/linker/full page writes),
+  wal_fpi 173,991; 8 forced checkpoints totaling 277,109 ms write / 8,661 ms
+  sync on `/data` ZFS. The WORM export was started (124 files written before
+  stopping the direct exporter because per-file fsync on ZFS was slow) and
+  `audit_events.n_tup_upd` stayed at exactly 1,600,000 (one per linked row,
+  **zero** export row updates; range ledger updates only). Temp staging stayed
+  well under 1 GiB; container/workdir were removed and evidence retained.
+  This is direct-load storage/WAL evidence, not an HTTP capacity or 3-round S2
+  acceptance run. No threshold or durability setting was relaxed.
+- **Fail-before/pass-after probe:** a temporary copy of the pre-T163 commit
+  (`6baf6733`) probed with the same 2,020-event fixture
+  (`/tmp/opencode/t163-fail-before.log`) measured **2,356.2 B/event** storage
+  and **2,020 export row UPDATEs / 2,020 new dead tuples**; the committed
+  regression test measures compact live storage **803 B/event** and zero
+  `audit_events` UPDATEs/dead-tuple changes during export (probe trigger count
+  0 + unchanged tuple/xmin fingerprint).
+- **Test commands/evidence:** `SSHCA_TEST_DATABASE_URL=<isolated temp PG>
+  scripts/agent-test.sh ./...` PASS (log
+  `/tmp/opencode/t163-agent-test-final3.log`), plus its final rerun after the
+  race-fix test change; `go test -race -count=5 ./internal/store/postgres`
+  targeted T162/T163/T65/T61/T165 concurrency/export/purge/linker tests PASS
+  (`/tmp/opencode/t163-race-count5.log`) and `-race -count=5 ./internal/worm
+  ./internal/audit` PASS (`/tmp/opencode/t163-race-worm-audit.log`);
+  `gofmt`/`go vet`/`bash -n` green via the wrapper. `scripts/upgrade-rollback-smoke.sh`
+  was updated for 0026/`storage-legacy`/0018→0026 assertions but could not be
+  executed locally because the Docker Compose build could not download Go
+  modules (proxy timeout); its migration/fixture SQL is covered by the new Go
+  integration test and `deploy/compose` asset tests. The S2 baseline remains
+  NOT met and no S2/S3/S4 pass is claimed; T164 owns staged acceptance.
+
+
 
 ## Performance-sensitive rerun rule
 

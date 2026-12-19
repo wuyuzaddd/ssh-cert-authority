@@ -126,9 +126,9 @@ func TestIntegrationWORMOneFilePerBatchAndSeparateCAFile(t *testing.T) {
 
 	var published, pending int
 	if err := store.Pool().QueryRow(ctx, `
-		SELECT count(*) FILTER (WHERE outbox_state = 'PUBLISHED'),
-		       count(*) FILTER (WHERE outbox_state <> 'PUBLISHED')
-		FROM audit_events`).Scan(&published, &pending); err != nil {
+		SELECT count(*) FILTER (WHERE `+t163LogicalStateSQL("e")+` = 'PUBLISHED'),
+		       count(*) FILTER (WHERE `+t163LogicalStateSQL("e")+` <> 'PUBLISHED')
+		FROM audit_events e`).Scan(&published, &pending); err != nil {
 		t.Fatal(err)
 	}
 	if published != batchSize+1 || pending != 0 {
@@ -221,17 +221,26 @@ func TestIntegrationWORMPurgeTombstonesKeepDedup(t *testing.T) {
 	}
 
 	// Remember the dedup identity the tombstone must carry.
-	rows, err := store.Pool().Query(ctx, `SELECT event_id::text, payload FROM audit_events ORDER BY chain_seq`)
+	rows, err := store.Pool().Query(ctx, `
+		SELECT event_id::text, payload, payload_compact, payload_encoding
+		FROM audit_events ORDER BY chain_seq`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantHashes := map[string]string{}
 	for rows.Next() {
 		var (
-			eventID string
-			payload []byte
+			eventID    string
+			legacy     []byte
+			compact    []byte
+			payloadEnc int16
 		)
-		if err := rows.Scan(&eventID, &payload); err != nil {
+		if err := rows.Scan(&eventID, &legacy, &compact, &payloadEnc); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		payload, err := postgres.DecodeStoredAuditPayload(payloadEnc, compact, legacy)
+		if err != nil {
 			rows.Close()
 			t.Fatal(err)
 		}
@@ -394,13 +403,40 @@ func TestIntegrationWORMExportFailureThenRetryNoDuplicateSequence(t *testing.T) 
 	if result.Failed != 2 || result.Exported != 0 || !strings.Contains(result.Err, "immutable") {
 		t.Fatalf("blocked export result = %+v", result)
 	}
-	var state, attempts int
-	var nextAttempt *time.Time
-	if err := store.Pool().QueryRow(ctx, `
-		SELECT count(*) FILTER (WHERE outbox_state = 'FAILED'), max(worm_attempts), min(next_attempt_at)
-		FROM audit_events`).Scan(&state, &attempts, &nextAttempt); err != nil {
+	rowsState, err := store.Pool().Query(ctx, `
+		SELECT `+t163LogicalStateSQL("e")+`, COALESCE(r.attempts, e.worm_attempts),
+		       COALESCE(r.next_attempt_at, e.next_attempt_at)
+		FROM audit_events e
+		LEFT JOIN LATERAL (
+			SELECT attempts, next_attempt_at
+			FROM audit_export_ranges r
+			WHERE e.chain_seq > 0 AND r.start_seq <= e.chain_seq AND r.end_seq >= e.chain_seq
+			LIMIT 1
+		) r ON true`)
+	if err != nil {
 		t.Fatal(err)
 	}
+	var state, attempts int
+	var nextAttempt *time.Time
+	for rowsState.Next() {
+		var rowState string
+		var rowAttempts int32
+		var rowNext *time.Time
+		if err := rowsState.Scan(&rowState, &rowAttempts, &rowNext); err != nil {
+			rowsState.Close()
+			t.Fatal(err)
+		}
+		if rowState == "FAILED" {
+			state++
+		}
+		if int(rowAttempts) > attempts {
+			attempts = int(rowAttempts)
+		}
+		if rowNext != nil && (nextAttempt == nil || rowNext.Before(*nextAttempt)) {
+			nextAttempt = rowNext
+		}
+	}
+	rowsState.Close()
 	if state != 2 || attempts != 1 || nextAttempt == nil {
 		t.Fatalf("failed rows = state %d attempts %d next %v", state, attempts, nextAttempt)
 	}
@@ -417,7 +453,9 @@ func TestIntegrationWORMExportFailureThenRetryNoDuplicateSequence(t *testing.T) 
 		t.Fatalf("retry export = %+v, %v", result, err)
 	}
 	if _, err := store.Pool().Exec(ctx, `
-		UPDATE audit_events SET outbox_state = 'PENDING', published_at = NULL`); err != nil {
+		UPDATE audit_export_ranges
+		SET state = 'PENDING', published_at = NULL, attempts = 0,
+		    next_attempt_at = NULL, last_error = '', updated_at = now()`); err != nil {
 		t.Fatal(err)
 	}
 	if result, err := retry.ExportPending(ctx); err != nil || result.Exported != 2 || result.Files != 1 {
@@ -450,7 +488,7 @@ func t61EventID(n int) string {
 func t61EventStates(t *testing.T, store *postgres.Store) map[string]string {
 	t.Helper()
 	rows, err := store.Pool().Query(context.Background(),
-		`SELECT event_id::text, outbox_state FROM audit_events`)
+		`SELECT event_id::text, `+t163LogicalStateSQL("e")+` FROM audit_events e`)
 	if err != nil {
 		t.Fatal(err)
 	}

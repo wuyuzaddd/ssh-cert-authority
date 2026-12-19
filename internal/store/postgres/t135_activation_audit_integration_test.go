@@ -117,28 +117,34 @@ func TestIntegrationT135ActivationAuditIngestExportReplay(t *testing.T) {
 	if wrongVersion != 0 {
 		t.Fatalf("activation rows with non-current projection_version = %d", wrongVersion)
 	}
+	activationPayloads := t163ReadPayloads(t, store, `
+		SELECT payload, payload_compact, payload_encoding FROM audit_events`)
+	if len(activationPayloads) != 3 {
+		t.Fatalf("audit payload rows = %d, want 3", len(activationPayloads))
+	}
 	for _, key := range []string{
 		"Activation_Mode", "Activation_Reason", "Activation_Result",
 		"Break_Glass_Entitlement_ID", "Cached_Certificate_Serial",
 		"Explicit_Confirmed", "Reauthenticated",
 	} {
 		var present int
-		if err := store.Pool().QueryRow(ctx, `
-			SELECT count(*) FROM audit_events WHERE payload ? $1`, key).Scan(&present); err != nil {
-			t.Fatal(err)
+		for _, raw := range activationPayloads {
+			if strings.Contains(string(raw), `"`+key+`":`) {
+				present++
+			}
 		}
 		if present != 3 {
 			t.Fatalf("payload key %s present in %d rows, want 3", key, present)
 		}
 	}
 	var reauthMethod, failedReason int
-	if err := store.Pool().QueryRow(ctx, `
-		SELECT count(*) FROM audit_events WHERE payload ? 'Reauth_Method'`).Scan(&reauthMethod); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Pool().QueryRow(ctx, `
-		SELECT count(*) FROM audit_events WHERE payload ? 'Failure_Reason'`).Scan(&failedReason); err != nil {
-		t.Fatal(err)
+	for _, raw := range activationPayloads {
+		if strings.Contains(string(raw), `"Reauth_Method":`) {
+			reauthMethod++
+		}
+		if strings.Contains(string(raw), `"Failure_Reason":`) {
+			failedReason++
+		}
 	}
 	if reauthMethod != 2 || failedReason != 1 {
 		t.Fatalf("Reauth_Method rows = %d, want 2; Failure_Reason rows = %d, want 1",
@@ -645,12 +651,32 @@ func TestIntegrationT135ProjectionV3MigrationPreservesV1AndV2(t *testing.T) {
 	if newVersion != audit.ProjectionVersionCurrent {
 		t.Fatalf("new row projection_version = %d, want %d", newVersion, audit.ProjectionVersionCurrent)
 	}
-	var activationReason string
-	if err := pool.QueryRow(ctx, `
-		SELECT payload->>'Activation_Reason' FROM audit_events WHERE event_id = $1`,
-		newEvent.EventID).Scan(&activationReason); err != nil {
+	reasonRows, err := pool.Query(ctx, `
+		SELECT payload, payload_compact, payload_encoding FROM audit_events WHERE event_id = $1`,
+		newEvent.EventID)
+	if err != nil {
 		t.Fatal(err)
 	}
+	var reasonLegacy, reasonCompact []byte
+	var reasonEnc int16
+	if !reasonRows.Next() {
+		reasonRows.Close()
+		t.Fatal("new row payload missing")
+	}
+	if err := reasonRows.Scan(&reasonLegacy, &reasonCompact, &reasonEnc); err != nil {
+		reasonRows.Close()
+		t.Fatal(err)
+	}
+	reasonRows.Close()
+	reasonRaw, err := postgres.DecodeStoredAuditPayload(reasonEnc, reasonCompact, reasonLegacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reasonBody map[string]any
+	if err := json.Unmarshal(reasonRaw, &reasonBody); err != nil {
+		t.Fatal(err)
+	}
+	activationReason, _ := reasonBody["Activation_Reason"].(string)
 	if activationReason != "Primary CA outage" {
 		t.Fatalf("v3 payload Activation_Reason = %q", activationReason)
 	}

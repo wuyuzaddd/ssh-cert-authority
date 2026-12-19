@@ -428,6 +428,23 @@ record_hash = lowercase_hex(SHA256(JCS(projected_event + {"Prev_Record_Hash": pr
 order, verifies already-hashed rows, and fails closed if the chain is not
 contiguous or the stored head shows a deleted tail.
 
+Migration `0026_s13_audit_storage_compaction.sql` (T163) stores new event
+payloads, audit-batch canonical bytes and idempotency responses in compact
+`bytea` columns with an encoding marker (raw DEFLATE or raw bytes) while the
+legacy JSONB/bytea columns stay readable; `postgres.BackfillAuditStorage`
+idempotently compacts pre-0026 rows after migrations. The repository decodes
+both encodings, so `AuditEvent`/projection/record hashes, exports, offline
+verification, idempotency replay/conflict/status semantics and mixed-version
+legacy rows are unchanged. `ca-admin storage-legacy` reverses the data
+representation for the upgrade-rollback smoke fixture (normal rollback remains
+backup/restore). Export publication/failure/retry bookkeeping now lives in
+`audit_export_ranges` (one range per device batch or contiguous CA/legacy run)
+so export updates one range row instead of every `audit_events` row; legacy
+per-row outbox columns remain as a fallback for pre-0026/mixed rows and are
+copied back on conversion. The unused `audit_events_batch_idx` was dropped;
+`event_id` primary key, partial chain-sequence uniqueness and the unlinked
+index remain.
+
 T66 makes the signed payload the authority for UUID envelope text. **T68 release
 note:** audit rows or WORM files written before T66 that carried uppercase
 signed UUIDs may have hashed the lowercase `uuid`-column spelling; their record
@@ -490,8 +507,8 @@ link any `chain_seq=0` rows left by a crash or failed/canceled linker using the
 same `append_seq, append_pos, event_id` order and unchanged hash preimages,
 anchors and heads. This needs no new schema migration: migration `0019`
 already provides `append_seq`, `append_pos` and the partial unlinked index
-(migration `0025` remains reserved and is not created in this branch; current
-latest is T161's `0024`, so future migrations sort after `0023`/`0024`). No wire,
+(migration `0025` remains reserved and is not created in this branch;
+current latest is T163's `0026`, so future migrations sort after `0026`). No wire,
 export-format, error or hash semantics changed.
 
 `cmd/ca-audit-verify -input export.jsonl -device-public-key device.pub.pem`
@@ -692,10 +709,12 @@ produces byte-identical content), and given a detached SHA-256 sidecar.
 the same `.audit-export.lock` `flock` around every manifest load-modify-save, so
 a concurrent purge or a second exporter can never drop an entry (a lost
 update); the Postgres advisory lock does not cover the pure filesystem helper.
-Success marks exactly that unit's
-rows `PUBLISHED`; a failed write marks them `FAILED` with an incremented attempt
-count, `last_error` and `next_attempt_at`, so a later run retries them without
-duplicating a chain sequence. `-action purge` removes published hot rows after
+Success marks that unit's
+range `PUBLISHED`; a failed write marks it `FAILED` with an incremented attempt
+count, `last_error` and `next_attempt_at`, so a later run retries it without
+duplicating a chain sequence (no per-event `audit_events` UPDATE on the T163
+path; logical state is derived from the range ledger and legacy rows remain
+compatible). `-action purge` removes published hot rows after
 the one-year hot window and JSONL files after the seven-year WORM window.
 **Known pre-existing gap (not fixed by T153):** `internal/worm.PurgeFiles`
 deletes any `*.jsonl` file in the export directory whose mtime is older than

@@ -199,6 +199,11 @@ PG_TUNE=(
   -c random_page_cost=1.1
   -c commit_delay=1000 -c commit_siblings=5
   -c work_mem=8MB -c maintenance_work_mem=512MB
+  # T163 durability settings are explicit and never relaxed: every commit and
+  # checkpoint stays fsync/synchronous_commit/full_page_writes durable. WAL
+  # sizing was tightened after compact payload/export-range measurements so
+  # data+WAL peak stays within the 4 GiB local / 2 GiB CI storage budgets.
+  -c fsync=on -c full_page_writes=on -c synchronous_commit=on
   # The harness runs explicit VACUUM (ANALYZE) during per-round cleanup and
   # measures the fixed CA workload; prevent background autovacuum/autoanalyze
   # bursts from silently competing with the measurement window.
@@ -217,11 +222,11 @@ case "$PROFILE" in
     ;;
   ci)
     PG_TUNE+=(-c shared_buffers=2GB -c effective_cache_size=4GB -c wal_buffers=16MB \
-      -c max_wal_size=1GB -c min_wal_size=256MB)
+      -c max_wal_size=768MB -c min_wal_size=192MB)
     ;;
   stage0-5k|stage1-20k|stage2-50k|stage3-100k|full)
     PG_TUNE+=(-c shared_buffers=2GB -c effective_cache_size=6GB -c wal_buffers=16MB \
-      -c max_wal_size=2GB -c min_wal_size=512MB)
+      -c max_wal_size=1GB -c min_wal_size=256MB)
     ;;
 esac
 PG_STARTED=0

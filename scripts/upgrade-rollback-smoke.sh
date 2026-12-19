@@ -6,22 +6,23 @@
 #   1. zero-to-deploy start, readiness, enrollment and a real CA-originated
 #      REQUEST_RECEIVED audit event via POST /v1/certificates;
 #   2. deterministic previous-schema fixture: stop the CA, verify the schema is
-#      at the latest embedded migration (0024), then remove the 0019-0024
-#      schema changes/records so the database is exactly at the previous
-#      release boundary (0018) while existing data (device, bundle, KRL,
-#      audit chain, pending request with secondary routes) stays intact. This
-#      is an explicit schema fixture, NOT a claim that a previous CA binary was
-#      built/run;
+#      at the latest embedded migration (0026), convert compact audit/idempotency
+#      rows back to legacy columns, then remove the 0019-0026 schema changes/
+#      records so the database is exactly at the previous release boundary
+#      (0018) while existing data (device, bundle, KRL, audit chain, pending
+#      request with secondary routes) stays intact. This is an explicit schema
+#      fixture, NOT a claim that a previous CA binary was built/run;
 #   3. upgrade: pre-upgrade pg_dump backup (0600, never on NAS/in repo), then
 #      start the current CA image on the existing volumes so its real forward
-#      migrations (0019-0024) run, including append_seq/append_pos backfill,
-#      secondary-route backfill and lock-and-get functions; verify migration
+#      migrations (0019-0026) run, including append_seq/append_pos backfill,
+#      secondary-route backfill, lock-and-get functions and 0026 compact payload
+#      storage/export-range backfill (BackfillAuditStorage); verify migration
 #      application plus device/bundle/KRL/audit-chain preservation, create a
 #      post-upgrade audit event and independently verify the exported chain
 #      offline with ca-audit-verify / ca-audit-export -action verify;
 #   4. rollback: restore the pre-upgrade dump into a scratch database (pre-
 #      upgrade schema/data check) and then into the live database, restart the
-#      current CA image (re-applying forward migrations 0019-0024) and verify
+#      current CA image (re-applying forward migrations 0019-0026) and verify
 #      state/audit chain match the pre-upgrade snapshot; post-upgrade events
 #      are discarded by the restore by design.
 #
@@ -456,13 +457,39 @@ pre_secondary_routes="$(db_value "SELECT count(*) FROM certificate_request_secon
   fail "pre-upgrade pending request has no secondary approver routes to backfill"
 capture_state pre
 
-# --- deterministic previous-schema fixture (schema at 0018, 0019-0024 removed)
+
+convert_storage_to_legacy() {
+  local db_password dsn dsn_file
+  db_password="$(compose exec -T postgres sh -c 'cat /run/sshca-postgres/postgres-password' | tr -d '\r\n')" ||
+    fail "unable to read Postgres password for legacy storage conversion"
+  [ -n "$db_password" ] || fail "empty Postgres password for legacy storage conversion"
+  dsn="postgres://sshca:${db_password}@postgres:5432/sshca?sslmode=disable"
+  unset db_password
+  dsn_file="$TMP/storage-legacy-dsn"
+  ( umask 077; printf '%s' "$dsn" > "$dsn_file" )
+  chmod 600 "$dsn_file"
+  unset dsn
+  if ! compose run --rm --no-deps -T --user "$(id -u):$(id -g)" \
+    --entrypoint /bin/sh \
+    --volume "$dsn_file:/run/sshca-storage-dsn:ro" \
+    ca -c 'export SSHCA_DATABASE_URL="$(cat /run/sshca-storage-dsn)"; exec ca-admin storage-legacy' \
+    > "$TMP/storage-legacy.txt"; then
+    rm -f "$dsn_file"
+    fail "ca-admin storage-legacy failed"
+  fi
+  rm -f "$dsn_file"
+  grep -q 'storage-legacy complete' "$TMP/storage-legacy.txt" ||
+    fail "ca-admin storage-legacy did not report completion"
+}
+
+# --- deterministic previous-schema fixture (schema at 0018, 0019-0026 removed)
 latest_before_fixture="$(db_value "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1")"
-[ "$latest_before_fixture" = "0024_s13_shared_trust_lock.sql" ] ||
+[ "$latest_before_fixture" = "0026_s13_audit_storage_compaction.sql" ] ||
   fail "unexpected latest migration before fixture: $latest_before_fixture"
 fixture_version="0018_s13_enrollment_token_created_by.sql"
-forward_latest="0024_s13_shared_trust_lock.sql"
+forward_latest="0026_s13_audit_storage_compaction.sql"
 compose stop ca >/dev/null || fail "unable to stop ca before previous-schema fixture"
+convert_storage_to_legacy
 db_value "
   BEGIN;
   DELETE FROM schema_migrations WHERE version IN (
@@ -471,12 +498,29 @@ db_value "
     '0021_s13_drop_hot_insert_indexes.sql',
     '0022_s13_lock_and_get_functions.sql',
     '0023_s13_lock_and_get_issuance.sql',
-    '0024_s13_shared_trust_lock.sql'
+    '0024_s13_shared_trust_lock.sql',
+    '0026_s13_audit_storage_compaction.sql'
   );
   DROP FUNCTION IF EXISTS sshca_lock_device_and_get_request(uuid);
   DROP FUNCTION IF EXISTS sshca_lock_trust_and_get_ca_key(text);
   DROP FUNCTION IF EXISTS sshca_lock_and_get_audit_batch(text, uuid);
   DROP FUNCTION IF EXISTS sshca_lock_and_get_idempotency(text, text, text);
+  DROP TABLE IF EXISTS audit_export_ranges;
+  DROP INDEX IF EXISTS audit_events_export_legacy_idx;
+  ALTER TABLE audit_events DROP CONSTRAINT IF EXISTS audit_events_payload_encoding_check;
+  ALTER TABLE idempotency_keys DROP CONSTRAINT IF EXISTS idempotency_keys_response_encoding_check;
+  ALTER TABLE audit_batches DROP CONSTRAINT IF EXISTS audit_batches_canonical_encoding_check;
+  ALTER TABLE audit_events DROP COLUMN IF EXISTS payload_compact;
+  ALTER TABLE audit_events DROP COLUMN IF EXISTS payload_encoding;
+  ALTER TABLE audit_events DROP COLUMN IF EXISTS export_tracked;
+  ALTER TABLE idempotency_keys DROP COLUMN IF EXISTS response_compact;
+  ALTER TABLE idempotency_keys DROP COLUMN IF EXISTS response_encoding;
+  ALTER TABLE audit_batches DROP COLUMN IF EXISTS canonical_compact;
+  ALTER TABLE audit_batches DROP COLUMN IF EXISTS canonical_encoding;
+  ALTER TABLE audit_events ALTER COLUMN payload SET NOT NULL;
+  ALTER TABLE idempotency_keys ALTER COLUMN response SET NOT NULL;
+  ALTER TABLE audit_batches ALTER COLUMN canonical_bytes SET NOT NULL;
+  CREATE INDEX IF NOT EXISTS audit_events_batch_idx ON audit_events (batch_id) WHERE batch_id IS NOT NULL;
   DROP TABLE IF EXISTS certificate_request_secondary_routes;
   DROP INDEX IF EXISTS certificate_requests_pending_owner_idx;
   DROP INDEX IF EXISTS certificate_requests_pending_approver_idx;
@@ -510,6 +554,15 @@ fixture_secondary_table="$(db_value "SELECT count(*) FROM information_schema.tab
 fixture_functions="$(db_value "SELECT count(*) FROM pg_proc WHERE proname IN ('sshca_lock_and_get_idempotency','sshca_lock_and_get_audit_batch','sshca_lock_trust_and_get_ca_key','sshca_lock_device_and_get_request')")"
 [ "$fixture_functions" = "0" ] ||
   fail "previous-schema fixture still has 0022/0023/0024 lock-and-get functions"
+fixture_ranges="$(db_value "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='audit_export_ranges'")"
+[ "$fixture_ranges" = "0" ] ||
+  fail "previous-schema fixture still has 0026 audit_export_ranges table"
+fixture_compact_columns="$(db_value "SELECT count(*) FROM information_schema.columns WHERE table_name IN ('audit_events','idempotency_keys','audit_batches') AND column_name IN ('payload_compact','payload_encoding','export_tracked','response_compact','response_encoding','canonical_compact','canonical_encoding')")"
+[ "$fixture_compact_columns" = "0" ] ||
+  fail "previous-schema fixture still has 0026 compact storage columns"
+fixture_payload_not_null="$(db_value "SELECT is_nullable FROM information_schema.columns WHERE table_name='audit_events' AND column_name='payload'")"
+[ "$fixture_payload_not_null" = "NO" ] ||
+  fail "previous-schema fixture did not restore audit_events.payload NOT NULL"
 fixture_pending_indexes="$(db_value "SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND indexname IN ('certificate_requests_pending_owner_idx','certificate_requests_pending_approver_idx')")"
 [ "$fixture_pending_indexes" = "0" ] ||
   fail "previous-schema fixture still has 0019 pending-request indexes"
@@ -524,7 +577,7 @@ compose exec -T postgres sh -c '
 chmod 600 "$TMP/pre-upgrade.sql"
 [ -s "$TMP/pre-upgrade.sql" ] || fail "pg_dump backup is empty"
 
-# --- upgrade: current image applies real forward migrations 0019-0024 -------
+# --- upgrade: current image applies real forward migrations 0019-0026 -------
 compose up -d --no-build --force-recreate --no-deps ca
 wait_ready /healthz ok || fail "CA /healthz failed after upgrade"
 wait_ready /readyz ready || fail "CA /readyz failed after upgrade"
@@ -537,7 +590,8 @@ for migration in \
   0021_s13_drop_hot_insert_indexes.sql \
   0022_s13_lock_and_get_functions.sql \
   0023_s13_lock_and_get_issuance.sql \
-  0024_s13_shared_trust_lock.sql; do
+  0024_s13_shared_trust_lock.sql \
+  0026_s13_audit_storage_compaction.sql; do
   applied="$(db_value "SELECT count(*) FROM schema_migrations WHERE version = '$migration'")"
   [ "$applied" = "1" ] ||
     fail "forward migration $migration was not recorded"
@@ -570,6 +624,27 @@ if [ "$(db_value "SELECT to_regclass('public.certificate_requests_expiry_idx') I
    [ "$(db_value "SELECT to_regclass('public.idempotency_keys_expiry_idx') IS NULL")" != "t" ]; then
   fail "forward migration 0021 did not drop the hot-insert expiry indexes"
 fi
+migrated_ranges="$(db_value "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='audit_export_ranges'")"
+[ "$migrated_ranges" = "1" ] ||
+  fail "forward migration 0026 did not create audit_export_ranges"
+migrated_compact_columns="$(db_value "SELECT count(*) FROM information_schema.columns WHERE table_name IN ('audit_events','idempotency_keys','audit_batches') AND column_name IN ('payload_compact','payload_encoding','export_tracked','response_compact','response_encoding','canonical_compact','canonical_encoding')")"
+[ "$migrated_compact_columns" = "7" ] ||
+  fail "forward migration 0026 created $migrated_compact_columns compact storage columns, want 7"
+migrated_batch_idx="$(db_value "SELECT to_regclass('public.audit_events_batch_idx') IS NULL")"
+[ "$migrated_batch_idx" = "t" ] ||
+  fail "forward migration 0026 did not drop audit_events_batch_idx"
+migrated_legacy_payloads="$(db_value "SELECT count(*) FROM audit_events WHERE payload_encoding = 0 OR payload IS NOT NULL OR payload_compact IS NULL")"
+[ "$migrated_legacy_payloads" = "0" ] ||
+  fail "forward migration 0026 left $migrated_legacy_payloads audit row(s) with legacy payload storage"
+migrated_legacy_responses="$(db_value "SELECT count(*) FROM idempotency_keys WHERE response_encoding = 0 AND response IS NOT NULL")"
+[ "$migrated_legacy_responses" = "0" ] ||
+  fail "forward migration 0026 left $migrated_legacy_responses idempotency row(s) with legacy response storage"
+migrated_untracked="$(db_value "SELECT count(*) FROM audit_events WHERE chain_seq > 0 AND NOT export_tracked")"
+[ "$migrated_untracked" = "0" ] ||
+  fail "forward migration 0026 left $migrated_untracked linked audit row(s) without export range tracking"
+migrated_export_ranges="$(db_value "SELECT count(*) FROM audit_export_ranges")"
+[ "$migrated_export_ranges" -ge 1 ] ||
+  fail "forward migration 0026 did not backfill audit_export_ranges from legacy outbox rows"
 capture_state post-upgrade
 assert_state_preserved pre post-upgrade
 
@@ -602,6 +677,8 @@ restored_append_columns="$(db_value "SELECT count(*) FROM information_schema.col
 restored_secondary_table="$(db_value "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='certificate_request_secondary_routes'" sshca_restore)"
 restored_functions="$(db_value "SELECT count(*) FROM pg_proc WHERE proname IN ('sshca_lock_and_get_idempotency','sshca_lock_and_get_audit_batch','sshca_lock_trust_and_get_ca_key','sshca_lock_device_and_get_request')" sshca_restore)"
 restored_pending_indexes="$(db_value "SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND indexname IN ('certificate_requests_pending_owner_idx','certificate_requests_pending_approver_idx')" sshca_restore)"
+restored_ranges="$(db_value "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='audit_export_ranges'" sshca_restore)"
+restored_compact_columns="$(db_value "SELECT count(*) FROM information_schema.columns WHERE table_name IN ('audit_events','idempotency_keys','audit_batches') AND column_name IN ('payload_compact','payload_encoding','export_tracked','response_compact','response_encoding','canonical_compact','canonical_encoding')" sshca_restore)"
 pre_chain="$(cat "$TMP/pre-chain.txt")"
 pre_devices="$(cat "$TMP/pre-devices.txt")"
 pre_events="$(cat "$TMP/pre-audit-events.txt")"
@@ -615,6 +692,8 @@ pre_events="$(cat "$TMP/pre-audit-events.txt")"
 [ "$restored_secondary_table" = "0" ] || fail "restored backup unexpectedly has the 0020 secondary routes table"
 [ "$restored_functions" = "0" ] || fail "restored backup unexpectedly has 0022/0023/0024 lock-and-get functions"
 [ "$restored_pending_indexes" = "0" ] || fail "restored backup unexpectedly has 0019 pending-request indexes"
+[ "$restored_ranges" = "0" ] || fail "restored backup unexpectedly has 0026 audit_export_ranges"
+[ "$restored_compact_columns" = "0" ] || fail "restored backup unexpectedly has 0026 compact storage columns"
 compose exec -T postgres sh -c '
   export PGPASSWORD="$(cat /run/sshca-postgres/postgres-password)"
   dropdb -U sshca --if-exists --force sshca_restore
@@ -650,6 +729,12 @@ rollback_functions="$(db_value "SELECT count(*) FROM pg_proc WHERE proname IN ('
 rollback_shared_trust_lock="$(db_value "SELECT position('pg_advisory_xact_lock_shared(1397966915)' in pg_get_functiondef('sshca_lock_trust_and_get_ca_key(text)'::regprocedure)) > 0")"
 [ "$rollback_shared_trust_lock" = "t" ] ||
   fail "rollback restart did not apply migration 0024 shared issuance trust lock"
+rollback_compact="$(db_value "SELECT count(*) FROM audit_events WHERE payload_encoding = 0 OR payload IS NOT NULL OR payload_compact IS NULL")"
+[ "$rollback_compact" = "0" ] ||
+  fail "rollback restart did not apply 0026 compact payload backfill"
+rollback_ranges="$(db_value "SELECT count(*) FROM audit_export_ranges")"
+[ "$rollback_ranges" -ge 1 ] ||
+  fail "rollback restart did not backfill audit_export_ranges"
 capture_state rollback
 assert_state_preserved pre rollback
 export_audit rollback

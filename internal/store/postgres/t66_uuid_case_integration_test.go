@@ -123,12 +123,17 @@ func t66RunCasingRoundTrip(t *testing.T, transform func(string) string) {
 
 	// The payload is the signed artifact: jsonb must keep the original casing
 	// even though the uuid columns read back canonical lowercase.
-	var storedSubject, storedEventID string
-	if err := store.Pool().QueryRow(ctx, `
-		SELECT payload->>'Subject_UUID', payload->>'EventID'
-		FROM audit_events`).Scan(&storedSubject, &storedEventID); err != nil {
+	payloads := t163ReadPayloads(t, store, `
+		SELECT payload, payload_compact, payload_encoding FROM audit_events`)
+	if len(payloads) != 1 {
+		t.Fatalf("audit payload rows = %d, want 1", len(payloads))
+	}
+	var payloadBody map[string]any
+	if err := json.Unmarshal(payloads[0], &payloadBody); err != nil {
 		t.Fatal(err)
 	}
+	storedSubject, _ := payloadBody["Subject_UUID"].(string)
+	storedEventID, _ := payloadBody["EventID"].(string)
 	wantSubject := transform("ab000000-0000-4b00-8b00-000000000003")
 	wantEventID := transform("ea000000-0000-4a00-8a00-000000000001")
 	if storedSubject != wantSubject || storedEventID != wantEventID {

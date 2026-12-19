@@ -494,6 +494,10 @@ func (b *baseRepo) UpdateRequestWithAudit(ctx context.Context, r *domain.Request
 	if err != nil {
 		return err
 	}
+	payloadCompact, payloadEncoding, err := encodeCompactPayload(event.Payload)
+	if err != nil {
+		return err
+	}
 	decision, err := encodeJSON(r.Decision, nil)
 	if err != nil {
 		return err
@@ -521,14 +525,15 @@ func (b *baseRepo) UpdateRequestWithAudit(ctx context.Context, r *domain.Request
 			INSERT INTO audit_events
 				(event_id, schema_version, request_id, event_type, event_time, recorded_at,
 				 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id, source,
-				 projection_version)
-			SELECT $9, $10, $11, $12, $13, $14, $15, 0, '', '', 'PENDING', $16, $17, $18
+				 projection_version, payload_compact, payload_encoding)
+			SELECT $9, $10, $11, $12, $13, $14, NULL, 0, '', '', 'PENDING', $15, $16, $17, $18, $19
 			FROM updated
 		)
 		SELECT count(*) FROM updated`,
 		r.ID, string(r.Status), r.Revision, r.UpdatedAt, decision, failure, certificate, expectedRevision,
 		event.EventID, event.SchemaVersion, event.RequestID, string(event.EventType), event.EventTime,
-		event.RecordedAt, event.Payload, nullableText(event.BatchID), auditSource(event.Source), event.ProjectionVersion).
+		event.RecordedAt, nullableText(event.BatchID), auditSource(event.Source), event.ProjectionVersion,
+		payloadCompact, payloadEncoding).
 		Scan(&updatedCount)
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -1035,24 +1040,39 @@ func (b *baseRepo) GetRequestAndDeviceForIssuance(ctx context.Context, requestID
 // idempotency row in one round trip. The PL/pgSQL helper acquires the lock
 // before issuing RETURN QUERY so the read gets a fresh READ COMMITTED snapshot
 // and sees a concurrent writer's committed row even after waiting on the lock.
+func scanIdempotencyRecord(row rowScanner) (*domain.IdempotencyRecord, error) {
+	var (
+		rec            domain.IdempotencyRecord
+		legacyResponse []byte
+		compact        []byte
+		encoding       int16
+	)
+	if err := row.Scan(&rec.Scope, &rec.Key, &rec.RequestHash, &rec.StatusCode,
+		&legacyResponse, &rec.CreatedAt, &rec.ExpiresAt, &compact, &encoding); err != nil {
+		return nil, err
+	}
+	response, err := decodeCompactResponse(encoding, compact, legacyResponse)
+	if err != nil {
+		return nil, err
+	}
+	rec.Response = response
+	return &rec, nil
+}
+
 func (b *baseRepo) LockAndGetIdempotency(ctx context.Context, scope, key string) (*domain.IdempotencyRecord, error) {
 	sum := sha256.Sum256([]byte(scope + "\x00" + key))
-	var (
-		rec domain.IdempotencyRecord
-	)
-	err := b.q.QueryRow(ctx, `
+	rec, err := scanIdempotencyRecord(b.q.QueryRow(ctx, `
 		SELECT scope, idempotency_key, request_hash, status_code,
-		       response, created_at, expires_at
+		       response, created_at, expires_at, response_compact, response_encoding
 		FROM sshca_lock_and_get_idempotency($1, $2, $3)`,
-		hex.EncodeToString(sum[:]), scope, key).
-		Scan(&rec.Scope, &rec.Key, &rec.RequestHash, &rec.StatusCode, &rec.Response, &rec.CreatedAt, &rec.ExpiresAt)
+		hex.EncodeToString(sum[:]), scope, key))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	return &rec, nil
+	return rec, nil
 }
 
 func (b *baseRepo) LockIdempotency(ctx context.Context, scope, key string) error {
@@ -1070,26 +1090,33 @@ func (b *baseRepo) lockAdvisory(ctx context.Context, scope, key string) error {
 }
 
 func (b *baseRepo) GetIdempotency(ctx context.Context, scope, key string) (*domain.IdempotencyRecord, error) {
-	var rec domain.IdempotencyRecord
-	err := b.q.QueryRow(ctx, `
-		SELECT scope, idempotency_key, request_hash, status_code, response, created_at, expires_at
-		FROM idempotency_keys WHERE scope = $1 AND idempotency_key = $2`, scope, key).
-		Scan(&rec.Scope, &rec.Key, &rec.RequestHash, &rec.StatusCode, &rec.Response, &rec.CreatedAt, &rec.ExpiresAt)
+	rec, err := scanIdempotencyRecord(b.q.QueryRow(ctx, `
+		SELECT scope, idempotency_key, request_hash, status_code, response, created_at, expires_at,
+		       response_compact, response_encoding
+		FROM idempotency_keys WHERE scope = $1 AND idempotency_key = $2`, scope, key))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	return &rec, nil
+	return rec, nil
+}
+
+func encodeIdempotencyRecord(rec *domain.IdempotencyRecord) ([]byte, int16, error) {
+	return encodeCompactResponse(rec.Response)
 }
 
 func (b *baseRepo) PutIdempotency(ctx context.Context, rec *domain.IdempotencyRecord) error {
+	compact, encoding, err := encodeIdempotencyRecord(rec)
+	if err != nil {
+		return err
+	}
 	tag, err := b.q.Exec(ctx, `
-		INSERT INTO idempotency_keys (scope, idempotency_key, request_hash, status_code, response, created_at, expires_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		INSERT INTO idempotency_keys (scope, idempotency_key, request_hash, status_code, response, created_at, expires_at, response_compact, response_encoding)
+		VALUES ($1,$2,$3,$4,NULL,$5,$6,$7,$8)
 		ON CONFLICT (scope, idempotency_key) DO NOTHING`,
-		rec.Scope, rec.Key, rec.RequestHash, rec.StatusCode, rec.Response, rec.CreatedAt, rec.ExpiresAt)
+		rec.Scope, rec.Key, rec.RequestHash, rec.StatusCode, rec.CreatedAt, rec.ExpiresAt, compact, encoding)
 	if err != nil {
 		return fmt.Errorf("insert idempotency key: %w", err)
 	}
@@ -1113,7 +1140,8 @@ type storedAuditArrays struct {
 	eventTypes         []string
 	eventTimes         []time.Time
 	recordedAts        []time.Time
-	payloads           []string
+	payloadCompacts    [][]byte
+	payloadEncodings   []int16
 	batchIDs           []string
 	sources            []string
 	projectionVersions []int32
@@ -1130,12 +1158,17 @@ func buildStoredAuditArrays(events []audit.Event) (storedAuditArrays, error) {
 	arrays.eventTypes = make([]string, len(events))
 	arrays.eventTimes = make([]time.Time, len(events))
 	arrays.recordedAts = make([]time.Time, len(events))
-	arrays.payloads = make([]string, len(events))
+	arrays.payloadCompacts = make([][]byte, len(events))
+	arrays.payloadEncodings = make([]int16, len(events))
 	arrays.batchIDs = make([]string, len(events))
 	arrays.sources = make([]string, len(events))
 	arrays.projectionVersions = make([]int32, len(events))
 	for i, event := range events {
 		prepared, err := prepareStoredAuditEvent(event)
+		if err != nil {
+			return storedAuditArrays{}, err
+		}
+		compact, encoding, err := encodeCompactPayload(prepared.Payload)
 		if err != nil {
 			return storedAuditArrays{}, err
 		}
@@ -1145,7 +1178,8 @@ func buildStoredAuditArrays(events []audit.Event) (storedAuditArrays, error) {
 		arrays.eventTypes[i] = string(prepared.EventType)
 		arrays.eventTimes[i] = prepared.EventTime
 		arrays.recordedAts[i] = prepared.RecordedAt
-		arrays.payloads[i] = string(prepared.Payload)
+		arrays.payloadCompacts[i] = compact
+		arrays.payloadEncodings[i] = encoding
 		arrays.batchIDs[i] = prepared.BatchID
 		arrays.sources[i] = auditSource(prepared.Source)
 		arrays.projectionVersions[i] = int32(prepared.ProjectionVersion)
@@ -1156,36 +1190,42 @@ func buildStoredAuditArrays(events []audit.Event) (storedAuditArrays, error) {
 func (a storedAuditArrays) args() []any {
 	return []any{
 		a.eventIDs, a.schemaVersions, a.requestIDs, a.eventTypes, a.eventTimes,
-		a.recordedAts, a.payloads, a.batchIDs, a.sources, a.projectionVersions,
+		a.recordedAts, a.batchIDs, a.sources, a.projectionVersions,
+		a.payloadCompacts, a.payloadEncodings,
 	}
 }
 
 const auditInsertSelect = `SELECT v.event_id::uuid, v.schema_version, v.request_id::uuid, v.event_type,
-	               v.event_time, v.recorded_at, v.payload::jsonb, 0, '', '', 'PENDING',
-	               NULLIF(v.batch_id, '')::uuid, v.source, v.projection_version
+	               v.event_time, v.recorded_at, NULL::jsonb, 0, '', '', 'PENDING',
+	               NULLIF(v.batch_id, '')::uuid, v.source, v.projection_version,
+	               v.payload_compact, v.payload_encoding
 	        FROM %s
 	        CROSS JOIN unnest(
 	                %s::text[], %s::text[], %s::text[], %s::text[], %s::timestamptz[],
-	                %s::timestamptz[], %s::text[], %s::text[], %s::text[], %s::int[]
+	                %s::timestamptz[], %s::text[], %s::text[], %s::int[],
+	                %s::bytea[], %s::smallint[]
 	        ) AS v(event_id, schema_version, request_id, event_type, event_time, recorded_at,
-	               payload, batch_id, source, projection_version)`
+	               batch_id, source, projection_version, payload_compact, payload_encoding)`
 
 func auditInsertSelectSQL(fromClause string, firstParam int) string {
-	return fmt.Sprintf(auditInsertSelect, fromClause,
-		fmt.Sprintf("$%d", firstParam), fmt.Sprintf("$%d", firstParam+1),
-		fmt.Sprintf("$%d", firstParam+2), fmt.Sprintf("$%d", firstParam+3),
-		fmt.Sprintf("$%d", firstParam+4), fmt.Sprintf("$%d", firstParam+5),
-		fmt.Sprintf("$%d", firstParam+6), fmt.Sprintf("$%d", firstParam+7),
-		fmt.Sprintf("$%d", firstParam+8), fmt.Sprintf("$%d", firstParam+9))
+	args := make([]any, 0, 11)
+	for i := 0; i < 11; i++ {
+		args = append(args, fmt.Sprintf("$%d", firstParam+i))
+	}
+	return fmt.Sprintf(auditInsertSelect, append([]any{fromClause}, args...)...)
 }
 
 func (b *baseRepo) PutIdempotencyAndAppendAudit(ctx context.Context, rec *domain.IdempotencyRecord, events []audit.Event) (bool, error) {
+	responseCompact, responseEncoding, err := encodeIdempotencyRecord(rec)
+	if err != nil {
+		return false, err
+	}
 	if len(events) == 0 {
 		tag, err := b.q.Exec(ctx, `
-			INSERT INTO idempotency_keys (scope, idempotency_key, request_hash, status_code, response, created_at, expires_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7)
+			INSERT INTO idempotency_keys (scope, idempotency_key, request_hash, status_code, response, created_at, expires_at, response_compact, response_encoding)
+			VALUES ($1,$2,$3,$4,NULL,$5,$6,$7,$8)
 			ON CONFLICT (scope, idempotency_key) DO NOTHING`,
-			rec.Scope, rec.Key, rec.RequestHash, rec.StatusCode, rec.Response, rec.CreatedAt, rec.ExpiresAt)
+			rec.Scope, rec.Key, rec.RequestHash, rec.StatusCode, rec.CreatedAt, rec.ExpiresAt, responseCompact, responseEncoding)
 		if err != nil {
 			return false, fmt.Errorf("insert idempotency key: %w", err)
 		}
@@ -1197,21 +1237,22 @@ func (b *baseRepo) PutIdempotencyAndAppendAudit(ctx context.Context, rec *domain
 	}
 	var insertedCount int
 	args := []any{
-		rec.Scope, rec.Key, rec.RequestHash, rec.StatusCode, rec.Response, rec.CreatedAt, rec.ExpiresAt,
+		rec.Scope, rec.Key, rec.RequestHash, rec.StatusCode, rec.CreatedAt, rec.ExpiresAt,
+		responseCompact, responseEncoding,
 	}
 	args = append(args, arrays.args()...)
 	err = b.q.QueryRow(ctx, `
 		WITH inserted AS (
-			INSERT INTO idempotency_keys (scope, idempotency_key, request_hash, status_code, response, created_at, expires_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7)
+			INSERT INTO idempotency_keys (scope, idempotency_key, request_hash, status_code, response, created_at, expires_at, response_compact, response_encoding)
+			VALUES ($1,$2,$3,$4,NULL,$5,$6,$7,$8)
 			ON CONFLICT (scope, idempotency_key) DO NOTHING
 			RETURNING 1
 		), audit AS (
 			INSERT INTO audit_events
 				(event_id, schema_version, request_id, event_type, event_time, recorded_at,
 				 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id, source,
-				 projection_version)
-			`+auditInsertSelectSQL("inserted", 8)+`
+				 projection_version, payload_compact, payload_encoding)
+			`+auditInsertSelectSQL("inserted", 9)+`
 		)
 		SELECT count(*) FROM inserted`, args...).Scan(&insertedCount)
 	if err != nil {
@@ -1262,6 +1303,10 @@ func (b *baseRepo) CreateRequestWithIdempotencyAndAudit(ctx context.Context, r *
 	if err != nil {
 		return false, err
 	}
+	responseCompact, responseEncoding, err := encodeIdempotencyRecord(rec)
+	if err != nil {
+		return false, err
+	}
 	args := []any{
 		r.ID, string(r.Status), r.Revision, r.CreatedAt, r.UpdatedAt, r.ExpiresAt,
 		r.RequestedTTLSeconds, r.EffectiveTTLSeconds, string(r.CertificatePurpose), r.BreakGlassEntitlementID,
@@ -1279,14 +1324,15 @@ func (b *baseRepo) CreateRequestWithIdempotencyAndAudit(ctx context.Context, r *
 		options, decision, failure, certificate, r.PurgedAt,
 		r.Audit.ObservedSourceIP, r.Audit.EffectivePublicIP, string(r.Audit.IPResolution), string(r.Audit.DeclaredIPClass), string(r.Audit.ObservedIPClass),
 		routes,
-		rec.Scope, rec.Key, rec.RequestHash, rec.StatusCode, rec.Response, rec.CreatedAt, rec.ExpiresAt,
+		rec.Scope, rec.Key, rec.RequestHash, rec.StatusCode, rec.CreatedAt, rec.ExpiresAt,
+		responseCompact, responseEncoding,
 	}
 	args = append(args, arrays.args()...)
 	var idemCount int
 	err = b.q.QueryRow(ctx, `
 		WITH inserted_idem AS (
-			INSERT INTO idempotency_keys (scope, idempotency_key, request_hash, status_code, response, created_at, expires_at)
-			VALUES ($56,$57,$58,$59,$60,$61,$62)
+			INSERT INTO idempotency_keys (scope, idempotency_key, request_hash, status_code, response, created_at, expires_at, response_compact, response_encoding)
+			VALUES ($56,$57,$58,$59,NULL,$60,$61,$62,$63)
 			ON CONFLICT (scope, idempotency_key) DO NOTHING
 			RETURNING 1
 		), inserted_req AS (
@@ -1308,8 +1354,8 @@ func (b *baseRepo) CreateRequestWithIdempotencyAndAudit(ctx context.Context, r *
 			INSERT INTO audit_events
 				(event_id, schema_version, request_id, event_type, event_time, recorded_at,
 				 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id, source,
-				 projection_version)
-			`+auditInsertSelectSQL("inserted_req CROSS JOIN inserted_idem", 63)+`
+				 projection_version, payload_compact, payload_encoding)
+			`+auditInsertSelectSQL("inserted_req CROSS JOIN inserted_idem", 64)+`
 		)
 		SELECT count(*) FROM inserted_idem`, args...).Scan(&idemCount)
 	if err != nil {
@@ -1344,18 +1390,23 @@ func (b *baseRepo) UpdateRequestWithApprovalAndIdempotencyAndAudit(ctx context.C
 	if err != nil {
 		return false, err
 	}
+	responseCompact, responseEncoding, err := encodeIdempotencyRecord(rec)
+	if err != nil {
+		return false, err
+	}
 	args := []any{
 		r.ID, string(r.Status), r.Revision, r.UpdatedAt, decision, failure, certificate, expectedRevision,
 		string(a.Decision), a.ID, a.RequestID, a.ApproverSubjectUUID, a.ApproverAccount,
 		nullableText(a.ApproverDeviceUUID), a.Reason, a.AuthMethod, a.DecidedAt, a.RequestRevision,
-		rec.Scope, rec.Key, rec.RequestHash, rec.StatusCode, rec.Response, rec.CreatedAt, rec.ExpiresAt,
+		rec.Scope, rec.Key, rec.RequestHash, rec.StatusCode, rec.CreatedAt, rec.ExpiresAt,
+		responseCompact, responseEncoding,
 	}
 	args = append(args, arrays.args()...)
 	var idemCount, updatedCount int
 	err = b.q.QueryRow(ctx, `
 		WITH inserted_idem AS (
-			INSERT INTO idempotency_keys (scope, idempotency_key, request_hash, status_code, response, created_at, expires_at)
-			VALUES ($19,$20,$21,$22,$23,$24,$25)
+			INSERT INTO idempotency_keys (scope, idempotency_key, request_hash, status_code, response, created_at, expires_at, response_compact, response_encoding)
+			VALUES ($19,$20,$21,$22,NULL,$23,$24,$25,$26)
 			ON CONFLICT (scope, idempotency_key) DO NOTHING
 			RETURNING 1
 		), updated AS (
@@ -1379,8 +1430,8 @@ func (b *baseRepo) UpdateRequestWithApprovalAndIdempotencyAndAudit(ctx context.C
 			INSERT INTO audit_events
 				(event_id, schema_version, request_id, event_type, event_time, recorded_at,
 				 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id, source,
-				 projection_version)
-			`+auditInsertSelectSQL("(SELECT 1 FROM inserted_idem WHERE EXISTS (SELECT 1 FROM updated)) AS gate", 26)+`
+				 projection_version, payload_compact, payload_encoding)
+			`+auditInsertSelectSQL("(SELECT 1 FROM inserted_idem WHERE EXISTS (SELECT 1 FROM updated)) AS gate", 27)+`
 		)
 		SELECT (SELECT count(*) FROM inserted_idem), (SELECT count(*) FROM updated)`, args...).Scan(&idemCount, &updatedCount)
 	if err != nil {
@@ -1451,6 +1502,10 @@ func (b *baseRepo) appendAudit(ctx context.Context, event audit.Event) error {
 	if err != nil {
 		return err
 	}
+	payloadCompact, payloadEncoding, err := encodeCompactPayload(event.Payload)
+	if err != nil {
+		return err
+	}
 
 	// Insert the durable outbox row in the caller's transaction without the
 	// audit_chain head lock or chain fields. The background single-writer
@@ -1460,11 +1515,12 @@ func (b *baseRepo) appendAudit(ctx context.Context, event audit.Event) error {
 		INSERT INTO audit_events
 			(event_id, schema_version, request_id, event_type, event_time, recorded_at,
 			 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id, source,
-			 projection_version)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,0,'','','PENDING',$8,$9,$10)`,
+			 projection_version, payload_compact, payload_encoding)
+		VALUES ($1,$2,$3,$4,$5,$6,NULL,0,'','','PENDING',$7,$8,$9,$10,$11)`,
 		event.EventID, event.SchemaVersion, event.RequestID, string(event.EventType),
-		event.EventTime, event.RecordedAt, event.Payload,
-		nullableText(event.BatchID), auditSource(event.Source), event.ProjectionVersion); err != nil {
+		event.EventTime, event.RecordedAt,
+		nullableText(event.BatchID), auditSource(event.Source), event.ProjectionVersion,
+		payloadCompact, payloadEncoding); err != nil {
 		// Two devices can pass the S7 pre-flight event_id check concurrently.
 		// The loser hits the primary key, which is an event_id conflict (422),
 		// not an internal error. The caller's transaction rolls back, so no
