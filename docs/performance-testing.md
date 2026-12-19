@@ -1070,8 +1070,10 @@ purge-anchor/head semantics or offline verification. It adds migration
   versions, and `postgres.BackfillAuditStorage` idempotently compacts existing
   rows after migrations (interrupted runs resume atomically per batch; an
   old-schema/legacy row can still be read and exported). On a pre-0026 schema,
-  reads/claims/marks/purge/export for CA and device-batch rows and idempotency
-  reads use legacy-schema fallbacks, while writes return the explicit
+  reads/claims/marks/purge/export for CA and device-batch rows, idempotency
+  reads and the deferred linker/`BackfillAuditChain` paths (schema 0019–0024
+  with `append_seq` but no 0026 objects) use legacy payload/column branches
+  without touching 0026 columns/range tables; writes return the explicit
   `postgres.ErrAuditStorageMigrationRequired` ("run Migrate") error instead of
   raw missing-column failures. `audit_event_tombstones` and the high-frequency
   `audit_events` hash text columns were deliberately kept in their existing
@@ -1188,20 +1190,20 @@ purge-anchor/head semantics or offline verification. It adds migration
   equivalence, no-row-update behavior and migration paths.
 - **Test commands/evidence:** `SSHCA_TEST_DATABASE_URL=<isolated temp PG>
   scripts/agent-test.sh ./...` PASS (log
-  `/tmp/opencode/t163-review1-agent-test.log`); Postgres verbose integration
-  115 PASS / 0 SKIP / 0 FAIL
-  (`/tmp/opencode/t163-review1-postgres-verbose.log`); `go test -race
-  -count=5 ./internal/store/postgres` targeted T163/T162/T65/T61/T165
-  concurrency/export/purge/linker tests PASS
-  (`/tmp/opencode/t163-review1-race-count5.log`) and `-race -count=5
-  ./internal/worm ./internal/audit` PASS
+  `/tmp/opencode/t163-review2-agent-test.log`); Postgres verbose integration
+  116 PASS / 0 SKIP / 0 FAIL
+  (`/tmp/opencode/t163-review2-postgres-verbose.log`); `go test -race
+  -count=5 ./internal/store/postgres` targeted T163/T162 concurrency/export/
+  purge/linker tests PASS (`/tmp/opencode/t163-review2-race-count5.log`) and
+  `-race -count=5 ./internal/worm ./internal/audit` PASS
   (`/tmp/opencode/t163-review1-race-worm-audit.log`);
   `gofmt`/`go vet`/`bash -n` green via the wrapper; first-review fixes add
   schema-0018 device-batch/idempotency/export tests, direct-Store
   concurrency/cancellation/failure atomicity tests, actual drop-0026
   rollback/re-Migrate and mid-failure BackfillAuditStorage resume tests,
-  bounded/trailing-data/expansion-bomb decoder tests, and `storage-legacy`
-  dry-run/conversion tests. `scripts/upgrade-rollback-smoke.sh`
+  bounded/trailing-data/expansion-bomb decoder tests, `storage-legacy`
+  dry-run/conversion tests, and schema-0019–0024 unlinked-row
+  linker/backfill/export/claim/purge legacy-path coverage. `scripts/upgrade-rollback-smoke.sh`
   was updated for 0026/`storage-legacy`/0018→0026 assertions but could not be
   executed locally because the Docker Compose build could not download Go
   modules (proxy timeout); its migration/fixture SQL is covered by the new Go

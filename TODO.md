@@ -450,7 +450,9 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   drop-0026 rollback/re-Migrate and mid-failure backfill resume, schema-0018
   device-batch/idempotency/export, and storage-legacy dry-run/conversion tests
   are covered (first review fixes also added range-mutation atomicity and
-  decoder hardening). Evidence:
+  decoder hardening; residual MED-1 fixed linker/BackfillAuditChain legacy
+  branches for schema 0019–0024 unlinked rows without 0026 objects,
+  verified by schema-0024 unlinked-row/export/purge integration test). Evidence:
   `scripts/agent-test.sh ./...` PASS with isolated temp PG, targeted
   `-race -count=5` PASS, fail-before probe
   `/tmp/opencode/t163-fail-before.log` (2,356 B/event + 2,020 export row

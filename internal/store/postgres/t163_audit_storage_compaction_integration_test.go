@@ -1455,3 +1455,169 @@ func TestIntegrationT163DirectStoreRangeMutationsAreAtomic(t *testing.T) {
 		t163AssertRangePartition(t, store, 10)
 	})
 }
+
+// T163 residual MED-1: pre-0026 schema 0019-0024 has deferrable append_seq /
+// unlinked rows but no 0026 compact columns, export_tracked flag or range
+// table. Startup BackfillAuditChain and the background linker must link legacy
+// rows without raw missing-column errors, and claim/mark/export/purge must use
+// the legacy fallbacks without hanging.
+func TestIntegrationT163Schema0024UnlinkedLinkerBackfillExportPurge(t *testing.T) {
+	scratch := t163ScratchBefore0026(t)
+	ctx := context.Background()
+	at := time.Date(2026, 12, 19, 18, 0, 0, 0, time.UTC)
+	var hasAppendSeq, hasRanges, hasCompact bool
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM information_schema.columns
+		               WHERE table_schema = current_schema()
+		                 AND table_name = 'audit_events' AND column_name = 'append_seq'),
+		       to_regclass('audit_export_ranges') IS NOT NULL,
+		       EXISTS (SELECT 1 FROM information_schema.columns
+		               WHERE table_schema = current_schema()
+		                 AND table_name = 'audit_events' AND column_name = 'payload_compact')`).
+		Scan(&hasAppendSeq, &hasRanges, &hasCompact); err != nil {
+		t.Fatal(err)
+	}
+	if !hasAppendSeq || hasRanges || hasCompact {
+		t.Fatalf("schema 0024 fixture = append_seq:%v ranges:%v compact:%v, want true/false/false",
+			hasAppendSeq, hasRanges, hasCompact)
+	}
+	insertUnlinked := func(seq int64) audit.Event {
+		event := t163Event(seq, at.Add(time.Duration(seq-9100)*time.Second))
+		event.Source = "CA"
+		if _, err := scratch.pool.Exec(ctx, `
+			INSERT INTO audit_events
+				(event_id, schema_version, request_id, event_type, event_time, recorded_at,
+				 payload, chain_seq, prev_record_hash, record_hash, outbox_state, source,
+				 projection_version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,0,'','','PENDING','CA',3)`,
+			event.EventID, event.SchemaVersion, event.RequestID, string(event.EventType),
+			event.EventTime, event.RecordedAt, event.Payload); err != nil {
+			t.Fatalf("insert unlinked legacy event %d: %v", seq, err)
+		}
+		return event
+	}
+	hashFor := func(event audit.Event, prev string) string {
+		projected, err := audit.ProjectEvent(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash, err := audit.RecordHash(projected, prev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hash
+	}
+
+	// 1. BackfillAuditChain on 0019-0024 links a crash-left chain_seq=0 row
+	// directly with legacy columns (no 0026 objects).
+	e1 := insertUnlinked(9100)
+	wantHash1 := hashFor(e1, audit.GenesisHash)
+	if err := postgres.BackfillAuditChain(ctx, scratch.pool); err != nil {
+		t.Fatalf("BackfillAuditChain on schema 0024 with unlinked row: %v", err)
+	}
+	var seq1 int64
+	var hash1, state1 string
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT chain_seq, record_hash, outbox_state FROM audit_events WHERE event_id = $1`,
+		e1.EventID).Scan(&seq1, &hash1, &state1); err != nil {
+		t.Fatal(err)
+	}
+	if seq1 != 1 || hash1 != wantHash1 || state1 != "PENDING" {
+		t.Fatalf("backfilled schema-0024 row = seq %d hash %s state %s, want 1/%s/PENDING",
+			seq1, hash1, state1, wantHash1)
+	}
+	var headSeq int64
+	var headHash string
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT last_seq, last_hash FROM audit_chain WHERE id = 1`).Scan(&headSeq, &headHash); err != nil {
+		t.Fatal(err)
+	}
+	if headSeq != 1 || headHash != wantHash1 {
+		t.Fatalf("chain head after backfill = %d/%s, want 1/%s", headSeq, headHash, wantHash1)
+	}
+
+	// 2. Open a Store on schema 0024 with another unlinked row present: the
+	// startup/notified background linker must link it on legacy columns and
+	// WaitForAuditChainLinked must not hang or surface a raw 42703 error.
+	e2 := insertUnlinked(9101)
+	wantHash2 := hashFor(e2, wantHash1)
+	store := t121ScratchStore(t, scratch.schema)
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := store.WaitForAuditChainLinked(waitCtx); err != nil {
+		t.Fatalf("WaitForAuditChainLinked on schema 0024 with unlinked row: %v", err)
+	}
+	var seq2 int64
+	var hash2 string
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT chain_seq, record_hash FROM audit_events WHERE event_id = $1`, e2.EventID).
+		Scan(&seq2, &hash2); err != nil {
+		t.Fatal(err)
+	}
+	if seq2 != 2 || hash2 != wantHash2 {
+		t.Fatalf("background linked schema-0024 row = seq %d hash %s, want 2/%s",
+			seq2, hash2, wantHash2)
+	}
+	var rangesStill int
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT count(*) FROM information_schema.tables
+		WHERE table_schema = current_schema() AND table_name = 'audit_export_ranges'`).
+		Scan(&rangesStill); err != nil {
+		t.Fatal(err)
+	}
+	if rangesStill != 0 {
+		t.Fatalf("legacy linker unexpectedly created audit_export_ranges")
+	}
+
+	// 3. Export/claim/publish and purge work through the pre-0026 fallbacks.
+	dir := t.TempDir()
+	exportClock := func() time.Time { return at.Add(time.Hour) }
+	exporter := worm.NewExporter(store, worm.Config{Directory: dir, Limit: 100}).
+		WithClock(exportClock)
+	result, err := exporter.ExportPending(ctx)
+	if err != nil {
+		t.Fatalf("schema-0024 export: %v", err)
+	}
+	if result.Exported != 2 || result.Failed != 0 || result.Files != 1 {
+		t.Fatalf("schema-0024 export result = %+v, want 2 events in 1 file", result)
+	}
+	files, err := worm.VerifyDirectory(dir, "")
+	if err != nil {
+		t.Fatalf("verify schema-0024 export: %v", err)
+	}
+	if len(files) != 1 || len(files[0].Records) != 2 {
+		t.Fatalf("verified schema-0024 files = %d, want 1 file with 2 events", len(files))
+	}
+	var published int
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT count(*) FROM audit_events WHERE outbox_state = 'PUBLISHED' AND published_at IS NOT NULL`).
+		Scan(&published); err != nil {
+		t.Fatal(err)
+	}
+	if published != 2 {
+		t.Fatalf("schema-0024 published rows = %d, want 2", published)
+	}
+	purgeCtx, purgeCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer purgeCancel()
+	removed, err := store.PurgePublishedAuditEvents(purgeCtx, at.Add(2*time.Hour), 100)
+	if err != nil {
+		t.Fatalf("schema-0024 purge: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("schema-0024 purged %d rows, want 2", removed)
+	}
+	var survivors, tombstones int
+	var startSeq int64
+	var startHash string
+	if err := scratch.pool.QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM audit_events),
+		       (SELECT count(*) FROM audit_event_tombstones),
+		       start_seq, start_hash FROM audit_chain WHERE id = 1`).
+		Scan(&survivors, &tombstones, &startSeq, &startHash); err != nil {
+		t.Fatal(err)
+	}
+	if survivors != 0 || tombstones != 2 || startSeq != 3 || startHash != wantHash2 {
+		t.Fatalf("schema-0024 purge end = survivors:%d tombstones:%d anchor:%d/%s, want 0/2/3/%s",
+			survivors, tombstones, startSeq, startHash, wantHash2)
+	}
+}
