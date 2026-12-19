@@ -37,8 +37,9 @@ import (
 )
 
 type e2eFailureInjector struct {
-	next       http.Handler
-	failCreate atomic.Bool
+	next           http.Handler
+	failCreate     atomic.Bool
+	failAuditFirst atomic.Int64
 }
 
 func (f *e2eFailureInjector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -47,6 +48,14 @@ func (f *e2eFailureInjector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = io.WriteString(w, `{"type":"about:blank","title":"Internal Server Error","status":500,"code":"INTERNAL_ERROR","request_id":"e2e-injected"}`)
 		return
+	}
+	if f.failAuditFirst.Load() > 0 && r.Method == http.MethodPost && r.URL.Path == "/v1/audit/events" {
+		if f.failAuditFirst.Add(-1) >= 0 {
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"type":"about:blank","title":"Service Unavailable","status":503,"code":"AUDIT_INGEST_UNAVAILABLE","request_id":"e2e-warmup-audit-injected"}`)
+			return
+		}
 	}
 	f.next.ServeHTTP(w, r)
 }
@@ -75,8 +84,8 @@ func e2eSmallProfile() BenchmarkProfile {
 	spec.Subjects = 6
 	spec.Targets = 6
 	spec.HTTPRate = 20
-	spec.Warmup = 300 * time.Millisecond
-	spec.Duration = 800 * time.Millisecond
+	spec.Warmup = 600 * time.Millisecond
+	spec.Duration = 1800 * time.Millisecond
 	spec.Rounds = 1
 	spec.AuditBatchSize = 5
 	spec.AuditEventsPerSec = 20
@@ -506,6 +515,61 @@ func TestIntegrationLoadtestRealCAE2EAndFailurePaths(t *testing.T) {
 		if !strings.Contains(string(raw), `"environment"`) || !strings.Contains(string(raw), `"archive_manifest"`) {
 			t.Fatalf("report missing environment/archive fields: %s", raw)
 		}
+	})
+
+	t.Run("warmup audit failures excluded from measurement export integrity", func(t *testing.T) {
+		fixture.injector.failCreate.Store(false)
+		fixture.injector.failAuditFirst.Store(5)
+		defer fixture.injector.failAuditFirst.Store(0)
+		prof := fixture.profile
+		prof.Name = "e2e-warmup-audit-fail"
+		prof.Warmup = 3 * time.Second
+		prof.Duration = 2 * time.Second
+		prof.HTTPRate = 100
+		prof.AuditEventsPerSec = 10 // 2 audit POST/s with batch 5: 6 warmup, 4 measurement batches; first 5 warmup failures have >=1s margin to the measurement boundary under race scheduling
+		evidence := t.TempDir()
+		work := t.TempDir()
+		report, err := runProfile(ctx, fixture.config(t, evidence, work), prof)
+		if err != nil {
+			t.Fatalf("runProfile: %v", err)
+		}
+		if report == nil || !report.Passed {
+			t.Fatalf("warmup audit failures polluted measurement integrity: findings=%+v notes=%v", report.Findings, report.Notes)
+		}
+		if len(report.Rounds) != 1 || report.Rounds[0].Metrics == nil || report.Rounds[0].Metrics.AuditIntegrity == nil {
+			t.Fatalf("round metrics/audit integrity missing: %+v", report.Rounds)
+		}
+		m := report.Rounds[0].Metrics
+		ai := m.AuditIntegrity
+		if ai.Warmup.ReceiptErrors != 5 || ai.Warmup.SentUnacceptedEvents != 25 {
+			t.Fatalf("warmup shipped-unaccepted accounting = %+v, want 5 receipt errors/25 unaccepted events", ai.Warmup)
+		}
+		if ai.Warmup.NeverSentBatches != 0 || ai.Warmup.SentBatches != 6 {
+			t.Fatalf("warmup scheduled/sent accounting = %+v, want 6 sent batches and 0 never-sent", ai.Warmup)
+		}
+		if ai.Measurement.SentEvents != ai.Measurement.ReceiptAccepted || ai.Measurement.SentEvents == 0 || ai.Measurement.ReceiptErrors != 0 {
+			t.Fatalf("measurement audit accounting = %+v, want exact sent=accepted with no errors", ai.Measurement)
+		}
+		if !ai.ExportVerified || ai.Missing != 0 || ai.Duplicates != 0 || ai.Extra != 0 || len(ai.Errors) != 0 {
+			t.Fatalf("measurement export verification failed: %+v", ai)
+		}
+		if ai.MeasurementExported != ai.Measurement.SentEvents {
+			t.Fatalf("measurement exported events = %d, want sent %d (warmup excluded from measurement membership)", ai.MeasurementExported, ai.Measurement.SentEvents)
+		}
+		if ai.NonMeasurementExported == 0 {
+			t.Fatalf("accepted warmup events were not present in chain-verified export: %+v", ai)
+		}
+		// Warmup unexpected 5xx is reported separately and must not be counted
+		// as measurement / post-window 5xx or trigger an AUDIT_* finding.
+		if m.Unexpected5xx != 0 || m.PostWindow.Unexpected5xx != 0 || m.Warmup.Unexpected5xx == 0 {
+			t.Fatalf("5xx phase separation = measure %d post %d warmup %d", m.Unexpected5xx, m.PostWindow.Unexpected5xx, m.Warmup.Unexpected5xx)
+		}
+		for _, finding := range report.Findings {
+			if strings.HasPrefix(finding.Code, "AUDIT_") {
+				t.Fatalf("unexpected audit finding from warmup failures: %+v", finding)
+			}
+		}
+		assertNoRoundStaging(t, work)
 	})
 
 	t.Run("HTTP 500 failures fail assertions", func(t *testing.T) {

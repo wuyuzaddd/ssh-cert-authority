@@ -294,10 +294,11 @@ requires the backup/restore procedure.
   target; S3 100k conditional, S4 200k legacy non-blocking stretch) using local
   ZFS `/data` evidence (no NAS). T154's historical smoke passed; the
   historical T154 200k CI-scale run failed thresholds, and no staged/full
-  capacity pass exists (the CA harness profile set remains pre-T158 until T160
-  `wuyuzaddd/ssh-ca-center#180` implements the staged profiles; staged
-  acceptance is tracked by T164; S4 200k legacy stretch is non-blocking). Do
-  not cite old reports as a performance pass or claim capacity acceptance.
+  capacity pass exists (T160 `wuyuzaddd/ssh-ca-center#180` aligned the CA
+  harness/runbook profiles with the contract-v1.5.2 staged table and
+  measurement-correctness fixes; staged acceptance execution/reporting is
+  tracked by T164; S4 200k legacy stretch is non-blocking). Do not cite old
+  reports as a performance pass or claim capacity acceptance.
 - **Production KMS/HSM auto key swap** remains an operator follow-up (T151
   drills the trust metadata lifecycle and a mock OpenBao two-key switch; it
   does not automate production KMS/HSM key creation/rotation).

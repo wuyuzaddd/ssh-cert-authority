@@ -167,9 +167,9 @@ through the same out-of-band operator path.
   hot path as well; T151 explicitly does **not** satisfy the contract
   `docs/performance-baseline.md` §5 rerun/cite gate. The historical T154
   reports predate T151, the baseline remains NOT met, and fresh staged-profile
-  runs on merged code (contract-v1.5.2 S0-S4 current target S2 50k after T160,
-  acceptance T164; S4 200k legacy stretch non-blocking) are required before any
-  performance claim.
+  runs on merged code (contract-v1.5.2 S0-S4 current target S2 50k; profiles
+  aligned by T160, staged acceptance executed by T164; S4 200k legacy stretch
+  non-blocking) are required before any performance claim.
 
 Device-management audit events (`DEVICE_ENROLLED`, `DEVICE_REVOKED`,
 `APPROVAL_CAPABILITY_REVOKED`) are stored in `device_events`, not in the frozen
@@ -867,8 +867,8 @@ convergence/contraction is an operator check on bundle-derived artifacts (no
 client bundle-watermark report API exists in the frozen contract); production
 KMS/HSM automatic key swap remains an external operator follow-up (see
 `TODO.md`). T151 does not claim the contract performance baseline is met; §5
-rerun/cite and staged S2 50k acceptance (T160/T164) remain required before a
-performance claim.
+rerun/cite and staged S2 50k acceptance (profiles aligned by T160; staged
+acceptance T164) remain required before a performance claim.
 
 ## Tests
 

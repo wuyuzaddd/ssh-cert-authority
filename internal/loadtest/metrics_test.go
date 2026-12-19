@@ -197,7 +197,9 @@ func TestCollectorAggregatesAndSeparatesPhases(t *testing.T) {
 func basePassingMetrics() *RoundMetrics {
 	profile, _ := ProfileSpec("full")
 	c := NewCollector(profile)
+	c.RecordOffered(EndpointCreate, PhaseMeasure, 1000)
 	for i := 0; i < 1000; i++ {
+		c.RecordScheduled(EndpointCreate, PhaseMeasure)
 		c.Record(Observation{Endpoint: EndpointCreate, Phase: PhaseMeasure, Status: 202, Duration: 10 * time.Millisecond, Legal: true})
 	}
 	c.RecordAudit(AuditObservation{Phase: PhaseMeasure, SentEvents: 5000, Accepted: 5000, ReceiptOK: true})
@@ -278,7 +280,9 @@ func TestEvaluateFailsEachThresholdWithDiagnostics(t *testing.T) {
 func TestEvaluateSmokeDoesNotEnforceLatency(t *testing.T) {
 	profile, _ := ProfileSpec("smoke")
 	c := NewCollector(profile)
+	c.RecordOffered(EndpointCreate, PhaseMeasure, 10)
 	for i := 0; i < 10; i++ {
+		c.RecordScheduled(EndpointCreate, PhaseMeasure)
 		c.Record(Observation{Endpoint: EndpointCreate, Phase: PhaseMeasure, Status: 202, Duration: 2 * time.Second, Legal: true})
 	}
 	c.RecordAudit(AuditObservation{Phase: PhaseMeasure, SentEvents: 50, Accepted: 50, ReceiptOK: true})

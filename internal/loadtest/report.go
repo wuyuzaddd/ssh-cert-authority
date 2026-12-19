@@ -14,7 +14,13 @@ import (
 )
 
 const (
-	ReportSchemaVersion = "1.0"
+	// ReportSchemaVersion 1.1 is an additive schema revision over 1.0:
+	// request_flow, error_counts, latency_denominator, per-phase audit and
+	// resource accounting, raw CPU peaks, full-round RSS peak, resource
+	// sampling anomalies and sampling_anomalies fields were added without
+	// removing or renaming existing fields. Audit measurement assertions use
+	// measurement_accounting.
+	ReportSchemaVersion = "1.1"
 	TicketID            = "T154 / S13-9"
 )
 
@@ -372,12 +378,15 @@ func FormatSummary(report *Report) string {
 					m.Resources.Window.BudgetScope, m.Resources.Window.MeasureStartedAt.Format(time.RFC3339Nano),
 					m.Resources.Window.MeasureEndedAt.Format(time.RFC3339Nano), m.Resources.Window.MinCPUWindowSeconds)
 			}
+			if len(m.Resources.Anomalies) > 0 {
+				fmt.Fprintf(&b, "    sampling_anomalies=%v\n", m.Resources.Anomalies)
+			}
 			for _, c := range m.Resources.Components {
-				fmt.Fprintf(&b, "    %s measure_rss=%dB/%dB measure_cpu=%.2f/%.2f cores samples=%d/%d oom=%v restarted=%v\n",
-					c.Name, c.PeakRSSBytes, c.MaxRSSBytes, c.PeakCPUCores, c.MaxCPUCores, c.MeasurementSamples, c.Samples, c.OOM, c.Restarted)
+				fmt.Fprintf(&b, "    %s measure_rss=%dB/%dB full_round_peak_rss=%dB measure_cpu=%.2f raw_cpu=%.2f/%.2f cores samples=%d/%d oom=%v restarted=%v\n",
+					c.Name, c.PeakRSSBytes, c.MaxRSSBytes, c.FullRoundPeakRSSBytes, c.PeakCPUCores, c.RawPeakCPUCores, c.MaxCPUCores, c.MeasurementSamples, c.Samples, c.OOM, c.Restarted)
 				for _, phase := range []string{ResourcePhaseWarmup, ResourcePhasePostWindow, ResourcePhaseExport, ResourcePhaseCleanup} {
 					if p, ok := c.Phases[phase]; ok && p.Samples > 0 {
-						fmt.Fprintf(&b, "      %s samples=%d rss=%dB cpu=%.2f cores\n", phase, p.Samples, p.PeakRSSBytes, p.PeakCPUCores)
+						fmt.Fprintf(&b, "      %s samples=%d rss=%dB cpu=%.2f raw_cpu=%.2f cores\n", phase, p.Samples, p.PeakRSSBytes, p.PeakCPUCores, p.RawPeakCPUCores)
 					}
 				}
 			}

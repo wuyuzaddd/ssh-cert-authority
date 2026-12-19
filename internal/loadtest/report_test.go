@@ -128,6 +128,7 @@ func TestReportJSONIncludesFlowErrorsAuditPhasesAndResourceWindow(t *testing.T) 
 		t.Fatal(err)
 	}
 	var decoded struct {
+		SchemaVersion    string `json:"schema_version"`
 		BaselineContract string `json:"baseline_contract"`
 		Rounds           []struct {
 			Metrics struct {
@@ -146,6 +147,9 @@ func TestReportJSONIncludesFlowErrorsAuditPhasesAndResourceWindow(t *testing.T) 
 	}
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
+	}
+	if decoded.SchemaVersion != "1.1" {
+		t.Fatalf("report schema_version = %q, want 1.1 (additive T160 report schema)", decoded.SchemaVersion)
 	}
 	if decoded.Rounds[0].Metrics.RequestFlow == nil || len(decoded.Rounds[0].Metrics.RequestFlow) == 0 {
 		t.Fatalf("request_flow missing from report JSON: %s", raw)

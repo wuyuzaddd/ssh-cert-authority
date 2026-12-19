@@ -26,13 +26,14 @@ const (
 // request outcome is counted under exactly one class in
 // RoundMetrics.ErrorCounts and RoundMetrics.RequestFlow.
 const (
-	ErrorClassTimeout         = "timeout"
-	ErrorClassConnection      = "connection"
-	ErrorClassDispatchTimeout = "dispatch_timeout"
-	ErrorClassHTTPStatus      = "http_status"
-	ErrorClassAuditReceipt    = "audit_receipt"
-	ErrorClassValidation      = "validation"
-	ErrorClassHarness         = "harness_error"
+	ErrorClassTimeout          = "timeout"
+	ErrorClassConnection       = "connection"
+	ErrorClassDispatchTimeout  = "dispatch_timeout"
+	ErrorClassHTTPStatus       = "http_status"
+	ErrorClassAuditReceipt     = "audit_receipt"
+	ErrorClassValidation       = "validation"
+	ErrorClassHarness          = "harness_error"
+	ErrorClassContextCancelled = "context_cancelled"
 )
 
 var phaseOrder = []Phase{PhaseWarmup, PhaseMeasure, PhaseDrain}
@@ -185,6 +186,7 @@ type ETagChangeResult struct {
 type ResourceMetrics struct {
 	Passed     bool                `json:"passed"`
 	Window     *ResourceWindow     `json:"window,omitempty"`
+	Anomalies  []string            `json:"sampling_anomalies,omitempty"`
 	Violations []string            `json:"violations,omitempty"`
 	Components []ComponentResource `json:"components,omitempty"`
 	Storage    *StorageMetrics     `json:"storage,omitempty"`
@@ -195,17 +197,19 @@ type ResourceMetrics struct {
 // values used for budgets; Phases carries warmup/post_window/export_verify/
 // cleanup peaks separately.
 type ComponentResource struct {
-	Name               string                          `json:"name"`
-	PID                int                             `json:"pid,omitempty"`
-	PeakRSSBytes       uint64                          `json:"peak_rss_bytes"`
-	MaxRSSBytes        uint64                          `json:"max_rss_bytes"`
-	PeakCPUCores       float64                         `json:"peak_cpu_cores"`
-	MaxCPUCores        float64                         `json:"max_cpu_cores"`
-	OOM                bool                            `json:"oom"`
-	Restarted          bool                            `json:"restarted"`
-	Samples            int                             `json:"samples"`
-	MeasurementSamples int                             `json:"measurement_samples"`
-	Phases             map[string]PhaseResourceMetrics `json:"phases,omitempty"`
+	Name                  string                          `json:"name"`
+	PID                   int                             `json:"pid,omitempty"`
+	PeakRSSBytes          uint64                          `json:"peak_rss_bytes"`
+	MaxRSSBytes           uint64                          `json:"max_rss_bytes"`
+	PeakCPUCores          float64                         `json:"peak_cpu_cores"`
+	RawPeakCPUCores       float64                         `json:"raw_peak_cpu_cores"`
+	MaxCPUCores           float64                         `json:"max_cpu_cores"`
+	FullRoundPeakRSSBytes uint64                          `json:"full_round_peak_rss_bytes,omitempty"`
+	OOM                   bool                            `json:"oom"`
+	Restarted             bool                            `json:"restarted"`
+	Samples               int                             `json:"samples"`
+	MeasurementSamples    int                             `json:"measurement_samples"`
+	Phases                map[string]PhaseResourceMetrics `json:"phases,omitempty"`
 }
 
 // StorageMetrics records local disk usage during the run. Sampling errors and
@@ -267,6 +271,7 @@ type FlowCounts struct {
 	Phase              string  `json:"phase"`
 	Offered            int     `json:"offered"`
 	Scheduled          int     `json:"scheduled"`
+	Unscheduled        int     `json:"unscheduled"`
 	Sent               int     `json:"sent"`
 	Completed          int     `json:"completed"`
 	Legal              int     `json:"legal"`
@@ -351,6 +356,7 @@ type errorKey struct {
 type flowAccumulator struct {
 	offered         int
 	scheduled       int
+	unscheduled     int
 	sent            int
 	completed       int
 	legal           int
@@ -511,6 +517,23 @@ func (c *Collector) RecordScheduled(endpoint Endpoint, phase Phase) {
 	c.mu.Lock()
 	c.flowLocked(endpoint, phase).scheduled++
 	c.mu.Unlock()
+}
+
+// RecordUnscheduled records offered fixed-rate arrivals that were never
+// launched because the scheduler's context was canceled before their target
+// time. They are explicit failures/drops (not silently omitted), so
+// offered = scheduled + unscheduled and the round fails closed.
+func (c *Collector) RecordUnscheduled(endpoint Endpoint, phase Phase, count int) {
+	if count <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	flow := c.flowLocked(endpoint, phase)
+	flow.unscheduled += count
+	flow.dropped += count
+	flow.failed += count
+	c.errors[errorKey{endpoint: endpoint, phase: phase, errorClass: ErrorClassContextCancelled}] += count
 }
 
 // RecordDispatchLag records how long after its scheduled arrival a request
@@ -811,7 +834,7 @@ func (c *Collector) sortedFlowLocked() []FlowCounts {
 		}
 		out = append(out, FlowCounts{
 			Endpoint: string(key.endpoint), Phase: string(key.phase),
-			Offered: acc.offered, Scheduled: acc.scheduled, Sent: acc.sent,
+			Offered: acc.offered, Scheduled: acc.scheduled, Unscheduled: acc.unscheduled, Sent: acc.sent,
 			Completed: acc.completed, Legal: acc.legal, Failed: acc.failed,
 			Timeout: acc.timeout, DispatchTimeout: acc.dispatchTimeout, Dropped: acc.dropped,
 			DispatchLagSamples: acc.lagSamples, DispatchLagMaxMS: acc.lagMaxMS, DispatchLagAvgMS: avg,
@@ -1004,12 +1027,40 @@ func Evaluate(profile BenchmarkProfile, m *RoundMetrics) []Finding {
 	}
 	totalDispatchTimeouts := 0
 	totalDrops := 0
+	totalOffered := 0
+	totalScheduled := 0
+	totalUnscheduled := 0
+	totalCompleted := 0
 	for _, flow := range m.Flow {
 		totalDispatchTimeouts += flow.DispatchTimeout
 		totalDrops += flow.Dropped
+		totalOffered += flow.Offered
+		totalScheduled += flow.Scheduled
+		totalUnscheduled += flow.Unscheduled
+		totalCompleted += flow.Completed
+		if flow.Offered != flow.Scheduled+flow.Unscheduled {
+			add("SCHEDULER_ACCOUNTING", "flow %s [%s]: offered=%d != scheduled=%d + unscheduled=%d",
+				flow.Endpoint, flow.Phase, flow.Offered, flow.Scheduled, flow.Unscheduled)
+		}
+		if flow.Completed != flow.Sent+flow.DispatchTimeout {
+			add("SCHEDULER_ACCOUNTING", "flow %s [%s]: completed=%d != sent=%d + dispatch_timeout=%d",
+				flow.Endpoint, flow.Phase, flow.Completed, flow.Sent, flow.DispatchTimeout)
+		}
+		if flow.Offered != flow.Scheduled || flow.Unscheduled > 0 {
+			add("SCHEDULER_INCOMPLETE", "flow %s [%s]: offered=%d scheduled=%d unscheduled=%d (incomplete scheduling fails closed)",
+				flow.Endpoint, flow.Phase, flow.Offered, flow.Scheduled, flow.Unscheduled)
+		}
+	}
+	if len(m.Flow) > 0 {
+		if totalOffered != totalScheduled+totalUnscheduled {
+			add("SCHEDULER_ACCOUNTING", "total offered=%d != scheduled=%d + unscheduled=%d", totalOffered, totalScheduled, totalUnscheduled)
+		}
+		if totalScheduled != totalCompleted {
+			add("SCHEDULER_INCOMPLETE", "scheduled arrivals=%d != completed outcomes=%d (unfinished/dropped scheduling)", totalScheduled, totalCompleted)
+		}
 	}
 	if totalDrops > 0 {
-		add("SCHEDULER_DROP", "scheduler silently dropped %d requests, want 0", totalDrops)
+		add("SCHEDULER_DROP", "scheduler dropped %d offered requests, want 0", totalDrops)
 	}
 	if totalDispatchTimeouts > 0 {
 		add("DISPATCH_TIMEOUT", "scheduler dispatch_timeout = %d requests (capacity exhausted before request deadline), want 0", totalDispatchTimeouts)
@@ -1074,6 +1125,9 @@ func Evaluate(profile BenchmarkProfile, m *RoundMetrics) []Finding {
 		} else if !m.Resources.Passed {
 			add("RESOURCE_BUDGET", "resource budget exceeded: %v", m.Resources.Violations)
 		}
+	}
+	if m.Resources != nil && len(m.Resources.Anomalies) > 0 {
+		add("RESOURCE_SAMPLING_ANOMALY", "resource sampling anomalies: %v", m.Resources.Anomalies)
 	}
 	if th.RequireClean {
 		if m.Cleanup == nil {

@@ -166,17 +166,28 @@ and post-window unexpected 5xx responses still fail the round.
   measurement integrity. Warmup and post-window events accepted by the server
   are still chain/export verified as part of the WORM stream.
 - **Resource sampling:** CPU/RSS counter reads are timestamped at their
-  read-instant midpoint; CPU peaks use cumulative rotations over ≥1 s rolling
-  windows and are clamped to the detected process affinity/cgroup CPU cap, so
-  timer catch-up or a stalled sampler cannot produce physically impossible
-  peaks. `resources.window` states the measurement window scope
+  read-instant midpoint; raw CPU peaks (`raw_peak_cpu_cores`) use cumulative
+  counters over ≥1 s rolling windows and are never clamped to a budget or
+  cgroup CFS quota. The display `peak_cpu_cores` is clamped only to the true
+  physical process affinity/online CPU cap; a raw value above that cap is
+  recorded in `resources.sampling_anomalies` and fails with
+  `RESOURCE_SAMPLING_ANOMALY`, while budget evaluation always uses the raw
+  value (so raw 4.2 cores against a 4-core budget fails even if display is
+  clamped to 4.0). Cgroup RSS samples use `memory.current` for each sample and
+  phase; kernel cumulative `memory.peak` is tracked separately as
+  `full_round_peak_rss_bytes` for full-round context only and never leaks
+  warmup/previous-round/export peaks into measurement or phase peaks.
+  `resources.window` states the measurement window scope
   (`warmup end → measure end`); each component's `peak_rss_bytes`/
-  `peak_cpu_cores`/`measurement_samples` are the measurement-window values
-  used for §1.2 budgets, while `phases.{warmup,post_window,export_verify,cleanup}`
-  are reported separately (not used for component RSS/CPU budget failures).
-  OOM/restart flags and storage budgets (sampled by a separate goroutine over
-  the full round, including the storage `docker exec du` probe decoupled from
-  the CPU/RSS loop) remain fail-closed.
+  `raw_peak_cpu_cores`/`peak_cpu_cores`/`measurement_samples` are the
+  measurement-window values used for §1.2 budgets, while
+  `phases.{warmup,post_window,export_verify,cleanup}` are reported separately
+  (not used for component RSS/CPU budget failures). OOM/restart flags and
+  storage budgets (sampled by a separate goroutine over the full round,
+  including the storage `docker exec du` probe decoupled from the CPU/RSS
+  loop) remain fail-closed. Report JSON schema is **1.1** (additive over 1.0;
+  new flow/error/phase/anomaly/raw-peak fields are added without breaking
+  existing fields).
 
 Assertions implement §4 of the baseline for every staged profile and `ci`
 (`full` is the same §4 non-blocking legacy stretch): zero unexpected 5xx,
@@ -419,8 +430,13 @@ changing server/API/wire/contract semantics:
   `dispatch_timeout` (fail-closed finding, per-endpoint/phase/class count)
   instead of the old silent `scheduler_queue_full` drop when genuine capacity
   is exhausted past the request deadline; offered/scheduled/sent/completed/
-  failed/timeout/dispatch_timeout/dropped=0 and dispatch-lag diagnostics are in
-  `request_flow`.
+  failed/timeout/dispatch_timeout/dropped and dispatch-lag diagnostics are in
+  `request_flow`. A canceled scheduler before the window closes records all
+  remaining offered arrivals as `unscheduled`/`dropped`/failed with
+  `context_cancelled` error counts, returns the cancellation error, and fails
+  the round with `CONTEXT_CANCELLED`/`SCHEDULER_INCOMPLETE`; `Evaluate` asserts
+  `offered == scheduled + unscheduled`, per-row `completed == sent +
+  dispatch_timeout`, and total `scheduled == completed`.
 - **Reporting/audit:** endpoint×phase×error-class counts and bounded
   per-endpoint+phase failure samples are in report JSON; latency denominator is
   documented; warmup and post-window audit receipt accounting is separate from
@@ -717,8 +733,9 @@ the pre-T160 CI profile were rerun on `/data` at commit
 - `smoke`: 750/750 legal, 0 5xx, interactive p50/p95/p99 1.55/48.06/59.22 ms,
   audit p95/p99 21.10/22.67 ms, audit 2,000/2,000 accepted/export verified,
   resources/cleanup PASS.
-- `ci` (pre-T160 profile set; contract-v1.5.2 staged CI 50k/batch 500 alignment
-  is pending T160): 29,999 requests / 29,999 legal, 0 5xx, 249.99 req/s
+- `ci` (historical pre-T160 profile set at that commit; T160 has since aligned
+  `ci` to the contract-v1.5.2 50k/batch-500 profile, so this is not a 50k
+  profile or staged-capacity pass): 29,999 requests / 29,999 legal, 0 5xx, 249.99 req/s
   (target ≥247.50), audit 187,500 accepted unique verified (1,250.00 events/s),
   interactive p50/p95/p99 14.62/226.41/445.94 ms, audit p95/p99 326.99/533.04
   ms, ETag 304/200 8197/8197 and 4870/4870 with bundle-1→bundle-2 change PASS,

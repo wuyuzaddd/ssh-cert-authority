@@ -847,6 +847,18 @@ func (e *roundEngine) runWorkload(ctx context.Context) (float64, float64, error)
 
 	var schedulerWG sync.WaitGroup
 	var arrivalWG sync.WaitGroup
+	var schedMu sync.Mutex
+	var schedErr error
+	noteSchedErr := func(err error) {
+		if err == nil {
+			return
+		}
+		schedMu.Lock()
+		if schedErr == nil {
+			schedErr = err
+		}
+		schedMu.Unlock()
+	}
 	for _, endpoint := range Endpoints {
 		rate := rates[endpoint]
 		if rate <= 0 {
@@ -864,13 +876,24 @@ func (e *roundEngine) runWorkload(ctx context.Context) (float64, float64, error)
 		schedulerWG.Add(1)
 		go func(endpoint Endpoint, rate float64, warmupCount, measureCount int, sem chan struct{}) {
 			defer schedulerWG.Done()
+			incomplete := func(phase Phase, remaining, total int, err error) {
+				if err == nil {
+					err = context.Canceled
+				}
+				message := fmt.Sprintf("scheduler incomplete for %s [%s]: %d of %d arrivals unscheduled: %v", endpoint, phase, remaining, total, err)
+				e.collector.RecordUnscheduled(endpoint, phase, remaining)
+				e.collector.AddDiagnostic("%s", message)
+				noteSchedErr(fmt.Errorf("%s: %w", message, err))
+			}
 			schedulePhase := func(count int, start time.Time, phase Phase) bool {
 				for i := 0; i < count; i++ {
 					target := start.Add(time.Duration(float64(i) / rate * float64(time.Second)))
 					if !waitUntil(runCtx, target) {
+						incomplete(phase, count-i, count, runCtx.Err())
 						return false
 					}
-					if runCtx.Err() != nil {
+					if err := runCtx.Err(); err != nil {
+						incomplete(phase, count-i, count, err)
 						return false
 					}
 					e.collector.RecordScheduled(endpoint, phase)
@@ -886,9 +909,14 @@ func (e *roundEngine) runWorkload(ctx context.Context) (float64, float64, error)
 				return true
 			}
 			if !schedulePhase(warmupCount, t0, PhaseWarmup) {
+				if measureCount > 0 {
+					incomplete(PhaseMeasure, measureCount, measureCount, runCtx.Err())
+				}
 				return
 			}
-			schedulePhase(measureCount, warmupEnd, PhaseMeasure)
+			if !schedulePhase(measureCount, warmupEnd, PhaseMeasure) {
+				return
+			}
 		}(endpoint, rate, warmupCount, measureCount, sem)
 	}
 	// Schedulers finish dispatching at the end of the nominal measured window.
@@ -896,6 +924,12 @@ func (e *roundEngine) runWorkload(ctx context.Context) (float64, float64, error)
 	// of the scheduled window end and the actual scheduler completion, so a
 	// delayed dispatch cannot shrink the throughput denominator.
 	schedulerWG.Wait()
+	if err := ctx.Err(); err != nil {
+		noteSchedErr(fmt.Errorf("workload context canceled: %w", err))
+	}
+	if schedErr != nil {
+		e.collector.AddDiagnostic("workload scheduling incomplete: %v", schedErr)
+	}
 	schedulerDone := time.Now().UTC()
 	actualWindowEnd := windowEnd
 	if schedulerDone.After(actualWindowEnd) {
@@ -927,7 +961,7 @@ func (e *roundEngine) runWorkload(ctx context.Context) (float64, float64, error)
 	if schedulerDone.After(windowEnd) {
 		e.collector.AddDiagnostic("fixed-rate scheduler finished %.3fs after the measurement window", schedulerDone.Sub(windowEnd).Seconds())
 	}
-	return actualSeconds, wallSeconds, nil
+	return actualSeconds, wallSeconds, schedErr
 }
 
 func maxInt(a, b int) int {

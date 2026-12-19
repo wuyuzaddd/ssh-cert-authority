@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -571,5 +572,260 @@ func TestResourceSamplerBlockingStorageProbeDoesNotStallMonitorSampling(t *testi
 	}
 	if !metrics.Passed {
 		t.Fatalf("sampler violations = %v", metrics.Violations)
+	}
+}
+
+func writeFakeCgroup(t *testing.T, dir string, usageUsec, memCurrent, memPeak uint64) {
+	t.Helper()
+	files := map[string]string{
+		"cpu.stat":       "usage_usec " + strconv.FormatUint(usageUsec, 10) + "\n",
+		"cpu.max":        "max 100000\n",
+		"memory.current": strconv.FormatUint(memCurrent, 10) + "\n",
+		"memory.peak":    strconv.FormatUint(memPeak, 10) + "\n",
+		"memory.events":  "oom_kill 0\n",
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestCgroupMemoryCurrentPerPhaseAndPeakTrackedSeparately(t *testing.T) {
+	profile, _ := ProfileSpec("smoke")
+	profile.Budgets.HarnessRSSBytes = 512 << 20
+	dir := t.TempDir()
+	sampler := NewResourceSampler(profile, []ComponentSpec{
+		{Name: "postgres", Self: true},
+		{Name: "ca", Self: true},
+		{Name: "mocks", Self: true},
+		{Name: "harness", Self: true},
+	}, StorageConfig{})
+	var harness *componentMonitor
+	now := time.Now()
+	for _, monitor := range sampler.monitors {
+		if monitor.name == "harness" {
+			harness = monitor
+		} else {
+			monitor.samples = append(monitor.samples, resourceSample{
+				at: now.Add(120 * time.Millisecond), phase: ResourcePhaseMeasure, cpu: 0, mode: "proc_ns", rss: 1 << 20,
+			})
+		}
+	}
+	harness.cgroupPath = dir
+	sampler.mu.Lock()
+	sampler.measureStart = now.Add(80 * time.Millisecond)
+	sampler.measureEnd = now.Add(180 * time.Millisecond)
+	sampler.storageMetrics = StorageMetrics{FreeBytes: 10 << 30, FreeBytesValid: true}
+	sampler.mu.Unlock()
+
+	const (
+		warmupRSS  = uint64(700 << 20)
+		measureRSS = uint64(200 << 20)
+		exportRSS  = uint64(900 << 20)
+		cleanupRSS = uint64(950 << 20)
+		kernelPeak = uint64(1300 << 20)
+	)
+	// memory.peak is cumulative since container creation and far above every
+	// phase memory.current; it must not leak into any phase RSS peak.
+	writeFakeCgroup(t, dir, 1_000_000, warmupRSS, kernelPeak)
+	sampler.sampleMonitor(harness) // warmup (before measureStart)
+	time.Sleep(100 * time.Millisecond)
+	writeFakeCgroup(t, dir, 2_000_000, measureRSS, kernelPeak)
+	sampler.sampleMonitor(harness) // measurement window
+	sampler.SetPhase(ResourcePhaseExport)
+	writeFakeCgroup(t, dir, 3_000_000, exportRSS, kernelPeak)
+	sampler.sampleMonitor(harness)
+	sampler.SetPhase(ResourcePhaseCleanup)
+	writeFakeCgroup(t, dir, 4_000_000, cleanupRSS, kernelPeak)
+	sampler.sampleMonitor(harness)
+
+	metrics := sampler.result()
+	var got *ComponentResource
+	for i := range metrics.Components {
+		if metrics.Components[i].Name == "harness" {
+			got = &metrics.Components[i]
+		}
+	}
+	if got == nil {
+		t.Fatal("harness component missing")
+	}
+	if got.PeakRSSBytes != measureRSS {
+		t.Fatalf("measurement-window RSS peak = %d, want memory.current %d (kernel memory.peak %d must not leak)", got.PeakRSSBytes, measureRSS, kernelPeak)
+	}
+	if got.FullRoundPeakRSSBytes != kernelPeak {
+		t.Fatalf("full-round peak RSS = %d, want separate memory.peak %d", got.FullRoundPeakRSSBytes, kernelPeak)
+	}
+	wantPhase := map[string]uint64{
+		ResourcePhaseWarmup:  warmupRSS,
+		ResourcePhaseMeasure: measureRSS,
+		ResourcePhaseExport:  exportRSS,
+		ResourcePhaseCleanup: cleanupRSS,
+	}
+	for phase, want := range wantPhase {
+		pr, ok := got.Phases[phase]
+		if !ok || pr.PeakRSSBytes != want {
+			t.Errorf("phase %s peak RSS = %+v, want memory.current %d", phase, pr, want)
+		}
+	}
+	if !metrics.Passed {
+		t.Fatalf("measurement-window RSS budget incorrectly affected by warmup/export/cleanup peaks: %v", metrics.Violations)
+	}
+
+	// Measurement-window memory.current above the budget must fail even when
+	// memory.peak and other phases are different.
+	profile2, _ := ProfileSpec("smoke")
+	profile2.Budgets.HarnessRSSBytes = 512 << 20
+	dir2 := t.TempDir()
+	sampler2 := NewResourceSampler(profile2, []ComponentSpec{
+		{Name: "postgres", Self: true}, {Name: "ca", Self: true},
+		{Name: "mocks", Self: true}, {Name: "harness", Self: true},
+	}, StorageConfig{})
+	var harness2 *componentMonitor
+	now2 := time.Now()
+	for _, monitor := range sampler2.monitors {
+		if monitor.name == "harness" {
+			harness2 = monitor
+		} else {
+			monitor.samples = append(monitor.samples, resourceSample{
+				at: now2, phase: ResourcePhaseMeasure, cpu: 0, mode: "proc_ns", rss: 1 << 20,
+			})
+		}
+	}
+	harness2.cgroupPath = dir2
+	sampler2.mu.Lock()
+	sampler2.measureStart = now2.Add(-time.Second)
+	sampler2.measureEnd = now2.Add(time.Hour)
+	sampler2.storageMetrics = StorageMetrics{FreeBytes: 10 << 30, FreeBytesValid: true}
+	sampler2.mu.Unlock()
+	writeFakeCgroup(t, dir2, 1_000_000, 600<<20, 1<<30)
+	sampler2.sampleMonitor(harness2)
+	metrics2 := sampler2.result()
+	if metrics2.Passed {
+		t.Fatalf("measurement-window memory.current over 512MiB budget passed: %+v", metrics2)
+	}
+	found := false
+	for _, v := range metrics2.Violations {
+		if strings.Contains(v, "measurement-window peak RSS") && strings.Contains(v, "harness") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing measurement-window RSS budget violation: %v", metrics2.Violations)
+	}
+}
+
+func TestRawCPUPreservedBudgetAndPhysicalCapAnomaly(t *testing.T) {
+	t0 := time.Unix(0, 0)
+	spike := []resourceSample{
+		{at: t0, cpu: 0, mode: "proc_ns"},
+		{at: t0.Add(time.Second), cpu: 10_000_000_000, mode: "proc_ns"},
+	}
+	raw := computeRawPeakCPU(spike, time.Second)
+	if raw != 10 {
+		t.Fatalf("computeRawPeakCPU = %v, want unclamped 10 cores", raw)
+	}
+	display, anomaly := clampPeakCPU(raw, 4)
+	if display != 4 || !anomaly {
+		t.Fatalf("clampPeakCPU(10, 4) = %v/%v, want 4/true", display, anomaly)
+	}
+	if got := computePeakCPU(spike, time.Second, 4); got != 4 {
+		t.Fatalf("display computePeakCPU = %v, want clamped 4", got)
+	}
+
+	profile, _ := ProfileSpec("full")
+	profile.Budgets.HarnessCPUCores = 4
+	profiles := []string{"postgres", "ca", "mocks", "harness"}
+	newMetrics := func(harnessRaw, harnessDisplay float64) *ResourceMetrics {
+		res := &ResourceMetrics{}
+		for _, name := range profiles {
+			comp := ComponentResource{
+				Name: name, PeakRSSBytes: 1 << 20, MaxRSSBytes: 1 << 30,
+				PeakCPUCores: 0.5, RawPeakCPUCores: 0.5, MaxCPUCores: 2,
+			}
+			if name == "harness" {
+				comp.PeakCPUCores = harnessDisplay
+				comp.RawPeakCPUCores = harnessRaw
+				comp.MaxCPUCores = 4
+			}
+			res.Components = append(res.Components, comp)
+		}
+		res.Storage = &StorageMetrics{FreeBytes: 10 << 30, FreeBytesValid: true}
+		return res
+	}
+
+	// Raw 4.2 with physical cap 4 and budget 4: display may be clamped to the
+	// physical affinity cap, but raw must remain visible and fail the budget.
+	res := newMetrics(4.2, 4.0)
+	EvaluateResourceBudgets(profile, res)
+	if res.Passed {
+		t.Fatalf("raw 4.2 CPU over budget 4 passed after display clamp: %+v", res.Violations)
+	}
+	joined := strings.Join(res.Violations, "; ")
+	if !strings.Contains(joined, "raw peak CPU 4.200") {
+		t.Fatalf("violations %q missing raw peak CPU budget failure", joined)
+	}
+
+	// Raw below physical cap but over budget must also fail on raw value.
+	res2 := newMetrics(2.5, 2.5)
+	res2.Components[3].MaxCPUCores = 2
+	EvaluateResourceBudgets(profile, res2)
+	if res2.Passed || !strings.Contains(strings.Join(res2.Violations, ";"), "raw peak CPU 2.500") {
+		t.Fatalf("raw 2.5 over budget 2 did not fail: %+v", res2)
+	}
+
+	// Sampler keeps both raw and display values and records an explicit
+	// sampling anomaly when raw exceeds the detected affinity/online cap.
+	profile3, _ := ProfileSpec("smoke")
+	profile3.Budgets.HarnessCPUCores = 4
+	sampler := NewResourceSampler(profile3, []ComponentSpec{
+		{Name: "postgres", Self: true}, {Name: "ca", Self: true},
+		{Name: "mocks", Self: true}, {Name: "harness", Self: true},
+	}, StorageConfig{})
+	now := time.Now()
+	for _, monitor := range sampler.monitors {
+		monitor.physicalCap = 4
+		if monitor.name == "harness" {
+			monitor.maxCPU = 4
+			monitor.samples = append(monitor.samples,
+				resourceSample{at: now, phase: ResourcePhaseMeasure, cpu: 0, mode: "proc_ns", rss: 1 << 20},
+				resourceSample{at: now.Add(time.Second), phase: ResourcePhaseMeasure, cpu: 4_200_000_000, mode: "proc_ns", rss: 1 << 20},
+			)
+		} else {
+			monitor.samples = append(monitor.samples,
+				resourceSample{at: now, phase: ResourcePhaseMeasure, cpu: 0, mode: "proc_ns", rss: 1 << 20},
+				resourceSample{at: now.Add(time.Second), phase: ResourcePhaseMeasure, cpu: 1_000_000_000, mode: "proc_ns", rss: 1 << 20},
+			)
+		}
+	}
+	sampler.mu.Lock()
+	sampler.measureStart = now.Add(-time.Second)
+	sampler.measureEnd = now.Add(time.Hour)
+	sampler.storageMetrics = StorageMetrics{FreeBytes: 10 << 30, FreeBytesValid: true}
+	sampler.mu.Unlock()
+	metrics := sampler.result()
+	var harness *ComponentResource
+	for i := range metrics.Components {
+		if metrics.Components[i].Name == "harness" {
+			harness = &metrics.Components[i]
+		}
+	}
+	if harness == nil || harness.RawPeakCPUCores != 4.2 || harness.PeakCPUCores != 4 {
+		t.Fatalf("sampler raw/display CPU = %+v, want raw 4.2 display 4", harness)
+	}
+	if len(metrics.Anomalies) == 0 || metrics.Passed {
+		t.Fatalf("raw > physical cap not flagged/failed: anomalies=%v violations=%v passed=%v", metrics.Anomalies, metrics.Violations, metrics.Passed)
+	}
+	// Evaluate exposes a dedicated anomaly finding.
+	m := basePassingMetrics()
+	m.Resources = metrics
+	foundAnomaly := false
+	for _, f := range Evaluate(profile, m) {
+		if f.Code == "RESOURCE_SAMPLING_ANOMALY" {
+			foundAnomaly = true
+		}
+	}
+	if !foundAnomaly {
+		t.Fatalf("Evaluate missing RESOURCE_SAMPLING_ANOMALY: %+v", Evaluate(profile, m))
 	}
 }

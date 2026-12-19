@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -310,7 +311,11 @@ func runOneRound(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile, ds 
 
 	findings := Evaluate(spec, metrics)
 	if runErr != nil {
-		findings = append(findings, Finding{Code: "RUN_HARNESS_ERROR", Message: runErr.Error()})
+		code := "SCHEDULER_INCOMPLETE"
+		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+			code = "CONTEXT_CANCELLED"
+		}
+		findings = append(findings, Finding{Code: code, Message: runErr.Error()})
 	}
 	if len(cleanup.Errors) > 0 {
 		// Evaluate already includes CLEANUP when the profile requires cleanup;

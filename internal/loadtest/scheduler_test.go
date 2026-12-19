@@ -200,3 +200,71 @@ func TestSchedulerCapacityExhaustionRecordsExplicitDispatchTimeout(t *testing.T)
 		t.Fatalf("Evaluate did not fail exhausted capacity with DISPATCH_TIMEOUT: %+v", Evaluate(spec, m))
 	}
 }
+
+func TestSchedulerCancellationBeforeWindowEndFailsClosedAndReconciles(t *testing.T) {
+	spec := schedulerTestSpec(200 * time.Millisecond)
+	spec.Warmup = 0
+	spec.Duration = 400 * time.Millisecond
+	spec.HTTPRate = 200
+	ctx, cancel := context.WithCancel(context.Background())
+	engine := newSchedulerTestEngine(spec, func(_ context.Context, endpoint Endpoint, phase Phase) Observation {
+		return Observation{Endpoint: endpoint, Phase: phase, Status: 202, Duration: time.Millisecond, Legal: true}
+	})
+	// runWorkload schedules from t0=now+100ms; cancel ~50ms before the
+	// measurement window closes so the last arrivals are never launched.
+	go func() {
+		time.Sleep(100*time.Millisecond + 350*time.Millisecond)
+		cancel()
+	}()
+	actual, _, err := engine.runWorkload(ctx)
+	if err == nil {
+		t.Fatal("canceled scheduling returned nil error (fail-open)")
+	}
+	if !strings.Contains(err.Error(), "scheduler incomplete") && !strings.Contains(err.Error(), "context canceled") {
+		t.Fatalf("scheduler error = %v, want incomplete/context cancellation", err)
+	}
+	m := engine.collector.Metrics(actual)
+	var createMeasure *FlowCounts
+	for i := range m.Flow {
+		if m.Flow[i].Endpoint == string(EndpointCreate) && m.Flow[i].Phase == string(PhaseMeasure) {
+			createMeasure = &m.Flow[i]
+		}
+	}
+	if createMeasure == nil {
+		t.Fatalf("create measure flow row missing: %+v", m.Flow)
+	}
+	if createMeasure.Offered != 80 {
+		t.Fatalf("offered = %d, want 80 fixed-rate arrivals", createMeasure.Offered)
+	}
+	if createMeasure.Unscheduled <= 0 || createMeasure.Scheduled >= createMeasure.Offered {
+		t.Fatalf("canceled scheduler accounting = %+v, want unscheduled>0 and scheduled<offered", *createMeasure)
+	}
+	if createMeasure.Dropped != createMeasure.Unscheduled {
+		t.Fatalf("dropped %d != unscheduled %d", createMeasure.Dropped, createMeasure.Unscheduled)
+	}
+	if createMeasure.Offered != createMeasure.Scheduled+createMeasure.Unscheduled {
+		t.Fatalf("offered %d != scheduled %d + unscheduled %d", createMeasure.Offered, createMeasure.Scheduled, createMeasure.Unscheduled)
+	}
+	if createMeasure.Completed != createMeasure.Sent+createMeasure.DispatchTimeout {
+		t.Fatalf("completed %d != sent %d + dispatch_timeout %d", createMeasure.Completed, createMeasure.Sent, createMeasure.DispatchTimeout)
+	}
+	var contextCancelled int
+	for _, ec := range m.ErrorCounts {
+		if ec.Endpoint == string(EndpointCreate) && ec.Phase == string(PhaseMeasure) && ec.ErrorClass == ErrorClassContextCancelled {
+			contextCancelled += ec.Count
+		}
+	}
+	if contextCancelled != createMeasure.Unscheduled {
+		t.Fatalf("context_cancelled errors = %d, want unscheduled %d", contextCancelled, createMeasure.Unscheduled)
+	}
+	findings := Evaluate(spec, m)
+	codes := map[string]bool{}
+	for _, f := range findings {
+		codes[f.Code] = true
+	}
+	for _, want := range []string{"SCHEDULER_INCOMPLETE", "SCHEDULER_DROP"} {
+		if !codes[want] {
+			t.Fatalf("canceled scheduling findings %+v missing %s", findings, want)
+		}
+	}
+}

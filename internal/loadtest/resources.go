@@ -83,9 +83,10 @@ const (
 
 // PhaseResourceMetrics records sampled peaks in one resource phase.
 type PhaseResourceMetrics struct {
-	Samples      int     `json:"samples"`
-	PeakRSSBytes uint64  `json:"peak_rss_bytes"`
-	PeakCPUCores float64 `json:"peak_cpu_cores"`
+	Samples         int     `json:"samples"`
+	PeakRSSBytes    uint64  `json:"peak_rss_bytes"`
+	PeakCPUCores    float64 `json:"peak_cpu_cores"`
+	RawPeakCPUCores float64 `json:"raw_peak_cpu_cores"`
 }
 
 // ResourceWindow records which wall-clock window governs the component
@@ -109,17 +110,18 @@ type resourceSample struct {
 }
 
 type componentMonitor struct {
-	name         string
-	spec         ComponentSpec
-	maxCPU       float64
-	maxRSS       uint64
-	cgroupPath   string
-	cgroupOOM0   uint64
-	oom          bool
-	restarted    bool
-	totalSamples int
-	physicalCap  float64
-	samples      []resourceSample
+	name             string
+	spec             ComponentSpec
+	maxCPU           float64
+	maxRSS           uint64
+	cgroupPath       string
+	cgroupOOM0       uint64
+	cgroupMemoryPeak uint64
+	oom              bool
+	restarted        bool
+	totalSamples     int
+	physicalCap      float64
+	samples          []resourceSample
 }
 
 // ResourceSampler samples /proc (or a Docker cgroup for containerized
@@ -310,10 +312,15 @@ func (s *ResourceSampler) result() *ResourceMetrics {
 	metrics.Window = window
 
 	s.mu.Lock()
+	var anomalies []string
 	for _, monitor := range s.monitors {
 		phases := make(map[string]PhaseResourceMetrics)
 		cpuSamples := make(map[string][]resourceSample)
+		var fullRoundPeakRSS uint64
 		for _, sample := range monitor.samples {
+			if sample.rss > fullRoundPeakRSS {
+				fullRoundPeakRSS = sample.rss
+			}
 			phase := sample.phase
 			if start.IsZero() || end.IsZero() {
 				if phase != ResourcePhaseExport && phase != ResourcePhaseCleanup {
@@ -350,26 +357,39 @@ func (s *ResourceSampler) result() *ResourceMetrics {
 		}
 		for phase, list := range cpuSamples {
 			pr := phases[phase]
-			pr.PeakCPUCores = computePeakCPU(list, resourceMinCPUWindow, monitor.physicalCap)
+			raw := computeRawPeakCPU(list, resourceMinCPUWindow)
+			display, anomaly := clampPeakCPU(raw, monitor.physicalCap)
+			pr.RawPeakCPUCores = raw
+			pr.PeakCPUCores = display
 			phases[phase] = pr
+			if anomaly {
+				anomalies = append(anomalies, fmt.Sprintf("%s phase %s raw CPU %.3f cores exceeds physical affinity/online cap %.3f cores (clamped display %.3f; budget evaluation uses raw)",
+					monitor.name, phase, raw, monitor.physicalCap, display))
+			}
+		}
+		if monitor.cgroupMemoryPeak > fullRoundPeakRSS {
+			fullRoundPeakRSS = monitor.cgroupMemoryPeak
 		}
 		measure := phases[ResourcePhaseMeasure]
 		metrics.Components = append(metrics.Components, ComponentResource{
-			Name:               monitor.name,
-			PeakRSSBytes:       measure.PeakRSSBytes,
-			MaxRSSBytes:        monitor.maxRSS,
-			PeakCPUCores:       measure.PeakCPUCores,
-			MaxCPUCores:        monitor.maxCPU,
-			OOM:                monitor.oom,
-			Restarted:          monitor.restarted,
-			Samples:            len(monitor.samples),
-			MeasurementSamples: measure.Samples,
-			Phases:             phases,
+			Name:                  monitor.name,
+			PeakRSSBytes:          measure.PeakRSSBytes,
+			MaxRSSBytes:           monitor.maxRSS,
+			PeakCPUCores:          measure.PeakCPUCores,
+			RawPeakCPUCores:       measure.RawPeakCPUCores,
+			MaxCPUCores:           monitor.maxCPU,
+			FullRoundPeakRSSBytes: fullRoundPeakRSS,
+			OOM:                   monitor.oom,
+			Restarted:             monitor.restarted,
+			Samples:               len(monitor.samples),
+			MeasurementSamples:    measure.Samples,
+			Phases:                phases,
 		})
 	}
 	storage := s.storageMetrics
 	storage.Errors = append([]string(nil), s.storageErrors...)
 	metrics.Storage = &storage
+	metrics.Anomalies = anomalies
 	s.mu.Unlock()
 	EvaluateResourceBudgets(s.profile, metrics)
 	return metrics
@@ -395,9 +415,18 @@ func EvaluateResourceBudgets(profile BenchmarkProfile, metrics *ResourceMetrics)
 		if component.MaxRSSBytes > 0 && component.PeakRSSBytes > component.MaxRSSBytes {
 			violations = append(violations, fmt.Sprintf("%s measurement-window peak RSS %d bytes exceeds budget %d bytes", component.Name, component.PeakRSSBytes, component.MaxRSSBytes))
 		}
-		if component.MaxCPUCores > 0 && component.PeakCPUCores > component.MaxCPUCores+0.001 {
-			violations = append(violations, fmt.Sprintf("%s measurement-window peak CPU %.3f cores exceeds budget %.3f", component.Name, component.PeakCPUCores, component.MaxCPUCores))
+		rawCPU := component.RawPeakCPUCores
+		if rawCPU == 0 {
+			// Backward-compatible for manually constructed metrics/tests that do
+			// not populate the raw field.
+			rawCPU = component.PeakCPUCores
 		}
+		if component.MaxCPUCores > 0 && rawCPU > component.MaxCPUCores+0.001 {
+			violations = append(violations, fmt.Sprintf("%s measurement-window raw peak CPU %.3f cores exceeds budget %.3f", component.Name, rawCPU, component.MaxCPUCores))
+		}
+	}
+	if len(metrics.Anomalies) > 0 {
+		violations = append(violations, fmt.Sprintf("RESOURCE_SAMPLING_ANOMALY: %s", strings.Join(metrics.Anomalies, "; ")))
 	}
 	for _, name := range []string{"postgres", "ca", "mocks", "harness"} {
 		if _, ok := present[name]; !ok {
@@ -638,13 +667,12 @@ func cpuUnitsPerSecond(mode string) float64 {
 	}
 }
 
-// computePeakCPU derives a CPU peak from cumulative counter samples using
-// only intervals at least minWindow long. Consecutive short intervals (ticker
-// catch-up, a stalled sampler, or CPU read timestamping jitter) can therefore
-// never produce a physically impossible peak; the true rate is accumulated
-// over the anchored long window. The result is clamped to the component's
-// detected affinity/cgroup physical cap when known.
-func computePeakCPU(samples []resourceSample, minWindow time.Duration, capCores float64) float64 {
+// computeRawPeakCPU derives the raw CPU peak from cumulative counter samples
+// using only intervals at least minWindow long. Consecutive short intervals
+// (ticker catch-up, a stalled sampler, or CPU read timestamping jitter) can
+// therefore never produce a physically impossible peak. No capability or
+// quota clamping is applied here: budget evaluation must see the raw value.
+func computeRawPeakCPU(samples []resourceSample, minWindow time.Duration) float64 {
 	if len(samples) < 2 {
 		return 0
 	}
@@ -675,13 +703,32 @@ func computePeakCPU(samples []resourceSample, minWindow time.Duration, capCores 
 			}
 		}
 	}
-	if capCores > 0 && best > capCores {
-		best = capCores
-	}
 	if best < 0 {
 		best = 0
 	}
 	return best
+}
+
+// clampPeakCPU clamps only the display value to the true physical process
+// affinity/online CPU cap (never to a cgroup CFS quota that can be exceeded
+// over sub-second windows). If the raw value exceeds the physical cap it is
+// reported as a sampling anomaly instead of silently disappearing; raw peak
+// remains authoritative for budget evaluation.
+func clampPeakCPU(raw, physicalCap float64) (display float64, anomaly bool) {
+	if raw < 0 {
+		raw = 0
+	}
+	if physicalCap > 0 && raw > physicalCap {
+		return physicalCap, true
+	}
+	return raw, false
+}
+
+// computePeakCPU returns the display CPU peak (raw clamped only to the true
+// physical affinity/online cap). Budget evaluation uses RawPeakCPUCores.
+func computePeakCPU(samples []resourceSample, minWindow time.Duration, physicalCap float64) float64 {
+	display, _ := clampPeakCPU(computeRawPeakCPU(samples, minWindow), physicalCap)
+	return display
 }
 
 func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss uint64, oom bool, restarted bool, physicalCap float64, readAt time.Time) {
@@ -715,10 +762,14 @@ func sampleComponent(monitor *componentMonitor) (mode string, cpu uint64, rss ui
 		after := time.Now()
 		if ok {
 			readAt = before.Add(after.Sub(before) / 2)
-			if quotaCap := readCgroupCPUQuota(monitor.cgroupPath); quotaCap > 0 && (physicalCap <= 0 || quotaCap < physicalCap) {
-				physicalCap = quotaCap
-			}
+			// Cgroup CFS quota is intentionally NOT used as a clamp for a
+			// >=1s rolling window: quota throttles can make a short anomalous
+			// sample exceed the quota and must surface as a raw budget failure
+			// or RESOURCE_SAMPLING_ANOMALY rather than being hidden.
 			mem := readCgroupMemory(monitor.cgroupPath)
+			if peak, peakOK := readCgroupMemoryPeak(monitor.cgroupPath); peakOK && peak > monitor.cgroupMemoryPeak {
+				monitor.cgroupMemoryPeak = peak
+			}
 			oomKills, hasOOM := readCgroupOOM(monitor.cgroupPath)
 			if hasOOM {
 				if monitor.cgroupOOM0 == 0 && monitor.totalSamples <= 1 {
@@ -842,32 +893,35 @@ func readCgroupCPU(path string) (uint64, bool) {
 	return 0, false
 }
 
+// readCgroupMemory returns memory.current for per-sample/per-phase RSS peaks.
+// memory.peak is cumulative since cgroup creation and must never be used as a
+// phase sample (it would leak warmup/previous-round/export peaks into the
+// measurement-window budget).
 func readCgroupMemory(path string) uint64 {
-	var best uint64
-	for _, name := range []string{"memory.peak", "memory.current"} {
-		data, err := os.ReadFile(filepath.Join(path, name))
-		if err != nil {
-			continue
-		}
-		v, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
-		if err == nil {
-			if name == "memory.current" {
-				// If memory.peak exists it is authoritative; still take max.
-				if v > best {
-					best = v
-				}
-				if _, err := os.Stat(filepath.Join(path, "memory.peak")); err == nil {
-					continue
-				}
-				return v
-			}
-			if v > best {
-				best = v
-			}
-			return v
-		}
+	data, err := os.ReadFile(filepath.Join(path, "memory.current"))
+	if err != nil {
+		return 0
 	}
-	return best
+	v, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+// readCgroupMemoryPeak reads the kernel cumulative memory.peak for separate
+// full-round reporting/context only; it is not fed into phase peaks or
+// measurement-window budget assertions.
+func readCgroupMemoryPeak(path string) (uint64, bool) {
+	data, err := os.ReadFile(filepath.Join(path, "memory.peak"))
+	if err != nil {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 func readCgroupOOM(path string) (uint64, bool) {
