@@ -431,7 +431,7 @@ func (f *e2eCAFixture) config(t *testing.T, evidenceDir, workDir string) *RunCon
 			{Name: "mocks", Self: true}, {Name: "harness", Self: true},
 		},
 		Storage:   StorageConfig{PostgresDataDir: storageDir, TempDirs: []string{storageDir}, FreeSpacePath: storageDir},
-		GitCommit: "e2e-test", ContractTag: "contract-v1.5.1",
+		GitCommit: "e2e-test", ContractTag: "contract-v1.5.2",
 	}
 }
 

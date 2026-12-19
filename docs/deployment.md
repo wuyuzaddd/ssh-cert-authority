@@ -3,7 +3,7 @@
 This document is the CA-repository operational guide for the `/v1` service,
 the Docker Compose integration stack, non-secret configuration samples,
 upgrade/rollback smoke validation and known release gaps. Wire semantics stay
-frozen at contract `contract-v1.5.0` (docs-only tag `contract-v1.5.1`); the
+frozen at contract `contract-v1.5.0` (docs-only tag `contract-v1.5.2`); the
 authoritative protocol behavior is in [CA-SERVICE.md](../CA-SERVICE.md) and in
 the contract repository `wuyuzaddd/ssh-ca-center`.
 
@@ -27,7 +27,7 @@ Related component documents:
   `python3`; for the Trust/KRL E2E checks also `ssh-keyscan` and
   `ssh-keygen`. Linux package/CI checks live in the Linux repository.
 - A sibling checkout of `wuyuzaddd/ssh-ca-center` at the CI-pinned docs-only
-  tag `contract-v1.5.1` (wire files byte-identical to `contract-v1.5.0`) or
+  tag `contract-v1.5.2` (wire files byte-identical to `contract-v1.5.0`) or
   `SSHCA_CONTRACT_DIR` pointing to it. `scripts/check_contract_pin.py` fails
   fast on a stale/mismatched checkout before any image build.
 - Host resources: the reference/acceptance environment is 12 logical cores,

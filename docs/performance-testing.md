@@ -5,7 +5,7 @@ This runbook covers the repeatable CA load harness delivered by
 reference environment, fixed workload profile, measurement method and storage
 budgets are owned by the contract repository's
 [`docs/performance-baseline.md`](https://github.com/wuyuzaddd/ssh-ca-center/blob/main/docs/performance-baseline.md)
-at `contract-v1.5.1`; this document explains how to run and operate the CA
+at `contract-v1.5.2`; this document explains how to run and operate the CA
 implementation against that baseline. The harness never relaxes or substitutes
 those values, and it does not change the frozen wire contract.
 
@@ -55,7 +55,10 @@ performance evidence.
 ## Fixed profiles and assertions
 
 The process reads the fixed profiles from `internal/loadtest/profile.go`, which
-mirrors `docs/performance-baseline.md`:
+mirrors `docs/performance-baseline.md`. The harness profile definitions below
+remain the pre-T158 set until the staged S0–S4 profile alignment lands in T160
+(`wuyuzaddd/ssh-ca-center#180`); contract pin/version references here are
+already synced to `contract-v1.5.2`:
 
 | Profile | Devices / subjects / targets | HTTP rate | Warmup / measure | Rounds | Audit | Use |
 |---|---|---:|---|---:|---|---|
@@ -189,7 +192,7 @@ leaves a non-zero exit status, a report with `findings` and bounded
 ## Commands
 
 Prerequisites: Go 1.24, Docker Engine + Compose v2, `curl`, Python 3, and a
-contract checkout at `contract-v1.5.1` (set `SSHCA_CONTRACT_DIR` if it is not
+contract checkout at `contract-v1.5.2` (set `SSHCA_CONTRACT_DIR` if it is not
 the sibling `../sshCA-center`, which must be linked to the pinned checkout for
 the Go `replace` used by all CA builds).
 
@@ -197,16 +200,16 @@ the Go `replace` used by all CA builds).
 # PR CI lightweight smoke (small data, short window; §2.3 assertions: no
 # unexpected 5xx, legal statuses/throughput, 304, audit export/chain, cleanup;
 # no p95/p99 or ETag-change gate). Safe to run often; cleans up state.
-SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.1 \
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
   scripts/loadtest.sh --profile smoke --evidence-dir ./loadtest-evidence/smoke
 
 # CI 200k-device scale profile (medium load + integrity assertions + budget).
-SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.1 \
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
   scripts/loadtest.sh --profile ci --evidence-dir ./loadtest-evidence/ci
 
 # Local/release full profile runbook (12 cores / 8 GiB, 3 measured rounds of
 # 300 s after 60 s warmup at 1,000 req/s and 5,000 audit events/s).
-SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.1 \
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
   scripts/loadtest.sh --profile full \
     --evidence-dir /mnt/sshca-nas/tmp/sshca-s13/T154-full-$(date -u +%Y%m%dT%H%M%SZ)
 
@@ -256,7 +259,7 @@ jq '.passed, .findings, .rounds[] | {round, passed, metrics: {requests: .metrics
    local root disk has at least ~8 GiB free (Postgres data+WAL stay on local
    disk under `/var/tmp`; the script enforces `≤4 GiB Postgres+WAL`,
    `≤1 GiB` temporary files, total `≤5 GiB` and `≥2 GiB` free in the report).
-2. Put the contract checkout at `contract-v1.5.1` outside the CA repo and set
+2. Put the contract checkout at `contract-v1.5.2` outside the CA repo and set
    `SSHCA_CONTRACT_DIR`.
 3. Ensure the SMB NAS is mounted at `/mnt/sshca-nas` with writable
    `/mnt/sshca-nas/tmp/sshca-s13`. The script writes reports/logs/WORM only to

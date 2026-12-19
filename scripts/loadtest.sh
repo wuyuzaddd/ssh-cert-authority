@@ -52,7 +52,7 @@ PIN_OUT="$(python3 "$ROOT/scripts/check_contract_pin.py" --contract-dir "$CONTRA
 }
 echo "$PIN_OUT"
 CONTRACT_TAG="$(printf '%s\n' "$PIN_OUT" | sed -n 's/^Contract checkout tag: //p' | head -n1)"
-[ -n "$CONTRACT_TAG" ] || CONTRACT_TAG="contract-v1.5.1"
+[ -n "$CONTRACT_TAG" ] || CONTRACT_TAG="contract-v1.5.2"
 
 for bin in docker curl python3 go; do
   if ! command -v "$bin" >/dev/null 2>&1; then

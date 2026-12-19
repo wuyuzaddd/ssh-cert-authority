@@ -152,7 +152,7 @@ through the same out-of-band operator path.
   the internal `MarkIssued` commit path (including an added advisory lock and
   reload/device lookup on the issuance hot path on real Postgres). The
   performance deviation is recorded in `docs/performance-testing.md` against
-  `contract-v1.5.1` `docs/performance-baseline.md` and requires the baseline
+  `contract-v1.5.2` `docs/performance-baseline.md` and requires the baseline
   rerun before a performance claim.
 - The configured signer-key guard (`internal/trustguard`, wired in
   `cmd/ca-service`) checks that the configured key is registered `ACTIVE` with
@@ -1244,7 +1244,7 @@ ca-admin krl export --output revoked_keys
 
 ## BreakGlass entitlement management (S12 / T133)
 
-The CA CI contract pin is `contract-v1.5.1` (docs-only tag; the wire contract
+The CA CI contract pin is `contract-v1.5.2` (docs-only tag; the wire contract
 baseline remains `contract-v1.5.0`, OpenAPI/Schema/Go models unchanged). Migration
 `0016_s12_break_glass_entitlements.sql` adds
 `break_glass_entitlements.reason` / `revocation_reason` and

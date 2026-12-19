@@ -35,8 +35,9 @@ var Endpoints = []Endpoint{
 	EndpointAudit,
 }
 
-// BenchmarkProfile is the complete fixed profile definition from
-// contract-v1.5.1 docs/performance-baseline.md.
+// BenchmarkProfile is the fixed profile definition modeled on
+// contract-v1.5.2 docs/performance-baseline.md (staged S0-S4 profile
+// alignment is tracked by T160).
 type BenchmarkProfile struct {
 	Name              string
 	Devices           int
@@ -92,8 +93,10 @@ type Budgets struct {
 	FreeSpaceMinBytes    uint64
 }
 
-// ProfileSpec returns the fixed profile by name. The numeric values are copied
-// from contract-v1.5.1 docs/performance-baseline.md; they are not tunable.
+// ProfileSpec returns the fixed profile by name. The numeric values remain the
+// pre-T158 baseline set (staged S0-S4 alignment tracked by T160) and are
+// reported against contract-v1.5.2 docs/performance-baseline.md; they are not
+// tunable.
 func ProfileSpec(name string) (BenchmarkProfile, error) {
 	baseThresholds := Thresholds{
 		MinSuccessRate:     0.999,
@@ -150,7 +153,7 @@ func ProfileSpec(name string) (BenchmarkProfile, error) {
 			Rounds: 1, AuditBatchSize: 50, AuditEventsPerSec: 100,
 			Weights: weights, Thresholds: thresholds, Budgets: b,
 			BaselineDocument: "docs/performance-baseline.md",
-			BaselineContract: "contract-v1.5.1", Smoke: true,
+			BaselineContract: "contract-v1.5.2", Smoke: true,
 		}, nil
 	case "ci":
 		thresholds := baseThresholds
@@ -165,7 +168,7 @@ func ProfileSpec(name string) (BenchmarkProfile, error) {
 			Rounds: 1, AuditBatchSize: 250, AuditEventsPerSec: 1250,
 			Weights: weights, Thresholds: thresholds, Budgets: b,
 			BaselineDocument: "docs/performance-baseline.md",
-			BaselineContract: "contract-v1.5.1", Smoke: false,
+			BaselineContract: "contract-v1.5.2", Smoke: false,
 		}, nil
 	case "full":
 		thresholds := baseThresholds
@@ -181,7 +184,7 @@ func ProfileSpec(name string) (BenchmarkProfile, error) {
 			Rounds: 3, AuditBatchSize: 500, AuditEventsPerSec: 5000,
 			Weights: weights, Thresholds: thresholds, Budgets: b,
 			BaselineDocument: "docs/performance-baseline.md",
-			BaselineContract: "contract-v1.5.1", Smoke: false,
+			BaselineContract: "contract-v1.5.2", Smoke: false,
 		}, nil
 	default:
 		return BenchmarkProfile{}, fmt.Errorf("unknown load profile %q (want smoke, ci or full)", name)
