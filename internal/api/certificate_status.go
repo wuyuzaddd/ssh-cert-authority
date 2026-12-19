@@ -13,8 +13,9 @@ const statusPollInterval = 250 * time.Millisecond
 
 func handleGetCertificate(w http.ResponseWriter, r *http.Request, opts CertificateOptions) {
 	var (
-		device *domain.Device
-		req    *domain.Request
+		device             *domain.Device
+		req                *domain.Request
+		deferredRequestErr error
 	)
 	requestID := r.PathValue("request_id")
 	fastCombined := false
@@ -27,11 +28,16 @@ func handleGetCertificate(w http.ResponseWriter, r *http.Request, opts Certifica
 		device, req, err = loader.AuthenticateDeviceWithRequest(r.Context(), token, fingerprint, requestID)
 		if err != nil {
 			if device == nil {
+				// Authentication/device failures keep priority over request and
+				// wait_seconds validation, exactly like requireDevice.
 				writeDomainProblem(w, r, err, problemDevice)
-			} else {
-				writeDomainProblem(w, r, err, problemCertificate)
+				return
 			}
-			return
+			// The device authenticated but the combined request lookup failed
+			// (missing/expired request, etc). Preserve the original ordering:
+			// wait_seconds validation and path validation precede request lookup
+			// errors, so defer this until after parseWaitSeconds.
+			deferredRequestErr = err
 		}
 		fastCombined = true
 	}
@@ -48,6 +54,10 @@ func handleGetCertificate(w http.ResponseWriter, r *http.Request, opts Certifica
 	}
 	waitSeconds, ok := parseWaitSeconds(w, r)
 	if !ok {
+		return
+	}
+	if deferredRequestErr != nil {
+		writeDomainProblem(w, r, deferredRequestErr, problemCertificate)
 		return
 	}
 	if !fastCombined {

@@ -47,15 +47,17 @@ func fastEnumAllowed(key, value string) bool {
 	if !ok || rule.kind != fieldEnum {
 		return false
 	}
+	// notConstV is a contract conditional constraint, not just enum membership.
+	// It must reject on both the cold and cached paths before returning.
+	if rule.notConstV != "" && value == rule.notConstV {
+		return false
+	}
 	if cached, ok := fastEnumSets.Load(key); ok {
 		_, allowed := cached.(map[string]struct{})[value]
 		return allowed
 	}
 	fastEnumSets.Store(key, rule.enum)
 	_, allowed := rule.enum[value]
-	if value == rule.notConstV {
-		return false
-	}
 	return allowed
 }
 
@@ -280,7 +282,7 @@ func fastString(data []byte, pos int) (string, string, int, bool) {
 			raw := data[start:i]
 			return unsafe.String(unsafe.SliceData(raw), len(raw)), string(raw), i + 1, true
 		}
-		if c == '\\' || c < 0x20 || c >= 0x80 {
+		if c == '\\' || c < 0x20 || c >= 0x80 || c == '<' || c == '>' || c == '&' {
 			return "", "", pos, false
 		}
 	}
@@ -417,6 +419,8 @@ func parseFastEvent(data []byte, pos int, cache timestampParseCache) (ParsedEven
 	preimage = append(preimage, '{')
 	preimageWritten := 0
 	prevOffset := 0
+	prevCellStart := 0
+	prevCellEnd := 0
 	prevWritten := false
 	appendPreimageKey := func(key string) {
 		if preimageWritten > 0 {
@@ -430,6 +434,7 @@ func parseFastEvent(data []byte, pos int, cache timestampParseCache) (ParsedEven
 		if prevWritten {
 			return
 		}
+		prevCellStart = len(preimage)
 		if preimageWritten > 0 {
 			preimage = append(preimage, ',')
 		}
@@ -437,6 +442,7 @@ func parseFastEvent(data []byte, pos int, cache timestampParseCache) (ParsedEven
 		prevOffset = len(preimage)
 		preimage = append(preimage, prevHashPlaceholder...)
 		preimage = append(preimage, '"')
+		prevCellEnd = len(preimage)
 		preimageWritten++
 		prevWritten = true
 	}
@@ -574,6 +580,15 @@ func parseFastEvent(data []byte, pos int, cache timestampParseCache) (ParsedEven
 			if !ok || !fastEnumAllowed(key, value) {
 				return ParsedEvent{}, pos, false
 			}
+			// REQUEST_RECEIVED is not a BREAK_GLASS_ACTIVATION event, so the
+			// frozen schema conditional requires Request_Origin != BREAK_GLASS.
+			// The fixed 22-key shape already proves every activation-only field
+			// is absent; this is the remaining conditional that can appear in
+			// the fast shape. Reject it to the slow validator instead of storing
+			// a row that the export/offline verifier rejects forever.
+			if value == "BREAK_GLASS" {
+				return ParsedEvent{}, pos, false
+			}
 			preimage = append(preimage, data[valStart:next]...)
 			pos = next
 		case 14: // SchemaVersion
@@ -666,7 +681,13 @@ func parseFastEvent(data []byte, pos int, cache timestampParseCache) (ParsedEven
 		return ParsedEvent{}, pos, false
 	}
 	payload := data[eventStart:eventEnd]
-	prepared := &PreparedEvent{preimage: preimage, prevValueOffset: prevOffset, jsonBytes: payload}
+	// Projected JSON excludes the server-owned Prev_Record_Hash and uses the
+	// microsecond-truncated EventTime/RecordedAt, matching parseEvent's
+	// PreparedEvent (the signed payload above keeps the full wire timestamp).
+	projected := make([]byte, 0, len(preimage))
+	projected = append(projected, preimage[:prevCellStart]...)
+	projected = append(projected, preimage[prevCellEnd:]...)
+	prepared := &PreparedEvent{preimage: preimage, prevValueOffset: prevOffset, jsonBytes: projected}
 	return ParsedEvent{
 		EventID:    eventID,
 		RequestID:  requestID,

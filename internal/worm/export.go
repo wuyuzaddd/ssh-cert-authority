@@ -61,14 +61,11 @@ type Result struct {
 
 // Exporter claims PENDING units and writes them to immutable JSONL files.
 type Exporter struct {
-	repo  domain.Repository
-	cfg   Config
-	now   func() time.Time
-	write func(dir, name string, encode func(io.Writer) error) (string, string, bool, error)
-	// manifestEntries batches manifest upserts across claims in one
-	// ExportPending call so a full-profile export with thousands of units does
-	// not rewrite the growing JSONL manifest once per file.
-	manifestEntries []ManifestEntry
+	repo           domain.Repository
+	cfg            Config
+	now            func() time.Time
+	write          func(dir, name string, encode func(io.Writer) error) (string, string, bool, error)
+	upsertManifest func(dir string, entries []ManifestEntry) error
 }
 
 // NewExporter builds an exporter. A zero Limit means 1000 events per CA file.
@@ -83,10 +80,11 @@ func NewExporter(repo domain.Repository, cfg Config) *Exporter {
 		cfg.MaxClaims = 1000
 	}
 	return &Exporter{
-		repo:  repo,
-		cfg:   cfg,
-		now:   func() time.Time { return time.Now().UTC() },
-		write: writeExportFile,
+		repo:           repo,
+		cfg:            cfg,
+		now:            func() time.Time { return time.Now().UTC() },
+		write:          writeExportFile,
+		upsertManifest: upsertExportEntries,
 	}
 }
 
@@ -107,16 +105,6 @@ func (e *Exporter) ExportPending(ctx context.Context) (Result, error) {
 	}
 	if err := os.MkdirAll(e.cfg.Directory, 0o750); err != nil {
 		return result, fmt.Errorf("create WORM export directory: %w", err)
-	}
-	e.manifestEntries = nil
-	flush := func(cause error) (Result, error) {
-		if err := e.flushManifest(); err != nil {
-			if cause == nil {
-				return result, err
-			}
-			return result, fmt.Errorf("%v; flush export manifest: %w", cause, err)
-		}
-		return result, cause
 	}
 
 	type claimAfterRepository interface {
@@ -140,38 +128,79 @@ func (e *Exporter) ExportPending(ctx context.Context) (Result, error) {
 			priorCursor = cursor
 		)
 		err := e.repo.WithTx(ctx, func(repo domain.Repository) error {
-			for len(units) < limit {
+			_, supportsAfter := repo.(claimAfterRepository)
+			var pending []pendingExport
+			publishPending := func() error {
+				if len(pending) == 0 {
+					return nil
+				}
+				entries := make([]ManifestEntry, len(pending))
+				for i := range pending {
+					entries[i] = pending[i].entry
+				}
+				// Manifest entries must be durable BEFORE any row is marked
+				// PUBLISHED. A crash after publish can therefore never leave an
+				// immutable file missing from manifest.jsonl.
+				if err := e.upsertManifest(e.cfg.Directory, entries); err != nil {
+					e.discardUnpublishedFiles(pending)
+					return fmt.Errorf("flush export manifest: %w", err)
+				}
+				for _, item := range pending {
+					if err := repo.MarkAuditExportPublished(ctx, item.claim.EventIDs(), item.now); err != nil {
+						return err
+					}
+					units = append(units, item.result)
+				}
+				pending = nil
+				return nil
+			}
+
+			claimedInTx := 0
+			for claimedInTx < limit {
 				now := e.now().UTC()
 				var (
-					pending *domain.AuditExportClaim
-					err     error
+					claim *domain.AuditExportClaim
+					err   error
 				)
 				if afterRepo, ok := repo.(claimAfterRepository); ok {
-					pending, err = afterRepo.ClaimPendingAuditExportAfter(ctx, now, e.cfg.Limit, cursor)
+					claim, err = afterRepo.ClaimPendingAuditExportAfter(ctx, now, e.cfg.Limit, cursor)
 				} else {
-					pending, err = repo.ClaimPendingAuditExport(ctx, now, e.cfg.Limit)
+					claim, err = repo.ClaimPendingAuditExport(ctx, now, e.cfg.Limit)
 				}
 				if err != nil {
 					return err
 				}
-				if pending.IsZero() {
+				if claim.IsZero() {
 					stop = true
-					return nil
+					break
 				}
-				unit, nextCursor, err := e.exportUnit(ctx, repo, pending, now)
+				claimedInTx++
+				item, unit, nextCursor, err := e.exportUnit(ctx, repo, claim, now)
 				if err != nil {
 					return err
 				}
 				if nextCursor > cursor {
 					cursor = nextCursor
 				}
-				units = append(units, unit)
+				if item != nil {
+					pending = append(pending, *item)
+					if !supportsAfter {
+						// Repositories without the after-cursor cannot skip
+						// not-yet-published rows inside this transaction, so
+						// publish this unit before claiming the next one.
+						if err := publishPending(); err != nil {
+							return err
+						}
+					}
+				} else {
+					units = append(units, unit)
+				}
 			}
-			return nil
+			return publishPending()
 		})
 		if err != nil {
 			cursor = priorCursor
-			return flush(err)
+			return result, err
 		}
 		if len(units) == 0 {
 			break
@@ -201,24 +230,50 @@ func (e *Exporter) ExportPending(ctx context.Context) (Result, error) {
 	if hadFailure {
 		cursor = 0
 	}
-	return flush(nil)
+	return result, nil
 }
 
-// flushManifest upserts every manifest entry collected since the last flush in
-// one locked load/upsert/save. Keeping the lock and load around the whole batch
-// preserves the existing concurrent purge/exporter safety.
-func (e *Exporter) flushManifest() error {
-	if len(e.manifestEntries) == 0 {
-		return nil
+// pendingExport is a written unit whose manifest entry was not yet flushed or
+// whose rows are not yet PUBLISHED.
+type pendingExport struct {
+	claim  *domain.AuditExportClaim
+	result Result
+	entry  ManifestEntry
+	now    time.Time
+}
+
+// discardUnpublishedFiles removes unpublished files when the manifest flush
+// fails, so the export directory remains verifiable without orphan shards.
+// Files already listed in the durable manifest are kept.
+func (e *Exporter) discardUnpublishedFiles(pending []pendingExport) {
+	manifest, err := LoadManifest(e.cfg.Directory)
+	if err != nil {
+		return
 	}
-	entries := e.manifestEntries
-	e.manifestEntries = nil
-	return upsertExportEntries(e.cfg.Directory, entries)
+	listed := make(map[string]struct{}, len(manifest.Entries))
+	for _, entry := range manifest.Entries {
+		listed[entry.FileName] = struct{}{}
+	}
+	removed := false
+	for _, item := range pending {
+		if _, ok := listed[item.entry.FileName]; ok {
+			continue
+		}
+		path := filepath.Join(e.cfg.Directory, item.entry.FileName)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		_ = os.Remove(path + ".sha256")
+		removed = true
+	}
+	if removed {
+		_ = syncDir(e.cfg.Directory)
+	}
 }
 
 // exportUnit writes one claimed unit to its file and marks exactly those rows
 // PUBLISHED. Any failure before the publish leaves the rows retryable.
-func (e *Exporter) exportUnit(ctx context.Context, repo domain.Repository, claim *domain.AuditExportClaim, now time.Time) (Result, int64, error) {
+func (e *Exporter) exportUnit(ctx context.Context, repo domain.Repository, claim *domain.AuditExportClaim, now time.Time) (*pendingExport, Result, int64, error) {
 	lastSeq := int64(0)
 	if len(claim.Events) > 0 {
 		lastSeq = claim.Events[len(claim.Events)-1].ChainSeq
@@ -227,7 +282,7 @@ func (e *Exporter) exportUnit(ctx context.Context, repo domain.Repository, claim
 		// The unit cannot become one complete file. Leave it retryable with the
 		// reason visible instead of writing a partial batch.
 		unit, err := e.failUnit(ctx, repo, claim, now, errors.New(claim.Problem))
-		return unit, lastSeq, err
+		return nil, unit, lastSeq, err
 	}
 	fileName := exportFileName(claim)
 	finalPath := filepath.Join(e.cfg.Directory, fileName)
@@ -239,7 +294,7 @@ func (e *Exporter) exportUnit(ctx context.Context, repo domain.Repository, claim
 		shrunk, shrinkErr := shrinkClaim(claim, existing)
 		if shrinkErr != nil {
 			unit, err := e.failUnit(ctx, repo, claim, now, shrinkErr)
-			return unit, lastSeq, err
+			return nil, unit, lastSeq, err
 		}
 		claim = shrunk
 		if len(claim.Events) > 0 {
@@ -247,13 +302,13 @@ func (e *Exporter) exportUnit(ctx context.Context, repo domain.Repository, claim
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		unit, err := e.failUnit(ctx, repo, claim, now, err)
-		return unit, lastSeq, err
+		return nil, unit, lastSeq, err
 	}
 
 	header, projectedRecords, err := exportHeaderWithProjected(claim)
 	if err != nil {
 		unit, err := e.failUnit(ctx, repo, claim, now, err)
-		return unit, lastSeq, err
+		return nil, unit, lastSeq, err
 	}
 	encode := func(writer io.Writer) error {
 		line, err := audit.EncodeExportHeader(header)
@@ -287,30 +342,24 @@ func (e *Exporter) exportUnit(ctx context.Context, repo domain.Repository, claim
 	path, checksum, _, err := e.write(e.cfg.Directory, fileName, encode)
 	if err != nil {
 		unit, err := e.failUnit(ctx, repo, claim, now, err)
-		return unit, lastSeq, err
+		return nil, unit, lastSeq, err
 	}
 
-	// Batch manifest upserts across claims in this ExportPending call. Flush
-	// periodically inside the transaction so a failure still leaves the manifest
-	// caught up before the next unit proceeds.
-	e.manifestEntries = append(e.manifestEntries, EntryFromHeader(fileName, checksum, header))
-	if len(e.manifestEntries) >= 128 {
-		if err := e.flushManifest(); err != nil {
-			unit, err := e.failUnit(ctx, repo, claim, now, err)
-			return unit, lastSeq, err
-		}
-	}
-
-	// Only this unit's rows are published: a batch is never partially visible.
-	if err := repo.MarkAuditExportPublished(ctx, claim.EventIDs(), now); err != nil {
-		return Result{}, lastSeq, err
-	}
-	return Result{
-		Exported: len(claim.Events),
-		Files:    1,
-		Path:     path,
-		Checksum: checksum,
-	}, lastSeq, nil
+	// The file is immutable and synced, but the unit is not published until the
+	// caller has durably flushed this manifest entry. PublishPending in
+	// ExportPending batches the manifest upsert across claims in one transaction
+	// and only then marks the rows PUBLISHED.
+	return &pendingExport{
+		claim: claim,
+		result: Result{
+			Exported: len(claim.Events),
+			Files:    1,
+			Path:     path,
+			Checksum: checksum,
+		},
+		entry: EntryFromHeader(fileName, checksum, header),
+		now:   now,
+	}, Result{}, lastSeq, nil
 }
 
 func (e *Exporter) failUnit(ctx context.Context, repo domain.Repository, claim *domain.AuditExportClaim, now time.Time, cause error) (Result, error) {

@@ -454,16 +454,18 @@ and mock IdP remain development-only boundaries.
 `scripts/upgrade-rollback-smoke.sh` verifies the Compose-compatible path on an
 isolated fresh project (per-run unique image tags/ports/volumes, cleanup on
 success/failure/interrupt): zero-deploy + enrollment, a deterministic
-previous-schema fixture (latest migration 0018 omitted so schema is at 0017),
+previous-schema fixture (migrations 0019–0023 reverted so schema is at the
+previous release boundary 0018 while preserving data and a pending request),
 pre-upgrade `pg_dump` backup (DSN passed via a temporary 0600 mounted file, not
-host args/inspect env), the current image applying the real forward migration
-0018 while preserving device/bundle/KRL/audit state, pre/post-upgrade audit
-events verified offline with `ca-audit-verify`/`ca-audit-export -action verify`,
-scratch restore of the backup, and live restore/restart rollback back to the
-pre-upgrade state. No previous v1.0.0 release image exists yet, so it does not
-rebuild/retag an identical image as a "previous" release and does not verify
-arbitrary schema downgrade, previous-binary same-schema rollback, or production
-KMS/HSM key swap; it does not claim production upgrade safety.
+host args/inspect env), the current image applying the real forward migrations
+0019–0023 (including `append_seq` and secondary-route backfill) while preserving
+device/bundle/KRL/audit state, pre/post-upgrade audit events verified offline
+with `ca-audit-verify`/`ca-audit-export -action verify`, scratch restore of the
+backup, and live restore/restart rollback back to the pre-upgrade state. No
+previous v1.0.0 release image exists yet, so it does not rebuild/retag an
+identical image as a "previous" release and does not verify arbitrary schema
+downgrade, previous-binary same-schema rollback, or production KMS/HSM key
+swap; it does not claim production upgrade safety.
 
 **Release status (honest):** performance baseline is NOT met (T154 CI-scale
 failed thresholds; T151 changed the issuance hot path; full profile pending

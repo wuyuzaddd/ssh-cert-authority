@@ -151,15 +151,11 @@ func (s *Store) linkUnlinkedAuditBatch(ctx context.Context) (map[string]struct{}
 		if err != nil {
 			return nil, wrapStorageError(err)
 		}
-		// The linked chain fields are derived from audit_events outbox rows
-		// that the caller already committed with synchronous_commit=on. If a
-		// crash loses this asynchronous commit, the rows remain chain_seq=0
-		// and migration/startup BackfillAuditChain deterministically re-links
-		// them in append_seq order before verification.
-		if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = off`); err != nil {
-			_ = tx.Rollback(ctx)
-			return nil, wrapStorageError(err)
-		}
+		// The link commit stays fully synchronous: never weaken
+		// synchronous_commit/fsync/full_page_writes here. If a crash happens
+		// before a row is linked, it remains chain_seq=0 and startup
+		// BackfillAuditChain deterministically re-links it in append_seq order
+		// before verification.
 		b := &baseRepo{q: unavailableQuerier{q: tx}, inTx: true}
 		// Fetch and project the pending rows before taking the chain-head row
 		// lock. The lock is then held only for the final hash splice and UPDATE.

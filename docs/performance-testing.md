@@ -266,13 +266,14 @@ pin unchanged):
   holding the chain lock for the whole business transaction. Each caller waits
   until its rows are linked before the transaction returns; `append_seq`
   preserves deterministic insertion order and the partial unique index keeps
-  positive `chain_seq` unique. `synchronous_commit=off` applies only to the
-  derived link transaction (the outbox/business transaction stays synchronous);
-  if a crash loses a link commit, the rows remain `chain_seq=0` and
-  `BackfillAuditChain` (run by `Migrate` on the next startup) links them
-  deterministically before verification. No event is dropped or reordered
-  within a device batch, and concurrent tests cover no-fork/conflict/receipt
-  rollback and crash-recovery linking.
+  positive `chain_seq` unique. Both the outbox/business transaction and the
+  derived link transaction commit synchronously (`synchronous_commit=on`,
+  `fsync=on`, `full_page_writes=on`; no link-path weakening); if a crash occurs
+  before a row is linked, it remains `chain_seq=0` and `BackfillAuditChain`
+  (run by `Migrate` on the next startup) links it deterministically before
+  verification. No event is dropped or reordered within a device batch, and
+  concurrent tests cover no-fork/conflict/receipt rollback and crash-recovery
+  linking.
 - **Query/round-trip and lock changes:** secondary approver routes are
   materialized in `certificate_request_secondary_routes` with pending indexes;
   request/idempotency/audit writes are combined per statement (approval

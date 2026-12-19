@@ -125,18 +125,9 @@ func runIdempotentWithExpiryAndAudit(ctx context.Context, repo Repository, now f
 					return nil
 				}
 				// The row already exists despite the caller holding the advisory
-				// lock (for example an older writer). Preserve PutIdempotency's
-				// conflict detection and append the audit events as before.
-				if err := repo.PutIdempotency(ctx, rec); err != nil {
-					return err
-				}
-				for _, event := range events {
-					if err := repo.AppendAudit(ctx, event); err != nil {
-						return err
-					}
-				}
-				status, body, replayed = st, response, false
-				return nil
+				// lock (for example an older writer). Return the stored replay
+				// result or the hash conflict; never append duplicate audit events.
+				return readIdempotentReplay(ctx, repo, scope, key, requestHash, &status, &body, &replayed)
 			}
 		}
 		if err := repo.PutIdempotency(ctx, rec); err != nil {

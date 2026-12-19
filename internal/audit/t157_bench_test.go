@@ -29,6 +29,9 @@ func t157BenchRaw(b *testing.B, count int) []byte {
 	if err != nil {
 		b.Fatal(err)
 	}
+	if _, ok := parseBatchFast(raw); !ok {
+		b.Fatal("T157 benchmark fixture is not the canonical 22-key fast batch shape")
+	}
 	return raw
 }
 
@@ -54,38 +57,28 @@ func BenchmarkT157ParseBatch500(b *testing.B) {
 	}
 }
 
-// BenchmarkT157PreparedEventHash measures the append hot path: payload
-// projection plus chain hashing without a JSON decode round trip.
+// BenchmarkT157PreparedEventHash500 measures the append hot path: the cached
+// ParsedEvent.Prepared projection/hash preimage plus chain hashing without a
+// JSON decode round trip or a second PrepareEvent pass.
 func BenchmarkT157PreparedEventHash500(b *testing.B) {
 	raw := t157BenchRaw(b, 500)
 	batch, err := ParseBatch(raw)
 	if err != nil {
 		b.Fatal(err)
 	}
-	events := make([]Event, len(batch.Events))
-	for i, parsed := range batch.Events {
-		events[i] = Event{
-			EventID:       parsed.EventID,
-			SchemaVersion: SchemaVersion,
-			RequestID:     parsed.RequestID,
-			EventType:     parsed.EventType,
-			EventTime:     parsed.EventTime,
-			RecordedAt:    parsed.RecordedAt,
-			Payload:       parsed.Payload,
-			BatchID:       batch.BatchID,
-			Source:        "DEVICE",
+	prepared := make([]*PreparedEvent, len(batch.Events))
+	for i := range batch.Events {
+		prepared[i] = batch.Events[i].Prepared
+		if prepared[i] == nil {
+			b.Fatalf("parsed event %d has no cached PreparedEvent", i)
 		}
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for n := 0; n < b.N; n++ {
 		prev := GenesisHash
-		for i := range events {
-			prepared, err := PrepareEvent(events[i])
-			if err != nil {
-				b.Fatal(err)
-			}
-			hash, err := prepared.RecordHash(prev)
+		for i := range prepared {
+			hash, err := prepared[i].RecordHash(prev)
 			if err != nil {
 				b.Fatal(err)
 			}

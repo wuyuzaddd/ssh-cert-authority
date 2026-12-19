@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/approvalassert"
 )
@@ -371,38 +372,53 @@ func AppendExportRecord(dst []byte, record ExportRecord) ([]byte, error) {
 }
 
 func appendJSONQuoted(dst []byte, value string) []byte {
+	const hexDigits = "0123456789abcdef"
 	dst = append(dst, '"')
-	start := 0
-	for i := 0; i < len(value); i++ {
+	for i := 0; i < len(value); {
 		c := value[i]
-		if c >= 0x20 && c < 0x80 && c != '"' && c != '\\' {
+		if c < utf8.RuneSelf {
+			switch {
+			case c == '"' || c == '\\':
+				dst = append(dst, '\\', c)
+			case c == '\b':
+				dst = append(dst, `\b`...)
+			case c == '\f':
+				dst = append(dst, `\f`...)
+			case c == '\n':
+				dst = append(dst, `\n`...)
+			case c == '\r':
+				dst = append(dst, `\r`...)
+			case c == '\t':
+				dst = append(dst, `\t`...)
+			case c < 0x20:
+				dst = append(dst, `\u00`...)
+				dst = append(dst, hexDigits[c>>4], hexDigits[c&0x0f])
+			case c == '<':
+				dst = append(dst, `\u003c`...)
+			case c == '>':
+				dst = append(dst, `\u003e`...)
+			case c == '&':
+				dst = append(dst, `\u0026`...)
+			default:
+				dst = append(dst, c)
+			}
+			i++
 			continue
 		}
-		if start < i {
-			dst = append(dst, value[start:i]...)
+		r, size := utf8.DecodeRuneInString(value[i:])
+		if r == utf8.RuneError && size == 1 {
+			dst = append(dst, `\ufffd`...)
+			i++
+			continue
 		}
-		switch c {
-		case '"', '\\':
-			dst = append(dst, '\\', c)
-		case '\b':
-			dst = append(dst, `\b`...)
-		case '\f':
-			dst = append(dst, `\f`...)
-		case '\n':
-			dst = append(dst, `\n`...)
-		case '\r':
-			dst = append(dst, `\r`...)
-		case '\t':
-			dst = append(dst, `\t`...)
-		default:
-			const hexDigits = "0123456789abcdef"
-			dst = append(dst, `\u00`...)
-			dst = append(dst, hexDigits[c>>4], hexDigits[c&0x0f])
+		if r == '\u2028' || r == '\u2029' {
+			dst = append(dst, `\u202`...)
+			dst = append(dst, hexDigits[r&0x0f])
+			i += size
+			continue
 		}
-		start = i + 1
-	}
-	if start < len(value) {
-		dst = append(dst, value[start:]...)
+		dst = append(dst, value[i:i+size]...)
+		i += size
 	}
 	return append(dst, '"')
 }
