@@ -306,7 +306,11 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   fail-closed export/purge, export/purge unlinked-row waiting, deterministic
   backfill/restart recovery, and concurrent mutation+audit ingest+linker+export
   +purge with `-race -count=5`; regression tests failed on base before the fix.
-  No new migration (0019 already provides `append_seq`/`append_pos`/partial
+  Review fixes add bounded backoff under continuous notifications, wait-outside-
+  transaction behavior with maxConns=1/2 + context cancellation, periodic
+  sweep recovery, pre-0019 schema-0018 wait/claim/purge compatibility, and a
+  deterministic two-linker optimistic head-move retry barrier. No new migration
+  (0019 already provides `append_seq`/`append_pos`/partial
   index; `0025` reserved, T161 owns `0024`), no wire/API/export-format/hash
   change, no durability weakening, and **no performance acceptance pass is
   claimed** — T164 staged-profile acceptance remains pending.

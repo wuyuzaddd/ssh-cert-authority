@@ -376,11 +376,14 @@ func (b *baseRepo) claimPendingAuditExportAfter(ctx context.Context, now time.Ti
 	if limit <= 0 {
 		limit = 1000
 	}
-	// Never expose/claim a partial chain: wait until unlinked outbox rows
-	// observed at claim time have been assigned their chain fields by the
-	// background linker (or fail closed via ctx/storage semantics).
-	if err := b.waitAuditChainLinked(ctx); err != nil {
-		return nil, err
+	// Direct (non-transaction) claim calls wait on the pool before reading so
+	// unlinked outbox rows cannot be skipped. Callers inside WithTx (including
+	// worm.Exporter) wait outside the transaction first; waiting while holding
+	// a transaction/connection could deadlock a maxConns=1 pool.
+	if !b.inTx {
+		if err := b.waitAuditChainLinked(ctx); err != nil {
+			return nil, err
+		}
 	}
 	if err := b.LockIdempotency(ctx, "audit_export", "claim"); err != nil {
 		return nil, err
@@ -588,8 +591,9 @@ func (b *baseRepo) MarkAuditExportFailed(ctx context.Context, eventIDs []string,
 
 // PurgePublishedAuditEvents deletes the contiguous PUBLISHED prefix of the hot
 // audit table and advances audit_chain.start_seq/start_hash to the first
-// surviving record. It locks the single audit_chain row FOR UPDATE first, so
-// purging is serialized with AppendAudit and cannot race a concurrent append.
+// surviving record. It waits for unlinked outbox rows before opening its
+// transaction, then locks the single audit_chain row FOR UPDATE so purging is
+// serialized with the background linker and cannot race a chain/head update.
 //
 // Before a row is deleted, an audit_event_tombstones row records its dedup
 // identity (event_id, batch_id, content hash and uploading device). The tombstone
@@ -609,7 +613,29 @@ func (b *baseRepo) PurgePublishedAuditEvents(ctx context.Context, publishedBefor
 		limit = 1000
 	}
 	if b.inTx {
+		// Waiting for the linker while holding a caller-owned transaction can
+		// deadlock a maxConns=1 pool. The caller must wait outside the
+		// transaction; fail closed if unlinked rows are still present.
+		hasAppendSeq, err := auditAppendSeqColumnExists(ctx, b)
+		if err != nil {
+			return 0, err
+		}
+		if hasAppendSeq {
+			pending, err := b.hasPendingUnlinkedAuditRows(ctx)
+			if err != nil {
+				return 0, err
+			}
+			if pending {
+				return 0, wrapStorageError(fmt.Errorf("audit chain has unlinked outbox rows"))
+			}
+		}
 		return b.purgeAuditPrefix(ctx, publishedBefore, limit)
+	}
+	// Wait before pool.Begin so the wait uses short pool queries that release
+	// their connection between polls instead of holding the only pool
+	// connection while the background linker needs one.
+	if err := b.waitAuditChainLinked(ctx); err != nil {
+		return 0, err
 	}
 	pool, ok := unwrapPool(b.q)
 	if !ok {
@@ -631,12 +657,6 @@ func (b *baseRepo) PurgePublishedAuditEvents(ctx context.Context, publishedBefor
 }
 
 func (b *baseRepo) purgeAuditPrefix(ctx context.Context, publishedBefore time.Time, limit int) (int, error) {
-	// Never purge/advance the anchor around unlinked outbox rows: wait for the
-	// background linker to finish them first (or fail closed via ctx/storage
-	// semantics) before taking the audit_chain head lock.
-	if err := b.waitAuditChainLinked(ctx); err != nil {
-		return 0, err
-	}
 	var (
 		head   audit.ChainHead
 		anchor audit.ChainAnchor

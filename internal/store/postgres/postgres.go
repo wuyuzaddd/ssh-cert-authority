@@ -262,6 +262,13 @@ func (s *Store) WithTx(ctx context.Context, fn func(domain.Repository) error) er
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
+		// An ambiguous commit error can mean the server committed before the
+		// connection/context failed. Wake the linker regardless; it is a no-op
+		// if the transaction actually rolled back, and the periodic sweep also
+		// recovers any committed-but-unnotified outbox row.
+		if repo.auditWritten {
+			s.linker.Notify()
+		}
 		return wrapStorageError(err)
 	}
 	// The business change and its audit outbox row are already durably

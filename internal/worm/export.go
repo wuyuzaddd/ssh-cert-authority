@@ -1,8 +1,9 @@
 // Package worm implements the S7 append-only WORM export for the audit outbox.
 //
-// Export is deliberately separate from ingestion: the CA commits a PENDING
-// audit row in the same transaction as the state change (and hash-chain append),
-// and a worker later writes immutable JSONL files. One claim is exactly one
+// Export is deliberately separate from ingestion: the CA commits a durable
+// PENDING audit row in the same transaction as the state change (chain fields
+// are assigned asynchronously by the background linker), and a worker later
+// writes immutable JSONL files. One claim is exactly one
 // export unit: a complete device batch, or a contiguous run of CA-originated
 // events. The unit becomes one file whose first line is a header carrying the
 // batch metadata once (canonical bytes and detached signature included) and the
@@ -110,6 +111,9 @@ func (e *Exporter) ExportPending(ctx context.Context) (Result, error) {
 	type claimAfterRepository interface {
 		ClaimPendingAuditExportAfter(context.Context, time.Time, int, int64) (*domain.AuditExportClaim, error)
 	}
+	type auditChainLinkWaiter interface {
+		WaitForAuditChainLinked(context.Context) error
+	}
 	const unitsPerTx = 64
 	claims := 0
 	// The cursor only lives for this call: a later ExportPending call rescans
@@ -127,6 +131,15 @@ func (e *Exporter) ExportPending(ctx context.Context) (Result, error) {
 			stop        bool
 			priorCursor = cursor
 		)
+		// Wait for unlinked audit outbox rows before opening the claim/publish
+		// transaction. A store-level wait uses short pool queries and releases
+		// its connection between polls, so a maxConns=1 pool can still hand the
+		// connection to the background linker instead of deadlocking.
+		if waiter, ok := e.repo.(auditChainLinkWaiter); ok {
+			if err := waiter.WaitForAuditChainLinked(ctx); err != nil {
+				return result, err
+			}
+		}
 		err := e.repo.WithTx(ctx, func(repo domain.Repository) error {
 			_, supportsAfter := repo.(claimAfterRepository)
 			var pending []pendingExport

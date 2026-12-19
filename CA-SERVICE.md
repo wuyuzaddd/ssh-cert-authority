@@ -439,8 +439,12 @@ changing transactions and `POST /v1/audit/events` batches insert their durable
 return without synchronously waiting for chain assignment; the same commit
 keeps `synchronous_commit=on`, `fsync=on` and `full_page_writes=on` (no
 durability weakening). A background single-writer `auditChainLinker` starts
-with `Store`, drains pending rows on startup, and is woken without blocking
-after each commit. It batches up to 1000 rows in deterministic
+with `Store`, drains pending rows on startup, is woken without blocking after
+each commit, and also runs a one-second safety sweep to recover committed rows
+whose notification was missed or ambiguous. Failed link attempts use bounded
+exponential backoff; notifications during backoff do not bypass or shorten the
+retry timer (the buffered wakeup is consumed after recovery). It batches up to
+1000 rows in deterministic
 `(append_seq, append_pos, event_id)` order, prepares/validates projections and
 computes record hashes before taking the `audit_chain` head lock, then verifies
 the head is unchanged and applies the row/head UPDATE in one short transaction;
@@ -451,11 +455,16 @@ inside a batch and the wire order is preserved without holding the
 `audit_chain` lock across JSONB/COPY/index work. `WithTx` only wakes the linker
 after commit: a request context cancellation or linker failure after commit
 never turns a committed transaction into a false failure and never drops the
-pending link. Export claims (`ClaimPendingAuditExport*`) and
-`PurgePublishedAuditEvents` wait/retry for unlinked rows observed at entry
-(notifying the linker and honoring context cancellation; fail-closed via
-existing context/storage-unavailable semantics) before reading or deleting a
-chain range, so an incomplete chain is never presented as complete. Startup
+pending link. Export (`worm.Exporter.ExportPending`, through
+`Store.WaitForAuditChainLinked`) and `PurgePublishedAuditEvents` wait/retry for
+unlinked rows observed at entry before opening their claim/purge transaction,
+notifying the linker once and honoring context cancellation/fail-closed
+context/storage semantics. Wait polls use short pool queries that release the
+connection between sleeps, so `SSHCA_DATABASE_MAX_CONNS=1` cannot deadlock the
+background linker; a caller-owned transaction with unlinked rows fails closed
+instead of waiting on a pinned connection. Pre-0019 schemas without
+`append_seq` report nothing to wait for (no deferred outbox representation).
+An incomplete chain is never presented as complete. Startup
 `BackfillAuditChain`/`Migrate` and the linker startup pass deterministically
 link any `chain_seq=0` rows left by a crash or failed/canceled linker using the
 same `append_seq, append_pos, event_id` order and unchanged hash preimages,

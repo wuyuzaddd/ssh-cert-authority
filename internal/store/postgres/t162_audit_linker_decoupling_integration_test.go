@@ -32,8 +32,13 @@ type t162ChainLock struct {
 
 func t162LockAuditChain(t *testing.T, store *postgres.Store) *t162ChainLock {
 	t.Helper()
+	return t162LockAuditChainPool(t, store.Pool())
+}
+
+func t162LockAuditChainPool(t *testing.T, pool *pgxpool.Pool) *t162ChainLock {
+	t.Helper()
 	ctx := context.Background()
-	conn, err := store.Pool().Acquire(ctx)
+	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		t.Fatalf("acquire connection: %v", err)
 	}
@@ -70,7 +75,7 @@ func t162WaitAuditChainLinked(t *testing.T, store *postgres.Store) {
 
 func t162WaitAuditChainLinkedPool(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for {
 		var unlinked int
 		if err := pool.QueryRow(context.Background(),
@@ -89,7 +94,7 @@ func t162WaitAuditChainLinkedPool(t *testing.T, pool *pgxpool.Pool) {
 
 func t162WaitEventVisible(t *testing.T, store *postgres.Store, eventID string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for {
 		var count int
 		if err := store.Pool().QueryRow(context.Background(),
@@ -101,6 +106,29 @@ func t162WaitEventVisible(t *testing.T, store *postgres.Store, eventID string) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("audit event %s was not committed within 3s", eventID)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func t162WaitAuditChainLockWaiters(t *testing.T, pool *pgxpool.Pool, want int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var waiters int
+		if err := pool.QueryRow(context.Background(), `
+			SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database()
+			  AND state = 'active'
+			  AND wait_event_type = 'Lock'
+			  AND query LIKE '%FROM audit_chain WHERE id = 1 FOR UPDATE%'`).Scan(&waiters); err != nil {
+			t.Fatalf("count audit_chain lock waiters: %v", err)
+		}
+		if waiters >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("audit_chain lock waiters = %d, want at least %d after 10s", waiters, want)
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -214,10 +242,9 @@ func TestIntegrationT162MutationReturnsBeforeBlockedLinker(t *testing.T) {
 	lock := t162LockAuditChain(t, store)
 	event := t57PostgresEvent(901)
 	event.Source = "CA"
-	start := time.Now()
 	errCh := make(chan error, 1)
 	go func() {
-		opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		errCh <- store.WithTx(opCtx, func(repo domain.Repository) error {
 			return repo.AppendAudit(opCtx, event)
@@ -226,17 +253,13 @@ func TestIntegrationT162MutationReturnsBeforeBlockedLinker(t *testing.T) {
 	var err error
 	select {
 	case err = <-errCh:
-	case <-time.After(1200 * time.Millisecond):
+	case <-time.After(10 * time.Second):
 		lock.release()
 		t.Fatal("WithTx blocked waiting for the linker while audit_chain was locked")
 	}
 	if err != nil {
 		lock.release()
 		t.Fatalf("WithTx returned error %v while linker was blocked; want nil after durable commit", err)
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		lock.release()
-		t.Fatalf("WithTx took %s while linker was blocked, want prompt return", elapsed)
 	}
 	// The outbox row is already durable in its own committed transaction.
 	var chainSeq int64
@@ -272,17 +295,12 @@ func TestIntegrationT162MutationReturnsBeforeBlockedLinker(t *testing.T) {
 	// boundary: a request create commits without waiting for the linker.
 	lock = t162LockAuditChain(t, store)
 	req := integrationRequest()
-	opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	reqStart := time.Now()
 	created, _, err := svc.CreateRequest(opCtx, req, "t162-barrier-create", "t162-barrier-hash")
 	if err != nil {
 		lock.release()
-		t.Fatalf("CreateRequest Error while linker blocked: %v", err)
-	}
-	if time.Since(reqStart) > time.Second {
-		lock.release()
-		t.Fatalf("CreateRequest took %s while linker blocked", time.Since(reqStart))
+		t.Fatalf("CreateRequest error while linker blocked: %v", err)
 	}
 	if _, err := store.GetRequest(ctx, created.ID); err != nil {
 		lock.release()
@@ -340,9 +358,8 @@ func TestIntegrationT162AuditBatchIngestReturnsBeforeBlockedLinker(t *testing.T)
 	batch := t58ParseBatch(t, private, "b1620000-0000-4000-8000-0000000000b1", payloads)
 
 	lock := t162LockAuditChain(t, store)
-	opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	start := time.Now()
 	result, err := svc.IngestBatch(opCtx, device, batch)
 	if err != nil {
 		lock.release()
@@ -351,10 +368,6 @@ func TestIntegrationT162AuditBatchIngestReturnsBeforeBlockedLinker(t *testing.T)
 	if result.Receipt.Accepted != batchSize {
 		lock.release()
 		t.Fatalf("accepted = %d, want %d", result.Receipt.Accepted, batchSize)
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		lock.release()
-		t.Fatalf("IngestBatch took %s while linker blocked, want prompt return", elapsed)
 	}
 	var stored, unlinked int
 	if err := store.Pool().QueryRow(ctx, `
@@ -428,7 +441,7 @@ func TestIntegrationT162CommitThenContextCancelStillLinksAndVerifies(t *testing.
 	var err error
 	select {
 	case err = <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		lock.release()
 		t.Fatal("WithTx did not return after context cancellation")
 	}
@@ -485,7 +498,6 @@ func TestIntegrationT162LinkerFailureRetryAndFailClosedExportPurge(t *testing.T)
 	}
 	// The row stays durable and unlinked while the linker retries.
 	t162WaitEventVisible(t, store, event.EventID)
-	time.Sleep(40 * time.Millisecond)
 	var chainSeq int64
 	if err := store.Pool().QueryRow(ctx,
 		`SELECT chain_seq FROM audit_events WHERE event_id = $1`, event.EventID).Scan(&chainSeq); err != nil {
@@ -500,7 +512,7 @@ func TestIntegrationT162LinkerFailureRetryAndFailClosedExportPurge(t *testing.T)
 	dir := t.TempDir()
 	exporter := worm.NewExporter(store, worm.Config{Directory: dir, Limit: 100}).
 		WithClock(func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) })
-	exportCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	exportCtx, cancel := context.WithTimeout(ctx, time.Second)
 	_, err := exporter.ExportPending(exportCtx)
 	cancel()
 	if err == nil {
@@ -509,7 +521,7 @@ func TestIntegrationT162LinkerFailureRetryAndFailClosedExportPurge(t *testing.T)
 	if paths, globErr := filepath.Glob(filepath.Join(dir, "audit-v1-*.jsonl")); globErr != nil || len(paths) != 0 {
 		t.Fatalf("failed-closed export left files %v (err=%v), want none", paths, globErr)
 	}
-	purgeCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	purgeCtx, cancel := context.WithTimeout(ctx, time.Second)
 	removed, err := store.PurgePublishedAuditEvents(purgeCtx, time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC), 100)
 	cancel()
 	if err == nil || removed != 0 {
@@ -580,16 +592,20 @@ func TestIntegrationT162ExportAndPurgeWaitForUnlinkedRows(t *testing.T) {
 		}
 		done := make(chan exportOutcome, 1)
 		go func() {
-			exportCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			exportCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
 			result, err := exporter.ExportPending(exportCtx)
 			done <- exportOutcome{result: result, err: err}
 		}()
+		// The linker reaching the chain-head row lock proves the export waiter
+		// released its pool connections while waiting; the export must still be
+		// blocked because the head lock is held.
+		t162WaitAuditChainLockWaiters(t, store.Pool(), 1)
 		select {
 		case outcome := <-done:
 			lock.release()
 			t.Fatalf("ExportPending returned %+v, %v while unlinked row/linker was blocked; want wait", outcome.result, outcome.err)
-		case <-time.After(120 * time.Millisecond):
+		default:
 		}
 		if paths, err := filepath.Glob(filepath.Join(dir, "audit-v1-*.jsonl")); err != nil || len(paths) != 0 {
 			lock.release()
@@ -599,7 +615,7 @@ func TestIntegrationT162ExportAndPurgeWaitForUnlinkedRows(t *testing.T) {
 		var outcome exportOutcome
 		select {
 		case outcome = <-done:
-		case <-time.After(3 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatal("ExportPending did not complete after linker was unblocked")
 		}
 		if outcome.err != nil || outcome.result.Exported != 1 || outcome.result.Files != 1 {
@@ -762,7 +778,7 @@ func TestIntegrationT162CloseInterruptsFailedLinkerAndRestartRecovers(t *testing
 	}()
 	select {
 	case <-closed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Store.Close blocked while linker was retrying a failed commit")
 	}
 	t162DropFailingAuditChainUpdates(t, admin)

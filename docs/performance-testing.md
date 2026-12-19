@@ -269,10 +269,14 @@ docs-only pin; wire unchanged):
 > projection/hash work outside the `audit_chain` head lock and only a short
 > optimistic-checked row/head UPDATE holding it. Request-context cancellation
 > or a linker failure after commit does not fail the committed mutation or lose
-> the pending link; the linker retries transient failures with bounded backoff.
-> Export claims and hot purge wait/retry for unlinked rows (fail-closed via
-> existing context/storage semantics, no new wire error) before reading or
-> deleting chain ranges; crash restart/startup drain `BackfillAuditChain` links
+> the pending link; the linker retries transient failures with bounded
+> exponential backoff that notifications cannot bypass, plus a one-second
+> safety sweep for missed/ambiguous commit wakeups. Export and hot purge wait
+> outside their transactions using short pool queries that release connections
+> between polls (safe for `SSHCA_DATABASE_MAX_CONNS=1`, pre-0019 schemas, and
+> context cancellation; fail-closed via existing context/storage semantics, no
+> new wire error) before reading or deleting chain ranges; crash
+> restart/startup drain `BackfillAuditChain` links
 > pending rows deterministically in `(append_seq, append_pos, event_id)` order
 > with unchanged chain hashes, anchors and export formats. No migration was
 > added: migration `0019` already supplies `append_seq`/`append_pos` and the
