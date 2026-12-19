@@ -644,6 +644,89 @@ full/smoke/CI artifacts below predate T160 and are historical only.
   remaining server/lock performance tickets and/or further remediation must be
   evaluated before S0/S1/S2 can pass.
 
+#### T160 review-fix revalidation on `/data` (commit `55b29b746deb982f3971226d0fb94099fa077f1e`)
+
+The first review of T160 identified blocking/medium findings in the harness:
+cgroup RSS used cumulative `memory.peak` for phase samples, raw CPU peaks were
+silently clamped to a cap/budget and could hide real over-budget usage,
+scheduler cancellation before window close could leave arrivals unscheduled
+without failing the round, and some docs still carried pre-T160 caveats.
+Fixes are in commits `94e07a1` and `55b29b7` (on top of `e6ffe60`):
+
+- Cgroup RSS phase samples now read `memory.current`; kernel cumulative
+  `memory.peak` is tracked only as `full_round_peak_rss_bytes` for full-round
+  context. Regression uses fake cgroup files with `memory.peak` > every phase
+  `memory.current` and verifies warmup/measure/export/cleanup phase isolation
+  and measurement-window budget behavior.
+- `raw_peak_cpu_cores` is preserved per phase and component; display
+  `peak_cpu_cores` clamps only to the physical affinity/online CPU cap, and
+  raw values above that cap produce `resources.sampling_anomalies` plus the
+  `RESOURCE_SAMPLING_ANOMALY` finding. Budget evaluation uses raw peaks (so
+  e.g. raw 4.2 cores against a 4-core budget fails instead of becoming 4.0);
+  CFS quota is not used as a clamp for ≥1 s windows.
+- Canceled/incomplete scheduling records remaining offered arrivals as
+  `unscheduled`/`dropped`/failed with `context_cancelled` error counts,
+  returns the cancellation error, and fails the round with
+  `CONTEXT_CANCELLED`/`SCHEDULER_INCOMPLETE`; `Evaluate` checks
+  `offered == scheduled + unscheduled`, `completed == sent + dispatch_timeout`,
+  and total `scheduled == completed`.
+- CPU sampling now reads process-wide `/proc/<pid>/stat` utime+stime after
+  process-tree discovery so the counter timestamp is anchored to the atomic
+  read and is not widened by slow thread/children scans (avoids per-thread
+  read-skew impossible peaks on race-instrumented tests).
+- Report `schema_version` bumped to **1.1** (additive over 1.0; 1.0 readers
+  keep existing fields). Pre-T160 caveats in `docs/deployment.md`,
+  `docs/performance-testing.md` and `CA-SERVICE.md` were corrected to say
+  profiles are aligned by T160 and staged acceptance remains T164.
+
+Fail-before evidence: temporary reproducible probes run against pre-fix
+commit `e6ffe60` in an isolated archive (not committed; log
+`/tmp/opencode/t160-review-fail-before.log`) failed:
+`readCgroupMemory` returned cumulative `memory.peak` 943,718,400 instead of
+`memory.current` 104,857,600, and canceled scheduling returned nil error with
+no `SCHEDULER_INCOMPLETE` finding. Earlier baseline probes against `ad4f7a4`
+(log `/tmp/opencode/t160-fail-before.log`) failed staged profile lookup/CI
+50k, warmup audit leakage (`AUDIT_LOSS 7500 vs 5000`, `AUDIT_RECEIPT 5`),
+failure-sample starvation (`50/50` warmup), `scheduler_queue_full` drops
+(50 samples) and sampler 23.38/12-core overreport. Pass-after targeted tests
+and the end-to-end warmup-audit-failure real-CA/WORM test are green
+(`/tmp/opencode/t160-pass-after.log` plus review/test logs).
+
+Validation at `55b29b7`:
+
+| Profile | Result | Evidence directory on `/data/sshca-loadtest/evidence/` | `report.json` SHA-256 | `summary.txt` SHA-256 | `round-1/archive.json` SHA-256 |
+|---|---|---|---|---|---|
+| `smoke` | **PASS** | `t160-review-smoke-20261219T085737Z` | `7f23719d92850996de293692aee7add86c655df9852104e7e1e160b9f7940f9a` | `7d8acaa2abb01fc141ba49dc2b9ab7ce06bdcfb6b55e2b8283574346ad18caae` | `929811b27e70baa7b0922c22896dfb24dd56d2c0a9fd5b30afe997852ca21f21` |
+| `stage0-5k` | **PASS** (1 round; near latency limits) | `t160-review-stage0-5k-20261219T085822Z` | `30cf65ec33026af857e84ea1e99540d6c8d46a0004a566ed64f7e6de001bfbb7` | `abf67ebbb5ce42338fd825eca063f779536bb1d2a54dc31d1a18c957221ab915` | `7af77629c0cd1f912046e6ce0c54a0d6dc072411dce7b73072c81d5d71187da4` |
+
+- Both reports record `schema_version: "1.1"`, `passed: true`, clean
+  `runner_cleanup` (container/workdir removed, 0 leftover processes, free
+  space ~39.5 GB), and `/data` work directory empty after runs.
+- `smoke`: 750/750 legal, 0 5xx, interactive p95/p99 48.12/180.07 ms, audit
+  p95/p99 90.63/311.94 ms, audit measurement 30 batches/1,500 events
+  sent=accepted with export verified (80 files), warmup accounting separate,
+  flow `dropped=0`/`dispatch_timeout=0`, resources PASS with
+  `raw_peak_cpu_cores` matching display and no sampling anomalies; measurement
+  peaks Postgres 0.36/4 cores 129 MiB, CA 0.21/4 36.5 MiB, mocks 0.01/1
+  18.5 MiB, harness 0.06/2 39.5 MiB; full-round RSS peak tracked separately.
+- `stage0-5k`: 1 round (30 s warmup / 120 s measure), legal success
+  **1.000000** (29,994/29,994; 6 post-window completions excluded), 0 5xx,
+  throughput **249.95 req/s** (target ≥247.5), audit **1,250 events/s**
+  (target ≥1,237.5), interactive p50/p95/p99 15.79/228.56/486.05 ms
+  (thresholds 250/500), audit p50/p95/p99 138.82/480.50/657.23 ms (thresholds 500/1,000), ETag 304 8,280/8,280 and 200
+  4,920/4,920 with bundle change, audit measurement 300 batches/150,000 events
+  sent=accepted, 0 duplicate/rejected/errors/never-sent, export/WORM verified
+  (741 files), cleanup PASS, flow all endpoints `dropped=0` and no
+  `dispatch_timeout`. Resources PASS with no sampling anomalies: measurement
+  peaks Postgres 3.86/4 cores 809 MiB, CA 2.31/4 101 MiB, mocks 0.16/1
+  25.7 MiB, harness 0.93/2 144 MiB; full-round RSS peaks tracked separately
+  (Postgres 1.03 GiB, harness 323 MiB); storage Postgres 1.41 GB/4 GiB, temp
+  0.97 MB/1 GiB, total 1.41 GB/5 GiB, free 39.48 GB. Latency is close to the
+  thresholds (audit p95 480.5 ms vs 500 ms); this is a single-round validation
+  run, not S2/T164 staged acceptance, and earlier pre-fix run at `3cb7705`
+  failed latency thresholds (p95/p99 276.63/689.06, audit p95 557.72 ms), so
+  full staged S0→S1→S2 acceptance and margin remain T164 work.
+
 #### T157 remediation evidence on `/data` (commit `37c663ab26186b8f07a000c73e041f890e91f3cd`)
 
 Host: 12 vCPU (allowed `0-7,9-12`), 8192 MiB RAM, swap 0, `meets_reference=true`;

@@ -286,24 +286,39 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   before HTTP); docs/runbook updated. Regression tests cover profile table,
   sampler artifact/cap, blocking-storage isolation, scheduler capacity/drops,
   warmup audit leakage, failure aggregation/sample bounds, audit accounting/
-  report JSON. Verified locally: full `scripts/agent-test.sh ./...` with
-  isolated Postgres, `scripts/agent-test.sh -race -count=5
-  ./internal/loadtest/...`, and `/data` evidence at commit
-  `3cb77050390cddcc5c040d3d792a3b4ab48ea7c8`:
-  `t160-smoke-20261219T080954Z` **PASS** (`report.json` SHA-256
-  `9ad1a7f89bbc46f9caf42b864b21ee8adfe80362dc4a143f54501389282c27e4`), and
-  `t160-stage0-5k-20261219T081047Z` **FAIL latency thresholds only**
-  (`report.json` SHA-256
-  `f2ca071d40715eec83b133f7f772ffaeb22d16d648d73fa7cb47a5d1f181b7b0`:
-  success 1.0, 0 5xx, 249.79 req/s, 1,250 events/s, audit 150k/150k verified,
-  resources/cleanup PASS, no dispatch_timeout/dropped; p95/p99 276.63/689.06
-  ms >250/500 and audit p95 557.72 ms >500; see docs/performance-testing.md
-  T160 evidence section). Staged S0–S4/S2 acceptance remains T164; legacy
-  200k `full` is a non-blocking stretch. Fail-before baseline `ad4f7a4` probes
-  failed profile stages/CI, warmup audit leakage, failure-sample starvation,
-  `scheduler_queue_full` drops (50 samples) and sampler 23.38/12-core
-  overreport; pass-after targeted tests green (logs
-  `/tmp/opencode/t160-fail-before.log` and `t160-pass-after.log`).
+  report JSON. Review fixes (`94e07a1`, `55b29b7`) also use `memory.current`
+  for cgroup per-phase RSS with cumulative `memory.peak` only as separate
+  `full_round_peak_rss_bytes`, preserve `raw_peak_cpu_cores` for budget
+  evaluation and `RESOURCE_SAMPLING_ANOMALY` above physical affinity cap,
+  fail closed on scheduler cancellation (`unscheduled`/`context_cancelled`,
+  `CONTEXT_CANCELLED`/`SCHEDULER_INCOMPLETE` flow reconciliation), read
+  process-wide `/proc/<pid>/stat` after tree discovery to avoid read-skew CPU
+  peaks, bump report schema to `1.1`, and correct stale pre-T160 caveats;
+  added fake-cgroup phase-isolation, raw CPU over-budget/anomaly, late
+  cancellation and real-CA/WORM warmup-audit-failure E2E tests. Verified
+  locally: full `scripts/agent-test.sh ./...` with isolated Postgres,
+  `scripts/agent-test.sh -race -count=5 ./internal/loadtest/...` (green),
+  and `/data` evidence at commit
+  `55b29b746deb982f3971226d0fb94099fa077f1e`:
+  `t160-review-smoke-20261219T085737Z` **PASS** (`report.json` SHA-256
+  `7f23719d92850996de293692aee7add86c655df9852104e7e1e160b9f7940f9a`) and
+  `t160-review-stage0-5k-20261219T085822Z` **PASS** (1 round; `report.json`
+  SHA-256
+  `30cf65ec33026af857e84ea1e99540d6c8d46a0004a566ed64f7e6de001bfbb7`;
+  success 1.0, 0 5xx, 249.95 req/s, 1,250 events/s, audit 150k/150k verified,
+  resources/cleanup PASS, no anomalies/dispatch_timeout/dropped; p95/p99
+  228.56/486.05 ms near 250/500, audit p95 480.50 ms near 500). Earlier
+  pre-fix evidence at `3cb7705` had smoke PASS and stage0 FAIL latency only
+  (reports retained on `/data` and documented in docs/performance-testing.md).
+  Staged S0–S4/S2 acceptance remains T164; legacy 200k `full` is a
+  non-blocking stretch. Fail-before temporary probes at `ad4f7a4` and
+  review baseline `e6ffe60` failed staged profiles/CI 50k, warmup audit
+  leakage, failure-sample starvation, `scheduler_queue_full` drops, sampler
+  23.38/12-core overreport, cgroup `memory.peak` leak and cancellation
+  fail-open; pass-after targeted/E2E tests green (logs
+  `/tmp/opencode/t160-fail-before.log`,
+  `/tmp/opencode/t160-review-fail-before.log`,
+  `/tmp/opencode/t160-pass-after.log`).
   (2026-12-19 T160)
 - [ ] **Audit batch performance remediation (S13-fix-1 / T157)** —
   Implemented bulk audit ingest/outbox-link/query-canonicalization/harness
