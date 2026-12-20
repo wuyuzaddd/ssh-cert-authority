@@ -119,7 +119,7 @@ func TestReportJSONIncludesFlowErrorsAuditPhasesAndResourceWindow(t *testing.T) 
 	m.Cleanup = &CleanupResult{Passed: true}
 	rr := &RoundReport{Round: 1, StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(), Metrics: m, Passed: true}
 	report := &Report{SchemaVersion: ReportSchemaVersion, Ticket: TicketID, GeneratedAt: time.Now().UTC(),
-		BaselineContract: "contract-v1.5.2", Profile: ProfileSummaryFrom(profile), Passed: true, Rounds: []*RoundReport{rr}}
+		BaselineContract: "contract-v1.5.3", Profile: ProfileSummaryFrom(profile), Passed: true, Rounds: []*RoundReport{rr}}
 	if err := WriteAggregateReport(dir, report); err != nil {
 		t.Fatal(err)
 	}

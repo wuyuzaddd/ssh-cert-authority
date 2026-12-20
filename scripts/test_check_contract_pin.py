@@ -64,23 +64,23 @@ class CheckContractPinTest(unittest.TestCase):
         )
 
     def test_matching_docs_only_pin_passes(self) -> None:
-        self.write_workflow("contract-v1.5.2")
-        result = self.run_checker(self.write_contract("contract-v1.5.2"))
+        self.write_workflow("contract-v1.5.3")
+        result = self.run_checker(self.write_contract("contract-v1.5.3"))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Contract checkout tag: contract-v1.5.2", result.stdout)
+        self.assertIn("Contract checkout tag: contract-v1.5.3", result.stdout)
         self.assertIn("PASS", result.stdout)
 
-    def test_stale_workflow_pin_v151_fails(self) -> None:
-        self.write_workflow("contract-v1.5.1")
+    def test_stale_workflow_pin_v152_fails(self) -> None:
+        self.write_workflow("contract-v1.5.2")
+        result = self.run_checker(self.write_contract("contract-v1.5.3"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("contract ref 'contract-v1.5.2' != checked-out tag 'contract-v1.5.3'", result.stderr)
+
+    def test_old_contract_checkout_v152_fails(self) -> None:
+        self.write_workflow("contract-v1.5.3")
         result = self.run_checker(self.write_contract("contract-v1.5.2"))
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("contract ref 'contract-v1.5.1' != checked-out tag 'contract-v1.5.2'", result.stderr)
-
-    def test_old_contract_checkout_v151_fails(self) -> None:
-        self.write_workflow("contract-v1.5.2")
-        result = self.run_checker(self.write_contract("contract-v1.5.1"))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("contract ref 'contract-v1.5.2' != checked-out tag 'contract-v1.5.1'", result.stderr)
+        self.assertIn("contract ref 'contract-v1.5.3' != checked-out tag 'contract-v1.5.2'", result.stderr)
 
 
 if __name__ == "__main__":

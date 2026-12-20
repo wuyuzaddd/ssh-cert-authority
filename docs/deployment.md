@@ -3,7 +3,7 @@
 This document is the CA-repository operational guide for the `/v1` service,
 the Docker Compose integration stack, non-secret configuration samples,
 upgrade/rollback smoke validation and known release gaps. Wire semantics stay
-frozen at contract `contract-v1.5.0` (docs-only tag `contract-v1.5.2`); the
+frozen at contract `contract-v1.5.0` (docs-only tag `contract-v1.5.3`); the
 authoritative protocol behavior is in [CA-SERVICE.md](../CA-SERVICE.md) and in
 the contract repository `wuyuzaddd/ssh-ca-center`.
 
@@ -27,11 +27,14 @@ Related component documents:
   `python3`; for the Trust/KRL E2E checks also `ssh-keyscan` and
   `ssh-keygen`. Linux package/CI checks live in the Linux repository.
 - A sibling checkout of `wuyuzaddd/ssh-ca-center` at the CI-pinned docs-only
-  tag `contract-v1.5.2` (wire files byte-identical to `contract-v1.5.0`) or
+  tag `contract-v1.5.3` (wire files byte-identical to `contract-v1.5.0`) or
   `SSHCA_CONTRACT_DIR` pointing to it. `scripts/check_contract_pin.py` fails
   fast on a stale/mismatched checkout before any image build.
-- Host resources: the reference/acceptance environment is 12 logical cores,
-  8 GiB RAM and no swap; local runs use CPU-bounded wrappers
+- Host resources: the current pre-T169 local/Compose run environment is 12
+  logical cores, 8 GiB RAM and no swap (contract-v1.5.3 defines the VMware Linux
+  VM reference environment with 16 vCPU/16 GiB/no-swap/local ext4 and staged
+  6/7 GiB storage budgets; T169 will align harness/runbook budgets and paths); local
+  runs use CPU-bounded wrappers
   (`scripts/agent-test.sh`) while GitHub Actions runs unrestricted. Keep at
   least ~5 GiB free local disk; if Go modules need an outbound proxy export
   `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` before Compose builds.
@@ -322,13 +325,18 @@ requires the backup/restore procedure.
 ## 5. Performance baseline and manual acceptance gates (honest status)
 
 - **Performance baseline: NOT met (staged plan).** Contract docs-only
-  `contract-v1.5.2` defines staged acceptance S0 5k → S1 20k → S2 50k (current
-  target; S3 100k conditional, S4 200k legacy non-blocking stretch) using local
-  ZFS `/data` evidence (no NAS). T154's historical smoke passed; the
-  historical T154 200k CI-scale run failed thresholds, and no staged/full
+  `contract-v1.5.3` defines staged acceptance S0 5k → S1 20k → S2 50k (current
+  target; S3 100k conditional, S4 200k legacy non-blocking stretch), the T167
+  VMware Linux VM reference environment (16 vCPU/16 GiB/no-swap/local ext4,
+  Postgres 3.5 GiB RSS, staged 6/7 GiB storage budgets; legacy `/data` ZFS is
+  compatibility-only under those budgets). The CA contract pin is synced to
+  `contract-v1.5.3`, but the current harness/runbook environment/budgets and
+  table remain pre-T169 (contract-v1.5.2 12C/8 GiB ZFS `/data` behavior and
+  3/4/5 GiB budgets) until T169 updates them. T154's historical smoke passed;
+  the historical T154 200k CI-scale run failed thresholds, and no staged/full
   capacity pass exists (T160 `wuyuzaddd/ssh-ca-center#180` aligned the CA
-  harness/runbook profiles with the contract-v1.5.2 staged table and
-  measurement-correctness fixes; staged acceptance execution/reporting is
+  harness/runbook profiles with the then-current contract-v1.5.2 staged table
+  and measurement-correctness fixes; staged acceptance execution/reporting is
   tracked by T164; S4 200k legacy stretch is non-blocking). T163
   (`wuyuzaddd/ssh-ca-center#183`) added migration `0026` compact internal
   payload/response storage and range-based export state; a direct 1.6M-event

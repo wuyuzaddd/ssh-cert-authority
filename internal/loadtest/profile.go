@@ -36,7 +36,7 @@ var Endpoints = []Endpoint{
 }
 
 // BenchmarkProfile is the fixed profile definition mirrored from
-// contract-v1.5.2 docs/performance-baseline.md (staged S0-S4, CI 50k and
+// contract-v1.5.3 docs/performance-baseline.md (staged S0-S4, CI 50k and
 // PR smoke profiles).
 type BenchmarkProfile struct {
 	Name              string
@@ -94,7 +94,7 @@ type Budgets struct {
 }
 
 // ProfileSpec returns the fixed profile by name. The numeric values are
-// reported against contract-v1.5.2 docs/performance-baseline.md and are not
+// reported against contract-v1.5.3 docs/performance-baseline.md and are not
 // tunable.
 func ProfileSpec(name string) (BenchmarkProfile, error) {
 	baseThresholds := Thresholds{
@@ -161,7 +161,7 @@ func ProfileSpec(name string) (BenchmarkProfile, error) {
 			Rounds: 1, AuditBatchSize: 50, AuditEventsPerSec: 100,
 			Weights: weights, Thresholds: thresholds, Budgets: b,
 			BaselineDocument: "docs/performance-baseline.md",
-			BaselineContract: "contract-v1.5.2", Smoke: true,
+			BaselineContract: "contract-v1.5.3", Smoke: true,
 		}, nil
 	case "stage0-5k":
 		return stagedProfile("stage0-5k", 5000, 500, 250, 250, 1250, 30*time.Second, 120*time.Second, 1, baseThresholds, localBudgets, weights), nil
@@ -202,7 +202,7 @@ func stagedProfile(name string, devices, subjects, targets int, httpRate, auditR
 		AuditBatchSize: 500, AuditEventsPerSec: auditRate,
 		Weights: weights, Thresholds: thresholds, Budgets: budgets,
 		BaselineDocument: "docs/performance-baseline.md",
-		BaselineContract: "contract-v1.5.2",
+		BaselineContract: "contract-v1.5.3",
 	}
 }
 
