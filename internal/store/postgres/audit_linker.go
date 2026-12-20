@@ -601,7 +601,7 @@ func scanPendingAuditLinks(rows pgx.Rows, hasSchema0026 bool, limit int) ([]pend
 		if batchID != nil {
 			event.BatchID = *batchID
 		}
-		prepared, err := audit.PrepareEvent(event)
+		prepared, err := audit.PrepareEventPreferred(event)
 		if err != nil {
 			return nil, err
 		}

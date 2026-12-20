@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"sync"
 	"unicode/utf8"
 )
 
@@ -35,6 +34,35 @@ const (
 // compressor tables (~0.8 MiB) on the audit request path, causing GC/latency
 // spikes under load. Recycled writers are reset to io.Discard between uses.
 var flateWriterPool = make(chan *flate.Writer, 16)
+
+// flateReaderPool is likewise a bounded channel so GC does not discard reader
+// state on the linker/read hot path; readers are Closed and Reset between uses.
+var flateReaderPool = make(chan io.ReadCloser, 16)
+
+func acquireFlateReader(src io.Reader) io.ReadCloser {
+	select {
+	case reader := <-flateReaderPool:
+		if resetter, ok := reader.(flate.Resetter); ok {
+			if err := resetter.Reset(src, nil); err == nil {
+				return reader
+			}
+			_ = reader.Close()
+		}
+	default:
+	}
+	return flate.NewReader(src)
+}
+
+func releaseFlateReader(reader io.ReadCloser) {
+	if reader == nil {
+		return
+	}
+	_ = reader.Close()
+	select {
+	case flateReaderPool <- reader:
+	default:
+	}
+}
 
 func acquireFlateWriter() *flate.Writer {
 	select {
@@ -67,8 +95,6 @@ func (w *byteSliceWriter) Write(p []byte) (int, error) {
 	w.b = append(w.b, p...)
 	return len(p), nil
 }
-
-var flateReaderPool = sync.Pool{}
 
 // encodeCompactValue compresses raw with DEFLATE unless the result is not
 // smaller, in which case the raw bytes are stored with encoding 2. The returned
@@ -120,26 +146,9 @@ func decodeCompactValue(encoding int16, compact, legacy []byte, what string) ([]
 			return nil, fmt.Errorf("%s: compact value is NULL", what)
 		}
 		source := bytes.NewReader(compact)
-		var reader io.ReadCloser
-		if pooled := flateReaderPool.Get(); pooled != nil {
-			reader = pooled.(io.ReadCloser)
-			if resetter, ok := reader.(flate.Resetter); ok {
-				if err := resetter.Reset(source, nil); err != nil {
-					flateReaderPool.Put(reader)
-					return nil, fmt.Errorf("reset %s reader: %w", what, err)
-				}
-			} else {
-				reader = flate.NewReader(source)
-			}
-		} else {
-			reader = flate.NewReader(source)
-		}
+		reader := acquireFlateReader(source)
 		decoded, err := io.ReadAll(io.LimitReader(reader, compactMaxDecodedBytes+1))
-		if closeErr := reader.Close(); err == nil {
-			err = closeErr
-		}
-		// flate readers can be Reset after Close; keep the allocation pooled.
-		flateReaderPool.Put(reader)
+		releaseFlateReader(reader)
 		if err != nil {
 			return nil, fmt.Errorf("decompress %s: %w", what, err)
 		}
