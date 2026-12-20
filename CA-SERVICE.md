@@ -152,9 +152,10 @@ through the same out-of-band operator path.
   the internal `MarkIssued` commit path (including an added advisory lock and
   reload/device lookup on the issuance hot path on real Postgres). The
   performance deviation is recorded in `docs/performance-testing.md` against
-  `contract-v1.5.3` `docs/performance-baseline.md` (current pin; T169 still
-  owns adopting the T167 VM reference environment/budgets in the harness) and
-  requires the baseline rerun before a performance claim.
+  `contract-v1.5.3` `docs/performance-baseline.md` (current pin; T169 aligned
+  the harness environment/budgets/paths with the T167 VM reference and
+  `contract-v1.5.3` staged budgets) and requires the baseline rerun before a
+  performance claim.
 - The configured signer-key guard (`internal/trustguard`, wired in
   `cmd/ca-service`) checks that the configured key is registered `ACTIVE`, is
   within its `not_before`/`not_after` trust window, and matches the signer
@@ -182,9 +183,9 @@ through the same out-of-band operator path.
   `docs/performance-baseline.md` §5 rerun/cite gate. The historical T154
   reports predate T151/T161, the baseline remains NOT met, and fresh staged-profile
   runs on merged code (contract-v1.5.3 pin; S0-S4 current target S2 50k where
-  profiles were aligned by T160 under contract-v1.5.2, staged acceptance
-  executed by T164; S4 200k legacy stretch non-blocking; environment/budget/
-  path alignment to the T167 VM reference remains T169) are required before
+  profiles were aligned by T160 under contract-v1.5.2 and T169 aligned
+  environment/budgets/local-path rules to contract-v1.5.3, staged acceptance
+  executed by T164; S4 200k legacy stretch non-blocking) are required before
   any performance claim. T161's local same-host
   decision microbenchmark (fixed 31 ms signer, 48 decisions, 8 concurrent clients;
   saved diagnostic logs `/tmp/opencode/t161-perf-baseline.log` and
@@ -994,8 +995,9 @@ convergence/contraction is an operator check on bundle-derived artifacts (no
 client bundle-watermark report API exists in the frozen contract); production
 KMS/HSM automatic key swap remains an external operator follow-up (see
 `TODO.md`). T151 does not claim the contract performance baseline is met; §5
-rerun/cite and staged S2 50k acceptance (profiles aligned by T160; staged
-acceptance T164) remain required before a performance claim.
+rerun/cite and staged S2 50k acceptance (harness environment/budgets aligned
+to contract-v1.5.3 by T169; staged acceptance T164) remain required before a
+performance claim.
 
 ## Tests
 

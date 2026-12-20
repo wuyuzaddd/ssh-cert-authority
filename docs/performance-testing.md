@@ -7,14 +7,22 @@ budgets are owned by the contract repository's
 [`docs/performance-baseline.md`](https://github.com/wuyuzaddd/ssh-ca-center/blob/main/docs/performance-baseline.md)
 at `contract-v1.5.3`, which defines staged S0–S4 profiles (current target S2 =
 50,000 devices; CI profile 50k/batch 500), the T167 VMware Linux VM reference
-environment (16 vCPU/16 GiB/no-swap/local ext4), Postgres 3.5 GiB RSS and
-staged 6/7 GiB storage budgets; legacy `/data` ZFS is only a compatibility
-environment under those same 6/7 GiB budgets. The contract pin is synced to
-`contract-v1.5.3`, but the current harness/runbook implementation and tables
-below remain pre-T169 (they mirror the earlier contract-v1.5.2 12C/8 GiB ZFS
-`/data` environment, PG 3.0 GiB RSS and 4/5 GiB local storage budgets) until
-T169 updates them. This document explains how to run and operate the CA
-implementation.
+environment (16 vCPU/16 GiB/no-swap/local ext4 ≥20 GiB), Postgres 3.5 GiB RSS
+and staged 6/7 GiB storage budgets; legacy `/data` ZFS is only a compatibility
+environment under those same 6/7 GiB budgets and never relaxes thresholds.
+T169 (`wuyuzaddd/ssh-ca-center#189`) aligned the CA harness and this runbook
+with that baseline: component budgets Postgres 4 CPU/3.5 GiB RSS (3,758,096,384
+B), CA 4 CPU/1.5 GiB, mocks 1 CPU/0.5 GiB, harness 2 CPU/1.5 GiB, OS/headroom 5
+CPU/9.0 GiB; staged S0–S4/full Postgres data+WAL ≤6 GiB (6,442,450,944 B),
+temp ≤1 GiB, local total peak ≤7 GiB (7,516,192,768 B), end reserve ≥2 GiB;
+CI 50k profile Postgres ≤2 GiB/temp ≤0.5 GiB; PR smoke local peak ≤0.5 GiB.
+Fixed thresholds, load parameters, warmup/duration/rounds, batch sizes and
+durability (`fsync=on`, `full_page_writes=on`, `synchronous_commit=on`) are
+unchanged. Deterministic local path handling (`scripts/loadtest_storage.py`),
+start-of-run free-space/IO-probe metadata, the 3.5 GiB/no-swap Postgres
+container cap, staged `max_wal_size=2GB`/`min_wal_size=256MB` and the
+checkpoint/audit-tail regression diagnostics are implemented in T169; they are
+fix scope for the T164 VM diagnostic/acceptance rerun, not a capacity pass.
 T160 (`wuyuzaddd/ssh-ca-center#180`) aligned the harness profile table with
 the then-current contract-v1.5.2 staged S0–S4 profiles (`stage0-5k`, `stage1-20k`,
 `stage2-50k`, `stage3-100k`), the 50k/batch-500 `ci` profile, PR `smoke` and
@@ -24,11 +32,13 @@ with phase-separated warmup/export/cleanup reporting, decoupled storage
 sampling, bounded open-loop dispatch slots with explicit `dispatch_timeout`
 instead of silent `scheduler_queue_full` drops, endpoint×phase×error-class
 aggregation, and measurement-only audit integrity with separate warmup
-accounting) are implemented, but **staged acceptance execution is still owned
-by T164 and has not yet passed**; report `BaselineContract: contract-v1.5.3`
-records the active contract version pin (synced by T168), not a capacity-pass
-claim. The harness does
-not relax thresholds or change the frozen wire contract.
+accounting) remain implemented in the current harness. Report
+`BaselineContract: contract-v1.5.3` records the active contract version pin
+(synced by T168), not a capacity-pass claim; **staged acceptance execution is
+still owned by T164 and has not passed** (T164's 2026-12-20 VM trial was a
+diagnostic trial whose S2 failed storage/RSS and an audit timeout; see the
+T169 static diagnosis and pending VM diagnostic below). The harness does not
+relax thresholds or change the frozen wire contract.
 
 ## Components
 
@@ -55,29 +65,45 @@ not relax thresholds or change the frozen wire contract.
   cleanup/vacuum/checkpoint and local staging removal, deterministic per-round
   archive manifests, and machine-readable `report.json` output.
 - `scripts/loadtest.sh` — runbook entrypoint. It validates the contract pin,
-  builds the CA binaries, starts an ephemeral local-disk Postgres container and
-  the T148-compatible dev services (`ca-dev-init` runtime secrets/certs,
-  `ca-mock-openbao`, `ca-mock-idp`, `deploy/compose/policy.yaml`), migrates and
-  imports the mock CA public key with `ca-admin`, starts the real `ca-service`
-  process over TLS, runs the harness with `--admin-bin` and per-round log
-  archiving, archives per-round evidence, and cleans up containers/processes/local state
-  on success, failure and interrupt. Local (non-CI) runs default the work and
-  evidence roots to the tuned local volume (`SSHCA_LOADTEST_LOCAL_ROOT`,
-  default `/data/sshca-loadtest`): work under `work/<profile>.XXXXXX` and
-  evidence (report/summary/WORM/sliced logs) under
-  `evidence/<profile>-<stamp>`. Default local setup fails closed with a clear
-  error if `/data` is unavailable or not writable; it never falls back to
-  `/var/tmp` or a NAS mount. CI runs (`GITHUB_ACTIONS=true`/`CI`) keep using
-  runner temp directories and the workspace evidence directory uploaded as an
-  artifact. Explicit `--workdir`/`--evidence-dir` paths are always respected
-  and, if off the tuned local volume, are recorded as warnings in
-  `report.notes`/stdout. The script reuses the T147
+  builds the CA binaries, starts an ephemeral local-disk Postgres container
+  (`--memory=3584m --memory-swap=3584m`, 4 CPU quota) and the T148-compatible
+  dev services (`ca-dev-init` runtime secrets/certs, `ca-mock-openbao`,
+  `ca-mock-idp`, `deploy/compose/policy.yaml`), migrates and imports the mock CA
+  public key with `ca-admin`, starts the real `ca-service` process over TLS,
+  runs the harness with `--admin-bin` and per-round log archiving, archives
+  per-round evidence, and cleans up containers/processes/local state on
+  success, failure and interrupt. Before creating per-run directories it calls
+  `scripts/loadtest_storage.py` to apply the contract §1.2 local path matrix:
+  allowed local filesystems are ext2/ext3/ext4 (VM reference local ext4 root,
+  e.g. `SSHCA_LOADTEST_LOCAL_ROOT=/home/<user>/trial`) and legacy local ZFS
+  (`/data/sshca-loadtest` default or explicit `/data/...`); `/var/tmp`
+  (including symlinks resolving into it), NAS/SMB/network, tmpfs/overlay/fuse
+  or other non-allowed filesystems, missing/unwritable roots/targets and
+  symlinks to forbidden paths fail closed before directories are created with a
+  clear error. Non-CI default root resolution fails closed with an instruction
+  to set `SSHCA_LOADTEST_LOCAL_ROOT`; it never silently falls back to
+  `/var/tmp`, `/tmp`, a NAS mount or another filesystem. Local runs create work
+  under `<root>/work/<profile>.XXXXXX` and evidence (report.json,
+  `storage-environment.json`, summary.txt, WORM exports, original logs) under
+  `<root>/evidence/<profile>-<stamp>`. Explicit `--workdir`/`--evidence-dir`
+  paths must exist, obey the same local allow/deny matrix, and are accepted
+  when they are on a different allowed local filesystem/device than the
+  reference local root (e.g. VM ext4 root vs legacy `/data` ZFS) while a clear
+  off-reference note is written to `report.notes` and metadata; same-root
+  paths produce no warning. CI runs (`GITHUB_ACTIONS=true`/`CI`) keep the
+  existing runner temp/workspace behavior with no local filesystem validation
+  and evidence under `loadtest-evidence/` unless `--evidence-dir` is given.
+  The helper writes `$EVID/storage-environment.json` (resolved local
+  root/workdir/evidence-dir, filesystem types/devices, free bytes at start,
+  lightweight cleaned-up 4 KiB fsync p50/p95 + 64 MiB sequential write/fdatasync
+  probe, off-reference notes) and the harness adds it to `report.json` as the
+  additive schema-1.1 `storage_environment` field. The script reuses the T147
   `ca-admin` bootstrap/CLI path, the T148 `ca-dev-init`/mock service binaries
   and `deploy/compose/policy.yaml`; it runs the CA/mocks as local binaries
-  (not Compose) so the fixed CPU/memory budgets apply on the 12-core/8 GiB
-  workstation and in CI. The harness still drives the real CA over external
-  HTTPS + mTLS and invokes `ca-admin` as an external process for the controlled
-  bundle change.
+  (not Compose) so the fixed component budgets apply on the 16 vCPU/16 GiB VM
+  reference or an adequately sized local host and in CI. The harness still
+  drives the real CA over external HTTPS + mTLS and invokes `ca-admin` as an
+  external process for the controlled bundle change.
 - `.github/workflows/load-harness.yml` — shared reusable workflow used by the
   smoke and CI-scale callers; it records runner hardware into the evidence
   directory as well as the machine-readable report.
@@ -97,28 +123,28 @@ performance evidence.
 ## Fixed profiles and assertions
 
 The process reads the fixed profiles from `internal/loadtest/profile.go`, which
-currently mirrors the pre-T169 contract-v1.5.2 profile table and budgets from
-`docs/performance-baseline.md` (the active contract pin is synced to
-`contract-v1.5.3`; T169 will adopt the v1.5.3 VM environment and PG 3.5 GiB /
-6–7 GiB budgets):
+mirrors the contract-v1.5.3 profile table and budgets from
+`docs/performance-baseline.md` (aligned by T169; the active contract pin is
+`contract-v1.5.3`; profiles below are unchanged in parameters/thresholds):
 
 | Profile | Devices / subjects / targets | HTTP rate | Warmup / measure | Rounds | Audit | Thresholds / use |
 |---|---|---:|---|---:|---|---|
 | `smoke` | 1,000 / 100 / 100 | 50 req/s | 5 s / 15 s | 1 | 50 events/batch, 100 events/s | §2.3 PR smoke (no §4 p95/throughput gates) |
-| `stage0-5k` | 5,000 / 500 / 250 | 250 req/s | 30 s / 120 s | 1 | 500 events/batch, 1,250 events/s | S0 ≥247.5 req/s / ≥1,237.5 events/s; local `/data` budgets |
-| `stage1-20k` | 20,000 / 2,000 / 1,000 | 500 req/s | 30 s / 120 s | 1 | 500 events/batch, 2,500 events/s | S1 ≥495 req/s / ≥2,475 events/s; local `/data` budgets |
-| `stage2-50k` | 50,000 / 5,000 / 2,500 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | S2 current target ≥990 req/s / ≥4,950 events/s; local `/data` budgets |
-| `stage3-100k` | 100,000 / 10,000 / 5,000 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | S3 only after S2 pass + user confirmation; local `/data` budgets |
+| `stage0-5k` | 5,000 / 500 / 250 | 250 req/s | 30 s / 120 s | 1 | 500 events/batch, 1,250 events/s | S0 ≥247.5 req/s / ≥1,237.5 events/s; staged local budgets |
+| `stage1-20k` | 20,000 / 2,000 / 1,000 | 500 req/s | 30 s / 120 s | 1 | 500 events/batch, 2,500 events/s | S1 ≥495 req/s / ≥2,475 events/s; staged local budgets |
+| `stage2-50k` | 50,000 / 5,000 / 2,500 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | S2 current target ≥990 req/s / ≥4,950 events/s; staged local budgets |
+| `stage3-100k` | 100,000 / 10,000 / 5,000 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | S3 only after S2 pass + user confirmation; staged local budgets |
 | `ci` | 50,000 / 5,000 / 2,500 | 250 req/s | 30 s / 120 s | 1 | 500 events/batch, 1,250 events/s | §2.2 CI scale ≥247.5 req/s / ≥1,237.5 events/s; PG ≤2 GiB, temp ≤0.5 GiB |
 | `full` | 200,000 / 20,000 / 10,000 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | legacy S4 non-blocking stretch (same §4 thresholds) |
 
-Under the current pre-T169 harness (contract-v1.5.2 budgets), all staged
-profiles and `ci` use batch size 500 and the §1.2 local/CI component budgets
-(Postgres 4 CPU/3.0 GiB, CA 4 CPU/1.5 GiB, mocks 1 CPU/0.5 GiB, harness 2
-CPU/1.5 GiB); staged S0–S4 local storage budgets are Postgres data+WAL ≤4 GiB,
-temp ≤1 GiB, total local peak ≤5 GiB, free reserve ≥2 GiB (contract-v1.5.3's
-staged 6/7 GiB budgets are pending T169). The CI profile keeps its §2.2
-storage budgets (Postgres data+WAL ≤2 GiB, temp
+Under the contract-v1.5.3 budgets (aligned in T169), all staged profiles and
+`ci` use batch size 500 and the §1.2 component budgets (Postgres 4 CPU/3.5 GiB
+RSS, CA 4 CPU/1.5 GiB, mocks 1 CPU/0.5 GiB, harness 2 CPU/1.5 GiB, OS/headroom
+5 CPU/9.0 GiB); staged S0–S4 and legacy `full` local storage budgets are
+Postgres data+WAL ≤6 GiB (6,442,450,944 B), temp ≤1 GiB, total local peak
+≤7 GiB (7,516,192,768 B), free reserve ≥2 GiB. The legacy `/data` ZFS
+compatibility environment uses the same 6/7 GiB budgets and thresholds. The CI
+profile keeps its §2.2 storage budgets (Postgres data+WAL ≤2 GiB, temp
 ≤0.5 GiB; total peak derived as Postgres+temp ≤2.5 GiB, free reserve ≥2 GiB).
 `smoke` keeps its 0.5 GiB local peak budget and component limits.
 
@@ -241,9 +267,10 @@ evidence directory.
   over TLS and upload device-signed audit batches. No private keys or database
   dumps are written to the repository or evidence directory.
 - The CA service and mocks run with the reference component budgets:
-  Postgres `--memory=3g --cpus=4` with local bind-mounted PGDATA/WAL,
-  `GOMAXPROCS=4`/`GOMEMLIMIT=1280MiB` for CA, `GOMAXPROCS=2` for the harness.
-  The CA process also defaults its Postgres pool to a bounded 64 connections
+  Postgres container `--memory=3584m --memory-swap=3584m` (3.5 GiB RSS cap, no
+  swap) with `--cpus=4` and local bind-mounted PGDATA/WAL, `GOMAXPROCS=4`/
+  `GOMEMLIMIT=1280MiB` for CA, `GOMAXPROCS=2` for the harness. The CA process
+  also defaults its Postgres pool to a bounded 64 connections
   (`SSHCA_DATABASE_MAX_CONNS`, 1–200) so its 4-CPU/1.5GiB budget is not starved
   behind audit ingestion or transaction commits. `scripts/loadtest.sh` starts
   the ephemeral Postgres container with the reference container limits and
@@ -257,20 +284,21 @@ evidence directory.
   stay inside the contract storage budgets: `smoke` 512MB shared/256MB max
   WAL/64MB min WAL, `ci` (50k, 2 GiB budget) 2GB/768MB/192MB, and staged
   `stage0-5k`/`stage1-20k`/`stage2-50k`/`stage3-100k` plus legacy `full`
-  (4 GiB local budget) 2GB/1GB/256MB. T163 tightened the staged `max_wal_size`
-  from 2GB to 1GB / `min_wal_size` from 512MB to 256MB (CI 1GB→768MB /
-  256MB→192MB) after compact row/export measurements; durability settings are
-  unchanged and explicitly asserted. Because background
-  autovacuum/autoanalyze bursts do not compete with the measured window,
-  per-round cleanup runs explicit `VACUUM (ANALYZE)` and the harness runs an
-  explicit `ANALYZE` after each round's dataset/pending seed (before resource
-  sampling and workload start) so planner statistics are fresh and
-  deterministic. The production-tuned 2GB shared
+  (6 GiB local data+WAL budget) 2GB/2GB max WAL/256MB min WAL. T163 tightened
+  the staged values to 1GB/256MB for the old compact-storage experiment; T169
+  restored `max_wal_size=2GB`/`min_wal_size=256MB` for staged/full after the
+  T164 checkpoint-tail diagnosis so checkpoints are less frequent while
+  durability settings stay explicitly on and asserted. Smoke/CI WAL sizing is
+  unchanged. Because background autovacuum/autoanalyze bursts do not compete
+  with the measured window, per-round cleanup runs explicit `VACUUM (ANALYZE)`
+  and the harness runs an explicit `ANALYZE` after each round's dataset/pending
+  seed (before resource sampling and workload start) so planner statistics are
+  fresh and deterministic. The production-tuned 2GB shared
   buffers/8GB max WAL/1GB min WAL would exceed the local/CI ephemeral storage
   budgets (and `smoke`'s 0.5 GiB budget), so the harness bounds them rather
   than copying those values blindly; profiles, thresholds and assertions are
   unchanged.
-  Locally on 12+ CPUs `taskset` splits CA (4), mocks (1), harness (2) and
+  Locally on 16+ CPUs `taskset` splits CA (4), mocks (1), harness (2) and
   Postgres (4, preferring distinct SMT siblings from the remaining CPUs)
   across the reference cores with the 4-CPU cgroup quota also applied to
   Postgres so a CFS quota period cannot burst above 4 cores between samples;
@@ -280,21 +308,22 @@ evidence directory.
   monitors both mock PIDs as one `mocks` component and asserts combined peak
   RSS ≤ 512MiB and CPU ≤ 1 core; CI otherwise leaves CA/harness CPU
   unrestricted per repository CI rules, while Postgres keeps its 4-CPU cgroup
-  quota. Postgres data/WAL live in the local work directory on the tuned local
-  volume (`/data` for local non-CI runs, runner disk in CI) and are measured
-  through the running container via
+  quota. Postgres data/WAL live in the local work directory under the resolved
+  local root (VM ext4 root or legacy `/data` locally, runner disk in CI) and are
+  measured through the running container via
   `docker exec <container> du -sb /var/lib/postgresql/data` (configured with
   `--postgres-data-container`, with a host-directory fallback) so non-root CI
   runners never walk container-owned (`uid 999`, `0700`) bind-mounted PGDATA.
   `--temp-dir` covers local temporary runtime keys/mTLS certificates/token
   secrets, live process logs, mock state and scratch/staging under `$WORK`.
-  Evidence/WORM/report/log archives under `--evidence-dir` are retained
-  archive output, not temporary scratch, and are not passed as `--temp-dir`;
-  the free-space path still samples the local work filesystem (`/data`
-  locally), enforcing the `≥2 GiB` free reserve while the evidence archive is
-  retained on the tuned volume. Explicit off-volume evidence/work paths are
-  recorded in `report.notes`. NAS paths are never passed to the storage
-  sampler or Postgres.
+  Evidence/WORM/report/log archives and `storage-environment.json` under
+  `--evidence-dir` are retained archive output, not temporary scratch, and are
+  not passed as `--temp-dir`; the free-space path still samples the local work
+  filesystem, enforcing the `≥2 GiB` free reserve while the evidence archive is
+  retained on the local volume. Explicit off-reference local paths are
+  recorded in `report.notes` and metadata. NAS paths are never accepted as
+  local work/evidence roots and are never passed to the storage sampler or
+  Postgres.
 - Storage sampling is fail-closed: a `WalkDir`/`Info` error, missing directory,
   container `docker exec`/parse error, empty container name, `statfs` error, or
   missing/zero available-space reading is recorded as a violation
@@ -306,27 +335,44 @@ evidence directory.
   output file; it does not call `domain.NewTrustService` in-process as workload
   behavior. The T148 compose services are the same binaries/config/assets used
   here, and the T147 `ca-admin` bootstrap path imports the initial mock CA key.
-- Local work/evidence storage and reference-storage note: local non-CI runs
-  put Postgres data/WAL, secrets, logs and staging under
-  `/data/sshca-loadtest/work/<profile>.XXXXXX` and evidence under
-  `/data/sshca-loadtest/evidence/<profile>-<stamp>` (configurable with
-  `SSHCA_LOADTEST_LOCAL_ROOT`) on the tuned local `/data` volume. The runner
-  removes the entire per-run work directory (including container-owned
-  `uid 999` PGDATA via a one-shot root helper when needed) and records
-  `runner_cleanup` status; evidence is retained under `--evidence-dir`. The
-  contract baseline reference row expects a local SSD (`ext4`) with ≥20 GiB
-  free; this host's tuned local `/data` volume is 40 GiB ZFS, so the storage
-  format/environment deviation is recorded in docs/handoff rather than
-  changing the fixed profile, budgets or assertions. The `--work-dir` local
-  staging root is per-run ephemeral state: per-round controlled-change outputs
-  are created there and the directory is removed and verified gone at round
-  end (`cleanup.local_stage_removed`); it is not evidence storage. Evidence/
-  log/WORM paths are under `--evidence-dir` only.
+- Local work/evidence storage and reference-storage note: T169 local mode
+  resolves and validates local roots with `scripts/loadtest_storage.py` before
+  creating directories. The approved VMware VM local ext4 root (for example
+  `SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial`) is accepted without a false
+  off-volume warning; work goes under `<root>/work/<profile>.XXXXXX` and
+  evidence under `<root>/evidence/<profile>-<stamp>`. Legacy `/data`
+  (`SSHCA_LOADTEST_LOCAL_ROOT` unset default `/data/sshca-loadtest`, or explicit
+  `/data/...`) is accepted when `/data` is a local ZFS volume. Allowed local
+  filesystems are ext2/ext3/ext4 and zfs; `/var/tmp` (including symlink targets
+  resolving into it), NAS/SMB/network, tmpfs/overlay/fuse/other filesystems,
+  missing/unwritable roots or explicit targets, and symlinks to forbidden paths
+  fail closed before directory creation. Explicit `--workdir`/`--evidence-dir`
+  targets must exist and be writable; an explicit allowed local path on a
+  different local filesystem/device than the reference local root is accepted
+  with an off-reference note in `report.notes` and
+  `storage-environment.json`/`storage_environment`. The helper records resolved
+  local root/workdir/evidence-dir, filesystem types/devices, free bytes at
+  start and a lightweight cleaned-up IO probe (4 KiB fsync p50/p95 and 64 MiB
+  sequential write/fdatasync MiB/s) in `$EVID/storage-environment.json`; the
+  runner populates the additive `report.storage_environment` field and fails
+  closed on malformed metadata (direct-harness tests without the metadata file
+  are unaffected). Report schema stays 1.1. The runner removes the entire
+  per-run work directory (including container-owned `uid 999` PGDATA via a
+  one-shot root helper when needed) and records `runner_cleanup` status;
+  evidence is retained under `--evidence-dir`. The contract baseline reference
+  environment is a VMware Linux VM with 16 vCPU/16 GiB/no-swap and a local ext4
+  VMDK with ≥20 GiB free; legacy `/data` ZFS is a recorded compatibility
+  deviation rather than a reason to change profiles, budgets or assertions.
+  The `--work-dir` local staging root is per-run ephemeral state: per-round
+  controlled-change outputs are created there and the directory is removed and
+  verified gone at round end (`cleanup.local_stage_removed`); it is not
+  evidence storage. Evidence/log/WORM paths are under `--evidence-dir` only.
 - Environment assessment: `report.json` records actual CPU cores, memory, swap,
   kernel, CI/runner identity and an `environment` block comparing them with the
-  12C/8GiB/no-swap reference (`hardware_deviations`, per-axis deviation flags,
-  unchanged-threshold policy). CI hardware differences are therefore visible in
-  the machine-readable report and summary, not only workflow logs.
+  contract-v1.5.3 T167 16 vCPU/16384 MiB/no-swap VMware VM reference
+  (`hardware_deviations`, per-axis deviation flags, unchanged-threshold
+  policy). CI/host hardware differences are therefore visible in the
+  machine-readable report and summary, not only workflow logs.
 - Per-round cleanup and shared-runtime exception (contract baseline §1.3
   docs-only erratum, no wire change, `contract-v1.5.1` tag not moved):
   `scripts/loadtest.sh` generates the shared runtime keys/TLS certificates
@@ -473,8 +519,8 @@ changing server/API/wire/contract semantics:
   devices / 250 req/s / 1,250 events/s / batch 500 profile with PG ≤2 GiB and
   temp ≤0.5 GiB; `smoke` (§2.3) and legacy 200k `full` parameters/budgets are
   unchanged; at T160 all profiles reported `BaselineContract: contract-v1.5.2`
-  (T168 synced the active pin/report constant to `contract-v1.5.3`;
-  environment/budget alignment remains T169). Endpoint
+  (T168 synced the active pin/report constant to `contract-v1.5.3`; T169 later
+  aligned the harness environment/budgets/paths with contract-v1.5.3). Endpoint
   rates follow the explicit audit/interactive arithmetic above.
 - **Sampler:** CPU/RSS counter timestamps are anchored to the read instant
   (before/after midpoint); peaks use cumulative counters over ≥1 s rolling
@@ -516,52 +562,66 @@ the Go `replace` used by all CA builds).
 ```bash
 # PR CI lightweight smoke (1k devices, 50 req/s, 15s window; §2.3 assertions:
 # no unexpected 5xx, legal statuses, ETag/304, audit export/chain, cleanup; no
-# p95/p99 or ETag-change gate). Safe to run often; cleans up state.
+# p95/p99 or ETag-change gate). Safe to run often; cleans up state. On the VM
+# ext4 reference set SSHCA_LOADTEST_LOCAL_ROOT=/home/<user>/trial (or use the
+# legacy /data/sshca-loadtest ZFS default); explicit evidence dirs must exist.
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
-  scripts/loadtest.sh --profile smoke --evidence-dir /data/sshca-loadtest/evidence/smoke
+SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial \
+  scripts/loadtest.sh --profile smoke
 
 # CI scale profile (§2.2): 50k devices, 250 req/s, 1,250 audit events/s,
 # batch 500, 30s warmup + 120s measure, 1 round; PG <=2 GiB/temp <=0.5 GiB.
 # In CI, --evidence-dir points at the workspace artifact directory; local
-# runs default to /data/sshca-loadtest/{work,evidence}.
+# runs default under SSHCA_LOADTEST_LOCAL_ROOT (or legacy /data/sshca-loadtest).
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
   scripts/loadtest.sh --profile ci
 
-# Staged S0/S1 regression ladder (local /data budgets; 30s warmup + 120s
+# Staged S0/S1 regression ladder (contract-v1.5.3 staged budgets: PG data+WAL
+# <=6 GiB/temp <=1 GiB/local peak <=7 GiB/free >=2 GiB; 30s warmup + 120s
 # measure, 1 round; run S0 then S1 before attempting S2).
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
+SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial \
   scripts/loadtest.sh --profile stage0-5k
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
+SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial \
   scripts/loadtest.sh --profile stage1-20k
 
 # Current acceptance target S2 (50k devices, 1,000 req/s, 5,000 audit
 # events/s, batch 500, 60s warmup + 300s measure, 3 independently-judged
-# rounds; local /data budgets). Acceptance runs and stage reports are T164;
-# this ticket only validated the harness/profile behavior with smoke/S0.
+# rounds; staged 6/7 GiB budgets). Acceptance runs and stage reports are T164.
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
+SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial \
   scripts/loadtest.sh --profile stage2-50k
 
 # S3 (100k/1,000 req/s/5,000 events/s, 3 rounds) only after S2 passes all 3
 # rounds with no waiver and the user explicitly confirms.
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
+SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial \
   scripts/loadtest.sh --profile stage3-100k
 
 # Legacy 200k full profile (non-blocking stretch; NOT a release gate and not
-# claimed as passed). 12 cores / 8 GiB, 3 rounds of 300s after 60s warmup.
+# claimed as passed). VM reference 16 vCPU/16 GiB/no-swap/local ext4, 3 rounds
+# of 300s after 60s warmup (legacy /data ZFS also accepted under the same
+# 6/7 GiB budgets).
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
+SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial \
   scripts/loadtest.sh --profile full
 
 # Local short sanity check of the full-profile rate for debugging only (one
 # round; NOT a 3-round release full-profile claim; the report records the
 # override in notes):
-scripts/loadtest.sh --profile full --rounds 1 --evidence-dir /data/sshca-loadtest/evidence/full-short
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
+SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial \
+  scripts/loadtest.sh --profile full --rounds 1
 ```
 
 The script prints the evidence path and exits non-zero on any assertion or
 infrastructure failure. `report.json` (and `round-N/report.json`) is the
 machine-readable evidence; `summary.txt` is a human summary; `logs/` holds CA,
-mock, migration and Postgres logs. Each round is archived independently under
-`round-N/`:
+mock, migration and Postgres logs; `storage-environment.json` records the
+resolved local root/workdir/evidence-dir, filesystem types/devices, free bytes
+at start, cleaned-up IO probe and off-reference notes. Each round is archived
+independently under `round-N/`:
 
 - `round-N/worm/` — streamed WORM JSONL export, sidecars and manifest verified
   by the harness;
@@ -579,15 +639,16 @@ Live CA/mock logs and the shared runtime TLS/token/mock keys are per-run
 resources under `$WORK` shared across rounds; they are not deleted per round
 because no per-round key files exist, and are removed at final run exit after
 the full logs are copied to evidence. Evidence is only written under the
-evidence directory (tuned local `/data` volume for local runs, workspace
+evidence directory (resolved local VM ext4/ZFS root for local runs, workspace
 artifact for CI, or an explicit archive path). `ca-loadtest finalize` merges
-the runner's container/workdir cleanup status and any off-volume path notes
-into `report.json` after the script stops services and removes local state.
+the runner's container/workdir cleanup status and any helper off-reference
+path notes into `report.json` after the script stops services and removes
+local state.
 
 Sample post-run checks:
 
 ```bash
-jq '.passed, .baseline_contract, .findings, .notes,
+jq '.passed, .baseline_contract, .findings, .notes, .storage_environment,
     .rounds[] | {round, passed,
       flow: .metrics.request_flow,
       errors: .metrics.error_counts,
@@ -595,7 +656,7 @@ jq '.passed, .baseline_contract, .findings, .notes,
       audit_warmup: .metrics.audit_integrity.warmup_accounting,
       resources: {passed: .metrics.resources.passed, window: .metrics.resources.window, components: .metrics.resources.components},
       cleanup: .metrics.cleanup.passed}' \
-  /data/sshca-loadtest/evidence/stage2-50k-*/report.json
+  /home/wyz/trial/evidence/stage2-50k-*/report.json
 ```
 
 ### T161 shared issuance trust lock (performance observation)
@@ -634,33 +695,46 @@ observation only and does **not** replace the T164 staged-profile acceptance or
 the contract §5 rerun/cite requirement; the performance baseline remains NOT
 met until T164 runs on merged final code.
 
-### Local staged/full-profile runbook (current pre-T169 12 cores / 8 GiB, no swap)
+### Local staged/full-profile runbook (contract-v1.5.3 VM reference: 16 vCPU / 16 GiB / no swap / local ext4)
 
 1. Confirm no other heavy processes are running (`uptime`/`free -m`); the
-   current pre-T169 measurement assumes an otherwise idle 12C/8G host
-   (contract-v1.5.3's VM reference is 16 vCPU/16 GiB/no-swap/local ext4 pending
-   T169). Local non-CI
-   runs store Postgres data/WAL and temp state under
-   `/data/sshca-loadtest/work/<profile>.XXXXXX` and evidence under
-   `/data/sshca-loadtest/evidence/<profile>-<stamp>` on the tuned local
-   `/data` volume (fail closed if `/data` is unavailable; no `/var/tmp` or NAS
-   fallback). Confirm `/data` has at least ~8 GiB free; the script still
-   enforces the profile storage budget (`≤4 GiB Postgres+WAL`, `≤1 GiB`
-   temporary files, total `≤5 GiB` and `≥2 GiB` free for staged profiles;
-   `≤2 GiB`/`≤0.5 GiB` for `ci`; 0.5 GiB local peak for `smoke`). The current
-   pre-T169 harness targets local `/data` ZFS storage; contract-v1.5.3 defines
-   the VMware VM local ext4 reference with legacy `/data` ZFS compatibility
-   under 6/7 GiB budgets (T169 will update harness behavior/paths), and the
-   actual storage/IO deviation is recorded in the report/handoff without
-   relaxing data, budgets or thresholds.
+   measurement reference is the contract-v1.5.3/T167 VMware Linux VM with
+   16 vCPU, 16 GiB RAM, no swap and a local ext4 single-file VMDK (≥20 GiB
+   free). Local non-CI runs use the allowed-local-path matrix:
+   - VM ext4 root: set `SSHCA_LOADTEST_LOCAL_ROOT=/home/<user>/trial` (must
+     exist and be writable on local ext2/ext3/ext4); work is created under
+     `<root>/work/<profile>.XXXXXX` and evidence under
+     `<root>/evidence/<profile>-<stamp>`. This is the reference local storage
+     and produces no off-volume warning.
+   - Legacy `/data` local ZFS compatibility: leave
+     `SSHCA_LOADTEST_LOCAL_ROOT` unset (default `/data/sshca-loadtest`) or set
+     an explicit `/data/...` path; `/data` must exist, be writable and be local
+     ZFS. The same 6/7 GiB budgets/thresholds apply and the ZFS deviation is
+     recorded.
+   - Unsupported paths fail closed before directories are created: `/var/tmp`
+     (including symlinks resolving into it), NAS/SMB/network, tmpfs/overlay/
+     fuse/other filesystems, missing/unwritable roots or explicit targets and
+     symlinks to forbidden paths. There is no silent fallback. Explicit
+     `--workdir`/`--evidence-dir` targets must already exist and pass the same
+     matrix; an explicit allowed local target on another local filesystem/
+     device than the reference root (e.g. VM ext4 root vs `/data` ZFS) is
+     accepted with an off-reference note in `report.notes`/metadata.
+   Confirm the chosen local volume has enough space for the peak plus the end
+   reserve (staged/full: Postgres data+WAL ≤6 GiB, temp ≤1 GiB, local total
+   peak ≤7 GiB, end free ≥2 GiB — plan at least ~9 GiB free before a run; CI
+   ≤2 GiB/≤0.5 GiB derived ≤2.5 GiB; smoke local peak ≤0.5 GiB). The script
+   records `storage-environment.json` (paths, filesystem types, free bytes at
+   start, cleaned-up 4 KiB fsync p50/p95 + 64 MiB sequential IO probe) and the
+   harness includes `storage_environment` in `report.json`.
 2. Put the contract checkout at `contract-v1.5.3` outside the CA repo and set
    `SSHCA_CONTRACT_DIR`.
-3. No NAS mount is required or auto-detected: evidence defaults under
-   `/data/sshca-loadtest/evidence/`; CI writes to its workspace artifact
+3. No NAS mount is required or accepted for local work/evidence: evidence
+   defaults under `<SSHCA_LOADTEST_LOCAL_ROOT>/evidence/` (or legacy
+   `/data/sshca-loadtest/evidence/`); CI writes to its workspace artifact
    directory and uploads it. Never place secrets/NAS credentials in the repo.
-   Explicit `--workdir`/`--evidence-dir` overrides remain supported and are
-   respected; any path off the tuned `/data` volume is logged and recorded in
-   `report.notes`.
+   Explicit `--workdir`/`--evidence-dir` overrides are validated and respected
+   as above; any explicit off-reference local path is logged and recorded in
+   `report.notes` and metadata.
 4. Run stages strictly in order: `stage0-5k`, `stage1-20k`, then `stage2-50k`
    (3 rounds). `stage3-100k` only after all S2 rounds pass with no waiver and
    explicit user confirmation. `full` 200k is a non-blocking legacy stretch
@@ -672,11 +746,14 @@ met until T164 runs on merged final code.
    `sent == accepted` with zero duplicates/rejected/errors/never-sent and
    `export_verified: true` (warmup accounting separate), `resources.window`
    identifies the measurement window and component measurement peaks are
-   within budgets, each `round-N/archive.json` exists with matching hashes/
-   logs/WORM, `environment` records actual hardware/storage deviations,
-   `report.notes` records any off-volume paths, `runner_cleanup` shows
-   container/workdir removed and zero leftover processes, and archive the
-   evidence path/SHA-256 in the ticket/handoff record.
+   within budgets, `resources.storage` peaks are within 6/1/7 GiB and end
+   free ≥2 GiB, each `round-N/archive.json` exists with
+   matching hashes/logs/WORM, `storage_environment` records resolved
+   paths/filesystem/free-space/IO probe and `environment` records actual
+   hardware/storage deviations, `report.notes` records any off-reference
+   paths, `runner_cleanup` shows container/workdir removed and zero leftover
+   processes, and archive the evidence path/SHA-256 in the ticket/handoff
+   record.
 
 On failure the script prints component log tails, stops services, removes the
 container and workdir (unless `SSHCA_LOADTEST_KEEP=1` is set explicitly for
@@ -689,13 +766,16 @@ required before changing the baseline.
 
 **The performance baseline is NOT met.** Historical T154/T156 artifacts below
 were archived on the S13 NAS (`/mnt/sshca-nas/tmp/sshca-s13/`, now unmounted);
-current local runs store evidence under `/data/sshca-loadtest/evidence/`
-(tuned local volume; hashes are SHA-256 unless stated otherwise). Historical
-runs below at earlier commits predate T160's staged-profile/measurement fixes
-and are retained for traceability only; they are not T160 evidence or a
-contract-v1.5.2 staged-profile capacity pass. T160 smoke/stage0 evidence (on
-`/data`) and T164 staged acceptance (S0→S1→S2; S3 only after S2 + user
-confirmation) are tracked separately below/issue `wuyuzaddd/ssh-ca-center#180`.
+local runs since T169 use the resolved local root (`SSHCA_LOADTEST_LOCAL_ROOT`,
+for example `/home/wyz/trial` on the VMware ext4 VM reference, or legacy
+`/data/sshca-loadtest` ZFS) with evidence under `<root>/evidence/` (hashes are
+SHA-256 unless stated otherwise). Historical runs at earlier commits predate
+T160's staged-profile/measurement fixes (and the T169 budget/environment
+alignment) and are retained for traceability only; they are not current
+staged-profile capacity evidence. T160 smoke/stage0 evidence (historical,
+under `/data`) and T164 staged acceptance (S0→S1→S2; S3 only after S2 + user
+confirmation) are tracked separately below/issue `wuyuzaddd/ssh-ca-center#180`;
+T164's VM trial and T169's diagnosis are recorded in the T169 section below.
 
 #### T160 harness/profile validation evidence on `/data` (commit `3cb77050390cddcc5c040d3d792a3b4ab48ea7c8`)
 
@@ -1453,6 +1533,114 @@ idempotency semantics, durability (`synchronous_commit=on`, `fsync=on`,
   freshness explicit. No thresholds/profiles changed; only the smoke script,
   asset tests and docs changed after `553fc6a`, so that S0 evidence remains the
   final CA-code S0 result.
+
+### T169 contract-v1.5.3 harness alignment and checkpoint/audit-tail diagnosis (S13-fix-13)
+
+T169 (`wuyuzaddd/ssh-ca-center#189`) aligns the CA harness with
+`contract-v1.5.3` and records evidence-driven R3 checkpoint/audit-tail
+diagnosis without changing thresholds, load parameters, durability, wire/API/
+Schema, or the production `FindExistingAuditEvents` query/indexes/migrations
+(no migration `0027`). Implemented changes:
+
+- **Budgets/reference environment:** `internal/loadtest/profile.go` component
+  budgets are Postgres 4 CPU/3.5 GiB RSS (`7<<29` = 3,758,096,384 B), CA 4
+  CPU/1.5 GiB, mocks 1 CPU/0.5 GiB, harness 2 CPU/1.5 GiB; staged S0–S4/full
+  storage budgets are Postgres data+WAL ≤6 GiB (`6<<30` =
+  6,442,450,944 B), temp ≤1 GiB, local peak ≤7 GiB (`7<<30` = 7,516,192,768 B),
+  free reserve ≥2 GiB. CI 50k remains Postgres ≤2 GiB/temp ≤0.5 GiB and PR
+  smoke local peak ≤0.5 GiB; `smoke`/`ci`/staged/full parameters, rounds,
+  warmup/duration and thresholds are unchanged. `resources.go` reference
+  constants are the T167 VM 16 vCPU/16384 MiB/no swap; deviations are recorded
+  and never relax thresholds.
+- **Postgres container/tuning:** `scripts/loadtest.sh` enforces
+  `--memory=3584m --memory-swap=3584m` (3.5 GiB cap, no swap) with the 4-CPU
+  quota/cpuset unchanged; staged S0–S4/full PG tune sets
+  `max_wal_size=2GB`/`min_wal_size=256MB` (smoke 256MB/64MB and CI
+  768MB/192MB unchanged) while keeping `fsync=on`, `full_page_writes=on`,
+  `synchronous_commit=on`, `wal_compression=zstd`, `shared_buffers=2GB` and
+  `effective_cache_size=6GB` explicit. Script regression tests assert these
+  args/values and durability flags and run in `scripts/agent-test.sh` and
+  `policy-ci.yml`.
+- **Local path matrix + metadata:** `scripts/loadtest_storage.py` validates
+  local storage before directory creation. Local ext2/ext3/ext4 (VM reference
+  root, e.g. `/home/wyz/trial`) and local zfs (legacy `/data/sshca-loadtest` or
+  explicit `/data/...`) are accepted without false off-volume warnings;
+  `/var/tmp` (including symlink resolution), NAS/SMB/network, tmpfs/overlay/
+  fuse/other filesystems, missing/unwritable roots or targets, and symlinks to
+  forbidden paths fail closed. Explicit `--workdir`/`--evidence-dir` targets
+  must exist, follow the same matrix, and are accepted on a different local
+  filesystem/device than the reference root with an off-reference note in
+  `report.notes`/metadata. CI mode keeps the runner temp/workspace behavior
+  and repo `loadtest-evidence/` default (no local filesystem validation). The
+  helper writes `$EVID/storage-environment.json` with resolved paths,
+  filesystems/devices, free bytes at start, cleaned-up 4 KiB fsync p50/p95 and
+  64 MiB sequential write/fdatasync probe; the runner adds the additive
+  `storage_environment` field to report schema 1.1 and fails closed on
+  malformed metadata. Off-reference helper notes reach `report.notes` through
+  the existing `ca-loadtest finalize --note` path.
+- **R3 regression/diagnostic support:** added
+  `internal/store/postgres/t169_checkpoint_audit_tail_integration_test.go`,
+  which exercises `FindExistingAuditEvents` classification and
+  `AuditService.IngestBatch` dedup (hot + tombstone + fresh IDs, 500-ID/500-
+  event batches, mixed conflict rollback) under concurrent `CHECKPOINT` and
+  dirty-buffer updates with bounded 4 s contexts (below the 5 s client
+  deadline) over repeated rounds. The production query/index/migrations are
+  unchanged. Local test pass is diagnostic/regression support, not a VM
+  capacity result.
+
+**T164 VM trial static log analysis (not a fix claim):** the diagnostic VM
+trial evidence is
+`/data/sshca-loadtest/evidence/t164-vm-trial-20261220T080453Z/` (`stage-report-S2.md`
+SHA-256 `6f1e530f27a88455d47806421190fc3d5d3fd11769c4893d9a8356c2f0055332`;
+`stage2-50k/report.json` SHA-256
+`1d411d6949ea007a83dbe6e59432020b133e61e141794a110615c445f52f2fa3`;
+`stage2-50k/logs/postgres.log` SHA-256
+`20320d6224be00e24b833beec2939ad0387a71ce364764b42945fddf892bc4dd`).
+Under the then-current T164 trial harness (contract-v1.5.2 budgets: 1GB WAL/
+3 GiB RSS/4 GiB storage), S2 rounds 1–3 peaked at Postgres data+WAL
+`5,010,455,765`/`5,016,575,189`/`5,022,194,901 B` (>4 GiB), round 2 PG RSS
+`3,221,229,568 B` (+4,096 B over 3 GiB), and round 3 had one
+`POST /v1/audit/events` timeout `5,004.8 ms`, receipt accepted 1,499,500 vs
+1,500,000 sent, missing batch `14398e2a-80ba-4fbf-9337-ff3ecb99a63c` and
+`export_verified=false`. Parsing the trial `postgres.log` finds 33 WAL-triggered
+checkpoints over the run with median start interval ~41.2 s and average WAL
+distance ~540,000 kB (~540 MB, max 541,761 kB); checkpoint `write` averaged
+49.1 s and reached `184.866 s`. The 08:44:49.445 UTC canceled
+`FindExistingAuditEvents` statement occurred inside checkpoint
+08:44:34.275–08:45:09.191 UTC (`write=34.830 s`, `distance=540,548 kB`), right
+after the audit receipt timeout. This supports checkpoint/IO tail contention
+as the leading hypothesis only; exact data-vs-`pg_wal` split, query plan
+(`EXPLAIN (ANALYZE, BUFFERS)` on the existing primary-key paths), wait events
+and whether 2GB WAL sizing reduces checkpoint frequency/tail stalls are **not
+yet measured on the VM and remain pending T169/T164 VM diagnostic**. The old
+5.02 GiB peak plus up to ~1 GiB additional WAL headroom could approach the
+6 GiB budget, so the VM diagnostic must record the split and peak headroom
+before any pass claim.
+
+**T169 local verification (logs under `/tmp/opencode/T169-logs/`, not
+committed):** fail-before on clean base `a91f970`/`contract-v1.5.3` with the
+new profile/script/storage tests showed the old 3 GiB RSS/4 GiB PG/5 GiB local
+budgets, old container `--memory=3g`/staged `max_wal_size=1GB` config and
+missing local storage helper failing as expected (`fail-before-profile.log`,
+`fail-before-script.log`, `fail-before-storage.log`); the new
+`TestIntegrationT169CheckpointAuditTailDedupClassification` passed on that
+base as well because the production query/index is intentionally unchanged
+(`fail-before-r3-integration.log`, diagnostic not a fake regression). Pass
+after on this tree: `pass-after-full-agent-test.log` (`scripts/agent-test.sh
+./...` PASS), `pass-after-postgres-verbose.log` (198 PASS / 0 SKIP / 0 FAIL),
+`pass-after-r3-verbose-race-count3.log` (`-race -count=3` PASS, 0 errors/
+timeouts), `pass-after-race-loadtest-count5.log` (`-race -count=5
+./internal/loadtest/...` PASS), `pass-after-scripts-syntax-python.log`
+(`bash -n`, `py_compile`, 10 storage tests + 7 script tests PASS) and
+`pass-after-contract-pin.log` (`contract-v1.5.3` PASS). No thresholds/load
+params/durability weakened.
+
+**Status:** T164's official S0→S1→S2 (3-round) rerun remains the sole
+acceptance gate and S2 is not claimed fixed/passed here. T169 provides the
+aligned harness, path/storage metadata, script/regression tests and diagnosis
+record for that rerun; if the VM diagnostic still shows timeout/loss or
+storage >6 GiB, record an explicit blocker rather than relaxing thresholds or
+durability.
 
 ## Performance-sensitive rerun rule
 

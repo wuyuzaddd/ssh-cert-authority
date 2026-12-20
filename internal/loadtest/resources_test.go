@@ -229,16 +229,19 @@ func TestResourceSamplerCombinesMockBudgets(t *testing.T) {
 }
 
 func TestAssessEnvironmentRecordsReferenceDeviations(t *testing.T) {
-	ref := AssessEnvironment(HostInfo{CPUCores: 12, MemoryMB: 8192, SwapMB: 0})
+	ref := AssessEnvironment(HostInfo{CPUCores: 16, MemoryMB: 16384, SwapMB: 0})
+	if ReferenceCPUCores != 16 || ReferenceMemoryMB != 16384 || ReferenceSwapMB != 0 {
+		t.Fatalf("reference constants = %d/%d/%d, want 16/16384/0", ReferenceCPUCores, ReferenceMemoryMB, ReferenceSwapMB)
+	}
 	if !ref.MeetsReference || len(ref.HardwareDeviations) != 0 {
 		t.Fatalf("reference environment assessed as deviating: %+v", ref)
 	}
-	ci := AssessEnvironment(HostInfo{CPUCores: 4, MemoryMB: 16384, SwapMB: 2048})
+	ci := AssessEnvironment(HostInfo{CPUCores: 4, MemoryMB: 8192, SwapMB: 2048})
 	if ci.MeetsReference || !ci.CPUDeviation || !ci.MemoryDeviation || !ci.SwapDeviation {
 		t.Fatalf("runner deviations missing: %+v", ci)
 	}
 	joined := strings.Join(ci.HardwareDeviations, "; ")
-	for _, want := range []string{"cpu_cores=4", "memory_mb=16384", "swap_mb=2048"} {
+	for _, want := range []string{"cpu_cores=4 (reference=16)", "memory_mb=8192 (reference=16384)", "swap_mb=2048 (reference=0"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("deviations %q missing %q", joined, want)
 		}

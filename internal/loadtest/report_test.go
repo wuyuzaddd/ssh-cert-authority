@@ -1,6 +1,7 @@
 package loadtest
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -12,7 +13,7 @@ import (
 func TestReportIncludesEnvironmentDeviations(t *testing.T) {
 	dir := t.TempDir()
 	profile, _ := ProfileSpec("ci")
-	host := HostInfo{CPUCores: 4, MemoryMB: 16384, SwapMB: 2048, OS: "linux", Arch: "amd64", CI: true, RunnerName: "runner-1"}
+	host := HostInfo{CPUCores: 4, MemoryMB: 8192, SwapMB: 2048, OS: "linux", Arch: "amd64", CI: true, RunnerName: "runner-1"}
 	report := &Report{SchemaVersion: ReportSchemaVersion, Ticket: TicketID, GeneratedAt: time.Now().UTC(),
 		Host: host, Environment: AssessEnvironment(host), Profile: ProfileSummaryFrom(profile), Passed: true}
 	if err := WriteAggregateReport(dir, report); err != nil {
@@ -26,6 +27,9 @@ func TestReportIncludesEnvironmentDeviations(t *testing.T) {
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
+	if got.Environment.ReferenceCPUCores != 16 || got.Environment.ReferenceMemoryMB != 16384 {
+		t.Fatalf("reference environment not contract-v1.5.3: %+v", got.Environment)
+	}
 	if got.Environment.MeetsReference || len(got.Environment.HardwareDeviations) != 3 {
 		t.Fatalf("environment deviations not in report: %+v", got.Environment)
 	}
@@ -33,8 +37,93 @@ func TestReportIncludesEnvironmentDeviations(t *testing.T) {
 		t.Fatalf("host runner fields not in report: %+v", got.Host)
 	}
 	summary := FormatSummary(&got)
-	if !strings.Contains(summary, "deviations=") || !strings.Contains(summary, "cpu_cores=4") {
+	if !strings.Contains(summary, "deviations=") || !strings.Contains(summary, "cpu_cores=4") ||
+		!strings.Contains(summary, "reference=16 vCPU/16384 MiB") {
 		t.Fatalf("summary missing environment deviations: %s", summary)
+	}
+}
+
+func TestStorageEnvironmentMetadataIsAdditiveAndMalformedFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	if env, err := loadStorageEnvironment(dir); err != nil || env != nil {
+		t.Fatalf("absent metadata = %+v, %v; want nil, nil", env, err)
+	}
+	metadata := StorageEnvironment{
+		SchemaVersion: 1, Mode: "local", Validated: true,
+		ReferenceRoot:    StoragePathEnvironment{Path: "/home/wyz/trial", Filesystem: "ext2/ext3", Device: 1, FreeBytes: 100, FreeBytesValid: true, Explicit: true},
+		LocalRoot:        StoragePathEnvironment{Path: "/home/wyz/trial", Filesystem: "ext2/ext3", Device: 1, FreeBytes: 100, FreeBytesValid: true, Explicit: true},
+		WorkDir:          StoragePathEnvironment{Path: "/home/wyz/trial/work2", Filesystem: "ext2/ext3", Device: 1, FreeBytes: 100, FreeBytesValid: true},
+		EvidenceDir:      StoragePathEnvironment{Path: "/data/sshca-loadtest/evidence/x", Filesystem: "zfs", Device: 2, FreeBytes: 90, FreeBytesValid: true, Explicit: true, OffReference: true},
+		FreeBytesAtStart: 100,
+		OffReference:     true,
+		Notes:            []string{"explicit evidence directory /data/sshca-loadtest/evidence/x is off-reference"},
+		IOProbe: &LocalIOProbe{
+			Target:           "/home/wyz/trial/work2",
+			Fsync4K:          FsyncIOProbe{Samples: 20, P50MS: 0.6, P95MS: 1.2, MaxMS: 2.0},
+			Sequential:       SequentialIOProbe{Bytes: 64 << 20, TotalSeconds: 0.1, MiBPerSecond: 640},
+			ProbeFileRemoved: true,
+		},
+	}
+	// Keep the direct JSON metadata separate so we also test field decoding.
+	raw, err := json.Marshal(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "storage-environment.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadStorageEnvironment(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Mode != "local" || !got.Validated || got.WorkDir.Filesystem != "ext2/ext3" ||
+		got.EvidenceDir.Filesystem != "zfs" || !got.OffReference || got.IOProbe == nil || !got.IOProbe.ProbeFileRemoved {
+		t.Fatalf("loaded storage environment = %+v", got)
+	}
+	profile, _ := ProfileSpec("stage2-50k")
+	report := &Report{SchemaVersion: ReportSchemaVersion, Ticket: TicketID, GeneratedAt: time.Now().UTC(),
+		Profile: ProfileSummaryFrom(profile), Passed: true, StorageEnvironment: got}
+	reportDir := t.TempDir()
+	if err := WriteAggregateReport(reportDir, report); err != nil {
+		t.Fatal(err)
+	}
+	written, err := os.ReadFile(filepath.Join(reportDir, "report.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(written), `"storage_environment"`) || !strings.Contains(string(written), `"io_probe"`) {
+		t.Fatalf("report.json missing storage_environment: %s", written)
+	}
+	summary := FormatSummary(report)
+	for _, want := range []string{"storage_environment:", "io_probe fsync4k_p50_ms=0.6000", "sequential_mib_s=640.000", "evidence_fs=zfs", "off_reference=true"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("summary missing %q:\n%s", want, summary)
+		}
+	}
+	// Malformed metadata fails closed (invalid JSON and missing required fields).
+	for name, body := range map[string]string{
+		"invalid-json":     `{"mode":`,
+		"wrong-mode":       `{"mode":"bogus","workdir":{"path":"/x"},"evidence_dir":{"path":"/y"}}`,
+		"missing-workdir":  `{"mode":"local","evidence_dir":{"path":"/y"}}`,
+		"missing-evidence": `{"mode":"local","workdir":{"path":"/x"}}`,
+	} {
+		badDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(badDir, "storage-environment.json"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if env, err := loadStorageEnvironment(badDir); err == nil || env != nil {
+			t.Fatalf("%s metadata did not fail closed: env=%+v err=%v", name, env, err)
+		}
+	}
+	// Run fails closed before touching the database when metadata is malformed.
+	badDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badDir, "storage-environment.json"), []byte(`{not-json`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &RunConfig{ProfileName: "smoke", EvidenceDir: badDir, TokenSecret: []byte("x"),
+		ServerCAPEM: []byte("x"), DeviceCACertPEM: []byte("x"), DeviceCAKeyPEM: []byte("x")}
+	if _, err := Run(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "malformed storage environment metadata") {
+		t.Fatalf("Run malformed metadata error = %v", err)
 	}
 }
 
@@ -55,7 +144,7 @@ func TestWriteAndFinalizeReport(t *testing.T) {
 	if err := WriteAggregateReport(dir, report); err != nil {
 		t.Fatal(err)
 	}
-	if err := FinalizeReport(dir, RunnerCleanup{PostgresContainerRemoved: true, WorkdirRemoved: true, FreeBytesAtEnd: 123, Notes: []string{"explicit evidence directory /tmp/example is not on the tuned local volume /data"}}); err != nil {
+	if err := FinalizeReport(dir, RunnerCleanup{PostgresContainerRemoved: true, WorkdirRemoved: true, FreeBytesAtEnd: 123, Notes: []string{"explicit evidence directory /data/sshca-loadtest/evidence/x (filesystem zfs, device 2) is on a different local filesystem than reference local root /home/wyz/trial; accepted as an allowed local path (off-reference local storage)"}}); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "report.json"))
@@ -69,7 +158,7 @@ func TestWriteAndFinalizeReport(t *testing.T) {
 	if got.Cleanup == nil || !got.Cleanup.PostgresContainerRemoved || !got.Cleanup.WorkdirRemoved {
 		t.Fatalf("cleanup not merged: %+v", got.Cleanup)
 	}
-	if len(got.Notes) != 1 || !strings.Contains(got.Notes[0], "tuned local volume") {
+	if len(got.Notes) != 1 || !strings.Contains(got.Notes[0], "off-reference") {
 		t.Fatalf("runner notes not merged: %+v", got.Notes)
 	}
 	summaryBytes, _ := os.ReadFile(filepath.Join(dir, "summary.txt"))
