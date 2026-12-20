@@ -30,18 +30,45 @@ const (
 	compactMaxDecodedBytes = 16 << 20
 )
 
-var (
-	flateWriterPool = sync.Pool{
-		New: func() any {
-			writer, err := flate.NewWriter(io.Discard, compactFlateLevel)
-			if err != nil {
-				panic(err)
-			}
-			return writer
-		},
+// flateWriterPool is a bounded channel rather than sync.Pool: sync.Pool is
+// cleared on every GC and recreating a flate.Writer allocates its large
+// compressor tables (~0.8 MiB) on the audit request path, causing GC/latency
+// spikes under load. Recycled writers are reset to io.Discard between uses.
+var flateWriterPool = make(chan *flate.Writer, 16)
+
+func acquireFlateWriter() *flate.Writer {
+	select {
+	case writer := <-flateWriterPool:
+		return writer
+	default:
+		writer, err := flate.NewWriter(io.Discard, compactFlateLevel)
+		if err != nil {
+			panic(err)
+		}
+		return writer
 	}
-	flateReaderPool = sync.Pool{}
-)
+}
+
+func releaseFlateWriter(writer *flate.Writer) {
+	writer.Reset(io.Discard)
+	select {
+	case flateWriterPool <- writer:
+	default:
+	}
+}
+
+// byteSliceWriter appends DEFLATE output directly into one slice, avoiding a
+// bytes.Buffer header and result copy on every compact value.
+type byteSliceWriter struct {
+	b []byte
+}
+
+func (w *byteSliceWriter) Write(p []byte) (int, error) {
+	w.b = append(w.b, p...)
+	return len(p), nil
+}
+
+var flateReaderPool = sync.Pool{}
 
 // encodeCompactValue compresses raw with DEFLATE unless the result is not
 // smaller, in which case the raw bytes are stored with encoding 2. The returned
@@ -51,32 +78,28 @@ func encodeCompactValue(raw []byte) ([]byte, int16, error) {
 	if len(raw) == 0 {
 		return []byte{}, compactEncodingRaw, nil
 	}
-	writer := flateWriterPool.Get().(*flate.Writer)
-	var buf bytes.Buffer
-	initialCap := len(raw)/2 + 64
+	writer := acquireFlateWriter()
+	initialCap := len(raw)/2 + 128
 	if initialCap > 64<<10 {
 		// Small compressed bodies are common (repetitive audit payloads);
 		// avoid over-allocating half of a large batch record up front.
 		initialCap = 64 << 10
 	}
-	buf.Grow(initialCap)
-	writer.Reset(&buf)
+	out := byteSliceWriter{b: make([]byte, 0, initialCap)}
+	writer.Reset(&out)
 	_, writeErr := writer.Write(raw)
 	closeErr := writer.Close()
-	writer.Reset(io.Discard)
-	flateWriterPool.Put(writer)
+	releaseFlateWriter(writer)
 	if writeErr != nil {
 		return nil, 0, fmt.Errorf("compress compact value: %w", writeErr)
 	}
 	if closeErr != nil {
 		return nil, 0, fmt.Errorf("finish compact value: %w", closeErr)
 	}
-	if buf.Len() >= len(raw) {
+	if len(out.b) >= len(raw) {
 		return append([]byte(nil), raw...), compactEncodingRaw, nil
 	}
-	// The buffer is local and never reused; returning its bytes avoids a
-	// second full copy/allocation on the request/linker hot path.
-	return buf.Bytes(), compactEncodingFlate, nil
+	return out.b, compactEncodingFlate, nil
 }
 
 // decodeCompactValue decodes one stored compact/legacy value. Encoding 0 falls

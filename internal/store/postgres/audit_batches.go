@@ -437,7 +437,11 @@ func (b *baseRepo) appendAuditBatch(ctx context.Context, events []audit.Event) e
 			return fmt.Errorf("append audit outbox: copied %d rows, want %d", n, len(rows))
 		}
 	}
-	b.noteAuditWritten()
+	eventIDs := make([]string, len(normalized))
+	for i := range normalized {
+		eventIDs[i] = normalized[i].EventID
+	}
+	b.noteAuditWritten(eventIDs...)
 	return nil
 }
 

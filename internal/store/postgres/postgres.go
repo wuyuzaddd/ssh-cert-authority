@@ -113,22 +113,28 @@ type baseRepo struct {
 	q      querier
 	inTx   bool
 	linker *auditChainLinker
-	// auditWritten records that this transaction inserted audit outbox rows
-	// whose chain fields must be linked after commit. The commit path only
-	// wakes the background linker and never waits for it.
-	auditWritten bool
+	// auditWritten/auditEventIDs record durable audit outbox rows inserted in
+	// this transaction; after commit the background linker wakes with the
+	// exact event IDs (bounded PK lookup) and never waits for link completion.
+	auditWritten  bool
+	auditEventIDs []string
 }
 
 // noteAuditWritten records a durable audit outbox insert. Inside a transaction
 // the linker is notified only after commit; for an autocommit statement on the
 // pool-backed Store it is already durable, so it is notified immediately.
-func (b *baseRepo) noteAuditWritten() {
+func (b *baseRepo) noteAuditWritten(eventIDs ...string) {
 	if b.inTx {
 		b.auditWritten = true
+		b.auditEventIDs = append(b.auditEventIDs, eventIDs...)
 		return
 	}
 	if b.linker != nil {
-		b.linker.Notify()
+		if len(eventIDs) > 0 {
+			b.linker.NotifyIDs(eventIDs)
+		} else {
+			b.linker.Notify()
+		}
 	}
 }
 
@@ -308,7 +314,11 @@ func (s *Store) WithTx(ctx context.Context, fn func(domain.Repository) error) er
 		// if the transaction actually rolled back, and the periodic sweep also
 		// recovers any committed-but-unnotified outbox row.
 		if repo.auditWritten {
-			s.linker.Notify()
+			if len(repo.auditEventIDs) > 0 {
+				s.linker.NotifyIDs(repo.auditEventIDs)
+			} else {
+				s.linker.Notify()
+			}
 		}
 		return wrapStorageError(err)
 	}
@@ -318,7 +328,11 @@ func (s *Store) WithTx(ctx context.Context, fn func(domain.Repository) error) er
 	// request context cancellation or linker failure turn this committed
 	// transaction into a false error.
 	if repo.auditWritten {
-		s.linker.Notify()
+		if len(repo.auditEventIDs) > 0 {
+			s.linker.NotifyIDs(repo.auditEventIDs)
+		} else {
+			s.linker.Notify()
+		}
 	}
 	return nil
 }
@@ -596,7 +610,7 @@ func (b *baseRepo) UpdateRequestWithAudit(ctx context.Context, r *domain.Request
 		}
 		return domain.ErrRevisionConflict
 	}
-	b.noteAuditWritten()
+	b.noteAuditWritten(event.EventID)
 	return nil
 }
 
@@ -1329,7 +1343,7 @@ func (b *baseRepo) PutIdempotencyAndAppendAudit(ctx context.Context, rec *domain
 	if insertedCount == 0 {
 		return false, nil
 	}
-	b.noteAuditWritten()
+	b.noteAuditWritten(arrays.eventIDs...)
 	return true, nil
 }
 
@@ -1435,7 +1449,7 @@ func (b *baseRepo) CreateRequestWithIdempotencyAndAudit(ctx context.Context, r *
 	if idemCount == 0 {
 		return false, nil
 	}
-	b.noteAuditWritten()
+	b.noteAuditWritten(arrays.eventIDs...)
 	return true, nil
 }
 
@@ -1529,7 +1543,7 @@ func (b *baseRepo) UpdateRequestWithApprovalAndIdempotencyAndAudit(ctx context.C
 		}
 		return false, domain.ErrRevisionConflict
 	}
-	b.noteAuditWritten()
+	b.noteAuditWritten(arrays.eventIDs...)
 	return true, nil
 }
 
@@ -1604,7 +1618,7 @@ func (b *baseRepo) appendAudit(ctx context.Context, event audit.Event) error {
 		}
 		return fmt.Errorf("append audit outbox: %w", legacyWriteError(err))
 	}
-	b.noteAuditWritten()
+	b.noteAuditWritten(event.EventID)
 	return nil
 }
 

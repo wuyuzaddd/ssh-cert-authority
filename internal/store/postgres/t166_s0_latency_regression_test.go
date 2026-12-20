@@ -222,3 +222,25 @@ func TestT166LinkerDrainStopsWhenBoundedBatchIsShort(t *testing.T) {
 		t.Fatalf("drain fetched %d times for a short complete batch, want 1 (no redundant empty scan)", calls)
 	}
 }
+
+func TestT166LinkerHintGroupsStayWhole(t *testing.T) {
+	linker := newAuditChainLinker(nil, 0)
+	linker.NotifyIDs([]string{"a", "b"})
+	linker.NotifyIDs([]string{"c", "d"})
+	linker.NotifyIDs([]string{"e"})
+	ids, more := linker.takeHintIDs(2)
+	if len(ids) != 2 || ids[0] != "a" || ids[1] != "b" || !more {
+		t.Fatalf("first takeHintIDs(2) = %v more=%v, want [a b] more=true", ids, more)
+	}
+	ids, more = linker.takeHintIDs(2)
+	if len(ids) != 2 || ids[0] != "c" || ids[1] != "d" || !more {
+		t.Fatalf("second takeHintIDs(2) = %v more=%v, want [c d] more=true", ids, more)
+	}
+	ids, more = linker.takeHintIDs(2)
+	if len(ids) != 1 || ids[0] != "e" || more {
+		t.Fatalf("third takeHintIDs(2) = %v more=%v, want [e] more=false", ids, more)
+	}
+	if ids, more = linker.takeHintIDs(2); len(ids) != 0 || more {
+		t.Fatalf("empty takeHintIDs = %v more=%v", ids, more)
+	}
+}
