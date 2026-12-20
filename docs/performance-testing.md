@@ -1739,11 +1739,14 @@ measurement window 12:01:29.598–12:06:29.598 UTC had 3 complete checkpoints
 starting 12:06:10; versus T164's old 1 GB WAL/33 checkpoints (~540 MB/41 s
 interval), 2 GB doubled distance/interval and roughly halved frequency; zero
 audit timeout/loss in this diagnostic. Fresh 500-UUID `FindExistingAuditEvents`
-production-shape lookup (83 monitor samples) used `Index Only Scan using
-audit_events_pkey`, rows=0, Heap Fetches=0, execution median 5.032 ms / max
-8.168 ms under active checkpointer `Timeout:CheckpointWriteDelay`; an earlier
-existing-ID lookup had heap fetches and 30–112 ms (not the production fresh-ID
-shape). This is a single-round non-official diagnostic; exact R3 5 s root cause
+production-shape lookup was captured in 83 monitor samples; 81 planned
+`Index Only Scan using audit_events_pkey`, rows=0, Heap Fetches=0 (the
+earliest two during startup used Seq Scan/Bitmap Heap Scan), with execution
+median 5.033 ms / max 8.168 ms (all-sample median 5.032 ms) and 63 of the 81
+Index Only samples running while the checkpointer showed `Timeout:
+CheckpointWriteDelay`. The first diagnostic's separate existing-ID lookup had
+heap fetches and 2.383–112.016 ms (not the production fresh-ID shape). This is
+a single-round non-official diagnostic; exact R3 5 s root cause
 is not fully isolated, **T164's official S0→S1→S2 3-round rerun remains the
 sole acceptance gate and S2 is not claimed passed.**
 
