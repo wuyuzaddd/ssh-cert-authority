@@ -26,7 +26,7 @@ class LoadtestScriptConfigTest(unittest.TestCase):
         result = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_postgres_container_memory_is_3_5_gib_no_swap(self) -> None:
+    def test_postgres_container_memory_cap_margin_under_3_5_gib_no_swap(self) -> None:
         # 3328 MiB = 3.25 GiB (3,489,660,928 B): 256 MiB margin below the
         # unchanged contract 3.5 GiB RSS budget (3,758,096,384 B), with
         # memory-swap equal to memory disabling swap. The 3584m experiment

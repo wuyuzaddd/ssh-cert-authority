@@ -573,10 +573,22 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   checkpoints (~1.097 GB, 75–222 s write) with 0 audit timeout/loss, failing
   **only** Postgres cgroup memory.current boundary (3,758,264,320 B vs
   3,758,096,384 B, +167,936 B). Container cap lowered to 3328m/3328m (3.25 GiB)
-  under unchanged 3.5 GiB budget; **second VM diagnostic with fresh
-  data-vs-pg_wal split/query plan/EXPLAIN and 3328m R3/headroom outcome remains
-  pending T164/T169 VM**; no S2/S3/S4 fixed/pass claim and T164 official
-  3-round rerun remains acceptance. Fail-before/pass-after and
+  under unchanged 3.5 GiB budget. Second T169 non-official
+  `stage2-50k --rounds 1` VM diagnostic on `804b192` host evidence
+  `/data/sshca-loadtest/evidence/t169-vm-diag2-stage2-50k-20261220T120016Z/`
+  (16-file SHA256SUMS verified; `report.json` `1e7a5e717d87646a08c47a116266f7ffea4a277b0eab02330ff8b9c118c5747b`)
+  **PASS all assertions**: 299,999 requests/0 failed/5xx, interactive
+  p50/p95/p99 3.73/15.17/24.41 ms, audit 35.72/54.01/72.57 ms, 999.997 req/s,
+  audit 5,000 events/s, sent=accepted 1,800,000 zero errors/loss, export
+  7,201 files verified, cleanup PASS; PG peak 3,489,697,792 B < 3,758,096,384 B
+  (3328m cap +36,864 B slack, ~256 MiB headroom), PG data+WAL 6,096,469,205 B
+  < 6,442,450,944 B (pg_wal 2,147,500,032 B + base 3,947,967,044 B, headroom
+  ~330 MiB), total 6,105,725,207 B < 7,516,192,768 B; 5 WAL checkpoints
+  ~1.09 GB distance/75–209 s write, zero audit timeout/loss; fresh 500-UUID
+  `FindExistingAuditEvents` plan Index Only Scan `audit_events_pkey` rows=0
+  heap fetches=0 median 5.032 ms/max 8.168 ms. Still single-round non-official:
+  exact R3 root cause not fully isolated; **T164 official S0→S1→S2 3-round
+  rerun remains sole acceptance** and S2/S3/S4 are not claimed passed. Fail-before/pass-after and
   full/race/pin verification logs recorded in T169 handoff. Local verification
   PASS: fresh full `scripts/agent-test.sh -count=1 ./...` with
   `SSHCA_TEST_DATABASE_URL` (all packages, zero cached, 10 storage + 7 script

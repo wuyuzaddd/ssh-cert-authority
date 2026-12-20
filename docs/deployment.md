@@ -349,8 +349,15 @@ requires the backup/restore procedure.
   tracked by T164 and T164's VM trial S2 failed storage/RSS and one audit
   timeout; the first T169 non-official single-round VM diagnostic passed
   latency/throughput/audit/storage/cleanup but failed only Postgres RSS by
-  167,936 B at the 3584m cap, so the cap was lowered to 3328m and a second
-  diagnostic remains pending; S4 200k legacy stretch is non-blocking). T163
+  167,936 B at the 3584m cap, so the cap was lowered to 3328m; the second
+  non-official single-round diagnostic on `804b192`
+  (`/data/sshca-loadtest/evidence/t169-vm-diag2-stage2-50k-20261220T120016Z/`,
+  `report.json` SHA-256
+  `1e7a5e717d87646a08c47a116266f7ffea4a277b0eab02330ff8b9c118c5747b`) passed
+  all assertions (PG peak 3,489,697,792 B < 3,758,096,384 B, storage
+  6,096,469,205 B < 6,442,450,944 B, zero audit timeout/loss), while T164
+  official 3-round S2 acceptance remains pending; S4 200k legacy stretch is
+  non-blocking). T163
   (`wuyuzaddd/ssh-ca-center#183`) added migration `0026` compact internal
   payload/response storage and range-based export state; a direct 1.6M-event
   `/data` measurement stayed at 3.657 GiB Postgres data+WAL (see

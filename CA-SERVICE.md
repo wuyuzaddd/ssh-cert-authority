@@ -186,10 +186,16 @@ through the same out-of-band operator path.
   runs on merged code (contract-v1.5.3 pin; S0-S4 current target S2 50k where
   profiles were aligned by T160 under contract-v1.5.2 and T169 aligned
   environment/budgets/local-path rules to contract-v1.5.3 (including the
-  3.25 GiB/3328m Postgres container cap under the 3.5 GiB budget), staged
-  acceptance
-  executed by T164; S4 200k legacy stretch non-blocking) are required before
-  any performance claim. T161's local same-host
+  3.25 GiB/3328m Postgres container cap under the 3.5 GiB budget); T169's
+  second non-official single-round VM diagnostic on `804b192` (`stage2-50k
+  --rounds 1`, host evidence
+  `/data/sshca-loadtest/evidence/t169-vm-diag2-stage2-50k-20261220T120016Z/`,
+  `report.json` SHA-256
+  `1e7a5e717d87646a08c47a116266f7ffea4a277b0eab02330ff8b9c118c5747b`) passed
+  all assertions with PG peak 3,489,697,792 B < 3,758,096,384 B, storage
+  6,096,469,205 B < 6,442,450,944 B and zero audit timeout/loss/errors;
+  official staged acceptance executed by T164 remains pending; S4 200k legacy
+  stretch non-blocking) are required before any performance claim. T161's local same-host
   decision microbenchmark (fixed 31 ms signer, 48 decisions, 8 concurrent clients;
   saved diagnostic logs `/tmp/opencode/t161-perf-baseline.log` and
   `/tmp/opencode/t161-perf-shared.log`) recorded exclusive 0023 baseline runs
