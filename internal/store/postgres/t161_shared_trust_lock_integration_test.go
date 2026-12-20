@@ -448,6 +448,10 @@ func newT161HTTPHarness(t *testing.T, mode string) *t161HTTPHarness {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
+	// The entitlement fixture has a 24h window around now; keep the request
+	// service on the same fixed clock as the API and BreakGlass services so
+	// break-glass validation cannot expire when wall-clock time advances.
+	svc.WithClock(clock)
 
 	devicePub, devicePriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
