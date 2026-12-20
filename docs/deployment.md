@@ -30,13 +30,19 @@ Related component documents:
   tag `contract-v1.5.3` (wire files byte-identical to `contract-v1.5.0`) or
   `SSHCA_CONTRACT_DIR` pointing to it. `scripts/check_contract_pin.py` fails
   fast on a stale/mismatched checkout before any image build.
-- Host resources: the current pre-T169 local/Compose run environment is 12
-  logical cores, 8 GiB RAM and no swap (contract-v1.5.3 defines the VMware Linux
-  VM reference environment with 16 vCPU/16 GiB/no-swap/local ext4 and staged
-  6/7 GiB storage budgets; T169 will align harness/runbook budgets and paths); local
-  runs use CPU-bounded wrappers
-  (`scripts/agent-test.sh`) while GitHub Actions runs unrestricted. Keep at
-  least ~5 GiB free local disk; if Go modules need an outbound proxy export
+- Host resources: the contract-v1.5.3/T167 reference environment is a VMware
+  Linux VM with 16 vCPU, 16 GiB RAM, no swap and local ext4 storage (≥20 GiB
+  free); legacy local ZFS `/data` is accepted for compatibility under the same
+  budgets. T169 aligned the harness to those budgets (Postgres 3.5 GiB RSS,
+  staged 6 GiB data+WAL/1 GiB temp/7 GiB local peak/≥2 GiB free; CI ≤2/≤0.5
+  GiB; smoke ≤0.5 GiB) and to the local path matrix (ext2/ext3/ext4 or zfs
+  only; `/var/tmp`, NAS/SMB/network, missing/unwritable or symlink-to-forbidden
+  paths fail closed before creation). Local runs should use
+  `SSHCA_LOADTEST_LOCAL_ROOT=/home/<user>/trial` on the VM ext4 root or the
+  existing writable legacy `/data/sshca-loadtest` ZFS default. Plan at least ~9 GiB free local
+  disk for staged/full runs (7 GiB peak + ≥2 GiB end reserve); local wrappers
+  (`scripts/agent-test.sh`) are CPU-bounded while GitHub Actions runs
+  unrestricted. If Go modules need an outbound proxy export
   `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` before Compose builds.
 
 ## 2. Secrets, tokens, KMS and IdP boundaries
@@ -329,15 +335,29 @@ requires the backup/restore procedure.
   target; S3 100k conditional, S4 200k legacy non-blocking stretch), the T167
   VMware Linux VM reference environment (16 vCPU/16 GiB/no-swap/local ext4,
   Postgres 3.5 GiB RSS, staged 6/7 GiB storage budgets; legacy `/data` ZFS is
-  compatibility-only under those budgets). The CA contract pin is synced to
-  `contract-v1.5.3`, but the current harness/runbook environment/budgets and
-  table remain pre-T169 (contract-v1.5.2 12C/8 GiB ZFS `/data` behavior and
-  3/4/5 GiB budgets) until T169 updates them. T154's historical smoke passed;
+  compatibility-only under those budgets). T169 (`wuyuzaddd/ssh-ca-center#189`)
+  aligned the CA harness/runbook environment/budgets/path rules with
+  contract-v1.5.3 (Postgres 3.5 GiB RSS budget with `--memory=3328m
+  --memory-swap=3328m` 3.25 GiB container cap for cgroup accounting margin,
+  staged 6/7 GiB budgets, local ext4/ZFS path matrix with
+  `storage_environment` metadata and 2GB staged WAL tune; thresholds and
+  durability unchanged). T154's historical smoke passed;
   the historical T154 200k CI-scale run failed thresholds, and no staged/full
   capacity pass exists (T160 `wuyuzaddd/ssh-ca-center#180` aligned the CA
   harness/runbook profiles with the then-current contract-v1.5.2 staged table
   and measurement-correctness fixes; staged acceptance execution/reporting is
-  tracked by T164; S4 200k legacy stretch is non-blocking). T163
+  tracked by T164 and T164's VM trial S2 failed storage/RSS and one audit
+  timeout; the first T169 non-official single-round VM diagnostic passed
+  latency/throughput/audit/storage/cleanup but failed only Postgres RSS by
+  167,936 B at the 3584m cap, so the cap was lowered to 3328m; the second
+  non-official single-round diagnostic on `804b192`
+  (`/data/sshca-loadtest/evidence/t169-vm-diag2-stage2-50k-20261220T120016Z/`,
+  `report.json` SHA-256
+  `1e7a5e717d87646a08c47a116266f7ffea4a277b0eab02330ff8b9c118c5747b`) passed
+  all assertions (PG peak 3,489,697,792 B < 3,758,096,384 B, storage
+  6,096,469,205 B < 6,442,450,944 B, zero audit timeout/loss), while T164
+  official 3-round S2 acceptance remains pending; S4 200k legacy stretch is
+  non-blocking). T163
   (`wuyuzaddd/ssh-ca-center#183`) added migration `0026` compact internal
   payload/response storage and range-based export state; a direct 1.6M-event
   `/data` measurement stayed at 3.657 GiB Postgres data+WAL (see

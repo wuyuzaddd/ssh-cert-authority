@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,8 +18,9 @@ const (
 	// ReportSchemaVersion 1.1 is an additive schema revision over 1.0:
 	// request_flow, error_counts, latency_denominator, per-phase audit and
 	// resource accounting, raw CPU peaks, full-round RSS peak, resource
-	// sampling anomalies and sampling_anomalies fields were added without
-	// removing or renaming existing fields. Audit measurement assertions use
+	// sampling anomalies, sampling_anomalies and optional
+	// storage_environment (T169 metadata) fields were added without removing
+	// or renaming existing fields. Audit measurement assertions use
 	// measurement_accounting.
 	ReportSchemaVersion = "1.1"
 	TicketID            = "T154 / S13-9"
@@ -111,24 +113,168 @@ type RunnerCleanup struct {
 
 // Report is the aggregate machine-readable evidence.
 type Report struct {
-	SchemaVersion    string                `json:"schema_version"`
-	Ticket           string                `json:"ticket"`
-	GeneratedAt      time.Time             `json:"generated_at"`
-	GitCommit        string                `json:"git_commit"`
-	ContractTag      string                `json:"contract_tag"`
-	BaselineDocument string                `json:"baseline_document"`
-	BaselineContract string                `json:"baseline_contract"`
-	Tool             string                `json:"tool"`
-	Host             HostInfo              `json:"host"`
-	Environment      EnvironmentAssessment `json:"environment"`
-	Profile          ProfileSummary        `json:"profile"`
-	RoundsRequested  int                   `json:"rounds_requested"`
-	EvidenceDir      string                `json:"evidence_dir"`
-	Passed           bool                  `json:"passed"`
-	Findings         []Finding             `json:"findings,omitempty"`
-	Rounds           []*RoundReport        `json:"rounds"`
-	Cleanup          *RunnerCleanup        `json:"runner_cleanup,omitempty"`
-	Notes            []string              `json:"notes,omitempty"`
+	SchemaVersion      string                `json:"schema_version"`
+	Ticket             string                `json:"ticket"`
+	GeneratedAt        time.Time             `json:"generated_at"`
+	GitCommit          string                `json:"git_commit"`
+	ContractTag        string                `json:"contract_tag"`
+	BaselineDocument   string                `json:"baseline_document"`
+	BaselineContract   string                `json:"baseline_contract"`
+	Tool               string                `json:"tool"`
+	Host               HostInfo              `json:"host"`
+	Environment        EnvironmentAssessment `json:"environment"`
+	StorageEnvironment *StorageEnvironment   `json:"storage_environment,omitempty"`
+	Profile            ProfileSummary        `json:"profile"`
+	RoundsRequested    int                   `json:"rounds_requested"`
+	EvidenceDir        string                `json:"evidence_dir"`
+	Passed             bool                  `json:"passed"`
+	Findings           []Finding             `json:"findings,omitempty"`
+	Rounds             []*RoundReport        `json:"rounds"`
+	Cleanup            *RunnerCleanup        `json:"runner_cleanup,omitempty"`
+	Notes              []string              `json:"notes,omitempty"`
+}
+
+// StoragePathEnvironment records one resolved local storage path and its
+// filesystem facts from $EVID/storage-environment.json (T169, additive to
+// report schema 1.1; absent for direct-harness runs without metadata).
+type StoragePathEnvironment struct {
+	Path           string `json:"path"`
+	RawPath        string `json:"raw_path,omitempty"`
+	Filesystem     string `json:"filesystem"`
+	Device         uint64 `json:"device,omitempty"`
+	FreeBytes      uint64 `json:"free_bytes"`
+	FreeBytesValid bool   `json:"free_bytes_valid"`
+	Explicit       bool   `json:"explicit,omitempty"`
+	OffReference   bool   `json:"off_reference,omitempty"`
+}
+
+// FsyncIOProbe holds the 4 KiB fsync latency samples of the local IO probe.
+type FsyncIOProbe struct {
+	Samples int     `json:"samples"`
+	P50MS   float64 `json:"p50_ms"`
+	P95MS   float64 `json:"p95_ms"`
+	MaxMS   float64 `json:"max_ms"`
+}
+
+// SequentialIOProbe holds the 64 MiB sequential write/fdatasync measurement.
+type SequentialIOProbe struct {
+	Bytes            int64   `json:"bytes"`
+	WriteSeconds     float64 `json:"write_seconds"`
+	FdatasyncSeconds float64 `json:"fdatasync_seconds"`
+	TotalSeconds     float64 `json:"total_seconds"`
+	MiBPerSecond     float64 `json:"mib_per_second"`
+}
+
+// LocalIOProbe records the lightweight start-of-run local storage probe.
+type LocalIOProbe struct {
+	Target           string            `json:"target"`
+	Fsync4K          FsyncIOProbe      `json:"fsync_4k"`
+	Sequential       SequentialIOProbe `json:"sequential"`
+	ProbeFileRemoved bool              `json:"probe_file_removed"`
+	Error            string            `json:"error,omitempty"`
+}
+
+// StorageEnvironment records resolved local storage paths, filesystem types,
+// free bytes at start, IO probe and off-reference notes. It is populated from
+// $EVID/storage-environment.json when present (T169); malformed metadata fails
+// the run closed. Report schema_version remains 1.1 (additive field).
+type StorageEnvironment struct {
+	SchemaVersion    int                    `json:"schema_version,omitempty"`
+	Mode             string                 `json:"mode"`
+	Validated        bool                   `json:"validated"`
+	ReferenceRoot    StoragePathEnvironment `json:"reference_root"`
+	LocalRoot        StoragePathEnvironment `json:"local_root"`
+	WorkDir          StoragePathEnvironment `json:"workdir"`
+	EvidenceDir      StoragePathEnvironment `json:"evidence_dir"`
+	FreeBytesAtStart uint64                 `json:"free_bytes_at_start"`
+	OffReference     bool                   `json:"off_reference,omitempty"`
+	Notes            []string               `json:"notes,omitempty"`
+	IOProbe          *LocalIOProbe          `json:"io_probe,omitempty"`
+}
+
+// loadStorageEnvironment reads optional $EVID/storage-environment.json. A
+// missing file is allowed for direct-harness tests; malformed/corrupt metadata
+// fails closed.
+func loadStorageEnvironment(evidenceDir string) (*StorageEnvironment, error) {
+	path := filepath.Join(evidenceDir, "storage-environment.json")
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read storage environment metadata %s: %w", path, err)
+	}
+	var env StorageEnvironment
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, fmt.Errorf("malformed storage environment metadata %s: %w", path, err)
+	}
+	if err := validateStorageEnvironment(&env); err != nil {
+		return nil, fmt.Errorf("malformed storage environment metadata %s: %w", path, err)
+	}
+	return &env, nil
+}
+
+// validateStorageEnvironment fails closed on incomplete or inconsistent
+// storage-environment.json metadata.
+func validateStorageEnvironment(env *StorageEnvironment) error {
+	if env == nil {
+		return errors.New("metadata is null")
+	}
+	if env.SchemaVersion != 1 {
+		return fmt.Errorf("schema_version %d, want 1", env.SchemaVersion)
+	}
+	if env.Mode != "local" && env.Mode != "ci" {
+		return fmt.Errorf("mode %q must be local or ci", env.Mode)
+	}
+	if env.WorkDir.Path == "" || env.WorkDir.Filesystem == "" {
+		return errors.New("workdir path/filesystem is empty")
+	}
+	if env.EvidenceDir.Path == "" || env.EvidenceDir.Filesystem == "" {
+		return errors.New("evidence_dir path/filesystem is empty")
+	}
+	if env.IOProbe == nil {
+		return errors.New("io_probe is missing")
+	}
+	if env.IOProbe.Target == "" {
+		return errors.New("io_probe target is empty")
+	}
+	if env.Mode == "local" {
+		if !env.Validated {
+			return errors.New("local metadata validated must be true")
+		}
+		if env.ReferenceRoot.Path == "" || env.ReferenceRoot.Filesystem == "" {
+			return errors.New("reference_root path/filesystem is empty")
+		}
+		if env.LocalRoot.Path == "" || env.LocalRoot.Filesystem == "" {
+			return errors.New("local_root path/filesystem is empty")
+		}
+		if env.FreeBytesAtStart == 0 {
+			return errors.New("local free_bytes_at_start must be > 0")
+		}
+		if !env.WorkDir.FreeBytesValid || env.WorkDir.FreeBytes == 0 {
+			return errors.New("local workdir free_bytes/free_bytes_valid is missing")
+		}
+		if !env.EvidenceDir.FreeBytesValid || env.EvidenceDir.FreeBytes == 0 {
+			return errors.New("local evidence_dir free_bytes/free_bytes_valid is missing")
+		}
+		if env.IOProbe.Error != "" {
+			return fmt.Errorf("local io_probe reported error %q", env.IOProbe.Error)
+		}
+		if !env.IOProbe.ProbeFileRemoved {
+			return errors.New("local io_probe probe_file_removed must be true")
+		}
+	} else {
+		// CI mode keeps runner temp/workspace paths without local FS validation
+		// but still requires structured probe metadata. A failed CI probe must
+		// conservatively report probe_file_removed=false.
+		if env.IOProbe.Error != "" && env.IOProbe.ProbeFileRemoved {
+			return errors.New("ci io_probe error requires probe_file_removed=false")
+		}
+		if env.IOProbe.Error == "" && !env.IOProbe.ProbeFileRemoved {
+			return errors.New("ci io_probe probe_file_removed must be true when no error")
+		}
+	}
+	return nil
 }
 
 // ProfileSummaryFrom spec builds the report profile block.
@@ -311,6 +457,22 @@ func FormatSummary(report *Report) string {
 	fmt.Fprintf(&b, "environment: reference=%d vCPU/%d MiB/no-swap meets_reference=%v deviations=%v\n",
 		report.Environment.ReferenceCPUCores, report.Environment.ReferenceMemoryMB,
 		report.Environment.MeetsReference, report.Environment.HardwareDeviations)
+	if se := report.StorageEnvironment; se != nil {
+		probeText := ""
+		if se.IOProbe != nil {
+			if se.IOProbe.Error != "" {
+				probeText = fmt.Sprintf(" io_probe_error=%q", se.IOProbe.Error)
+			} else {
+				probeText = fmt.Sprintf(" io_probe fsync4k_p50_ms=%.4f fsync4k_p95_ms=%.4f sequential_mib_s=%.3f probe_file_removed=%v",
+					se.IOProbe.Fsync4K.P50MS, se.IOProbe.Fsync4K.P95MS,
+					se.IOProbe.Sequential.MiBPerSecond, se.IOProbe.ProbeFileRemoved)
+			}
+		}
+		fmt.Fprintf(&b, "storage_environment: mode=%s validated=%v root=%s root_fs=%s workdir=%s work_fs=%s evidence=%s evidence_fs=%s free_bytes_at_start=%d off_reference=%v%s notes=%v\n",
+			se.Mode, se.Validated, se.LocalRoot.Path, se.LocalRoot.Filesystem,
+			se.WorkDir.Path, se.WorkDir.Filesystem, se.EvidenceDir.Path, se.EvidenceDir.Filesystem,
+			se.FreeBytesAtStart, se.OffReference, probeText, se.Notes)
+	}
 	fmt.Fprintf(&b, "overall: %s\n", passLabel(report.Passed))
 	for _, rr := range report.Rounds {
 		fmt.Fprintf(&b, "\nround %d: %s\n", rr.Round, passLabel(rr.Passed))

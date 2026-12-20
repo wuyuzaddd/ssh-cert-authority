@@ -74,6 +74,10 @@ func runProfile(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile) (*Re
 	if cfg.EvidenceDir == "" {
 		return nil, fmt.Errorf("evidence directory is required")
 	}
+	storageEnvironment, err := loadStorageEnvironment(cfg.EvidenceDir)
+	if err != nil {
+		return nil, err
+	}
 	if len(cfg.TokenSecret) == 0 || len(cfg.ServerCAPEM) == 0 || len(cfg.DeviceCACertPEM) == 0 || len(cfg.DeviceCAKeyPEM) == 0 {
 		return nil, fmt.Errorf("server CA, device CA and token HMAC secret material are required")
 	}
@@ -121,8 +125,9 @@ func runProfile(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile) (*Re
 		GitCommit: cfg.GitCommit, ContractTag: cfg.ContractTag,
 		BaselineDocument: spec.BaselineDocument, BaselineContract: spec.BaselineContract,
 		Tool: "ca-loadtest", Host: host, Environment: AssessEnvironment(host),
-		Profile:         ProfileSummaryFrom(spec),
-		RoundsRequested: rounds, EvidenceDir: cfg.EvidenceDir, Passed: true,
+		StorageEnvironment: storageEnvironment,
+		Profile:            ProfileSummaryFrom(spec),
+		RoundsRequested:    rounds, EvidenceDir: cfg.EvidenceDir, Passed: true,
 	}
 	if rounds != spec.Rounds {
 		report.Notes = append(report.Notes, fmt.Sprintf("rounds overridden from %d to %d; not a release full-profile claim", spec.Rounds, rounds))

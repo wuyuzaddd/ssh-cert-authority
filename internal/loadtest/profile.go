@@ -114,7 +114,7 @@ func ProfileSpec(name string) (BenchmarkProfile, error) {
 	}
 	componentBudgets := Budgets{
 		PostgresCPUCores:  4,
-		PostgresRSSBytes:  3 << 30, // 3.0 GiB
+		PostgresRSSBytes:  7 << 29, // 3.5 GiB (3,758,096,384 B, contract-v1.5.3)
 		CACores:           4,
 		CARSSBytes:        3 << 29, // 1.5 GiB
 		MocksCPUCores:     1,
@@ -132,11 +132,15 @@ func ProfileSpec(name string) (BenchmarkProfile, error) {
 		EndpointKRL:      4,
 		EndpointAudit:    1,
 	}
+	// Contract-v1.5.3 staged S0-S4 / legacy full storage budgets: Postgres
+	// data+WAL <= 6 GiB, temp <= 1 GiB, local peak <= 7 GiB, free >= 2 GiB.
 	localBudgets := componentBudgets
-	localBudgets.PostgresDataMaxBytes = 4 << 30
+	localBudgets.PostgresDataMaxBytes = 6 << 30 // 6,442,450,944 B
 	localBudgets.TempMaxBytes = 1 << 30
-	localBudgets.LocalPeakBytes = 5 << 30
+	localBudgets.LocalPeakBytes = 7 << 30 // 7,516,192,768 B
 
+	// CI 50k profile keeps its contract §2.2 budgets (PG <= 2 GiB, temp
+	// <= 0.5 GiB, derived peak <= 2.5 GiB); PR smoke local peak stays 0.5 GiB.
 	ciBudgets := componentBudgets
 	ciBudgets.PostgresDataMaxBytes = 2 << 30
 	ciBudgets.TempMaxBytes = 512 << 20

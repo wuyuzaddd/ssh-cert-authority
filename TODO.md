@@ -208,8 +208,8 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   `scripts/loadtest.sh` drive the real CA over HTTPS/mTLS with deterministic
   bulk seeding and the staged profiles (`smoke`, `stage0-5k`, `stage1-20k`,
   `stage2-50k`, `stage3-100k`, CI 50k `ci`; contract pin synced to
-  `contract-v1.5.3`, while current harness environment/budgets remain
-  pre-T169/contract-v1.5.2 until T169 updates them; T160 aligned the profile
+  `contract-v1.5.3`; T169 aligned the harness environment/budgets/local-path
+  rules to contract-v1.5.3; T160 aligned the profile
   table, mixed workload, audit batches ≤500,
   controlled bundle ETag change via external `ca-admin`, bundle/KRL/status
   conditional requests, pending 200 snapshot requests), streamed WORM export
@@ -221,9 +221,12 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   the real CA E2E job; the CI workflow runs the contract §2.2 50k
   medium-load `ci` profile;
   local/release runbook is `docs/performance-testing.md` (local non-CI
-  work/evidence default to the tuned local `/data` volume; CI uploads evidence
-  artifacts; explicit off-volume paths are recorded in `report.notes`; no NAS
-  fallback; Postgres/WAL local; T160 measurement-correctness fixes in place).
+  work/evidence use the resolved allowed local root—VM ext4 root via
+  `SSHCA_LOADTEST_LOCAL_ROOT` or legacy `/data` ZFS—with fail-closed path
+  validation and `storage-environment.json` metadata; CI uploads evidence
+  artifacts; explicit off-reference local paths are recorded in `report.notes`;
+  no NAS fallback; Postgres/WAL local; T160 measurement-correctness fixes and
+  T169 contract-v1.5.3 budget/tune/path alignment in place).
   **Status: performance baseline NOT met — historical CI-scale FAIL; T157 full
   profile on `/data` FAIL 0/3; staged S0–S4/S2 50k acceptance execution and
   stage reports remain pending T164.** Historical
@@ -528,6 +531,77 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   bounded wait now covers smoke freshness; no threshold/profile changes and
   only smoke script/assets/docs changed after `553fc6a`. T164 staged rerun
   remains pending; S2/S3/S4 not claimed. (2026-12-20 T166)
+- [x] **Contract-v1.5.3 harness alignment and S2 checkpoint/audit-tail
+  diagnosis (S13-fix-13 / T169)** — aligned CA profiles/container/paths/PG
+  tune to contract-v1.5.3 without changing thresholds/load params/durability/
+  wire: `internal/loadtest/profile.go` exact PG RSS 3.5 GiB (3,758,096,384 B),
+  staged/full PG data+WAL ≤6 GiB, temp ≤1 GiB, local peak ≤7 GiB, free ≥2 GiB,
+  CI ≤2 GiB/≤0.5 GiB and smoke ≤0.5 GiB unchanged; `resources.go` reference
+  environment 16 vCPU/16384 MiB/no swap; `scripts/loadtest.sh` Postgres
+  `--memory=3328m --memory-swap=3328m` (3.25 GiB cap = 256 MiB margin below
+  unchanged 3.5 GiB budget; 4-CPU quota/cpuset kept; first VM diagnostic with
+  3584m measured cgroup memory.current 3,758,264,320 B > 3,758,096,384 B by
+  167,936 B), staged `max_wal_size=2GB`/`min_wal_size=256MB` (smoke/CI
+  unchanged) with durability
+  flags explicit. New `scripts/loadtest_storage.py` validates local paths
+  before directory creation (ext2/ext3/ext4 + zfs allowed incl. VM
+  `SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial` and existing writable legacy `/data`; `/var/tmp`,
+  NAS/SMB/network/tmpfs/overlay/fuse, missing/unwritable and symlink-to-
+  forbidden rejected fail-closed; explicit off-reference local paths accepted
+  with note; CI behavior unchanged), records resolved paths/fstype/free/IO
+  probe in `storage-environment.json`, and report schema-1.1 additive
+  `storage_environment` (strict schema_version/mode/path/filesystem/free-byte/
+  probe validation fails closed; reference/local roots off_reference=false;
+  probe/metadata-write failures clean newly created default dirs only, CI
+  probe errors record probe_file_removed=false; explicit child symlinks
+  rejected recursively; notes read failures propagate). Off-reference notes
+  flow through `report.notes` finalize. Added
+  `TestIntegrationT169CheckpointAuditTailDedupClassification` covering
+  `FindExistingAuditEvents`/`IngestBatch` dedup (hot + tombstone + fresh IDs,
+  500-ID/500-event batches) under concurrent CHECKPOINT/dirty-buffer load with
+  bounded <5s contexts over repeated rounds; production query/index/migrations
+  unchanged (no 0027). Script/storage tests wired into `scripts/agent-test.sh`
+  and `.github/workflows/policy-ci.yml`. Docs/AGENTS/TODO/deployment/runbook
+  updated to active v1.5.3 budgets/path rules with historical T160/T166 labels
+  preserved. T164 VM trial S2 static log analysis recorded (33 WAL checkpoints
+  ~41 s apart ~540 MB distance; round-3 timeout at 08:44:49 inside checkpoint
+  08:44:34–08:45:09 write=34.830s; storage/RSS peaks). First T169 VM diagnostic
+  (`stage2-50k --rounds 1` on `e54f085`, host evidence
+  `/data/sshca-loadtest/evidence/t169-vm-diag-stage2-50k-20261220T113944Z`,
+  hashes verified) passed latency/throughput/audit zero-loss/export 7,201
+  files/ETag/cleanup/storage 6,104,800,469 B PG + 6,114,056,495 B total/5 WAL
+  checkpoints (~1.097 GB, 75–222 s write) with 0 audit timeout/loss, failing
+  **only** Postgres cgroup memory.current boundary (3,758,264,320 B vs
+  3,758,096,384 B, +167,936 B). Container cap lowered to 3328m/3328m (3.25 GiB)
+  under unchanged 3.5 GiB budget. Second T169 non-official
+  `stage2-50k --rounds 1` VM diagnostic on `804b192` host evidence
+  `/data/sshca-loadtest/evidence/t169-vm-diag2-stage2-50k-20261220T120016Z/`
+  (16-file SHA256SUMS verified; `report.json` `1e7a5e717d87646a08c47a116266f7ffea4a277b0eab02330ff8b9c118c5747b`)
+  **PASS all assertions**: 299,999 requests/0 failed/5xx, interactive
+  p50/p95/p99 3.73/15.17/24.41 ms, audit 35.72/54.01/72.57 ms, 999.997 req/s,
+  audit 5,000 events/s, sent=accepted 1,800,000 zero errors/loss, export
+  7,201 files verified, cleanup PASS; PG peak 3,489,697,792 B < 3,758,096,384 B
+  (3328m cap +36,864 B slack, ~256 MiB headroom), PG data+WAL 6,096,469,205 B
+  < 6,442,450,944 B (pg_wal 2,147,500,032 B + base 3,947,967,044 B, headroom
+  ~330 MiB), total 6,105,725,207 B < 7,516,192,768 B; 5 WAL checkpoints
+  ~1.09 GB distance/75–209 s write, zero audit timeout/loss; fresh 500-UUID
+  `FindExistingAuditEvents` plan Index Only Scan `audit_events_pkey` rows=0
+  heap fetches=0 median 5.032 ms/max 8.168 ms. Still single-round non-official:
+  exact R3 root cause not fully isolated; **T164 official S0→S1→S2 3-round
+  rerun remains sole acceptance** and S2/S3/S4 are not claimed passed. Fail-before/pass-after and
+  full/race/pin verification logs recorded in T169 handoff. Local verification
+  PASS: fresh full `scripts/agent-test.sh -count=1 ./...` with
+  `SSHCA_TEST_DATABASE_URL` (all packages, zero cached, 10 storage + 7 script
+  Python tests), Postgres verbose 198 PASS/0 SKIP/0 FAIL, targeted new R3
+  integration `-race -count=3` PASS with completed checkpoints overlapping,
+  `-race -count=5 ./internal/loadtest/...` PASS, bash -n/py_compile PASS,
+  contract-v1.5.3 pin PASS; logs under `/tmp/opencode/T169-logs/`.
+  Fail-before on clean base `a91f970`: final 10-test storage suite failed 10/10
+  errors missing helper, 7-test script suite failed 4 expected config/wiring
+  assertions, profile tests failed old 3 GiB RSS/4 GiB/5 GiB budgets,
+  `--memory=3g` and 1GB staged WAL; R3 integration diagnostic passes on base
+  too because query is unchanged (honest, not claimed as a fail-before
+  regression). (2026-12-20 T169)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define

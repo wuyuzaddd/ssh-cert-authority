@@ -313,9 +313,10 @@ zero-to-deploy smoke.
   `SSHCA_COMPOSE_IDP_PORT`, `SSHCA_COMPOSE_SSH_PORT`; CI sets fixed isolated
   loopback ports in `.github/workflows/compose-smoke.yml`. Override the
   compose project name with `-p` or `SSHCA_COMPOSE_PROJECT`.
-- Resource limits are set for the local 12-core/8 GiB workstation budget
+- Resource limits are set for the local/CI Compose development stack
   (Postgres 512 MiB, CA 256 MiB, bootstrap 128 MiB, Target sshd 128 MiB,
-  mocks/init 64 MiB each).
+  mocks/init 64 MiB each); the separate load harness uses the contract
+  reference budgets documented in `docs/performance-testing.md`.
 
 ## Cleanup
 

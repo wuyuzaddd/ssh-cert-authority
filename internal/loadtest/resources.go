@@ -1198,10 +1198,11 @@ type HostInfo struct {
 	RunnerImage  string `json:"runner_image,omitempty"`
 }
 
-// Reference hardware from contract docs/performance-baseline.md §1.2.
+// Reference hardware from contract docs/performance-baseline.md §1.2
+// (contract-v1.5.3 VMware Linux VM: 16 vCPU, 16 GiB RAM, no swap).
 const (
-	ReferenceCPUCores = 12
-	ReferenceMemoryMB = uint64(8192)
+	ReferenceCPUCores = 16
+	ReferenceMemoryMB = uint64(16384)
 	ReferenceSwapMB   = uint64(0)
 )
 

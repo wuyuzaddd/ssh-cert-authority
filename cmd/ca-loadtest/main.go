@@ -176,7 +176,7 @@ func runFinalize(args []string) int {
 	freeBytes := fs.Uint64("free-bytes", 0, "free bytes on the local work filesystem after cleanup")
 	var runnerNotes stringList
 	var cleanupErrors stringList
-	fs.Var(&runnerNotes, "note", "runner note recorded in report notes (e.g. explicit path off the tuned volume; repeatable)")
+	fs.Var(&runnerNotes, "note", "runner note recorded in report notes (e.g. explicit off-reference local path; repeatable)")
 	fs.Var(&cleanupErrors, "error", "runner cleanup error (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return 2

@@ -58,6 +58,16 @@ jobs:
         run: python3 scripts/check_contract_pin.py --contract-dir .contract
       - name: Contract pin checker regression tests
         run: python3 scripts/test_check_contract_pin.py
+      - name: Load harness storage/script regression tests
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+          import py_compile
+          for path in ("scripts/loadtest_storage.py", "scripts/test_loadtest_storage.py", "scripts/test_loadtest_script.py"):
+              py_compile.compile(path, doraise=True, cfile="/tmp/" + path.replace("/", "_") + ".pyc")
+          PY
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_loadtest_storage.py
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_loadtest_script.py
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24.x"

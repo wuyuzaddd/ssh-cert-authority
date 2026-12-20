@@ -7,15 +7,21 @@
 #
 # Starts a dedicated local Postgres container (data/WAL on the local disk work
 # directory), the T148 dev-init/mock services and the real CA binary, then runs
-# `ca-loadtest run`. Local (non-CI) runs default work and evidence storage to
-# the tuned local volume root (SSHCA_LOADTEST_LOCAL_ROOT, default
+# `ca-loadtest run`. Local (non-CI) runs store work and evidence under the
+# configured local storage root (SSHCA_LOADTEST_LOCAL_ROOT; default legacy
 # /data/sshca-loadtest): work under .../work/<profile>.XXXXXX and evidence
-# (report.json, summary.txt, WORM exports, logs) under
-# .../evidence/<profile>-<stamp>. Local defaults fail closed if /data is not
-# available and never fall back to /var/tmp or a NAS mount. CI runs use the
-# runner temp directory/workspace and upload evidence as an artifact. Explicit
-# --workdir/--evidence-dir paths are respected and recorded in report notes if
-# off the tuned volume. All services/containers/local state are cleaned up on
+# (report.json, storage-environment.json, summary.txt, WORM exports, logs)
+# under .../evidence/<profile>-<stamp>. Allowed local filesystems are
+# ext2/ext3/ext4 (VMware VM reference local ext4 root, e.g.
+# SSHCA_LOADTEST_LOCAL_ROOT=/home/<user>/trial) and legacy local ZFS /data;
+# /var/tmp, NAS/SMB/network/tmpfs/overlay/fuse and missing/unwritable/symlink-
+# to-forbidden paths fail closed before any directory is created. Explicit
+# --workdir/--evidence-dir paths must exist, follow the same local allow/deny
+# matrix, and are allowed on a different local filesystem than the reference
+# root with an off-reference note recorded in report.notes/metadata. CI runs
+# (GITHUB_ACTIONS=true/CI) keep the runner temp/workspace behavior (no local
+# filesystem validation; evidence under repo loadtest-evidence unless
+# --evidence-dir). All services/containers/local state are cleaned up on
 # success, failure and interrupt; secrets are generated into temporary 0600
 # files outside the repo.
 set -euo pipefail
@@ -100,91 +106,43 @@ IDP_PORT="${SSHCA_LOADTEST_IDP_PORT:-${ports[3]}}"
 is_ci=0
 if [ "${GITHUB_ACTIONS:-}" = "true" ] || [ -n "${CI:-}" ]; then is_ci=1; fi
 
-TUNED_VOLUME="/data"
 LOCAL_ROOT_OVERRIDE=0
 if [ -n "${SSHCA_LOADTEST_LOCAL_ROOT:-}" ]; then
-  LOCAL_ROOT="$SSHCA_LOADTEST_LOCAL_ROOT"
+  LOCAL_ROOT="${SSHCA_LOADTEST_LOCAL_ROOT}"
   LOCAL_ROOT_OVERRIDE=1
 else
-  LOCAL_ROOT="${TUNED_VOLUME}/sshca-loadtest"
+  LOCAL_ROOT="/data/sshca-loadtest"
 fi
 NOTES=()
-
-# Resolve the local (non-CI) tuned-volume root. The default fails closed when
-# /data is absent/not writable so test data never silently lands on /var/tmp or
-# the root filesystem.
-prepare_local_root() {
-  if [ "$LOCAL_ROOT_OVERRIDE" = "0" ]; then
-    if [ ! -d "$TUNED_VOLUME" ] || [ ! -w "$TUNED_VOLUME" ]; then
-      fail "local tuned volume $TUNED_VOLUME is unavailable or not writable; set SSHCA_LOADTEST_LOCAL_ROOT or pass --workdir/--evidence-dir explicitly"
-    fi
-  fi
-  mkdir -p "$LOCAL_ROOT" || fail "unable to create local root $LOCAL_ROOT"
-  LOCAL_ROOT="$(cd "$LOCAL_ROOT" && pwd -P)"
-}
-
-path_on_tuned_volume() {
-  local path="$1"
-  [ -d "$TUNED_VOLUME" ] || return 1
-  while [ ! -e "$path" ] && [ "$path" != "/" ] && [ "$path" != "." ]; do
-    path="$(dirname "$path")"
-  done
-  [ -e "$path" ] || return 1
-  local tuned_dev path_dev
-  tuned_dev="$(stat -c %d "$TUNED_VOLUME" 2>/dev/null)" || return 1
-  path_dev="$(stat -c %d "$path" 2>/dev/null)" || return 1
-  [ -n "$tuned_dev" ] && [ "$tuned_dev" = "$path_dev" ]
-}
-
-record_off_volume() {
-  local kind="$1" path="$2" note
-  note="$kind $path is not on the tuned local volume $TUNED_VOLUME"
-  NOTES+=("$note")
-  log "WARNING: $note"
-}
-
-WORK_EXPLICIT=0
-if [ -n "$WORKDIR_ARG" ]; then
-  WORK="$WORKDIR_ARG"
-  WORK_EXPLICIT=1
-  mkdir -p "$WORK" || fail "unable to create work directory $WORK"
-elif [ "$is_ci" = "1" ]; then
-  CI_TMP="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
-  WORK="$(mktemp -d "$CI_TMP/sshca-loadtest.${PROFILE}.XXXXXX")" || fail "unable to create CI work directory under $CI_TMP"
-else
-  prepare_local_root
-  mkdir -p "$LOCAL_ROOT/work" || fail "unable to create local work root $LOCAL_ROOT/work"
-  WORK="$(mktemp -d "$LOCAL_ROOT/work/${PROFILE}.XXXXXX")" || fail "unable to create local work directory under $LOCAL_ROOT/work"
-fi
-WORK="$(cd "$WORK" && pwd -P)"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-EVID_EXPLICIT=0
-if [ -n "$EVIDENCE_ARG" ]; then
-  EVID="$EVIDENCE_ARG"
-  EVID_EXPLICIT=1
-elif [ "$is_ci" = "1" ]; then
-  EVID="$ROOT/loadtest-evidence/${PROFILE}-${STAMP}"
-else
-  prepare_local_root
-  mkdir -p "$LOCAL_ROOT/evidence" || fail "unable to create local evidence root $LOCAL_ROOT/evidence"
-  EVID="$LOCAL_ROOT/evidence/${PROFILE}-${STAMP}"
+
+# Validate local-path/filesystem rules before creating any per-run work or
+# evidence directory, then create them and record path/filesystem/free-space/IO
+# probe metadata in $EVID/storage-environment.json. CI mode skips local
+# validation and keeps the runner temp/workspace defaults.
+STORAGE_MODE="local"
+if [ "$is_ci" = "1" ]; then STORAGE_MODE="ci"; fi
+STORAGE_ARGS=(prepare --mode "$STORAGE_MODE" --profile "$PROFILE" --stamp "$STAMP" --repo-root "$ROOT")
+if [ "$STORAGE_MODE" = "local" ]; then
+  STORAGE_ARGS+=(--root "$LOCAL_ROOT" --root-override "$LOCAL_ROOT_OVERRIDE")
 fi
-mkdir -p "$EVID/logs" || fail "unable to create evidence directory $EVID/logs"
-EVID="$(cd "$EVID" && pwd -P)"
-if [ "$is_ci" = "0" ]; then
-  if [ "$WORK_EXPLICIT" = "0" ] && [ "$LOCAL_ROOT_OVERRIDE" = "0" ] && ! path_on_tuned_volume "$WORK"; then
-    fail "default local work directory $WORK is not on tuned volume $TUNED_VOLUME"
+[ -n "$WORKDIR_ARG" ] && STORAGE_ARGS+=(--workdir "$WORKDIR_ARG")
+[ -n "$EVIDENCE_ARG" ] && STORAGE_ARGS+=(--evidence-dir "$EVIDENCE_ARG")
+STORAGE_PLAN="$(python3 "$ROOT/scripts/loadtest_storage.py" "${STORAGE_ARGS[@]}")" || {
+  if [ "$STORAGE_MODE" = "local" ]; then
+    fail "local storage validation failed (set SSHCA_LOADTEST_LOCAL_ROOT to an allowed local ext2/ext3/ext4 or zfs path)"
   fi
-  if [ "$EVID_EXPLICIT" = "0" ] && [ "$LOCAL_ROOT_OVERRIDE" = "0" ] && ! path_on_tuned_volume "$EVID"; then
-    fail "default local evidence directory $EVID is not on tuned volume $TUNED_VOLUME"
+  fail "CI storage preparation failed (check runner temp/workspace paths)"
+}
+eval "$STORAGE_PLAN"
+NOTES_OUT="$(python3 "$ROOT/scripts/loadtest_storage.py" notes --metadata "$EVID/storage-environment.json")" || fail "failed to read storage metadata notes from $EVID/storage-environment.json"
+while IFS= read -r note; do
+  if [ -n "$note" ]; then
+    NOTES+=("$note")
+    log "WARNING: $note"
   fi
-  if { [ "$WORK_EXPLICIT" = "1" ] || [ "$LOCAL_ROOT_OVERRIDE" = "1" ]; } && ! path_on_tuned_volume "$WORK"; then
-    record_off_volume "workdir" "$WORK"
-  fi
-  if { [ "$EVID_EXPLICIT" = "1" ] || [ "$LOCAL_ROOT_OVERRIDE" = "1" ]; } && ! path_on_tuned_volume "$EVID"; then
-    record_off_volume "evidence directory" "$EVID"
-  fi
-fi
+done <<<"$NOTES_OUT"
+mkdir -p "$EVID/logs" || fail "unable to create evidence log directory $EVID/logs"
 
 BIN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sshca-loadtest-bin.XXXXXX")"
 chmod 700 "$BIN_DIR"
@@ -199,22 +157,26 @@ PG_TUNE=(
   -c random_page_cost=1.1
   -c commit_delay=1000 -c commit_siblings=5
   -c work_mem=8MB -c maintenance_work_mem=512MB
-  # T163 durability settings are explicit and never relaxed: every commit and
-  # checkpoint stays fsync/synchronous_commit/full_page_writes durable. WAL
-  # sizing was tightened after compact payload/export-range measurements so
-  # data+WAL peak stays within the 4 GiB local / 2 GiB CI storage budgets.
+  # T163/T169 durability settings are explicit and never relaxed: every commit
+  # and checkpoint stays fsync/synchronous_commit/full_page_writes durable.
+  # Staged T169 aligns WAL sizing to contract-v1.5.3 (staged/full data+WAL
+  # <=6 GiB, temp <=1 GiB, local peak <=7 GiB) with fsync=on above.
   -c fsync=on -c full_page_writes=on -c synchronous_commit=on
   # The harness runs explicit VACUUM (ANALYZE) during per-round cleanup and
   # measures the fixed CA workload; prevent background autovacuum/autoanalyze
   # bursts from silently competing with the measurement window.
   -c autovacuum=off
 )
-# Keep the reference container limits (4 CPU / 3 GiB RSS) while using the
-# tuned checkpoint/WAL settings that avoid the baseline host's ~25 s forced
-# checkpoints. Shared buffers and WAL sizing stay within each profile's
-# contract storage budget (smoke <=0.5GiB, CI 50k <=2GiB, staged S0-S4/full
-# local <=4GiB); max_wal_size is bounded by the budget rather than the
-# production 8GiB value.
+# Keep the reference CPU/no-swap limits (4 CPU / no swap) while capping the
+# Postgres container at 3.25 GiB (3328m = 3,489,660,928 B) inside the unchanged
+# contract 3.5 GiB RSS budget (3,758,096,384 B): the first T169 VM diagnostic
+# run with a 3584m cap measured cgroup v2 memory.current 3,758,264,320 B >
+# 3,758,096,384 B budget by 167,936 B due reclaimable cache/accounting slack
+# despite memory.max exactly 3.5 GiB. The 256 MiB margin keeps measured peaks
+# comfortably under the 3.5 GiB budget.
+# Shared buffers and WAL sizing stay within each profile's contract storage
+# budget (smoke <=0.5GiB, CI 50k <=2GiB, staged S0-S4/full local <=6GiB);
+# max_wal_size is bounded by the budget rather than the production 8GiB value.
 case "$PROFILE" in
   smoke)
     PG_TUNE+=(-c shared_buffers=512MB -c effective_cache_size=2GB -c wal_buffers=16MB \
@@ -226,7 +188,7 @@ case "$PROFILE" in
     ;;
   stage0-5k|stage1-20k|stage2-50k|stage3-100k|full)
     PG_TUNE+=(-c shared_buffers=2GB -c effective_cache_size=6GB -c wal_buffers=16MB \
-      -c max_wal_size=1GB -c min_wal_size=256MB)
+      -c max_wal_size=2GB -c min_wal_size=256MB)
     ;;
 esac
 PG_STARTED=0
@@ -473,10 +435,10 @@ if [ "${#MOCK_PREFIX[@]}" -gt 0 ]; then
   log "mock services share CPU affinity (${MOCK_PREFIX[*]}), GOMEMLIMIT=${MOCK_GOMEMLIMIT} each (combined 384MiB soft limit; sampler cap 512MiB)"
 fi
 
-log "starting local Postgres (data=$WORK/postgres-data, port=$PG_PORT)"
+log "starting local Postgres (data=$WORK/postgres-data, port=$PG_PORT, memory=3328m/3.25GiB no-swap, cpus=4)"
 docker run -d --name "$PG_NAME" \
   --publish "127.0.0.1:${PG_PORT}:5432" \
-  --memory=3g --memory-swap=3g "${PG_CPU_ARGS[@]}" \
+  --memory=3328m --memory-swap=3328m "${PG_CPU_ARGS[@]}" \
   --env-file "$WORK/pg.env" \
   --mount "type=bind,source=$WORK/postgres-data,target=/var/lib/postgresql/data" \
   postgres:16-alpine \
@@ -575,7 +537,7 @@ PG_PID="$(docker inspect -f '{{.State.Pid}}' "$PG_NAME")"
 
 # TempDirs are local temporary keys, logs and staging only; evidence/WORM
 # under --evidence-dir is archived output (not temporary scratch) and free
-# space is still sampled on the local work filesystem (tuned /data locally).
+# space is still sampled on the local work filesystem (reference local storage).
 TEMP_ARGS=(
   --temp-dir "$WORK/runtime"
   --temp-dir "$WORK/logs"

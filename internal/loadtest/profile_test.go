@@ -29,12 +29,12 @@ func TestProfilesMatchContractBaseline(t *testing.T) {
 	}
 	cases := []tc{
 		{"smoke", 1000, 100, 100, 50, 100, 50, 5 * time.Second, 15 * time.Second, 1, 0, 0, 0, 0, 512 << 20, 0, true},
-		{"stage0-5k", 5000, 500, 250, 250, 1250, 500, 30 * time.Second, 120 * time.Second, 1, 247.5, 1237.5, 4 << 30, 1 << 30, 5 << 30, 2 << 30, false},
-		{"stage1-20k", 20000, 2000, 1000, 500, 2500, 500, 30 * time.Second, 120 * time.Second, 1, 495, 2475, 4 << 30, 1 << 30, 5 << 30, 2 << 30, false},
-		{"stage2-50k", 50000, 5000, 2500, 1000, 5000, 500, 60 * time.Second, 300 * time.Second, 3, 990, 4950, 4 << 30, 1 << 30, 5 << 30, 2 << 30, false},
-		{"stage3-100k", 100000, 10000, 5000, 1000, 5000, 500, 60 * time.Second, 300 * time.Second, 3, 990, 4950, 4 << 30, 1 << 30, 5 << 30, 2 << 30, false},
+		{"stage0-5k", 5000, 500, 250, 250, 1250, 500, 30 * time.Second, 120 * time.Second, 1, 247.5, 1237.5, 6 << 30, 1 << 30, 7 << 30, 2 << 30, false},
+		{"stage1-20k", 20000, 2000, 1000, 500, 2500, 500, 30 * time.Second, 120 * time.Second, 1, 495, 2475, 6 << 30, 1 << 30, 7 << 30, 2 << 30, false},
+		{"stage2-50k", 50000, 5000, 2500, 1000, 5000, 500, 60 * time.Second, 300 * time.Second, 3, 990, 4950, 6 << 30, 1 << 30, 7 << 30, 2 << 30, false},
+		{"stage3-100k", 100000, 10000, 5000, 1000, 5000, 500, 60 * time.Second, 300 * time.Second, 3, 990, 4950, 6 << 30, 1 << 30, 7 << 30, 2 << 30, false},
 		{"ci", 50000, 5000, 2500, 250, 1250, 500, 30 * time.Second, 120 * time.Second, 1, 247.5, 1237.5, 2 << 30, 512 << 20, 0, 2 << 30, false},
-		{"full", 200000, 20000, 10000, 1000, 5000, 500, 60 * time.Second, 300 * time.Second, 3, 990, 4950, 4 << 30, 1 << 30, 5 << 30, 2 << 30, false},
+		{"full", 200000, 20000, 10000, 1000, 5000, 500, 60 * time.Second, 300 * time.Second, 3, 990, 4950, 6 << 30, 1 << 30, 7 << 30, 2 << 30, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -67,7 +67,7 @@ func TestProfilesMatchContractBaseline(t *testing.T) {
 				t.Errorf("smoke thresholds = %+v", th)
 			}
 			b := spec.Budgets
-			if b.PostgresCPUCores != 4 || b.PostgresRSSBytes != 3<<30 ||
+			if b.PostgresCPUCores != 4 || b.PostgresRSSBytes != 3758096384 ||
 				b.CACores != 4 || b.CARSSBytes != 3<<29 ||
 				b.MocksCPUCores != 1 || b.MocksRSSBytes != 512<<20 ||
 				b.HarnessCPUCores != 2 || b.HarnessRSSBytes != 3<<29 {
@@ -195,5 +195,34 @@ func TestThresholdsAndBudgetsFollowBaseline(t *testing.T) {
 	}
 	if ci.Devices != 50000 || ci.Subjects != 5000 || ci.Targets != 2500 || ci.AuditBatchSize != 500 {
 		t.Errorf("ci must be the 50k/batch500 contract §2.2 profile: %+v", ci)
+	}
+	// Contract-v1.5.3 exact staged/full budgets and CI/smoke storage rows: old
+	// 3 GiB RSS / 4 GiB PG / 5 GiB local values must be rejected.
+	for _, name := range []string{"stage0-5k", "stage1-20k", "stage2-50k", "stage3-100k", "full"} {
+		spec, err := ProfileSpec(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if spec.Budgets.PostgresRSSBytes != 3758096384 ||
+			spec.Budgets.PostgresDataMaxBytes != 6442450944 ||
+			spec.Budgets.TempMaxBytes != 1073741824 ||
+			spec.Budgets.LocalPeakBytes != 7516192768 ||
+			spec.Budgets.FreeSpaceMinBytes != 2147483648 {
+			t.Errorf("%s budgets = %+v, want exact contract-v1.5.3 bytes", name, spec.Budgets)
+		}
+		for _, stale := range []uint64{3 << 30, 4 << 30, 5 << 30} {
+			if spec.Budgets.PostgresRSSBytes == stale || spec.Budgets.PostgresDataMaxBytes == stale || spec.Budgets.LocalPeakBytes == stale {
+				t.Errorf("%s still carries stale budget %d", name, stale)
+			}
+		}
+	}
+	for _, name := range []string{"smoke", "ci", "stage0-5k", "stage1-20k", "stage2-50k", "stage3-100k", "full"} {
+		spec, _ := ProfileSpec(name)
+		if spec.Budgets.PostgresCPUCores != 4 || spec.Budgets.CACores != 4 || spec.Budgets.MocksCPUCores != 1 || spec.Budgets.HarnessCPUCores != 2 {
+			t.Errorf("%s CPU budgets changed: %+v", name, spec.Budgets)
+		}
+		if spec.Budgets.PostgresRSSBytes != 7<<29 {
+			t.Errorf("%s PG RSS budget = %d, want 3.5 GiB (all profiles)", name, spec.Budgets.PostgresRSSBytes)
+		}
 	}
 }
