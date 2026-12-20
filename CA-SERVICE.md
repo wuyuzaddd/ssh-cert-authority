@@ -449,6 +449,28 @@ copied back on conversion. The unused `audit_events_batch_idx` was dropped;
 `event_id` primary key, partial chain-sequence uniqueness and the unlinked
 index remain.
 
+T166 (`wuyuzaddd/ssh-ca-center#186`, S13-fix-10) diagnosed the S0
+`stage0-5k` latency regression after T160 and applied bounded fixes without
+changing the wire/API/Schema, export/hash/idempotency semantics, durability or
+contract-v1.5.2 thresholds/profiles: compact encoding uses `flate.BestSpeed`
+(still raw DEFLATE encoding 1), bounded channel pools for writers/readers
+instead of GC-cleared `sync.Pool` churn, single-slice output and deterministic
+parallel batch payload compression; the load harness opens its DB handle
+without a competing background audit linker (`OpenWithoutBackgroundLinker` /
+`OpenHarnessStore`); the deferred linker trims incomplete `append_seq` groups
+so a device batch links contiguously, fetches notified committed rows by PK,
+returns post-update export columns in the same UPDATE, and coalesces at 250 ms;
+legacy range materialization forces the partial index-only plan and restores
+the caller setting; the linker uses `audit.PrepareEventPreferred` (existing
+canonical fast parser, generic fallback) and new rows insert
+`export_tracked=true`. Commits `b7f575d`, `85fa8bb`, `fd6f478`. Isolated
+`/data` S0 PASS evidence
+`/data/sshca-loadtest/evidence/t166-final-stage0-5k-20261220T051114Z`
+(`report.json` SHA-256
+`72d6e898d20eca307d61f7db5071ec298f5fe7e2f163eb651deafa64117b5203`;
+interactive p95/p99 94.40/171.32 ms, audit 460.44/621.72 ms, cleanup PASS).
+T164 remains the staged S0→S1→S2 runner; no S2/S3/S4 acceptance is claimed.
+
 T66 makes the signed payload the authority for UUID envelope text. **T68 release
 note:** audit rows or WORM files written before T66 that carried uppercase
 signed UUIDs may have hashed the lowercase `uuid`-column spelling; their record

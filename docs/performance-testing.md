@@ -1212,6 +1212,134 @@ purge-anchor/head semantics or offline verification. It adds migration
 
 
 
+### T166 S0 latency regression, linker ordering and export hotspots (S13-fix-10)
+
+T166 (`wuyuzaddd/ssh-ca-center#186`) diagnosed the S0 `stage0-5k` regression
+after the T160 baseline PASS (`55b29b7`) and fixed the code hotspots while
+preserving `contract-v1.5.2` thresholds/profiles, the frozen `contract-v1.5.0`
+wire/API/Schema, export JSONL/manifest/sidecar format, chain hashes,
+idempotency semantics, durability (`synchronous_commit=on`, `fsync=on`,
+`full_page_writes=on`) and immutable migration `0026` (no new migration).
+
+- **Isolated A/B/bisect evidence (fixed S0 profile, only idle `sshca-pg`,
+  `/data/sshca-loadtest/work` empty, 12 vCPU/8 GiB/no-swap local ZFS `/data`,
+  all runs recorded including failures):**
+  - Candidate `7753370` (merged T163): C1
+    `/data/sshca-loadtest/evidence/t166-repro-stage0-5k-20261220T022426Z`
+    FAIL `LATENCY_AUDIT_P95` only (audit p95 662.10 ms, p99 820.72; interactive
+    p95/p99 94.77/185.46; throughput 249.94 req/s; report SHA-256
+    `61425bb32c4214a6e4651b3c218aef0e541ac4ad1e13b86ceb6558a9649b5dab`).
+    C2 `t166-candidate-stage0-5k-20261220T023940Z` FAIL audit p95 714.98,
+    interactive p99 627.21 and `AUDIT_EXPORT` (batch `2a033907-…` not
+    contiguous in chain; report SHA-256 `11621906259192ae36cd7a5da9a5444b179a0c71b5a2506b27cfcf05bb5e3b32`).
+    P1 diagnostic profile `t166-profile-stage0-5k-20261220T025348Z` FAIL audit
+    p95 649.85 plus the same batch-contiguity export failure (report SHA-256
+    `0ee0e69f924d36c007ab4a230fdb747fcdfb3d32841541fdff638261fce2fd10`).
+  - Baseline `55b29b7` B1
+    `/data/sshca-loadtest/evidence/t166-baseline-stage0-5k-20261220T023257Z`
+    PASS (interactive p95/p99 187.53/439.51 ms, audit 461.27/771.70 ms,
+    throughput 249.82 req/s; report SHA-256
+    `0da5ce86d3ae7d4515d503f6acd30b6f2ed25feff4c9328e979ae765819efdf2`).
+    B2 `t166-baseline-stage0-5k-20261220T024739Z` FAIL under a transient host
+    stall (230 TLS handshake device-cert DB lookups hit the CA 2 s auth
+    timeout at 02:49:41–42, 300 failed, interactive p99 3277 ms; report SHA-256
+    `cbbc8d2569ea200a57d155e64cca430427a428a69ce08aa972b7527949740038`);
+    recorded honestly, not waived as a threshold change.
+- **Profile and root causes (temporary uncommitted pprof + pg_stat_statements
+  diagnostics; exact temporary changes and hashes recorded in the issue/logs;
+  no debug endpoint or GUC change shipped):**
+  - Temporary CA CPU profile (170 s, 261.77 CPU-s): T163 compact
+    `encodeCompactValue` on `flate.DefaultCompression` took 59.91 s (22.89%;
+    `appendAuditBatch` 33.66, `buildStoredAuditArrays` 9.26, idempotency
+    response 9.23, canonical batch 6.09) on the audit request/linker path;
+    linker fetch decode + `PrepareEvent` took 20.53 s. The 500-event payload
+    compression tail was p90 74 ms / p95 94 ms in a timing breakdown, and
+    `sync.Pool` writer eviction on GC recreated ~0.8 MiB compressor tables on
+    the hot path.
+  - Temporary PG stats showed `materializeLegacyAuditExportRanges`'s existence
+    check using a stale empty-table Seq Scan of `audit_events` on every
+    claim/mark (1,499 calls, 214.2 s exec time, 56.6 M shared blocks), and the
+    T162 harness `Store` starting a second background linker against the CA
+    (6,479 chain-head lock attempts vs 4,972 updates/retries, 210,989
+    `audit_events` updates/dead tuples).
+  - T162's deferred linker bounded fetch could split one device batch across
+    chain extensions when a lower-`append_seq` transaction committed between
+    `LIMIT 1000` passes, producing a non-contiguous batch that export correctly
+    refused (C2/P1).
+- **Minimal fixes (`b7f575d` + `85fa8bb` + `fd6f478`):**
+  - Compact `flate.BestSpeed` (still encoding 1 DEFLATE; readers/backfill and
+    byte-compatible export unchanged), bounded channel writer recycling
+    instead of GC-cleared `sync.Pool`, single-slice output without the extra
+    bytes.Buffer copy, and deterministic parallel compression of a 500-event
+    batch payload; new rows insert `export_tracked=true` to avoid legacy
+    partial-index churn.
+  - `postgres.OpenWithoutBackgroundLinker` / `loadtest.OpenHarnessStore`: the
+    external harness handle no longer starts a competing chain writer; waiters
+    still poll/notify the CA linker (production `Open`/CA behavior unchanged).
+  - Linker fetch uses `LIMIT+1` and trims a trailing incomplete `append_seq`
+    group so device batches always link atomically/contiguously; bounded-fetch
+    `more` stops drain without redundant empty scans; coalescing window 5 ms
+    to 250 ms reduces link commits/chain-head/WAL pressure; normal writes pass
+    exact committed event IDs so the linker fetches notified rows by PK instead
+    of rescanning linked history (periodic sweep remains recovery); link UPDATE
+    returns post-update legacy export columns in the same statement (removing a
+    second per-link SELECT).
+  - `materializeLegacyAuditExportRanges` forces the partial index-only plan for
+    its existence query inside the transaction and restores the caller's
+    setting before returning (self-wraps if called outside a tx).
+  - Compact readers are recycled in a bounded channel pool (no GC-cleared
+    sync.Pool churn on decode), and `audit.PrepareEventPreferred` reuses the
+    canonical REQUEST_RECEIVED fast parser when the stored payload matches its
+    exact shape and row envelope, falling back to the generic projector
+    otherwise (unit-tested byte/hash equivalence).
+- **TDD/regression evidence:** fail-before on `7753370`
+  `/tmp/opencode/t166/t166-fail-before.log` SHA-256
+  `56c1e73af9051e798cb9f3e8900df96d56cd541d42096f69327f20cfb313351e`
+  (batch chain_seq `[801,1301]` spans 501 positions for 500 rows; fetch read
+  145 shared blocks over 1,500 linked rows vs ≤60); compact level fail-before
+  `/tmp/opencode/t166/t166-compact-fail-before.log` SHA-256
+  `cd308195a84238b9e3f601af1a31da1b471b4d47c99263f8f7264844d8661595`
+  (`compactFlateLevel=-1` vs `1`); pass-after logs
+  `/tmp/opencode/t166/t166-pass-after.log` (`a0625555…`),
+  `t166-pass-after2.log` (`892ccfe1…`), `t166-pass-after4.log`
+  (`654a8242…`); addition of whole-group hint queue/trim/drain and preferred
+  prepared-event equivalence tests. Full `scripts/agent-test.sh ./...` with
+  isolated temp PG PASS (`t166-agent-test-final3.log`, SHA-256
+  `ff5f5364fcb78e4c07c0f0569d57e7475cc5e9761f8ac561fa2dc314ff60d7d5`); verbose
+  Postgres package integration log
+  (`t166-postgres-verbose.log`, `17fc3c8989d6ddec1717d92f2e15f820fb890719ed43d7b8e4be5d940e9b23ed`; 121 PASS / 0 SKIP / 0 FAIL); race
+  `-count=5` on `internal/store/postgres` (targeted T166/T162/T163/T165/
+  Compact), `internal/audit`, `internal/loadtest` unit plus E2E race PASS
+  (`t166-race-final3.log`, SHA-256
+  `b1c36bf3ac3c6155d299f09d691a0fc8816c9ceec1542b6b0c3c12ba8f246466`).
+- **Final committed-HEAD isolated S0 (`fd6f47823e46eed409a9377b99745a1db643d13d`,
+  contract-v1.5.2):** **PASS** on
+  `/data/sshca-loadtest/evidence/t166-final-stage0-5k-20261220T051114Z`
+  (`report.json` SHA-256
+  `72d6e898d20eca307d61f7db5071ec298f5fe7e2f163eb651deafa64117b5203`;
+  `summary.txt` `02461ff30aee9b0e4d219cb5266f7b599fdd25c401b725ee2059ebacfee84348`;
+  `round-1/archive.json` `28ce42e92f04f8078dba2578dda4fc356baca3afe657bab9f8d1ac96ebae5c5a`;
+  `round-1/report.json` `81d7f6890687ade7356df6488949533fe5522c4409968eece488fe1774b009f5`):
+  29,996/29,996 measurement requests legal, 0 failed/5xx, success 1.0,
+  throughput 249.97 req/s, audit 1,250.00 events/s (187,500 accepted, unique,
+  duplicates/rejected 0; export_verified true, 750 files), ETag 304 8,280/8,280
+  and 200 4,920/4,920 with controlled bundle change, interactive p50/p95/p99
+  12.46/94.40/171.32 ms, audit p50/p95/p99 129.02/460.44/621.72 ms; component
+  measurement peaks PG 3.70/4 CPU & 907,431,936 B/3 GiB RSS, CA 2.72/4 &
+  139,018,240 B/1.5 GiB, mocks 0.17/1 & 27,381,760 B/0.5 GiB, harness 0.98/2 &
+  203,497,472 B/1.5 GiB; storage PG data+WAL 946,443,021 B/4 GiB, temp
+  971,796 B/1 GiB, total 947,414,817 B/5 GiB, free 37,360,107,520 B; cleanup
+  PASS (vacuum/checkpoint/local stage removed, db 419,642,391→11,312,151 B,
+  container/workdir removed, leftover processes 0). Isolation before/after:
+  only idle `sshca-pg`, `/data/sshca-loadtest/work` empty, worktree clean;
+  snapshots `/data/sshca-loadtest/evidence/t166-diag/t166-final-s0-fd6f478/{before,after}.txt`
+  SHA-256 `dc41dd1af64a05ddcfc26c5b3e49426dedd8ed8a90b68d8009a1bb5f65e41d4f` /
+  `e9644468027be133d0c11dbadeba327096f79d6be02b5b4c3b8044fc60a4cfc7`.
+  Honest note: 26 warmup-phase non-audit requests hit a transient CA 2 s TLS
+  device-cert auth timeout at 05:11:41 (warmup legal 7,474/7,500, discarded by
+  contract §2.1); every measurement-window request/assertion passed. T164
+  remains the staged S0→S1→S2 acceptance runner; no S2/S3/S4 pass is claimed.
+
 ## Performance-sensitive rerun rule
 
 Per contract `docs/agents/review-checklist.md` and the baseline §5, changes to

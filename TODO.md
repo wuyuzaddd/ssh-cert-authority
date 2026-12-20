@@ -474,6 +474,35 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   locally due module-download proxy timeout; migration SQL covered by Go
   integration/asset tests. S2 baseline remains NOT met; T164 owns staged
   acceptance. (2026-12-19 T163)
+- [x] **S0 latency regression / hotspot diagnosis and fix (S13-fix-10 / T166)**
+  — `wuyuzaddd/ssh-ca-center#186` on `fix/t166-s0-latency-regression` (base
+  `7753370`): isolated S0 A/B (55b29b7 PASS audit p95 461.27; 7753370 FAIL
+  audit p95 662.10/649.85) and temporary pprof/PG-stats diagnostics located
+  T162/T163 regressions: DefaultCompression/GC-cleared sync.Pool compact
+  encode/decode cost on audit request/linker path, harness Store background
+  linker competing with CA, deferred-linker partial-batch/late-commit chain
+  split (AUDIT_EXPORT), and stale-stats Seq Scan export range materialization.
+  Fixed in `b7f575d`, `85fa8bb`, `fd6f478` (BestSpeed + bounded writer/reader
+  channel pools + parallel deterministic payload compression, harness
+  `OpenWithoutBackgroundLinker`, whole-group linker fetch/trim/drain more flag,
+  PK hints for notified rows, RETURNING export state, 250ms coalesce, partial
+  index-only materialization, fast canonical `PrepareEventPreferred`); no
+  wire/Schema/export/hash/idempotency/durability/threshold/profile/migration
+  change. Tests: fail-before logs
+  `/tmp/opencode/t166/t166-fail-before.log` (`56c1e73a…`) and
+  `t166-compact-fail-before.log` (`cd308195…`); full `scripts/agent-test.sh
+  ./...` with isolated temp PG PASS (`t166-agent-test-final3.log`,
+  `ff5f5364…`); verbose Postgres 121 PASS/0 SKIP/0 FAIL
+  (`t166-postgres-verbose.log`, `17fc3c89…`); race `-count=5` postgres
+  targeted/audit/loadtest + E2E race PASS (`t166-race-final3.log`,
+  `b1c36bf3…`). Final committed-HEAD isolated S0 PASS on `fd6f478`:
+  `/data/sshca-loadtest/evidence/t166-final-stage0-5k-20261220T051114Z`
+  (`report.json` `72d6e898…`; interactive p95/p99 94.40/171.32, audit
+  460.44/621.72 ms, 249.97 req/s, 1,250 events/s, 187,500 accepted exact,
+  export verified 750 files, ETag 100%, storage 947.4 MB<5 GiB, cleanup PASS;
+  26 warmup-only TLS-auth timeout failures at 05:11:41 recorded honestly, all
+  measurement assertions passed). T164 staged rerun remains pending; S2/S3/S4
+  not claimed. (2026-12-20 T166)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define
