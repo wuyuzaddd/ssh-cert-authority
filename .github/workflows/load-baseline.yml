@@ -1,4 +1,4 @@
-# Contract-v1.5.2 §2.2 CI scale profile: 50k devices, 250 req/s, 1,250 audit events/s, batch 500.
+# Contract-v1.5.3 §2.2 CI scale profile: 50k devices, 250 req/s, 1,250 audit events/s, batch 500.
 # Staged S0-S4 acceptance execution/reporting is tracked by T164; legacy 200k full is a non-blocking stretch.
 name: S13 load baseline (CI 50k scale)
 

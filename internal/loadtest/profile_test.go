@@ -7,7 +7,7 @@ import (
 )
 
 // Every profile in internal/loadtest/profile.go mirrors the fixed T158
-// contract baseline (contract-v1.5.2 docs/performance-baseline.md): staged
+// contract baseline (contract-v1.5.3 docs/performance-baseline.md): staged
 // S0-S4, CI 50k/batch 500, PR smoke and legacy 200k full stretch.
 func TestProfilesMatchContractBaseline(t *testing.T) {
 	type tc struct {
@@ -76,7 +76,7 @@ func TestProfilesMatchContractBaseline(t *testing.T) {
 			if b.PostgresDataMaxBytes != tc.pgDataMax || b.TempMaxBytes != tc.tempMax || b.LocalPeakBytes != tc.localPeakMax || b.FreeSpaceMinBytes != tc.freeMin {
 				t.Errorf("%s storage budgets = %+v, want pg=%d temp=%d peak=%d freeMin=%d", tc.name, b, tc.pgDataMax, tc.tempMax, tc.localPeakMax, tc.freeMin)
 			}
-			if spec.BaselineDocument != "docs/performance-baseline.md" || spec.BaselineContract != "contract-v1.5.2" {
+			if spec.BaselineDocument != "docs/performance-baseline.md" || spec.BaselineContract != "contract-v1.5.3" {
 				t.Errorf("%s baseline = %q/%q", tc.name, spec.BaselineDocument, spec.BaselineContract)
 			}
 			if spec.Smoke != tc.smoke {

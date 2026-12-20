@@ -4,7 +4,7 @@
 compose CA service (`cmd/ca-service`), real Postgres, the development mock
 OpenBao Transit KMS/IdP, the Linux Target sshd and a TCP-only ProxyJump
 TransportHop sshd (`hop-sshd`, compose profile `e2e`). The contract pin is
-checked against `contract-v1.5.2` before the run; no wire contract, API schema
+checked against `contract-v1.5.3` before the run; no wire contract, API schema
 or Go contract model is changed by this test.
 
 All HTTP calls use HTTPS with the runtime dev server CA and real certificate

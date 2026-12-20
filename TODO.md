@@ -206,7 +206,7 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
 - [ ] **Load harness and performance acceptance (S13/T154)** —
   Implementation delivered: `cmd/ca-loadtest` + `internal/loadtest` +
   `scripts/loadtest.sh` drive the real CA over HTTPS/mTLS with deterministic
-  bulk seeding and the contract-v1.5.2 staged profiles (`smoke`,
+  bulk seeding and the contract-v1.5.3 staged profiles (`smoke`,
   `stage0-5k`, `stage1-20k`, `stage2-50k`, `stage3-100k`, CI 50k `ci`;
   T160 aligned the profile table, mixed workload, audit batches ≤500,
   controlled bundle ETag change via external `ca-admin`, bundle/KRL/status

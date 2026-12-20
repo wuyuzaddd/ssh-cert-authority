@@ -5,11 +5,11 @@ This runbook covers the repeatable CA load harness delivered by
 reference environment, fixed workload profile, measurement method and storage
 budgets are owned by the contract repository's
 [`docs/performance-baseline.md`](https://github.com/wuyuzaddd/ssh-ca-center/blob/main/docs/performance-baseline.md)
-at `contract-v1.5.2`, which defines staged S0–S4 profiles (current target S2 =
+at `contract-v1.5.3`, which defines staged S0–S4 profiles (current target S2 =
 50,000 devices; CI profile 50k/batch 500) and local ZFS `/data` evidence with
 no NAS. This document explains how to run and operate the CA implementation.
 T160 (`wuyuzaddd/ssh-ca-center#180`) aligned the harness profile table with
-the contract-v1.5.2 staged S0–S4 profiles (`stage0-5k`, `stage1-20k`,
+the contract-v1.5.3 staged S0–S4 profiles (`stage0-5k`, `stage1-20k`,
 `stage2-50k`, `stage3-100k`), the 50k/batch-500 `ci` profile, PR `smoke` and
 the legacy 200k `full` stretch. The measurement-correctness fixes in T160
 (anchored ≥1s rolling CPU windows, measurement-window-only component budgets
@@ -18,7 +18,7 @@ sampling, bounded open-loop dispatch slots with explicit `dispatch_timeout`
 instead of silent `scheduler_queue_full` drops, endpoint×phase×error-class
 aggregation, and measurement-only audit integrity with separate warmup
 accounting) are implemented, but **staged acceptance execution is still owned
-by T164 and has not yet passed**; report `BaselineContract: contract-v1.5.2`
+by T164 and has not yet passed**; report `BaselineContract: contract-v1.5.3`
 records the contract version pin, not a capacity-pass claim. The harness does
 not relax thresholds or change the frozen wire contract.
 
@@ -77,7 +77,7 @@ not relax thresholds or change the frozen wire contract.
   on **every push and pull_request** (no path filters) plus the real CA
   HTTP/mTLS integration E2E/failure-path Go test job; it never silently skips.
 - `.github/workflows/load-baseline.yml` — CI scale profile (`ci`: 50,000
-  devices, 250 req/s, 1,250 audit events/s, batch 500 per contract-v1.5.2
+  devices, 250 req/s, 1,250 audit events/s, batch 500 per contract-v1.5.3
   §2.2), run on pushes to `main`/`integration/s13`, nightly schedule and manual
   dispatch; legacy 200k `full` profile is a non-blocking stretch under
   T158/T164, not a release gate.
@@ -89,7 +89,7 @@ performance evidence.
 ## Fixed profiles and assertions
 
 The process reads the fixed profiles from `internal/loadtest/profile.go`, which
-mirrors `docs/performance-baseline.md` at `contract-v1.5.2`:
+mirrors `docs/performance-baseline.md` at `contract-v1.5.3`:
 
 | Profile | Devices / subjects / targets | HTTP rate | Warmup / measure | Rounds | Audit | Thresholds / use |
 |---|---|---:|---|---:|---|---|
@@ -351,7 +351,7 @@ evidence directory.
   **T151 explicitly does NOT satisfy the contract baseline §5 rerun/cite
   requirement.** The historical T154 smoke/CI-scale reports below and any
   not-yet-rerun full profile predate this T151 change; they must not be cited
-  as evidence for the T151 code. Under contract-v1.5.2 staged acceptance, a
+  as evidence for the T151 code. Under contract-v1.5.3 staged acceptance, a
   fresh stage-profile run (current target S2 50k; profiles aligned by T160,
   staged acceptance tracked by T164) must pass on merged final code before any
   capacity claim;
@@ -459,7 +459,7 @@ changing server/API/wire/contract semantics:
   exactly per contract-v1.5.2 §1.1/§2.1; `ci` redefined to the §2.2 50k
   devices / 250 req/s / 1,250 events/s / batch 500 profile with PG ≤2 GiB and
   temp ≤0.5 GiB; `smoke` (§2.3) and legacy 200k `full` parameters/budgets are
-  unchanged; all profiles report `BaselineContract: contract-v1.5.2`. Endpoint
+  unchanged; all profiles report `BaselineContract: contract-v1.5.3` (pin synced by T168). Endpoint
   rates follow the explicit audit/interactive arithmetic above.
 - **Sampler:** CPU/RSS counter timestamps are anchored to the read instant
   (before/after midpoint); peaks use cumulative counters over ≥1 s rolling
@@ -494,7 +494,7 @@ changing server/API/wire/contract semantics:
 ## Commands
 
 Prerequisites: Go 1.24, Docker Engine + Compose v2, `curl`, Python 3, and a
-contract checkout at `contract-v1.5.2` (set `SSHCA_CONTRACT_DIR` if it is not
+contract checkout at `contract-v1.5.3` (set `SSHCA_CONTRACT_DIR` if it is not
 the sibling `../sshCA-center`, which must be linked to the pinned checkout for
 the Go `replace` used by all CA builds).
 
@@ -502,38 +502,38 @@ the Go `replace` used by all CA builds).
 # PR CI lightweight smoke (1k devices, 50 req/s, 15s window; §2.3 assertions:
 # no unexpected 5xx, legal statuses, ETag/304, audit export/chain, cleanup; no
 # p95/p99 or ETag-change gate). Safe to run often; cleans up state.
-SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
   scripts/loadtest.sh --profile smoke --evidence-dir /data/sshca-loadtest/evidence/smoke
 
 # CI scale profile (§2.2): 50k devices, 250 req/s, 1,250 audit events/s,
 # batch 500, 30s warmup + 120s measure, 1 round; PG <=2 GiB/temp <=0.5 GiB.
 # In CI, --evidence-dir points at the workspace artifact directory; local
 # runs default to /data/sshca-loadtest/{work,evidence}.
-SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
   scripts/loadtest.sh --profile ci
 
 # Staged S0/S1 regression ladder (local /data budgets; 30s warmup + 120s
 # measure, 1 round; run S0 then S1 before attempting S2).
-SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
   scripts/loadtest.sh --profile stage0-5k
-SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
   scripts/loadtest.sh --profile stage1-20k
 
 # Current acceptance target S2 (50k devices, 1,000 req/s, 5,000 audit
 # events/s, batch 500, 60s warmup + 300s measure, 3 independently-judged
 # rounds; local /data budgets). Acceptance runs and stage reports are T164;
 # this ticket only validated the harness/profile behavior with smoke/S0.
-SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
   scripts/loadtest.sh --profile stage2-50k
 
 # S3 (100k/1,000 req/s/5,000 events/s, 3 rounds) only after S2 passes all 3
 # rounds with no waiver and the user explicitly confirms.
-SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
   scripts/loadtest.sh --profile stage3-100k
 
 # Legacy 200k full profile (non-blocking stretch; NOT a release gate and not
 # claimed as passed). 12 cores / 8 GiB, 3 rounds of 300s after 60s warmup.
-SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.2 \
+SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
   scripts/loadtest.sh --profile full
 
 # Local short sanity check of the full-profile rate for debugging only (one
@@ -634,7 +634,7 @@ met until T164 runs on merged final code.
    baseline targets local `/data` ZFS storage; legacy ext4 SSD reference is
    optional/future, and the actual storage/IO deviation is recorded in the
    report/handoff without relaxing data, budgets or thresholds.
-2. Put the contract checkout at `contract-v1.5.2` outside the CA repo and set
+2. Put the contract checkout at `contract-v1.5.3` outside the CA repo and set
    `SSHCA_CONTRACT_DIR`.
 3. No NAS mount is required or auto-detected: evidence defaults under
    `/data/sshca-loadtest/evidence/`; CI writes to its workspace artifact
@@ -1443,7 +1443,7 @@ ingestion/export, CA public-key bundle/KRL/ETag, auth/token/mTLS paths, or this
 load harness itself must rerun or cite the baseline before merge/release:
 
 - at minimum the applicable stage/CI profile for affected changes/PRs that
-  touch those paths (use the contract-v1.5.2 staged `stage0-5k`/`stage1-20k`/
+  touch those paths (use the contract-v1.5.3 staged `stage0-5k`/`stage1-20k`/
   `stage2-50k` profiles as applicable, or the §2.2 `ci` 50k profile for light
   verification), with the report/evidence cited in the PR/issue;
 - the current target staged profile (S2 50k, 3 rounds; staged acceptance

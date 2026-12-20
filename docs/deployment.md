@@ -3,7 +3,7 @@
 This document is the CA-repository operational guide for the `/v1` service,
 the Docker Compose integration stack, non-secret configuration samples,
 upgrade/rollback smoke validation and known release gaps. Wire semantics stay
-frozen at contract `contract-v1.5.0` (docs-only tag `contract-v1.5.2`); the
+frozen at contract `contract-v1.5.0` (docs-only tag `contract-v1.5.3`); the
 authoritative protocol behavior is in [CA-SERVICE.md](../CA-SERVICE.md) and in
 the contract repository `wuyuzaddd/ssh-ca-center`.
 
@@ -27,7 +27,7 @@ Related component documents:
   `python3`; for the Trust/KRL E2E checks also `ssh-keyscan` and
   `ssh-keygen`. Linux package/CI checks live in the Linux repository.
 - A sibling checkout of `wuyuzaddd/ssh-ca-center` at the CI-pinned docs-only
-  tag `contract-v1.5.2` (wire files byte-identical to `contract-v1.5.0`) or
+  tag `contract-v1.5.3` (wire files byte-identical to `contract-v1.5.0`) or
   `SSHCA_CONTRACT_DIR` pointing to it. `scripts/check_contract_pin.py` fails
   fast on a stale/mismatched checkout before any image build.
 - Host resources: the reference/acceptance environment is 12 logical cores,
@@ -322,12 +322,12 @@ requires the backup/restore procedure.
 ## 5. Performance baseline and manual acceptance gates (honest status)
 
 - **Performance baseline: NOT met (staged plan).** Contract docs-only
-  `contract-v1.5.2` defines staged acceptance S0 5k → S1 20k → S2 50k (current
+  `contract-v1.5.3` defines staged acceptance S0 5k → S1 20k → S2 50k (current
   target; S3 100k conditional, S4 200k legacy non-blocking stretch) using local
   ZFS `/data` evidence (no NAS). T154's historical smoke passed; the
   historical T154 200k CI-scale run failed thresholds, and no staged/full
   capacity pass exists (T160 `wuyuzaddd/ssh-ca-center#180` aligned the CA
-  harness/runbook profiles with the contract-v1.5.2 staged table and
+  harness/runbook profiles with the contract-v1.5.3 staged table and
   measurement-correctness fixes; staged acceptance execution/reporting is
   tracked by T164; S4 200k legacy stretch is non-blocking). T163
   (`wuyuzaddd/ssh-ca-center#183`) added migration `0026` compact internal

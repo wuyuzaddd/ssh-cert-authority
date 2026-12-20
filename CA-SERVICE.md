@@ -152,7 +152,7 @@ through the same out-of-band operator path.
   the internal `MarkIssued` commit path (including an added advisory lock and
   reload/device lookup on the issuance hot path on real Postgres). The
   performance deviation is recorded in `docs/performance-testing.md` against
-  `contract-v1.5.2` `docs/performance-baseline.md` and requires the baseline
+  `contract-v1.5.3` `docs/performance-baseline.md` and requires the baseline
   rerun before a performance claim.
 - The configured signer-key guard (`internal/trustguard`, wired in
   `cmd/ca-service`) checks that the configured key is registered `ACTIVE`, is
@@ -180,7 +180,7 @@ through the same out-of-band operator path.
   means T151/T161 explicitly do **not** satisfy the contract
   `docs/performance-baseline.md` §5 rerun/cite gate. The historical T154
   reports predate T151/T161, the baseline remains NOT met, and fresh staged-profile
-  runs on merged code (contract-v1.5.2 S0-S4 current target S2 50k; profiles
+  runs on merged code (contract-v1.5.3 S0-S4 current target S2 50k; profiles
   aligned by T160, staged acceptance executed by T164; S4 200k legacy stretch
   non-blocking) are required before any performance claim. T161's local same-host
   decision microbenchmark (fixed 31 ms signer, 48 decisions, 8 concurrent clients;
@@ -452,7 +452,7 @@ index remain.
 T166 (`wuyuzaddd/ssh-ca-center#186`, S13-fix-10) diagnosed the S0
 `stage0-5k` latency regression after T160 and applied bounded fixes without
 changing the wire/API/Schema, export/hash/idempotency semantics, durability or
-contract-v1.5.2 thresholds/profiles: compact encoding uses `flate.BestSpeed`
+contract-v1.5.3 thresholds/profiles: compact encoding uses `flate.BestSpeed`
 (still raw DEFLATE encoding 1), bounded channel pools for writers/readers
 instead of GC-cleared `sync.Pool` churn, single-slice output and deterministic
 parallel batch payload compression; the load harness opens its DB handle
@@ -1388,7 +1388,7 @@ ca-admin krl export --output revoked_keys
 
 ## BreakGlass entitlement management (S12 / T133)
 
-The CA CI contract pin is `contract-v1.5.2` (docs-only tag; the wire contract
+The CA CI contract pin is `contract-v1.5.3` (docs-only tag; the wire contract
 baseline remains `contract-v1.5.0`, OpenAPI/Schema/Go models unchanged). Migration
 `0016_s12_break_glass_entitlements.sql` adds
 `break_glass_entitlements.reason` / `revocation_reason` and
