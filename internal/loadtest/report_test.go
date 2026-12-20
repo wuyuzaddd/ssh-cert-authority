@@ -48,7 +48,7 @@ func TestStorageEnvironmentMetadataIsAdditiveAndMalformedFailsClosed(t *testing.
 	if env, err := loadStorageEnvironment(dir); err != nil || env != nil {
 		t.Fatalf("absent metadata = %+v, %v; want nil, nil", env, err)
 	}
-	metadata := StorageEnvironment{
+	validLocal := StorageEnvironment{
 		SchemaVersion: 1, Mode: "local", Validated: true,
 		ReferenceRoot:    StoragePathEnvironment{Path: "/home/wyz/trial", Filesystem: "ext2/ext3", Device: 1, FreeBytes: 100, FreeBytesValid: true, Explicit: true},
 		LocalRoot:        StoragePathEnvironment{Path: "/home/wyz/trial", Filesystem: "ext2/ext3", Device: 1, FreeBytes: 100, FreeBytesValid: true, Explicit: true},
@@ -64,8 +64,7 @@ func TestStorageEnvironmentMetadataIsAdditiveAndMalformedFailsClosed(t *testing.
 			ProbeFileRemoved: true,
 		},
 	}
-	// Keep the direct JSON metadata separate so we also test field decoding.
-	raw, err := json.Marshal(metadata)
+	raw, err := json.Marshal(validLocal)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,20 +99,95 @@ func TestStorageEnvironmentMetadataIsAdditiveAndMalformedFailsClosed(t *testing.
 			t.Fatalf("summary missing %q:\n%s", want, summary)
 		}
 	}
-	// Malformed metadata fails closed (invalid JSON and missing required fields).
-	for name, body := range map[string]string{
-		"invalid-json":     `{"mode":`,
-		"wrong-mode":       `{"mode":"bogus","workdir":{"path":"/x"},"evidence_dir":{"path":"/y"}}`,
-		"missing-workdir":  `{"mode":"local","evidence_dir":{"path":"/y"}}`,
-		"missing-evidence": `{"mode":"local","workdir":{"path":"/x"}}`,
-	} {
+
+	writeEnv := func(t *testing.T, env any) string {
+		t.Helper()
 		badDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(badDir, "storage-environment.json"), []byte(body), 0o644); err != nil {
+		data, err := json.Marshal(env)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if env, err := loadStorageEnvironment(badDir); err == nil || env != nil {
-			t.Fatalf("%s metadata did not fail closed: env=%+v err=%v", name, env, err)
+		if err := os.WriteFile(filepath.Join(badDir, "storage-environment.json"), data, 0o644); err != nil {
+			t.Fatal(err)
 		}
+		return badDir
+	}
+	// Positive CI fixtures: successful probe and conservative probe-error
+	// metadata (probe_file_removed=false).
+	validCI := StorageEnvironment{
+		SchemaVersion: 1, Mode: "ci", Validated: false,
+		WorkDir:     StoragePathEnvironment{Path: "/tmp/ci/work", Filesystem: "ext2/ext3"},
+		EvidenceDir: StoragePathEnvironment{Path: "/repo/loadtest-evidence/smoke", Filesystem: "ext2/ext3"},
+		IOProbe:     &LocalIOProbe{Target: "/tmp/ci/work", ProbeFileRemoved: true},
+	}
+	if env, err := loadStorageEnvironment(writeEnv(t, validCI)); err != nil || env == nil || env.Mode != "ci" {
+		t.Fatalf("valid CI metadata rejected: env=%+v err=%v", env, err)
+	}
+	validCIError := validCI
+	validCIError.IOProbe = &LocalIOProbe{Target: "/tmp/ci/work", ProbeFileRemoved: false, Error: "probe failed"}
+	if env, err := loadStorageEnvironment(writeEnv(t, validCIError)); err != nil || env == nil {
+		t.Fatalf("CI probe-error metadata rejected: env=%+v err=%v", env, err)
+	}
+	// Malformed metadata must fail closed with explicit validation.
+	cloneLocal := func() StorageEnvironment {
+		env := validLocal
+		if validLocal.IOProbe != nil {
+			probe := *validLocal.IOProbe
+			env.IOProbe = &probe
+		}
+		return env
+	}
+	cases := []struct {
+		name   string
+		mutate func(*StorageEnvironment)
+	}{
+		{"missing-schema-version", func(e *StorageEnvironment) { e.SchemaVersion = 0 }},
+		{"wrong-schema-version", func(e *StorageEnvironment) { e.SchemaVersion = 2 }},
+		{"wrong-mode", func(e *StorageEnvironment) { e.Mode = "bogus" }},
+		{"missing-workdir-path", func(e *StorageEnvironment) { e.WorkDir.Path = "" }},
+		{"missing-workdir-filesystem", func(e *StorageEnvironment) { e.WorkDir.Filesystem = "" }},
+		{"missing-evidence-path", func(e *StorageEnvironment) { e.EvidenceDir.Path = "" }},
+		{"missing-evidence-filesystem", func(e *StorageEnvironment) { e.EvidenceDir.Filesystem = "" }},
+		{"missing-workdir-free", func(e *StorageEnvironment) { e.WorkDir.FreeBytesValid = false; e.WorkDir.FreeBytes = 0 }},
+		{"missing-evidence-free", func(e *StorageEnvironment) { e.EvidenceDir.FreeBytesValid = false; e.EvidenceDir.FreeBytes = 0 }},
+		{"zero-free-at-start", func(e *StorageEnvironment) { e.FreeBytesAtStart = 0 }},
+		{"missing-io-probe", func(e *StorageEnvironment) { e.IOProbe = nil }},
+		{"empty-probe-target", func(e *StorageEnvironment) { e.IOProbe.Target = "" }},
+		{"local-not-validated", func(e *StorageEnvironment) { e.Validated = false }},
+		{"missing-reference-root-path", func(e *StorageEnvironment) { e.ReferenceRoot.Path = "" }},
+		{"missing-reference-root-fs", func(e *StorageEnvironment) { e.ReferenceRoot.Filesystem = "" }},
+		{"missing-local-root-path", func(e *StorageEnvironment) { e.LocalRoot.Path = "" }},
+		{"missing-local-root-fs", func(e *StorageEnvironment) { e.LocalRoot.Filesystem = "" }},
+		{"local-probe-error", func(e *StorageEnvironment) { e.IOProbe.Error = "probe failed" }},
+		{"local-probe-not-removed", func(e *StorageEnvironment) { e.IOProbe.ProbeFileRemoved = false }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := cloneLocal()
+			tc.mutate(&env)
+			if got, err := loadStorageEnvironment(writeEnv(t, env)); err == nil || got != nil {
+				t.Fatalf("%s metadata did not fail closed: env=%+v err=%v", tc.name, got, err)
+			}
+		})
+	}
+	// CI probe error must not claim removal; successful CI probe must claim it.
+	ciErrorWrong := validCI
+	ciErrorWrong.IOProbe = &LocalIOProbe{Target: "/tmp/ci/work", ProbeFileRemoved: true, Error: "probe failed"}
+	if got, err := loadStorageEnvironment(writeEnv(t, ciErrorWrong)); err == nil || got != nil {
+		t.Fatalf("CI error with probe_file_removed=true accepted: env=%+v err=%v", got, err)
+	}
+	ciSuccessWrong := validCI
+	ciSuccessWrong.IOProbe = &LocalIOProbe{Target: "/tmp/ci/work", ProbeFileRemoved: false}
+	if got, err := loadStorageEnvironment(writeEnv(t, ciSuccessWrong)); err == nil || got != nil {
+		t.Fatalf("CI success with probe_file_removed=false accepted: env=%+v err=%v", got, err)
+	}
+	// Invalid JSON also fails closed.
+	invalidDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(invalidDir, "storage-environment.json"), []byte(`{"mode":`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadStorageEnvironment(invalidDir); err == nil || got != nil {
+		t.Fatalf("invalid JSON metadata did not fail closed: env=%+v err=%v", got, err)
 	}
 	// Run fails closed before touching the database when metadata is malformed.
 	badDir := t.TempDir()

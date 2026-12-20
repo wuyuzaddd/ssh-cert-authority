@@ -6,11 +6,13 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts/loadtest.sh"
+MAIN_GO = ROOT / "cmd/ca-loadtest/main.go"
 
 sys.dont_write_bytecode = True
 
@@ -101,6 +103,50 @@ class LoadtestScriptConfigTest(unittest.TestCase):
         # 3.5 GiB RSS / 6 GiB staged budget comments (no stale 4 GiB mandates).
         self.assertIn("3.5 GiB RSS", self.text)
         self.assertIn("<=6GiB", self.text)
+        # Mode-aware validation failure and stale comment/help wording fixes.
+        self.assertIn('if [ "$STORAGE_MODE" = "local" ]; then', self.text)
+        self.assertIn("local storage validation failed", self.text)
+        self.assertIn("CI storage preparation failed", self.text)
+        self.assertNotIn("tuned /data locally", self.text)
+        self.assertIn("reference local storage", self.text)
+        main_go = MAIN_GO.read_text(encoding="utf-8")
+        self.assertNotIn("off the tuned volume", main_go)
+        self.assertIn("off-reference local path", main_go)
+        # Notes are read with a failing command substitution (no ignored process
+        # substitution) and propagate helper failure.
+        self.assertIn('NOTES_OUT="$(python3 "$ROOT/scripts/loadtest_storage.py" notes --metadata "$EVID/storage-environment.json")" || fail', self.text)
+        self.assertIn('done <<<"$NOTES_OUT"', self.text)
+        self.assertNotIn("done < <(", self.text)
+        match = re.search(
+            r'(NOTES_OUT=.*?done <<<"\$NOTES_OUT")',
+            self.text,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(match, "notes-reading shell block not found")
+        block = match.group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp) / "root"
+            (fake_root / "scripts").mkdir(parents=True)
+            fake_helper = fake_root / "scripts/loadtest_storage.py"
+            fake_helper.write_text("import sys\nsys.exit(3)\n", encoding="utf-8")
+            script = (
+                f"ROOT={str(fake_root)!r}; EVID=/tmp/fake-evid; NOTES=(); "
+                'fail() { echo "loadtest: $*" >&2; exit 1; }; log() { :; }\n'
+                + block
+            )
+            failed = subprocess.run(["bash", "-euo", "pipefail", "-c", script],
+                                    capture_output=True, text=True, check=False)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("failed to read storage metadata notes", failed.stderr)
+            fake_helper.write_text(
+                "import sys\nprint('off-reference note one')\nprint('off-reference note two')\n",
+                encoding="utf-8",
+            )
+            script_ok = script + "\nprintf 'NOTES=%s\\n' \"${NOTES[*]}\""
+            succeeded = subprocess.run(["bash", "-euo", "pipefail", "-c", script_ok],
+                                       capture_output=True, text=True, check=False)
+            self.assertEqual(succeeded.returncode, 0, succeeded.stderr)
+            self.assertIn("NOTES=off-reference note one off-reference note two", succeeded.stdout)
 
     def test_storage_and_script_tests_wired_into_agent_test_and_ci(self) -> None:
         agent = (ROOT / "scripts/agent-test.sh").read_text(encoding="utf-8")

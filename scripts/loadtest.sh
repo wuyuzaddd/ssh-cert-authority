@@ -129,15 +129,19 @@ fi
 [ -n "$WORKDIR_ARG" ] && STORAGE_ARGS+=(--workdir "$WORKDIR_ARG")
 [ -n "$EVIDENCE_ARG" ] && STORAGE_ARGS+=(--evidence-dir "$EVIDENCE_ARG")
 STORAGE_PLAN="$(python3 "$ROOT/scripts/loadtest_storage.py" "${STORAGE_ARGS[@]}")" || {
-  fail "local storage validation failed (set SSHCA_LOADTEST_LOCAL_ROOT to an allowed local ext2/ext3/ext4 or zfs path)"
+  if [ "$STORAGE_MODE" = "local" ]; then
+    fail "local storage validation failed (set SSHCA_LOADTEST_LOCAL_ROOT to an allowed local ext2/ext3/ext4 or zfs path)"
+  fi
+  fail "CI storage preparation failed (check runner temp/workspace paths)"
 }
 eval "$STORAGE_PLAN"
+NOTES_OUT="$(python3 "$ROOT/scripts/loadtest_storage.py" notes --metadata "$EVID/storage-environment.json")" || fail "failed to read storage metadata notes from $EVID/storage-environment.json"
 while IFS= read -r note; do
   if [ -n "$note" ]; then
     NOTES+=("$note")
     log "WARNING: $note"
   fi
-done < <(python3 "$ROOT/scripts/loadtest_storage.py" notes --metadata "$EVID/storage-environment.json")
+done <<<"$NOTES_OUT"
 mkdir -p "$EVID/logs" || fail "unable to create evidence log directory $EVID/logs"
 
 BIN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sshca-loadtest-bin.XXXXXX")"
@@ -528,7 +532,7 @@ PG_PID="$(docker inspect -f '{{.State.Pid}}' "$PG_NAME")"
 
 # TempDirs are local temporary keys, logs and staging only; evidence/WORM
 # under --evidence-dir is archived output (not temporary scratch) and free
-# space is still sampled on the local work filesystem (tuned /data locally).
+# space is still sampled on the local work filesystem (reference local storage).
 TEMP_ARGS=(
   --temp-dir "$WORK/runtime"
   --temp-dir "$WORK/logs"

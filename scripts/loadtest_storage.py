@@ -17,6 +17,7 @@ import json
 import math
 import os
 import shlex
+import shutil
 import statistics
 import subprocess
 import sys
@@ -121,7 +122,7 @@ def validate_local_path(
     *,
     kind: str,
     require_dir: bool = True,
-    fs_probe: Callable[[str], str] = probe_fs_type,
+    fs_probe: Callable[[str], str] | None = None,
     writable_check: Callable[[str], bool] = _path_writable,
 ) -> dict[str, Any]:
     """Validate one local path against the deterministic allow/deny matrix.
@@ -129,6 +130,8 @@ def validate_local_path(
     Pure path/FS validation with injectable probes so tests can exercise the
     full filesystem-type matrix without privileged mounts.
     """
+    if fs_probe is None:
+        fs_probe = probe_fs_type
     if not raw_path:
         raise StorageError(f"{kind} path is empty")
     raw_norm = os.path.normpath(raw_path)
@@ -157,8 +160,10 @@ def validate_local_path(
     return {"raw_path": raw_norm, "path": resolved, "filesystem": fs_type}
 
 
-def validate_local_root(raw_root: str, *, root_override: bool, fs_probe: Callable[[str], str] = probe_fs_type,
+def validate_local_root(raw_root: str, *, root_override: bool, fs_probe: Callable[[str], str] | None = None,
                         writable_check: Callable[[str], bool] = _path_writable) -> dict[str, Any]:
+    if fs_probe is None:
+        fs_probe = probe_fs_type
     try:
         return validate_local_path(raw_root, kind="local root", fs_probe=fs_probe, writable_check=writable_check)
     except StorageError as exc:
@@ -171,11 +176,36 @@ def validate_local_root(raw_root: str, *, root_override: bool, fs_probe: Callabl
         ) from exc
 
 
-def validate_explicit_local_dir(raw_path: str, *, kind: str, fs_probe: Callable[[str], str] = probe_fs_type,
+def _reject_child_symlinks(root: str, *, raw_path: str, kind: str) -> None:
+    """Reject any pre-existing symlink inside an explicit local directory.
+
+    Walk without following symlinks and fail before any workload writes so a
+    child link such as postgres-data -> /var/tmp, logs -> NAS or round-* ->
+    another filesystem cannot bypass the local path matrix.
+    """
+    for current, dirs, files in os.walk(root, followlinks=False):
+        for name in list(dirs) + list(files):
+            candidate = os.path.join(current, name)
+            if os.path.islink(candidate):
+                try:
+                    target = os.readlink(candidate)
+                except OSError:
+                    target = "<unreadable>"
+                raise StorageError(
+                    f"forbidden symlink inside explicit {kind} {raw_path}: {candidate} -> {target}"
+                )
+
+
+def validate_explicit_local_dir(raw_path: str, *, kind: str, fs_probe: Callable[[str], str] | None = None,
                                 writable_check: Callable[[str], bool] = _path_writable) -> dict[str, Any]:
     # Explicit --workdir/--evidence-dir targets must already exist and be valid;
-    # missing/unwritable/forbidden targets fail closed before any creation.
-    return validate_local_path(raw_path, kind=kind, fs_probe=fs_probe, writable_check=writable_check)
+    # missing/unwritable/forbidden targets and child symlinks fail closed before
+    # any creation or workload write.
+    if fs_probe is None:
+        fs_probe = probe_fs_type
+    info = validate_local_path(raw_path, kind=kind, fs_probe=fs_probe, writable_check=writable_check)
+    _reject_child_symlinks(info["path"], raw_path=raw_path, kind=kind)
+    return info
 
 
 def compare_reference(path_info: dict[str, Any], reference_info: dict[str, Any]) -> bool:
@@ -194,8 +224,9 @@ def _nearest_existing(path: str) -> str:
 
 
 def _ensure_default_dir(raw_path: str, *, kind: str, root_info: dict[str, Any],
-                        fs_probe: Callable[[str], str] = probe_fs_type,
-                        writable_check: Callable[[str], bool] = _path_writable) -> dict[str, Any]:
+                        fs_probe: Callable[[str], str] | None = None,
+                        writable_check: Callable[[str], bool] = _path_writable,
+                        created_paths: list[str] | None = None) -> dict[str, Any]:
     """Validate a default subdirectory under the validated root, creating only
     under that safe root after checking existing components."""
     normalized = os.path.normpath(raw_path)
@@ -210,12 +241,14 @@ def _ensure_default_dir(raw_path: str, *, kind: str, root_info: dict[str, Any],
         raise StorageError(f"{kind} parent {parent} for {raw_path} is missing or not writable")
     try:
         os.makedirs(normalized, mode=0o750, exist_ok=True)
+        if created_paths is not None:
+            created_paths.append(normalized)
     except OSError as exc:
         raise StorageError(f"unable to create {kind} {raw_path} under validated local root: {exc}") from exc
     return validate_local_path(raw_path, kind=kind, fs_probe=fs_probe, writable_check=writable_check)
 
 
-def _path_record(path_info: dict[str, Any], *, explicit: bool, reference_info: dict[str, Any],
+def _path_record(path_info: dict[str, Any], *, explicit: bool, reference_info: dict[str, Any] | None,
                  free_bytes_override: int | None = None) -> dict[str, Any]:
     free_bytes, free_valid = _free_bytes(path_info["path"])
     if free_bytes_override is not None:
@@ -225,7 +258,10 @@ def _path_record(path_info: dict[str, Any], *, explicit: bool, reference_info: d
         device = _stat_device(path_info["path"])
     except OSError:
         device = 0
-    off_reference = compare_reference({"device": device}, reference_info)
+    # The reference root itself is by definition never off-reference. Only
+    # work/evidence paths are compared against the reference record's device.
+    off_reference = False if reference_info is None else compare_reference(
+        {"device": device}, reference_info)
     return {
         "path": path_info["path"],
         "raw_path": path_info["raw_path"],
@@ -236,6 +272,19 @@ def _path_record(path_info: dict[str, Any], *, explicit: bool, reference_info: d
         "explicit": explicit,
         "off_reference": off_reference,
     }
+
+
+def _remove_created_paths(paths: list[str]) -> None:
+    for path in reversed(paths):
+        try:
+            if os.path.islink(path) or os.path.isfile(path):
+                os.unlink(path)
+            elif os.path.isdir(path):
+                shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
 
 
 def percentile(sorted_values: list[float], fraction: float) -> float:
@@ -329,8 +378,10 @@ def _write_metadata(path: str, metadata: dict[str, Any]) -> None:
 
 def prepare_local(*, root_raw: str, root_override: bool, profile: str, stamp: str,
                   workdir_raw: str | None, evidence_raw: str | None,
-                  fs_probe: Callable[[str], str] = probe_fs_type,
+                  fs_probe: Callable[[str], str] | None = None,
                   writable_check: Callable[[str], bool] = _path_writable) -> dict[str, Any]:
+    if fs_probe is None:
+        fs_probe = probe_fs_type
     root_info = validate_local_root(root_raw, root_override=root_override, fs_probe=fs_probe,
                                     writable_check=writable_check)
     reference_info = root_info
@@ -343,70 +394,88 @@ def prepare_local(*, root_raw: str, root_override: bool, profile: str, stamp: st
             evidence_raw, kind="evidence directory", fs_probe=fs_probe, writable_check=writable_check)
     work_base = os.path.join(root_info["path"], "work")
     evidence_base = os.path.join(root_info["path"], "evidence")
-    # Pre-validate existing default directory paths/symlinks before creating any
-    # new per-run directory so forbidden paths fail before filesystem changes.
-    for candidate, kind in (
-        (work_base, "work directory root"),
-        (evidence_base, "evidence directory root"),
-        (os.path.join(evidence_base, f"{profile}-{stamp}"), "evidence directory"),
-    ):
-        if os.path.lexists(candidate):
-            validate_local_path(candidate, kind=kind, fs_probe=fs_probe,
-                                writable_check=writable_check)
-    if "workdir" not in explicit_records:
-        _ensure_default_dir(work_base, kind="work directory root", root_info=root_info,
-                            fs_probe=fs_probe, writable_check=writable_check)
-    if "evidence_dir" not in explicit_records:
-        _ensure_default_dir(evidence_base, kind="evidence directory root", root_info=root_info,
-                            fs_probe=fs_probe, writable_check=writable_check)
-
-    # Create the per-run work/evidence directories only after root validation.
-    if "workdir" in explicit_records:
-        work_info = explicit_records["workdir"]
-    else:
-        work_path = tempfile.mkdtemp(prefix=f"{profile}.", dir=work_base)
-        work_info = validate_local_path(work_path, kind="workdir", fs_probe=fs_probe,
-                                        writable_check=writable_check)
-    if "evidence_dir" in explicit_records:
-        evidence_info = explicit_records["evidence_dir"]
-    else:
-        evidence_path = os.path.join(evidence_base, f"{profile}-{stamp}")
-        evidence_info = _ensure_default_dir(evidence_path, kind="evidence directory", root_info=root_info,
-                                             fs_probe=fs_probe, writable_check=writable_check)
-    os.makedirs(os.path.join(evidence_info["path"], "logs"), mode=0o750, exist_ok=True)
-
-    reference_record = _path_record(reference_info, explicit=root_override, reference_info=reference_info)
-    local_root_record = dict(reference_record)
-    work_record = _path_record(work_info, explicit="workdir" in explicit_records,
-                               reference_info=reference_record)
-    evidence_record = _path_record(evidence_info, explicit="evidence_dir" in explicit_records,
-                                   reference_info=reference_record)
-    notes: list[str] = []
-    for kind, record in (("workdir", work_record), ("evidence directory", evidence_record)):
-        if record["off_reference"]:
-            notes.append(
-                f"explicit {kind} {record['path']} (filesystem {record['filesystem']}, device {record['device']}) "
-                f"is on a different local filesystem than reference local root {reference_record['path']} "
-                f"(filesystem {reference_record['filesystem']}, device {reference_record['device']}); "
-                "accepted as an allowed local path (off-reference local storage)"
-            )
+    created_paths: list[str] = []
     try:
-        io_probe = run_io_probe(work_info["path"])
-    except Exception as exc:  # local mode fails closed before the workload starts
-        raise StorageError(f"local IO probe failed on {work_info['path']}: {exc}") from exc
-    metadata = {
-        "schema_version": SCHEMA_VERSION,
-        "mode": "local",
-        "validated": True,
-        "reference_root": reference_record,
-        "local_root": local_root_record,
-        "workdir": work_record,
-        "evidence_dir": evidence_record,
-        "free_bytes_at_start": work_record["free_bytes"],
-        "off_reference": bool(work_record["off_reference"] or evidence_record["off_reference"]),
-        "notes": notes,
-        "io_probe": io_probe,
-    }
+        # Pre-validate existing default directory paths/symlinks before creating
+        # any new per-run directory so forbidden paths fail before FS changes.
+        for candidate, kind in (
+            (work_base, "work directory root"),
+            (evidence_base, "evidence directory root"),
+            (os.path.join(evidence_base, f"{profile}-{stamp}"), "evidence directory"),
+        ):
+            if os.path.lexists(candidate):
+                validate_local_path(candidate, kind=kind, fs_probe=fs_probe,
+                                    writable_check=writable_check)
+        if "workdir" not in explicit_records:
+            _ensure_default_dir(work_base, kind="work directory root", root_info=root_info,
+                                fs_probe=fs_probe, writable_check=writable_check,
+                                created_paths=created_paths)
+        if "evidence_dir" not in explicit_records:
+            _ensure_default_dir(evidence_base, kind="evidence directory root", root_info=root_info,
+                                fs_probe=fs_probe, writable_check=writable_check,
+                                created_paths=created_paths)
+
+        # Create the per-run work/evidence directories only after root validation.
+        if "workdir" in explicit_records:
+            work_info = explicit_records["workdir"]
+        else:
+            work_path = tempfile.mkdtemp(prefix=f"{profile}.", dir=work_base)
+            created_paths.append(work_path)
+            work_info = validate_local_path(work_path, kind="workdir", fs_probe=fs_probe,
+                                            writable_check=writable_check)
+        if "evidence_dir" in explicit_records:
+            evidence_info = explicit_records["evidence_dir"]
+        else:
+            evidence_path = os.path.join(evidence_base, f"{profile}-{stamp}")
+            evidence_info = _ensure_default_dir(evidence_path, kind="evidence directory", root_info=root_info,
+                                                fs_probe=fs_probe, writable_check=writable_check,
+                                                created_paths=created_paths)
+
+        # Run the IO probe before creating logs/metadata and clean up newly
+        # created default work/evidence paths if the probe or later writing fails.
+        try:
+            io_probe = run_io_probe(work_info["path"])
+        except Exception as exc:
+            raise StorageError(f"local IO probe failed on {work_info['path']}: {exc}") from exc
+
+        reference_record = _path_record(reference_info, explicit=root_override, reference_info=None)
+        reference_record["off_reference"] = False
+        local_root_record = dict(reference_record)
+        work_record = _path_record(work_info, explicit="workdir" in explicit_records,
+                                   reference_info={"device": reference_record["device"]})
+        evidence_record = _path_record(evidence_info, explicit="evidence_dir" in explicit_records,
+                                       reference_info={"device": reference_record["device"]})
+        notes: list[str] = []
+        for kind, record in (("workdir", work_record), ("evidence directory", evidence_record)):
+            if record["off_reference"]:
+                notes.append(
+                    f"explicit {kind} {record['path']} (filesystem {record['filesystem']}, device {record['device']}) "
+                    f"is on a different local filesystem than reference local root {reference_record['path']} "
+                    f"(filesystem {reference_record['filesystem']}, device {reference_record['device']}); "
+                    "accepted as an allowed local path (off-reference local storage)"
+                )
+        logs_dir = os.path.join(evidence_info["path"], "logs")
+        if not os.path.lexists(logs_dir):
+            os.makedirs(logs_dir, mode=0o750, exist_ok=True)
+            created_paths.append(logs_dir)
+        metadata = {
+            "schema_version": SCHEMA_VERSION,
+            "mode": "local",
+            "validated": True,
+            "reference_root": reference_record,
+            "local_root": local_root_record,
+            "workdir": work_record,
+            "evidence_dir": evidence_record,
+            "free_bytes_at_start": work_record["free_bytes"],
+            "off_reference": bool(work_record["off_reference"] or evidence_record["off_reference"]),
+            "notes": notes,
+            "io_probe": io_probe,
+        }
+    except Exception as exc:
+        _remove_created_paths(created_paths)
+        if isinstance(exc, StorageError):
+            raise
+        raise StorageError(f"local storage preparation failed: {exc}") from exc
     return {
         "plan": {
             "LOCAL_ROOT": local_root_record["path"],
@@ -417,6 +486,7 @@ def prepare_local(*, root_raw: str, root_override: bool, profile: str, stamp: st
             "EVID_EXPLICIT": 1 if "evidence_dir" in explicit_records else 0,
         },
         "metadata": metadata,
+        "cleanup_paths": created_paths,
     }
 
 
@@ -470,7 +540,9 @@ def prepare_ci(*, repo_root: str, profile: str, stamp: str, workdir_raw: str | N
     try:
         io_probe = run_io_probe(work_abs)
     except Exception as exc:
-        io_probe = {"target": work_abs, "probe_file_removed": True, "error": str(exc)}
+        # Conservative fail-closed metadata on probe failure: do not claim the
+        # probe file was removed when the probe did not complete.
+        io_probe = {"target": work_abs, "probe_file_removed": False, "error": str(exc)}
     metadata = {
         "schema_version": SCHEMA_VERSION,
         "mode": "ci",
@@ -541,7 +613,12 @@ def main(argv: list[str] | None = None) -> int:
                     evidence_raw=args.evidence_dir or None,
                 )
             metadata_path = os.path.join(result["plan"]["EVID"], "storage-environment.json")
-            _write_metadata(metadata_path, result["metadata"])
+            try:
+                _write_metadata(metadata_path, result["metadata"])
+            except Exception:
+                if args.mode == "local":
+                    _remove_created_paths(result.get("cleanup_paths", []))
+                raise
             sys.stdout.write(_shell_plan(result["plan"]))
             return 0
         if args.command == "notes":

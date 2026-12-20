@@ -76,13 +76,17 @@ relax thresholds or change the frozen wire contract.
   `scripts/loadtest_storage.py` to apply the contract §1.2 local path matrix:
   allowed local filesystems are ext2/ext3/ext4 (VM reference local ext4 root,
   e.g. `SSHCA_LOADTEST_LOCAL_ROOT=/home/<user>/trial`) and legacy local ZFS
-  (`/data/sshca-loadtest` default or explicit `/data/...`); `/var/tmp`
+  (`/data/sshca-loadtest` default or explicit `/data/...`); the legacy default
+  root `/data/sshca-loadtest` itself must already exist and be writable on
+  local ZFS (the helper does not create the root; create it or set
+  `SSHCA_LOADTEST_LOCAL_ROOT` to an existing allowed local root). `/var/tmp`
   (including symlinks resolving into it), NAS/SMB/network, tmpfs/overlay/fuse
   or other non-allowed filesystems, missing/unwritable roots/targets and
   symlinks to forbidden paths fail closed before directories are created with a
   clear error. Non-CI default root resolution fails closed with an instruction
-  to set `SSHCA_LOADTEST_LOCAL_ROOT`; it never silently falls back to
-  `/var/tmp`, `/tmp`, a NAS mount or another filesystem. Local runs create work
+  to create the root or set `SSHCA_LOADTEST_LOCAL_ROOT`; it never silently
+  falls back to `/var/tmp`, `/tmp`, a NAS mount or another filesystem. Local
+  runs create work
   under `<root>/work/<profile>.XXXXXX` and evidence (report.json,
   `storage-environment.json`, summary.txt, WORM exports, original logs) under
   `<root>/evidence/<profile>-<stamp>`. Explicit `--workdir`/`--evidence-dir`
@@ -342,21 +346,30 @@ evidence directory.
   off-volume warning; work goes under `<root>/work/<profile>.XXXXXX` and
   evidence under `<root>/evidence/<profile>-<stamp>`. Legacy `/data`
   (`SSHCA_LOADTEST_LOCAL_ROOT` unset default `/data/sshca-loadtest`, or explicit
-  `/data/...`) is accepted when `/data` is a local ZFS volume. Allowed local
-  filesystems are ext2/ext3/ext4 and zfs; `/var/tmp` (including symlink targets
-  resolving into it), NAS/SMB/network, tmpfs/overlay/fuse/other filesystems,
-  missing/unwritable roots or explicit targets, and symlinks to forbidden paths
-  fail closed before directory creation. Explicit `--workdir`/`--evidence-dir`
-  targets must exist and be writable; an explicit allowed local path on a
-  different local filesystem/device than the reference local root is accepted
-  with an off-reference note in `report.notes` and
-  `storage-environment.json`/`storage_environment`. The helper records resolved
-  local root/workdir/evidence-dir, filesystem types/devices, free bytes at
-  start and a lightweight cleaned-up IO probe (4 KiB fsync p50/p95 and 64 MiB
-  sequential write/fdatasync MiB/s) in `$EVID/storage-environment.json`; the
-  runner populates the additive `report.storage_environment` field and fails
+  `/data/...`) is accepted when `/data` is a local ZFS volume and the default
+  `/data/sshca-loadtest` root itself already exists and is writable (create it
+  before first use or set `SSHCA_LOADTEST_LOCAL_ROOT` to an existing allowed
+  local directory). Allowed local filesystems are ext2/ext3/ext4 and zfs;
+  `/var/tmp` (including symlink targets resolving into it), NAS/SMB/network,
+  tmpfs/overlay/fuse/other filesystems, missing/unwritable roots or explicit
+  targets, and symlinks to forbidden paths fail closed before directory
+  creation. Explicit `--workdir`/`--evidence-dir` targets must exist, be
+  writable, and contain no child symlinks (recursive walk without following
+  links; e.g. `postgres-data`, `logs` or `round-*` symlinks are rejected before
+  writes); an explicit allowed local path on a different local filesystem/device
+  than the reference local root is accepted with an off-reference note in
+  `report.notes` and `storage-environment.json`/`storage_environment`. The
+  helper records resolved local root/workdir/evidence-dir, filesystem
+  types/devices, free bytes at start and a lightweight cleaned-up IO probe
+  (4 KiB fsync p50/p95 and 64 MiB sequential write/fdatasync MiB/s) in
+  `$EVID/storage-environment.json`; the runner populates the additive
+  `report.storage_environment` field and strictly validates metadata
+  (`schema_version=1`, mode, paths/filesystems, free-byte fields, local
+  validated/roots/probe success or conservative CI probe-error state) and fails
   closed on malformed metadata (direct-harness tests without the metadata file
-  are unaffected). Report schema stays 1.1. The runner removes the entire
+  are unaffected). A local probe/metadata-write failure removes newly created
+  default work/evidence/logs directories while leaving explicit directories
+  untouched. Report schema stays 1.1. The runner removes the entire
   per-run work directory (including container-owned `uid 999` PGDATA via a
   one-shot root helper when needed) and records `runner_cleanup` status;
   evidence is retained under `--evidence-dir`. The contract baseline reference
@@ -563,8 +576,9 @@ the Go `replace` used by all CA builds).
 # PR CI lightweight smoke (1k devices, 50 req/s, 15s window; §2.3 assertions:
 # no unexpected 5xx, legal statuses, ETag/304, audit export/chain, cleanup; no
 # p95/p99 or ETag-change gate). Safe to run often; cleans up state. On the VM
-# ext4 reference set SSHCA_LOADTEST_LOCAL_ROOT=/home/<user>/trial (or use the
-# legacy /data/sshca-loadtest ZFS default); explicit evidence dirs must exist.
+# ext4 reference set SSHCA_LOADTEST_LOCAL_ROOT=/home/<user>/trial (or use an
+# existing writable legacy /data/sshca-loadtest ZFS default); explicit
+# evidence/workdir target dirs must exist and contain no child symlinks.
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
 SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial \
   scripts/loadtest.sh --profile smoke
@@ -572,7 +586,7 @@ SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial \
 # CI scale profile (§2.2): 50k devices, 250 req/s, 1,250 audit events/s,
 # batch 500, 30s warmup + 120s measure, 1 round; PG <=2 GiB/temp <=0.5 GiB.
 # In CI, --evidence-dir points at the workspace artifact directory; local
-# runs default under SSHCA_LOADTEST_LOCAL_ROOT (or legacy /data/sshca-loadtest).
+# runs default under SSHCA_LOADTEST_LOCAL_ROOT (or an existing legacy /data/sshca-loadtest).
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
   scripts/loadtest.sh --profile ci
 
@@ -709,16 +723,20 @@ met until T164 runs on merged final code.
    - Legacy `/data` local ZFS compatibility: leave
      `SSHCA_LOADTEST_LOCAL_ROOT` unset (default `/data/sshca-loadtest`) or set
      an explicit `/data/...` path; `/data` must exist, be writable and be local
-     ZFS. The same 6/7 GiB budgets/thresholds apply and the ZFS deviation is
-     recorded.
+     ZFS, and the default `/data/sshca-loadtest` root itself must already exist
+     and be writable (create it first or set `SSHCA_LOADTEST_LOCAL_ROOT` to an
+     existing allowed local directory). The same 6/7 GiB budgets/thresholds
+     apply and the ZFS deviation is recorded.
    - Unsupported paths fail closed before directories are created: `/var/tmp`
      (including symlinks resolving into it), NAS/SMB/network, tmpfs/overlay/
      fuse/other filesystems, missing/unwritable roots or explicit targets and
      symlinks to forbidden paths. There is no silent fallback. Explicit
-     `--workdir`/`--evidence-dir` targets must already exist and pass the same
-     matrix; an explicit allowed local target on another local filesystem/
-     device than the reference root (e.g. VM ext4 root vs `/data` ZFS) is
-     accepted with an off-reference note in `report.notes`/metadata.
+     `--workdir`/`--evidence-dir` targets must already exist, be writable and
+     contain no child symlinks (recursive check rejects e.g. `postgres-data`,
+     `logs` or `round-*` links); an explicit allowed local target on another
+     local filesystem/device than the reference root (e.g. VM ext4 root vs
+     `/data` ZFS) is accepted with an off-reference note in
+     `report.notes`/metadata.
    Confirm the chosen local volume has enough space for the peak plus the end
    reserve (staged/full: Postgres data+WAL ≤6 GiB, temp ≤1 GiB, local total
    peak ≤7 GiB, end free ≥2 GiB — plan at least ~9 GiB free before a run; CI
@@ -1563,21 +1581,31 @@ Schema, or the production `FindExistingAuditEvents` query/indexes/migrations
   `policy-ci.yml`.
 - **Local path matrix + metadata:** `scripts/loadtest_storage.py` validates
   local storage before directory creation. Local ext2/ext3/ext4 (VM reference
-  root, e.g. `/home/wyz/trial`) and local zfs (legacy `/data/sshca-loadtest` or
-  explicit `/data/...`) are accepted without false off-volume warnings;
-  `/var/tmp` (including symlink resolution), NAS/SMB/network, tmpfs/overlay/
-  fuse/other filesystems, missing/unwritable roots or targets, and symlinks to
-  forbidden paths fail closed. Explicit `--workdir`/`--evidence-dir` targets
-  must exist, follow the same matrix, and are accepted on a different local
-  filesystem/device than the reference root with an off-reference note in
-  `report.notes`/metadata. CI mode keeps the runner temp/workspace behavior
-  and repo `loadtest-evidence/` default (no local filesystem validation). The
-  helper writes `$EVID/storage-environment.json` with resolved paths,
+  root, e.g. `/home/wyz/trial`) and local zfs (legacy `/data/sshca-loadtest`
+  root that must already exist and be writable, or explicit `/data/...`) are
+  accepted without false off-volume warnings (reference/local roots are marked
+  `off_reference=false`; only work/evidence on a different local device carry
+  off-reference notes); `/var/tmp` (including symlink resolution),
+  NAS/SMB/network, tmpfs/overlay/fuse/other filesystems, missing/unwritable
+  roots or targets, and symlinks to forbidden paths fail closed. Explicit
+  `--workdir`/`--evidence-dir` targets must exist, follow the same matrix,
+  contain no child symlinks (recursive no-follow check rejects e.g.
+  `postgres-data`, `logs`, `round-*` links), and are accepted on a different
+  local filesystem/device than the reference root with an off-reference note
+  in `report.notes`/metadata. CI mode keeps the runner temp/workspace behavior
+  and repo `loadtest-evidence/` default (no local filesystem validation); a CI
+  probe failure records `probe_file_removed=false` conservatively. A local
+  probe/metadata-write failure cleans up newly created default
+  workdir/evidence/logs directories while leaving explicit dirs untouched.
+  The helper writes `$EVID/storage-environment.json` with resolved paths,
   filesystems/devices, free bytes at start, cleaned-up 4 KiB fsync p50/p95 and
   64 MiB sequential write/fdatasync probe; the runner adds the additive
-  `storage_environment` field to report schema 1.1 and fails closed on
-  malformed metadata. Off-reference helper notes reach `report.notes` through
-  the existing `ca-loadtest finalize --note` path.
+  `storage_environment` field to report schema 1.1 and strictly validates
+  metadata (`schema_version=1`, mode, path/filesystem fields, free-byte fields,
+  local validated/root/probe success or conservative CI probe-error state),
+  failing closed on malformed metadata. Notes are read with a failing command
+  substitution and off-reference helper notes reach `report.notes` through the
+  existing `ca-loadtest finalize --note` path.
 - **R3 regression/diagnostic support:** added
   `internal/store/postgres/t169_checkpoint_audit_tail_integration_test.go`,
   which exercises `FindExistingAuditEvents` classification and
@@ -1619,21 +1647,23 @@ before any pass claim.
 
 **T169 local verification (logs under `/tmp/opencode/T169-logs/`, not
 committed):** fail-before on clean base `a91f970`/`contract-v1.5.3` with the
-new profile/script/storage tests showed the old 3 GiB RSS/4 GiB PG/5 GiB local
-budgets, old container `--memory=3g`/staged `max_wal_size=1GB` config and
-missing local storage helper failing as expected (`fail-before-profile.log`,
-`fail-before-script.log`, `fail-before-storage.log`); the new
+final test files showed the old 3 GiB RSS/4 GiB PG/5 GiB local budgets
+(`fail-before-profile.log`), old container `--memory=3g`/staged
+`max_wal_size=1GB` config and wiring (`fail-before-script.log`: 7 tests, 4
+expected failures) and missing local storage helper (`fail-before-storage.log`:
+10 tests, 10 expected errors) failing as expected; the new
 `TestIntegrationT169CheckpointAuditTailDedupClassification` passed on that
 base as well because the production query/index is intentionally unchanged
-(`fail-before-r3-integration.log`, diagnostic not a fake regression). Pass
-after on this tree: `pass-after-full-agent-test.log` (`scripts/agent-test.sh
-./...` PASS), `pass-after-postgres-verbose.log` (198 PASS / 0 SKIP / 0 FAIL),
+(`fail-before-r3-integration.log`, diagnostic not a fake regression). Fresh
+pass-after on this tree: `pass-after-full-agent-test.log` (`scripts/agent-test.sh
+-count=1 ./...` PASS, zero cached packages, 10 storage + 7 script tests PASS),
+`pass-after-postgres-verbose.log` (198 PASS / 0 SKIP / 0 FAIL),
 `pass-after-r3-verbose-race-count3.log` (`-race -count=3` PASS, 0 errors/
-timeouts), `pass-after-race-loadtest-count5.log` (`-race -count=5
-./internal/loadtest/...` PASS), `pass-after-scripts-syntax-python.log`
-(`bash -n`, `py_compile`, 10 storage tests + 7 script tests PASS) and
-`pass-after-contract-pin.log` (`contract-v1.5.3` PASS). No thresholds/load
-params/durability weakened.
+timeouts, completed checkpoints overlapped), `pass-after-race-loadtest-count5.log`
+(`-race -count=5 ./internal/loadtest/...` PASS),
+`pass-after-scripts-syntax-python.log` (`bash -n`, `py_compile`, 10 storage
+tests + 7 script tests PASS) and `pass-after-contract-pin.log`
+(`contract-v1.5.3` PASS). No thresholds/load params/durability weakened.
 
 **Status:** T164's official S0→S1→S2 (3-round) rerun remains the sole
 acceptance gate and S2 is not claimed fixed/passed here. T169 provides the

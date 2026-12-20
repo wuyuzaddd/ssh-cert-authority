@@ -542,12 +542,16 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   `max_wal_size=2GB`/`min_wal_size=256MB` (smoke/CI unchanged) with durability
   flags explicit. New `scripts/loadtest_storage.py` validates local paths
   before directory creation (ext2/ext3/ext4 + zfs allowed incl. VM
-  `SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial` and legacy `/data`; `/var/tmp`,
+  `SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial` and existing writable legacy `/data`; `/var/tmp`,
   NAS/SMB/network/tmpfs/overlay/fuse, missing/unwritable and symlink-to-
   forbidden rejected fail-closed; explicit off-reference local paths accepted
   with note; CI behavior unchanged), records resolved paths/fstype/free/IO
   probe in `storage-environment.json`, and report schema-1.1 additive
-  `storage_environment` (malformed metadata fails closed). Off-reference notes
+  `storage_environment` (strict schema_version/mode/path/filesystem/free-byte/
+  probe validation fails closed; reference/local roots off_reference=false;
+  probe/metadata-write failures clean newly created default dirs only, CI
+  probe errors record probe_file_removed=false; explicit child symlinks
+  rejected recursively; notes read failures propagate). Off-reference notes
   flow through `report.notes` finalize. Added
   `TestIntegrationT169CheckpointAuditTailDedupClassification` covering
   `FindExistingAuditEvents`/`IngestBatch` dedup (hot + tombstone + fresh IDs,
@@ -563,16 +567,18 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   headroom remains pending T164/T169 VM**; no S2/S3/S4 fixed/pass claim and
   T164 official 3-round rerun remains acceptance. Fail-before/pass-after and
   full/race/pin verification logs recorded in T169 handoff. Local verification
-  PASS: full `scripts/agent-test.sh ./...` with `SSHCA_TEST_DATABASE_URL` (all
-  packages), Postgres verbose 198 PASS/0 SKIP/0 FAIL, targeted new R3
-  integration JSON/`-race -count=3` PASS, `-race -count=5
-  ./internal/loadtest/...` PASS, bash -n/py_compile/storage+script Python tests
-  PASS, contract-v1.5.3 pin PASS; logs under `/tmp/opencode/T169-logs/`.
-  Fail-before on clean base `a91f970`: new profile/script/storage tests fail
-  on old 3 GiB RSS/4 GiB/5 GiB budgets, `--memory=3g`, 1GB staged WAL and
-  missing helper; R3 integration diagnostic passes on base too because query
-  is unchanged (honest, not claimed as a fail-before regression). (2026-12-20
-  T169)
+  PASS: fresh full `scripts/agent-test.sh -count=1 ./...` with
+  `SSHCA_TEST_DATABASE_URL` (all packages, zero cached, 10 storage + 7 script
+  Python tests), Postgres verbose 198 PASS/0 SKIP/0 FAIL, targeted new R3
+  integration `-race -count=3` PASS with completed checkpoints overlapping,
+  `-race -count=5 ./internal/loadtest/...` PASS, bash -n/py_compile PASS,
+  contract-v1.5.3 pin PASS; logs under `/tmp/opencode/T169-logs/`.
+  Fail-before on clean base `a91f970`: final 10-test storage suite failed 10/10
+  errors missing helper, 7-test script suite failed 4 expected config/wiring
+  assertions, profile tests failed old 3 GiB RSS/4 GiB/5 GiB budgets,
+  `--memory=3g` and 1GB staged WAL; R3 integration diagnostic passes on base
+  too because query is unchanged (honest, not claimed as a fail-before
+  regression). (2026-12-20 T169)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define

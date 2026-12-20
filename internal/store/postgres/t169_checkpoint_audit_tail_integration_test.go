@@ -165,24 +165,32 @@ func TestIntegrationT169CheckpointAuditTailDedupClassification(t *testing.T) {
 			}
 		}
 	}()
-	stopLoad := func() {
-		cancelLoad()
-		loadWG.Wait()
-		if err := getLoadErr(); err != nil {
-			t.Fatalf("background checkpoint/dirty-buffer load: %v", err)
-		}
+	var stopOnce sync.Once
+	var loadFailure error
+	stopLoad := func() error {
+		stopOnce.Do(func() {
+			cancelLoad()
+			loadWG.Wait()
+			loadFailure = getLoadErr()
+		})
+		return loadFailure
 	}
-	defer stopLoad()
+	defer func() { _ = stopLoad() }()
 
-	// Wait until the background dirty-buffer update and CHECKPOINT have been
-	// issued so every measured lookup/ingest overlaps checkpoint activity.
-	deadline := time.Now().Add(5 * time.Second)
-	for (checkpointStart.Load() == 0 || dirtyUpdates.Load() == 0) && time.Now().Before(deadline) {
+	// Wait until at least one dirty-buffer update and CHECKPOINT have completed
+	// (bounded deadline) so every measured lookup/ingest overlaps checkpoint
+	// activity and a completed cycle is guaranteed.
+	deadline := time.Now().Add(10 * time.Second)
+	for (dirtyUpdates.Load() == 0 || checkpointStart.Load() == 0 || checkpoints.Load() == 0) &&
+		time.Now().Before(deadline) {
 		time.Sleep(2 * time.Millisecond)
 	}
-	if dirtyUpdates.Load() == 0 || checkpointStart.Load() == 0 {
-		t.Fatalf("background dirty-buffer/checkpoint load did not start: dirty_updates=%d checkpoint_starts=%d",
-			dirtyUpdates.Load(), checkpointStart.Load())
+	if dirtyUpdates.Load() == 0 || checkpointStart.Load() == 0 || checkpoints.Load() == 0 {
+		t.Fatalf("background dirty-buffer/checkpoint load did not complete a cycle: dirty_updates=%d checkpoint_starts=%d checkpoints_done=%d",
+			dirtyUpdates.Load(), checkpointStart.Load(), checkpoints.Load())
+	}
+	if err := getLoadErr(); err != nil {
+		t.Fatalf("background checkpoint/dirty-buffer load: %v", err)
 	}
 
 	for round := 1; round <= rounds; round++ {
@@ -259,16 +267,30 @@ func TestIntegrationT169CheckpointAuditTailDedupClassification(t *testing.T) {
 		if result.Replayed || result.Receipt.Accepted != probeBatchSize || len(result.Receipt.Rejected) != 0 {
 			t.Fatalf("round %d fresh ingest receipt = %+v, want accepted=500", round, result.Receipt)
 		}
+		// Let the fresh batch link before taking the pre-conflict snapshot so
+		// the conflict assertion isolates the rejected batch only.
+		t162WaitAuditChainLinked(t, store)
 
-		// A 500-event batch containing one hot row and one tombstone plus fresh
-		// IDs conflicts as a whole without writing a batch row.
-		conflictBase := base + 1000
+		var eventsBefore int
+		var chainSeqBefore int64
+		if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM audit_events`).Scan(&eventsBefore); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Pool().QueryRow(ctx, `SELECT last_seq FROM audit_chain WHERE id = 1`).Scan(&chainSeqBefore); err != nil {
+			t.Fatal(err)
+		}
+
+		// A 500-event batch containing one hot row, one tombstone and 498 fresh
+		// IDs conflicts as a whole without writing a batch/event row or moving
+		// the audit chain head.
+		conflictBase := base + 1500
 		conflictEvents := make([]map[string]any, 0, conflictBatch)
 		hotEvent := t58Event(10000+round, 300)
-		// Use a live hot row from the seed range for the conflict batch.
 		hotEvent["EventID"] = hotIDs[0]
-		conflictEvents = append(conflictEvents, hotEvent)
-		for i := 1; i < conflictBatch; i++ {
+		tombstoneEvent := t58Event(20000+round, 300)
+		tombstoneEvent["EventID"] = purgeIDs[0]
+		conflictEvents = append(conflictEvents, hotEvent, tombstoneEvent)
+		for i := 0; i < conflictBatch-2; i++ {
 			conflictEvents = append(conflictEvents, t58Event(conflictBase+i, 300))
 		}
 		conflictBatchParsed := t58ParseBatch(t, private,
@@ -285,14 +307,23 @@ func TestIntegrationT169CheckpointAuditTailDedupClassification(t *testing.T) {
 		if elapsed >= maxClientTimeout {
 			t.Fatalf("round %d conflict IngestBatch elapsed=%s >= %s", round, elapsed, maxClientTimeout)
 		}
-		var conflictBatches int
-		if err := store.Pool().QueryRow(ctx,
-			`SELECT count(*) FROM audit_batches WHERE batch_id = $1`, conflictBatchParsed.BatchID).
-			Scan(&conflictBatches); err != nil {
+		var conflictBatchRows, conflictEventRows, eventsAfter int
+		var chainSeqAfter int64
+		if err := store.Pool().QueryRow(ctx, `
+			SELECT (SELECT count(*) FROM audit_batches WHERE batch_id = $1),
+			       (SELECT count(*) FROM audit_events WHERE batch_id = $1),
+			       (SELECT count(*) FROM audit_events),
+			       (SELECT last_seq FROM audit_chain WHERE id = 1)`,
+			conflictBatchParsed.BatchID).
+			Scan(&conflictBatchRows, &conflictEventRows, &eventsAfter, &chainSeqAfter); err != nil {
 			t.Fatal(err)
 		}
-		if conflictBatches != 0 {
-			t.Fatalf("round %d conflicted batch wrote %d audit_batches rows", round, conflictBatches)
+		if conflictBatchRows != 0 || conflictEventRows != 0 {
+			t.Fatalf("round %d conflicted batch wrote audit_batches=%d audit_events=%d", round, conflictBatchRows, conflictEventRows)
+		}
+		if eventsAfter != eventsBefore || chainSeqAfter != chainSeqBefore {
+			t.Fatalf("round %d conflicted batch mutated audit state: events %d->%d chain_seq %d->%d",
+				round, eventsBefore, eventsAfter, chainSeqBefore, chainSeqAfter)
 		}
 		if err := getLoadErr(); err != nil {
 			t.Fatalf("background load failed during round %d: %v", round, err)
@@ -303,23 +334,17 @@ func TestIntegrationT169CheckpointAuditTailDedupClassification(t *testing.T) {
 			checkpointStart.Load(), checkpoints.Load(), dirtyUpdates.Load())
 	}
 
-	// Let the active checkpoint complete briefly so the diagnostic records its
-	// completion count; the measured requests above already ran while it was in
-	// progress and each stayed below the 5 s client timeout.
-	waitUntil := time.Now().Add(2 * time.Second)
-	for checkpoints.Load() == 0 && time.Now().Before(waitUntil) {
-		time.Sleep(5 * time.Millisecond)
-	}
-
 	// Final tombstone/hot lookup after the repeated load still classifies both
 	// persisted identities correctly.
-	stopLoad()
+	if err := stopLoad(); err != nil {
+		t.Fatalf("background checkpoint/dirty-buffer load: %v", err)
+	}
 	postCtx, cancelPost := context.WithTimeout(ctx, lookupTimeout)
 	defer cancelPost()
 	hotAfter, tombstoneAfter, err := store.FindExistingAuditEvents(postCtx, append(append([]string{}, hotIDs...), purgeIDs...))
 	if err != nil || len(hotAfter) != hotEvents || len(tombstoneAfter) != tombstonePrefix {
 		t.Fatalf("post-load classification hot=%d tombstones=%d err=%v", len(hotAfter), len(tombstoneAfter), err)
 	}
-	t.Logf("T169 R3 diagnostic complete rounds=%d checkpoints=%d dirty_updates=%d hot=%d tombstones=%d",
-		rounds, checkpoints.Load(), dirtyUpdates.Load(), len(hotAfter), len(tombstoneAfter))
+	t.Logf("T169 R3 diagnostic complete rounds=%d checkpoints_done=%d checkpoint_starts=%d dirty_updates=%d hot=%d tombstones=%d",
+		rounds, checkpoints.Load(), checkpointStart.Load(), dirtyUpdates.Load(), len(hotAfter), len(tombstoneAfter))
 }

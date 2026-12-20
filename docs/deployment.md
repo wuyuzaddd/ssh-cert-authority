@@ -39,7 +39,7 @@ Related component documents:
   only; `/var/tmp`, NAS/SMB/network, missing/unwritable or symlink-to-forbidden
   paths fail closed before creation). Local runs should use
   `SSHCA_LOADTEST_LOCAL_ROOT=/home/<user>/trial` on the VM ext4 root or the
-  legacy `/data/sshca-loadtest` ZFS default. Plan at least ~9 GiB free local
+  existing writable legacy `/data/sshca-loadtest` ZFS default. Plan at least ~9 GiB free local
   disk for staged/full runs (7 GiB peak + ≥2 GiB end reserve); local wrappers
   (`scripts/agent-test.sh`) are CPU-bounded while GitHub Actions runs
   unrestricted. If Go modules need an outbound proxy export

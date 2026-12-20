@@ -208,13 +208,73 @@ func loadStorageEnvironment(evidenceDir string) (*StorageEnvironment, error) {
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("malformed storage environment metadata %s: %w", path, err)
 	}
-	if env.Mode != "local" && env.Mode != "ci" {
-		return nil, fmt.Errorf("malformed storage environment metadata %s: mode %q must be local or ci", path, env.Mode)
-	}
-	if env.WorkDir.Path == "" || env.EvidenceDir.Path == "" {
-		return nil, fmt.Errorf("malformed storage environment metadata %s: workdir/evidence_dir path is empty", path)
+	if err := validateStorageEnvironment(&env); err != nil {
+		return nil, fmt.Errorf("malformed storage environment metadata %s: %w", path, err)
 	}
 	return &env, nil
+}
+
+// validateStorageEnvironment fails closed on incomplete or inconsistent
+// storage-environment.json metadata.
+func validateStorageEnvironment(env *StorageEnvironment) error {
+	if env == nil {
+		return errors.New("metadata is null")
+	}
+	if env.SchemaVersion != 1 {
+		return fmt.Errorf("schema_version %d, want 1", env.SchemaVersion)
+	}
+	if env.Mode != "local" && env.Mode != "ci" {
+		return fmt.Errorf("mode %q must be local or ci", env.Mode)
+	}
+	if env.WorkDir.Path == "" || env.WorkDir.Filesystem == "" {
+		return errors.New("workdir path/filesystem is empty")
+	}
+	if env.EvidenceDir.Path == "" || env.EvidenceDir.Filesystem == "" {
+		return errors.New("evidence_dir path/filesystem is empty")
+	}
+	if env.IOProbe == nil {
+		return errors.New("io_probe is missing")
+	}
+	if env.IOProbe.Target == "" {
+		return errors.New("io_probe target is empty")
+	}
+	if env.Mode == "local" {
+		if !env.Validated {
+			return errors.New("local metadata validated must be true")
+		}
+		if env.ReferenceRoot.Path == "" || env.ReferenceRoot.Filesystem == "" {
+			return errors.New("reference_root path/filesystem is empty")
+		}
+		if env.LocalRoot.Path == "" || env.LocalRoot.Filesystem == "" {
+			return errors.New("local_root path/filesystem is empty")
+		}
+		if env.FreeBytesAtStart == 0 {
+			return errors.New("local free_bytes_at_start must be > 0")
+		}
+		if !env.WorkDir.FreeBytesValid || env.WorkDir.FreeBytes == 0 {
+			return errors.New("local workdir free_bytes/free_bytes_valid is missing")
+		}
+		if !env.EvidenceDir.FreeBytesValid || env.EvidenceDir.FreeBytes == 0 {
+			return errors.New("local evidence_dir free_bytes/free_bytes_valid is missing")
+		}
+		if env.IOProbe.Error != "" {
+			return fmt.Errorf("local io_probe reported error %q", env.IOProbe.Error)
+		}
+		if !env.IOProbe.ProbeFileRemoved {
+			return errors.New("local io_probe probe_file_removed must be true")
+		}
+	} else {
+		// CI mode keeps runner temp/workspace paths without local FS validation
+		// but still requires structured probe metadata. A failed CI probe must
+		// conservatively report probe_file_removed=false.
+		if env.IOProbe.Error != "" && env.IOProbe.ProbeFileRemoved {
+			return errors.New("ci io_probe error requires probe_file_removed=false")
+		}
+		if env.IOProbe.Error == "" && !env.IOProbe.ProbeFileRemoved {
+			return errors.New("ci io_probe probe_file_removed must be true when no error")
+		}
+	}
+	return nil
 }
 
 // ProfileSummaryFrom spec builds the report profile block.

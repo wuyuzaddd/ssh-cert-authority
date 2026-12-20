@@ -66,6 +66,8 @@ class LocalPathMatrixTest(unittest.TestCase):
         self.assertTrue(metadata["validated"])
         self.assertFalse(metadata["off_reference"])
         self.assertEqual(metadata["notes"], [])
+        for key in ("reference_root", "local_root", "workdir", "evidence_dir"):
+            self.assertFalse(metadata[key]["off_reference"], f"{key} falsely off-reference: {metadata[key]}")
         self.assertEqual(metadata["reference_root"]["filesystem"], "ext2/ext3")
         self.assertEqual(metadata["workdir"]["filesystem"], "ext2/ext3")
         self.assertEqual(metadata["evidence_dir"]["filesystem"], "ext2/ext3")
@@ -175,6 +177,8 @@ class LocalPathMatrixTest(unittest.TestCase):
                 stamp="20261220T000003Z", workdir_raw=str(work), evidence_raw=str(evidence),
                 fs_probe=lambda _: "ext2/ext3")
         metadata = result["metadata"]
+        self.assertFalse(metadata["reference_root"]["off_reference"])
+        self.assertFalse(metadata["local_root"]["off_reference"])
         self.assertTrue(metadata["workdir"]["explicit"])
         self.assertTrue(metadata["evidence_dir"]["explicit"])
         self.assertTrue(metadata["workdir"]["off_reference"])
@@ -210,6 +214,9 @@ class LocalPathMatrixTest(unittest.TestCase):
         self.assertIn("EVID=", result.stdout)
         metadata = json.loads((evidence / "storage-environment.json").read_text(encoding="utf-8"))
         self.assertEqual(metadata["mode"], "local")
+        for key in ("reference_root", "local_root", "workdir", "evidence_dir"):
+            self.assertFalse(metadata[key]["off_reference"], f"{key} falsely off-reference")
+        self.assertEqual(metadata["notes"], [])
         notes = subprocess.run(
             [sys.executable, str(HELPER), "notes", "--metadata", str(evidence / "storage-environment.json")],
             capture_output=True, text=True, check=True)
@@ -232,6 +239,80 @@ class LocalPathMatrixTest(unittest.TestCase):
         self.assertIn("forbidden", bad.stderr)
         self.assertEqual(list(fresh_root.iterdir()), [])
         self.assertEqual(list(fresh_evidence.iterdir()), [])
+
+        # Explicit workdir/evidence with pre-existing child symlinks must fail
+        # closed before writing/creating anything.
+        link_work = Path(self.tmp.name) / "link-work"
+        link_work.mkdir()
+        (link_work / "postgres-data").symlink_to("/var/tmp")
+        with self.assertRaises(self.helper.StorageError) as cm:
+            self.helper.prepare_local(
+                root_raw=str(self.root), root_override=True, profile="smoke",
+                stamp="20261220T000010Z", workdir_raw=str(link_work), evidence_raw=None,
+                fs_probe=lambda _: "ext2/ext3")
+        self.assertIn("symlink", str(cm.exception))
+        self.assertIn("postgres-data", str(cm.exception))
+        self.assertTrue(link_work.is_dir())
+
+        link_evid = Path(self.tmp.name) / "link-evidence"
+        link_evid.mkdir()
+        (link_evid / "logs").symlink_to("/var/tmp")
+        before_root = list(self.root.iterdir())
+        with self.assertRaises(self.helper.StorageError) as cm:
+            self.helper.prepare_local(
+                root_raw=str(self.root), root_override=True, profile="smoke",
+                stamp="20261220T000011Z", workdir_raw=None, evidence_raw=str(link_evid),
+                fs_probe=lambda _: "ext2/ext3")
+        self.assertIn("symlink", str(cm.exception))
+        self.assertIn("logs", str(cm.exception))
+        self.assertEqual(list(self.root.iterdir()), before_root)
+        self.assertTrue(link_evid.is_dir())
+
+        # Probe failure removes newly created default per-run dirs but never
+        # removes explicit workdir/evidence dirs.
+        probe_root = Path(self.tmp.name) / "probe-root"
+        probe_root.mkdir()
+        with mock.patch.object(self.helper, "run_io_probe", side_effect=RuntimeError("probe boom")):
+            with self.assertRaises(self.helper.StorageError) as cm:
+                self.helper.prepare_local(
+                    root_raw=str(probe_root), root_override=True, profile="smoke",
+                    stamp="20261220T000012Z", workdir_raw=None, evidence_raw=None,
+                    fs_probe=lambda _: "ext2/ext3")
+        self.assertIn("IO probe failed", str(cm.exception))
+        self.assertEqual(list(probe_root.iterdir()), [])
+
+        explicit_work = Path(self.tmp.name) / "explicit-work-fail"
+        explicit_evid = Path(self.tmp.name) / "explicit-evidence-fail"
+        explicit_work.mkdir()
+        explicit_evid.mkdir()
+        (explicit_work / "keep").write_text("keep", encoding="utf-8")
+        (explicit_evid / "keep").write_text("keep", encoding="utf-8")
+        with mock.patch.object(self.helper, "run_io_probe", side_effect=RuntimeError("probe boom")):
+            with self.assertRaises(self.helper.StorageError):
+                self.helper.prepare_local(
+                    root_raw=str(self.root), root_override=True, profile="smoke",
+                    stamp="20261220T000013Z", workdir_raw=str(explicit_work),
+                    evidence_raw=str(explicit_evid), fs_probe=lambda _: "ext2/ext3")
+        self.assertTrue((explicit_work / "keep").is_file())
+        self.assertTrue((explicit_evid / "keep").is_file())
+        self.assertFalse((explicit_evid / "logs").exists())
+
+        # Metadata-write failure after prepare cleans up newly created default
+        # work/evidence dirs as well.
+        write_root = Path(self.tmp.name) / "write-root"
+        write_root.mkdir()
+        write_evid = Path(self.tmp.name) / "write-evidence"
+        write_evid.mkdir()
+        with mock.patch.object(self.helper, "probe_fs_type", return_value="ext2/ext3"), \
+                mock.patch.object(self.helper, "_write_metadata", side_effect=OSError("disk full")):
+            rc = self.helper.main([
+                "prepare", "--mode", "local", "--root", str(write_root),
+                "--root-override", "1", "--profile", "smoke",
+                "--stamp", "20261220T000014Z", "--evidence-dir", str(write_evid),
+            ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(list(write_root.iterdir()), [])
+        self.assertEqual(list(write_evid.iterdir()), [])
 
     def test_cli_notes_returns_helper_off_reference_notes(self) -> None:
         metadata = Path(self.tmp.name) / "meta.json"
@@ -263,6 +344,19 @@ class LocalPathMatrixTest(unittest.TestCase):
         self.assertEqual(metadata["mode"], "ci")
         self.assertFalse(metadata["validated"])
         self.assertFalse(metadata["off_reference"])
+
+        # A CI probe failure must not claim the probe file was removed.
+        ci_work = Path(self.tmp.name) / "ci-explicit-work"
+        ci_evid = Path(self.tmp.name) / "ci-explicit-evidence"
+        ci_work.mkdir()
+        ci_evid.mkdir()
+        with mock.patch.object(self.helper, "run_io_probe", side_effect=RuntimeError("ci probe boom")):
+            ci_result = self.helper.prepare_ci(
+                repo_root=str(repo), profile="smoke", stamp="20261220T000007Z",
+                workdir_raw=str(ci_work), evidence_raw=str(ci_evid))
+        probe = ci_result["metadata"]["io_probe"]
+        self.assertIn("ci probe boom", probe["error"])
+        self.assertIs(probe["probe_file_removed"], False)
 
     def test_loadtest_script_invokes_helper_before_mkdir(self) -> None:
         text = LOADTEST.read_text(encoding="utf-8")
