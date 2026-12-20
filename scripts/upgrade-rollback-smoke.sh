@@ -4,7 +4,9 @@
 # What it verifies on an isolated fresh compose project (its own ports,
 # volumes, networks and per-run image tags):
 #   1. zero-to-deploy start, readiness, enrollment and a real CA-originated
-#      REQUEST_RECEIVED audit event via POST /v1/certificates;
+#      REQUEST_RECEIVED audit event via POST /v1/certificates (waiting up to
+#      30s for the async background linker to drain chain_seq=0 outbox rows
+#      before snapshotting the audit-chain head);
 #   2. deterministic previous-schema fixture: stop the CA, verify the schema is
 #      at the latest embedded migration (0026), convert compact audit/idempotency
 #      rows back to legacy columns, then remove the 0019-0026 schema changes/
@@ -18,8 +20,9 @@
 #      secondary-route backfill, lock-and-get functions and 0026 compact payload
 #      storage/export-range backfill (BackfillAuditStorage); verify migration
 #      application plus device/bundle/KRL/audit-chain preservation, create a
-#      post-upgrade audit event and independently verify the exported chain
-#      offline with ca-audit-verify / ca-audit-export -action verify;
+#      post-upgrade audit event (again waiting for the async linker to settle
+#      chain_seq=0 rows) and independently verify the exported chain offline
+#      with ca-audit-verify / ca-audit-export -action verify;
 #   4. rollback: restore the pre-upgrade dump into a scratch database (pre-
 #      upgrade schema/data check) and then into the live database, restart the
 #      current CA image (re-applying forward migrations 0019-0026) and verify
@@ -299,6 +302,11 @@ PY
     --data-binary @"$TMP/ca-request-$idem.json")" ||
     fail "certificate request $idem failed"
   [ "$status" = "202" ] || fail "certificate request $idem returned HTTP $status, want 202"
+  # POST /v1/certificates returns 202 after committing the durable audit outbox
+  # row; the background linker assigns chain_seq/record_hash asynchronously.
+  # Wait for the schema-0026 outbox to settle before any chain-head snapshot or
+  # offline export can observe a later chain head.
+  wait_audit_chain_settled "$idem"
 }
 
 db_value() {
@@ -307,6 +315,22 @@ db_value() {
     export PGPASSWORD="$(cat /run/sshca-postgres/postgres-password)"
     psql -v ON_ERROR_STOP=1 -U sshca -d "$DB" -tAc "$SQL"
   ' | tr -d '\r' | sed '/^[[:space:]]*$/d' | head -n 1
+}
+
+wait_audit_chain_settled() {
+  local label="$1" deadline=$((SECONDS + 30)) pending
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    pending="$(db_value "SELECT count(*) FROM audit_events WHERE chain_seq = 0")" ||
+      fail "unable to query unlinked audit rows while waiting for linker ($label)"
+    case "$pending" in
+      ''|*[!0-9]*) fail "invalid unlinked audit row count '$pending' ($label)" ;;
+    esac
+    if [ "$pending" = "0" ]; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  fail "timed out after 30s waiting for background audit linker to settle $label ($pending unlinked audit row(s) remain)"
 }
 
 capture_state() {

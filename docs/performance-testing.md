@@ -1411,6 +1411,29 @@ idempotency semantics, durability (`synchronous_commit=on`, `fsync=on`,
   `302d78169e40a731551fc2fbb5399649c290299dc9efc5e57a5c32a16ada2172`.
   No warmup/measurement failures. T164 remains the staged S0→S1→S2 acceptance
   runner; no S2/S3/S4 pass is claimed.
+- **CI compose-smoke follow-up and coalescing-window evaluation:** the
+  `compose-smoke` upgrade/rollback job failed in `verify_audit_dir pre`
+  (`ca-audit-export: chain head is seq=2 ... want seq=1`) because
+  `POST /v1/certificates` returns 202 after committing the durable outbox row
+  while the asynchronous background linker (250 ms coalescing window) had not
+  yet advanced `audit_chain`; the smoke snapshotted seq=1 and then exported/
+  verified seq=2. `scripts/upgrade-rollback-smoke.sh` now waits up to 30 s
+  after each schema-0026 certificate request (pre and post) for
+  `SELECT count(*) FROM audit_events WHERE chain_seq = 0` to reach 0, failing
+  clearly on timeout with the remaining count, before `capture_state`/export/
+  verify; the pre-0018 fixture restore needs no wait. Script assets tests and
+  deployment/Compose docs were updated; local full
+  `SSHCA_CONTRACT_DIR=<contract-v1.5.2> scripts/upgrade-rollback-smoke.sh`
+  PASS log `/tmp/opencode/t166/review/compose-smoke-local.log` SHA-256
+  `207449553dc52e9c2a8e8a3619f56d3ffe855e2f93aebda4790ba1587060209a`.
+  `defaultAuditLinkWindow` stays 250 ms: the unchanged CA code S0 on `553fc6a`
+  PASSES with audit p95/p99 497.70/661.17 ms, PG peak 3.62/4 CPU, CA 2.77/4,
+  storage 945,938,397 B and cleanup PASS; lowering to 25–50 ms would multiply
+  background link transactions/fsync/lock/WAL cycles 5–10× without shortening
+  the async HTTP 202 request path, while the bounded wait now makes smoke
+  freshness explicit. No thresholds/profiles changed; only the smoke script,
+  asset tests and docs changed after `553fc6a`, so that S0 evidence remains the
+  final CA-code S0 result.
 
 ## Performance-sensitive rerun rule
 

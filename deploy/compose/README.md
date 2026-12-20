@@ -462,7 +462,10 @@ host args/inspect env), the current image applying the real forward migrations
 0019–0026 (including `append_seq`, secondary-route backfill, the T161 shared
 issuance trust lock function and T163 compact storage/export-range backfill)
 while preserving device/bundle/KRL/audit state, pre/post-upgrade audit events
-verified offline with `ca-audit-verify`/`ca-audit-export -action verify`,
+verified offline with `ca-audit-verify`/`ca-audit-export -action verify` (the
+smoke waits up to 30 s after each schema-0026 certificate request for the
+asynchronous background audit linker to leave no unlinked rows with
+`chain_seq = 0`, failing clearly on timeout, before capturing the chain head),
 scratch restore of the backup, and live restore/restart rollback back to the
 pre-upgrade state. No previous v1.0.0 release image exists yet, so it does not
 rebuild/retag an identical image as a "previous" release and does not verify

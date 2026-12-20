@@ -477,7 +477,13 @@ Isolated `/data` S0 PASS evidence on `553fc6a`:
 (`report.json` SHA-256
 `f2ccf08c6f545869793d6d3c7f87e1c2c43327581f8072f1f5f8e8a4fc45e251`;
 interactive p95/p99 105.83/205.05 ms, audit p95/p99 497.70/661.17 ms, warmup
-and measurement 0 failed, export verified, cleanup PASS). T164 remains the
+and measurement 0 failed, export verified, cleanup PASS).
+`scripts/upgrade-rollback-smoke.sh` waits up to 30 s after each schema-0026
+pre/post certificate request for `audit_events.chain_seq = 0` rows to drain
+before snapshotting/exporting the chain head (local smoke PASS log SHA-256
+`207449553dc52e9c2a8e8a3619f56d3ffe855e2f93aebda4790ba1587060209a`); the
+250 ms coalescing window is kept because lowering it multiplies link commits/
+fsync/lock cycles without shortening the async HTTP 202 path. T164 remains the
 staged S0→S1→S2 runner; no S2/S3/S4 acceptance is claimed.
 
 T66 makes the signed payload the authority for UUID envelope text. **T68 release

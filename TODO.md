@@ -512,8 +512,20 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   interactive p50/p95/p99 13.10/105.83/205.05 ms, audit p95/p99
   497.70/661.17 ms, 249.97 req/s, 1,250 events/s, 187,500 accepted unique,
   export verified 751 files, ETag 100%, warmup 7,500/7,500 legal 0 failed,
-  measurement 0 failed/5xx, storage 945,938,397 B <5 GiB, cleanup PASS). T164
-  staged rerun remains pending; S2/S3/S4 not claimed. (2026-12-20 T166)
+  measurement 0 failed/5xx, storage 945,938,397 B <5 GiB, cleanup PASS).
+  CI compose-smoke follow-up: fixed the async-linker snapshot/export race in
+  `scripts/upgrade-rollback-smoke.sh` with a bounded 30 s wait for
+  `audit_events WHERE chain_seq = 0` to drain after each schema-0026 pre/post
+  certificate request (clear timeout error; pre-0018 fixture restore needs no
+  wait), updated `deploy/compose/assets_test.go` and deployment/Compose docs;
+  local full compose-smoke PASS log
+  `/tmp/opencode/t166/review/compose-smoke-local.log` (`20744955…`). Kept
+  `defaultAuditLinkWindow = 250ms`: S0 on unchanged code `553fc6a` passed with
+  PG 3.62/4 CPU and storage 945.9 MB; lowering to 25–50 ms multiplies link
+  commits/fsync/lock/WAL cycles without shortening the async 202 path, and the
+  bounded wait now covers smoke freshness; no threshold/profile changes and
+  only smoke script/assets/docs changed after `553fc6a`. T164 staged rerun
+  remains pending; S2/S3/S4 not claimed. (2026-12-20 T166)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define
