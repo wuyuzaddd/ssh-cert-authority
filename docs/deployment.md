@@ -337,8 +337,9 @@ requires the backup/restore procedure.
   Postgres 3.5 GiB RSS, staged 6/7 GiB storage budgets; legacy `/data` ZFS is
   compatibility-only under those budgets). T169 (`wuyuzaddd/ssh-ca-center#189`)
   aligned the CA harness/runbook environment/budgets/path rules with
-  contract-v1.5.3 (Postgres 3.5 GiB RSS container `--memory=3584m
-  --memory-swap=3584m`, staged 6/7 GiB budgets, local ext4/ZFS path matrix with
+  contract-v1.5.3 (Postgres 3.5 GiB RSS budget with `--memory=3328m
+  --memory-swap=3328m` 3.25 GiB container cap for cgroup accounting margin,
+  staged 6/7 GiB budgets, local ext4/ZFS path matrix with
   `storage_environment` metadata and 2GB staged WAL tune; thresholds and
   durability unchanged). T154's historical smoke passed;
   the historical T154 200k CI-scale run failed thresholds, and no staged/full
@@ -346,8 +347,10 @@ requires the backup/restore procedure.
   harness/runbook profiles with the then-current contract-v1.5.2 staged table
   and measurement-correctness fixes; staged acceptance execution/reporting is
   tracked by T164 and T164's VM trial S2 failed storage/RSS and one audit
-  timeout; T169 R3 VM diagnostic/headroom measurement is pending; S4 200k
-  legacy stretch is non-blocking). T163
+  timeout; the first T169 non-official single-round VM diagnostic passed
+  latency/throughput/audit/storage/cleanup but failed only Postgres RSS by
+  167,936 B at the 3584m cap, so the cap was lowered to 3328m and a second
+  diagnostic remains pending; S4 200k legacy stretch is non-blocking). T163
   (`wuyuzaddd/ssh-ca-center#183`) added migration `0026` compact internal
   payload/response storage and range-based export state; a direct 1.6M-event
   `/data` measurement stayed at 3.657 GiB Postgres data+WAL (see

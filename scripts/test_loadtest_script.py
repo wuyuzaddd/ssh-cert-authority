@@ -27,14 +27,25 @@ class LoadtestScriptConfigTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_postgres_container_memory_is_3_5_gib_no_swap(self) -> None:
-        # 3584 MiB = 3.5 GiB and memory-swap equal to memory disables swap.
-        self.assertIn("--memory=3584m --memory-swap=3584m", self.text)
+        # 3328 MiB = 3.25 GiB (3,489,660,928 B): 256 MiB margin below the
+        # unchanged contract 3.5 GiB RSS budget (3,758,096,384 B), with
+        # memory-swap equal to memory disabling swap. The 3584m experiment
+        # measured cgroup memory.current 3,758,264,320 B > budget by 167,936 B.
+        self.assertEqual(3328 * 1024 * 1024, 3489660928)
+        self.assertEqual(3584 * 1024 * 1024, 3758096384)
+        self.assertIn("--memory=3328m --memory-swap=3328m", self.text)
+        self.assertNotIn("--memory=3584m", self.text)
         self.assertNotIn("--memory=3g", self.text)
         self.assertNotIn("--memory-swap=3g", self.text)
-        self.assertNotIn("--memory=3584m --memory-swap=-1", self.text)
+        self.assertNotIn("--memory=3328m --memory-swap=-1", self.text)
         self.assertIn("--cpus=4", self.text)
         self.assertIn("PG_CPU_ARGS=(--cpus=4)", self.text)
-        self.assertIn("--memory=3584m --memory-swap=3584m \"${PG_CPU_ARGS[@]}\"", self.text)
+        self.assertIn("--memory=3328m --memory-swap=3328m \"${PG_CPU_ARGS[@]}\"", self.text)
+        self.assertIn("3.25 GiB", self.text)
+        self.assertIn("3.5 GiB", self.text)
+        self.assertIn("3,758,264,320 B", self.text)
+        self.assertIn("167,936 B", self.text)
+        self.assertIn("3,758,096,384 B", self.text)
 
     def _profile_tune_block(self, profile_pattern: str) -> str:
         match = re.search(

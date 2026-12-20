@@ -19,8 +19,9 @@ CI 50k profile Postgres ≤2 GiB/temp ≤0.5 GiB; PR smoke local peak ≤0.5 GiB
 Fixed thresholds, load parameters, warmup/duration/rounds, batch sizes and
 durability (`fsync=on`, `full_page_writes=on`, `synchronous_commit=on`) are
 unchanged. Deterministic local path handling (`scripts/loadtest_storage.py`),
-start-of-run free-space/IO-probe metadata, the 3.5 GiB/no-swap Postgres
-container cap, staged `max_wal_size=2GB`/`min_wal_size=256MB` and the
+start-of-run free-space/IO-probe metadata, the 3.25 GiB/no-swap Postgres
+container cap inside the unchanged 3.5 GiB RSS budget, staged
+`max_wal_size=2GB`/`min_wal_size=256MB` and the
 checkpoint/audit-tail regression diagnostics are implemented in T169; they are
 fix scope for the T164 VM diagnostic/acceptance rerun, not a capacity pass.
 T160 (`wuyuzaddd/ssh-ca-center#180`) aligned the harness profile table with
@@ -66,7 +67,9 @@ relax thresholds or change the frozen wire contract.
   archive manifests, and machine-readable `report.json` output.
 - `scripts/loadtest.sh` — runbook entrypoint. It validates the contract pin,
   builds the CA binaries, starts an ephemeral local-disk Postgres container
-  (`--memory=3584m --memory-swap=3584m`, 4 CPU quota) and the T148-compatible
+  (`--memory=3328m --memory-swap=3328m`, a 3.25 GiB container cap with 256 MiB
+  margin below the unchanged 3.5 GiB contract RSS budget, 4 CPU quota) and the
+  T148-compatible
   dev services (`ca-dev-init` runtime secrets/certs, `ca-mock-openbao`,
   `ca-mock-idp`, `deploy/compose/policy.yaml`), migrates and imports the mock CA
   public key with `ca-admin`, starts the real `ca-service` process over TLS,
@@ -271,8 +274,12 @@ evidence directory.
   over TLS and upload device-signed audit batches. No private keys or database
   dumps are written to the repository or evidence directory.
 - The CA service and mocks run with the reference component budgets:
-  Postgres container `--memory=3584m --memory-swap=3584m` (3.5 GiB RSS cap, no
-  swap) with `--cpus=4` and local bind-mounted PGDATA/WAL, `GOMAXPROCS=4`/
+  Postgres container `--memory=3328m --memory-swap=3328m` (3.25 GiB container
+  cap, no swap, 256 MiB safety margin below the unchanged 3.5 GiB contract RSS
+  budget because the first T169 VM diagnostic with a 3584m cap measured cgroup
+  v2 `memory.current` 3,758,264,320 B > 3,758,096,384 B by 167,936 B despite
+  `memory.max` exactly 3.5 GiB) with `--cpus=4` and local bind-mounted
+  PGDATA/WAL, `GOMAXPROCS=4`/
   `GOMEMLIMIT=1280MiB` for CA, `GOMAXPROCS=2` for the harness. The CA process
   also defaults its Postgres pool to a bounded 64 connections
   (`SSHCA_DATABASE_MAX_CONNS`, 1–200) so its 4-CPU/1.5GiB budget is not starved
@@ -1571,8 +1578,12 @@ Schema, or the production `FindExistingAuditEvents` query/indexes/migrations
   constants are the T167 VM 16 vCPU/16384 MiB/no swap; deviations are recorded
   and never relax thresholds.
 - **Postgres container/tuning:** `scripts/loadtest.sh` enforces
-  `--memory=3584m --memory-swap=3584m` (3.5 GiB cap, no swap) with the 4-CPU
-  quota/cpuset unchanged; staged S0–S4/full PG tune sets
+  `--memory=3328m --memory-swap=3328m` (3.25 GiB = 3,489,660,928 B cap, no
+  swap, a 256 MiB margin below the unchanged contract 3.5 GiB RSS budget
+  because the first T169 VM diagnostic with a 3584m cap measured cgroup v2
+  memory.current 3,758,264,320 B > 3,758,096,384 B by 167,936 B of reclaimable
+  cache/accounting slack) with the 4-CPU quota/cpuset unchanged; staged
+  S0–S4/full PG tune sets
   `max_wal_size=2GB`/`min_wal_size=256MB` (smoke 256MB/64MB and CI
   768MB/192MB unchanged) while keeping `fsync=on`, `full_page_writes=on`,
   `synchronous_commit=on`, `wal_compression=zstd`, `shared_buffers=2GB` and
@@ -1637,13 +1648,49 @@ distance ~540,000 kB (~540 MB, max 541,761 kB); checkpoint `write` averaged
 `FindExistingAuditEvents` statement occurred inside checkpoint
 08:44:34.275–08:45:09.191 UTC (`write=34.830 s`, `distance=540,548 kB`), right
 after the audit receipt timeout. This supports checkpoint/IO tail contention
-as the leading hypothesis only; exact data-vs-`pg_wal` split, query plan
-(`EXPLAIN (ANALYZE, BUFFERS)` on the existing primary-key paths), wait events
-and whether 2GB WAL sizing reduces checkpoint frequency/tail stalls are **not
-yet measured on the VM and remain pending T169/T164 VM diagnostic**. The old
-5.02 GiB peak plus up to ~1 GiB additional WAL headroom could approach the
-6 GiB budget, so the VM diagnostic must record the split and peak headroom
-before any pass claim.
+as the leading hypothesis only; the first T169 diagnostic below measured the
+2GB WAL tuning's checkpoint reduction and storage peak, while exact
+data-vs-`pg_wal` split, query plan (`EXPLAIN (ANALYZE, BUFFERS)` on the
+existing primary-key paths), wait events and the second 3328m-cap run remain
+**pending T169/T164 VM diagnostic**. The old 5.02 GiB peak plus additional WAL
+headroom could approach the 6 GiB budget, so the second diagnostic must record
+the split and peak headroom before any pass claim.
+
+**T169 first VM diagnostic result (non-official `stage2-50k --rounds 1` on
+commit `e54f085`, contract-v1.5.3, 2026-12-20):** host evidence
+`/data/sshca-loadtest/evidence/t169-vm-diag-stage2-50k-20261220T113944Z`
+(VM `/home/wyz/trial/evidence/t169-diag-stage2-50k-20261220T113944Z`; hashes
+verified against its `SHA256SUMS`: `report.json` SHA-256
+`8a97188c4dc1f2322f618267811e47a20ad8ff87be68bb2d51da93ace4c8d71b`,
+`summary.txt` `85a3e11ca049550e5bfaea65ab291b6112355765325530ea9de1f41c66255f62`,
+`logs/postgres.log` `5ca72baf921e8f70552d1cd14d5ad39dbf63e043a0bdb261be133178cec78e1b`,
+`storage-environment.json` `3c0ccb5c506ea6a00ebe757a984329d2a529d822b94dc3390138a9793133bddb`,
+`round-1/report.json` `2dc40b84bbdcb0c278c9b4d1c5bd3045b752c3bdde1141c8d5ed2264a5ff0b02`,
+`round-1/archive.json` `af1355bff6364854ecc3b9be1071dc9f624e8d4522bde429826613c0748418ae`).
+All non-RSS assertions passed: 299,997/299,997 legal requests, success
+1.000000, 0 failed/5xx, 999.99 req/s; interactive p50/p95/p99
+3.83/14.76/24.82 ms; audit p95/p99 55.32/78.56 ms; audit 1,800,000 sent =
+accepted unique with 0 duplicates/rejected/errors, 5,000 events/s,
+`export_verified=true` (7,201 files); ETag 304/200 82,800/82,800 and
+49,200/49,200 violations=0; cleanup PASS; storage Postgres data+WAL
+6,104,800,469 B ≤6,442,450,944 B, temp 9,256,026 B ≤1 GiB, local total
+6,114,056,495 B ≤7,516,192,768 B, free 69,891,174,400 B ≥2 GiB; 5 WAL
+checkpoints (~1.097 GB distance each, write 75–222 s) versus the old 1 GB/
+33-checkpoint trial; zero audit timeouts/loss. **The only finding was
+`RESOURCE_BUDGET`:** Postgres measurement-window peak cgroup v2
+`memory.current` 3,758,264,320 B vs budget 3,758,096,384 B (+167,936 B /
+~164 KiB), although container `memory.max` from `--memory=3584m` was exactly
+3,758,096,384 B. Cgroup v2 `memory.current` can include reclaimable page cache/
+accounting slack above `memory.max`; capping the container exactly at the
+contract budget therefore produces a boundary overrun (same class as T164's
+3 GiB +4,096 B). Follow-up change: lower the container cap to `--memory=3328m
+--memory-swap=3328m` (3.25 GiB, 3328 MiB = 3,489,660,928 B, 256 MiB below the
+unchanged 3.5 GiB contract budget, no-swap preserved) while the profile
+`PostgresRSSBytes` budget stays 3,758,096,384 B and thresholds/load/durability
+are unchanged. This diagnostic is **not** official staged acceptance; T164's
+official S0→S1→S2 3-round rerun remains required and S2 is not claimed passed.
+A second VM diagnostic after the 3328m cap change — with fresh data-vs-`pg_wal`
+split and `EXPLAIN (ANALYZE, BUFFERS)` query-plan evidence — remains pending.
 
 **T169 local verification (logs under `/tmp/opencode/T169-logs/`, not
 committed):** fail-before on clean base `a91f970`/`contract-v1.5.3` with the
@@ -1663,12 +1710,20 @@ timeouts, completed checkpoints overlapped), `pass-after-race-loadtest-count5.lo
 (`-race -count=5 ./internal/loadtest/...` PASS),
 `pass-after-scripts-syntax-python.log` (`bash -n`, `py_compile`, 10 storage
 tests + 7 script tests PASS) and `pass-after-contract-pin.log`
-(`contract-v1.5.3` PASS). No thresholds/load params/durability weakened.
+(`contract-v1.5.3` PASS). The 3328m cap follow-up verification logs are
+`t169-cap3328-script-tests.log`, `t169-cap3328-agent-test-loadtest.log` and
+`t169-cap3328-contract-pin.log` under the same logs directory. No thresholds/
+load params/durability weakened.
 
 **Status:** T164's official S0→S1→S2 (3-round) rerun remains the sole
-acceptance gate and S2 is not claimed fixed/passed here. T169 provides the
-aligned harness, path/storage metadata, script/regression tests and diagnosis
-record for that rerun; if the VM diagnostic still shows timeout/loss or
+acceptance gate and S2 is not claimed fixed/passed here. The first T169
+non-official single-round VM diagnostic passed latency/throughput/audit/ETag/
+storage/cleanup with storage within 6/7 GiB and no audit timeout/loss, failing
+only the Postgres RSS boundary from a 3.5 GiB cgroup cap; T169 lowered the
+container cap to 3.25 GiB (3328m) under the unchanged 3.5 GiB budget. T169
+provides the aligned harness, path/storage metadata, script/regression tests
+and diagnosis record; the second 3328m diagnostic (including data-vs-`pg_wal`
+split/query plan) remains pending, and if it still shows timeout/loss or
 storage >6 GiB, record an explicit blocker rather than relaxing thresholds or
 durability.
 

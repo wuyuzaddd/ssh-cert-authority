@@ -538,8 +538,11 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   staged/full PG data+WAL ≤6 GiB, temp ≤1 GiB, local peak ≤7 GiB, free ≥2 GiB,
   CI ≤2 GiB/≤0.5 GiB and smoke ≤0.5 GiB unchanged; `resources.go` reference
   environment 16 vCPU/16384 MiB/no swap; `scripts/loadtest.sh` Postgres
-  `--memory=3584m --memory-swap=3584m` (4-CPU quota/cpuset kept), staged
-  `max_wal_size=2GB`/`min_wal_size=256MB` (smoke/CI unchanged) with durability
+  `--memory=3328m --memory-swap=3328m` (3.25 GiB cap = 256 MiB margin below
+  unchanged 3.5 GiB budget; 4-CPU quota/cpuset kept; first VM diagnostic with
+  3584m measured cgroup memory.current 3,758,264,320 B > 3,758,096,384 B by
+  167,936 B), staged `max_wal_size=2GB`/`min_wal_size=256MB` (smoke/CI
+  unchanged) with durability
   flags explicit. New `scripts/loadtest_storage.py` validates local paths
   before directory creation (ext2/ext3/ext4 + zfs allowed incl. VM
   `SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial` and existing writable legacy `/data`; `/var/tmp`,
@@ -562,10 +565,18 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   updated to active v1.5.3 budgets/path rules with historical T160/T166 labels
   preserved. T164 VM trial S2 static log analysis recorded (33 WAL checkpoints
   ~41 s apart ~540 MB distance; round-3 timeout at 08:44:49 inside checkpoint
-  08:44:34–08:45:09 write=34.830s; storage/RSS peaks) but **VM diagnostic for
-  data-vs-pg_wal split, EXPLAIN/query plan and 2GB-tune R3 outcome/6 GiB
-  headroom remains pending T164/T169 VM**; no S2/S3/S4 fixed/pass claim and
-  T164 official 3-round rerun remains acceptance. Fail-before/pass-after and
+  08:44:34–08:45:09 write=34.830s; storage/RSS peaks). First T169 VM diagnostic
+  (`stage2-50k --rounds 1` on `e54f085`, host evidence
+  `/data/sshca-loadtest/evidence/t169-vm-diag-stage2-50k-20261220T113944Z`,
+  hashes verified) passed latency/throughput/audit zero-loss/export 7,201
+  files/ETag/cleanup/storage 6,104,800,469 B PG + 6,114,056,495 B total/5 WAL
+  checkpoints (~1.097 GB, 75–222 s write) with 0 audit timeout/loss, failing
+  **only** Postgres cgroup memory.current boundary (3,758,264,320 B vs
+  3,758,096,384 B, +167,936 B). Container cap lowered to 3328m/3328m (3.25 GiB)
+  under unchanged 3.5 GiB budget; **second VM diagnostic with fresh
+  data-vs-pg_wal split/query plan/EXPLAIN and 3328m R3/headroom outcome remains
+  pending T164/T169 VM**; no S2/S3/S4 fixed/pass claim and T164 official
+  3-round rerun remains acceptance. Fail-before/pass-after and
   full/race/pin verification logs recorded in T169 handoff. Local verification
   PASS: fresh full `scripts/agent-test.sh -count=1 ./...` with
   `SSHCA_TEST_DATABASE_URL` (all packages, zero cached, 10 storage + 7 script

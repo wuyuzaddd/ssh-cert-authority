@@ -167,11 +167,16 @@ PG_TUNE=(
   # bursts from silently competing with the measurement window.
   -c autovacuum=off
 )
-# Keep the reference container limits (4 CPU / 3.5 GiB RSS / no swap) while
-# using tuned checkpoint/WAL settings. Shared buffers and WAL sizing stay
-# within each profile's contract storage budget (smoke <=0.5GiB, CI 50k
-# <=2GiB, staged S0-S4/full local <=6GiB); max_wal_size is bounded by the
-# budget rather than the production 8GiB value.
+# Keep the reference CPU/no-swap limits (4 CPU / no swap) while capping the
+# Postgres container at 3.25 GiB (3328m = 3,489,660,928 B) inside the unchanged
+# contract 3.5 GiB RSS budget (3,758,096,384 B): the first T169 VM diagnostic
+# run with a 3584m cap measured cgroup v2 memory.current 3,758,264,320 B >
+# 3,758,096,384 B budget by 167,936 B due reclaimable cache/accounting slack
+# despite memory.max exactly 3.5 GiB. The 256 MiB margin keeps measured peaks
+# comfortably under the 3.5 GiB budget.
+# Shared buffers and WAL sizing stay within each profile's contract storage
+# budget (smoke <=0.5GiB, CI 50k <=2GiB, staged S0-S4/full local <=6GiB);
+# max_wal_size is bounded by the budget rather than the production 8GiB value.
 case "$PROFILE" in
   smoke)
     PG_TUNE+=(-c shared_buffers=512MB -c effective_cache_size=2GB -c wal_buffers=16MB \
@@ -430,10 +435,10 @@ if [ "${#MOCK_PREFIX[@]}" -gt 0 ]; then
   log "mock services share CPU affinity (${MOCK_PREFIX[*]}), GOMEMLIMIT=${MOCK_GOMEMLIMIT} each (combined 384MiB soft limit; sampler cap 512MiB)"
 fi
 
-log "starting local Postgres (data=$WORK/postgres-data, port=$PG_PORT, memory=3584m no-swap, cpus=4)"
+log "starting local Postgres (data=$WORK/postgres-data, port=$PG_PORT, memory=3328m/3.25GiB no-swap, cpus=4)"
 docker run -d --name "$PG_NAME" \
   --publish "127.0.0.1:${PG_PORT}:5432" \
-  --memory=3584m --memory-swap=3584m "${PG_CPU_ARGS[@]}" \
+  --memory=3328m --memory-swap=3328m "${PG_CPU_ARGS[@]}" \
   --env-file "$WORK/pg.env" \
   --mount "type=bind,source=$WORK/postgres-data,target=/var/lib/postgresql/data" \
   postgres:16-alpine \

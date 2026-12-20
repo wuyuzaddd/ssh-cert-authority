@@ -154,8 +154,9 @@ through the same out-of-band operator path.
   performance deviation is recorded in `docs/performance-testing.md` against
   `contract-v1.5.3` `docs/performance-baseline.md` (current pin; T169 aligned
   the harness environment/budgets/paths with the T167 VM reference and
-  `contract-v1.5.3` staged budgets) and requires the baseline rerun before a
-  performance claim.
+  `contract-v1.5.3` staged budgets, using a 3.25 GiB/3328m Postgres container
+  cap under the unchanged 3.5 GiB RSS budget) and requires the baseline rerun
+  before a performance claim.
 - The configured signer-key guard (`internal/trustguard`, wired in
   `cmd/ca-service`) checks that the configured key is registered `ACTIVE`, is
   within its `not_before`/`not_after` trust window, and matches the signer
@@ -184,7 +185,9 @@ through the same out-of-band operator path.
   reports predate T151/T161, the baseline remains NOT met, and fresh staged-profile
   runs on merged code (contract-v1.5.3 pin; S0-S4 current target S2 50k where
   profiles were aligned by T160 under contract-v1.5.2 and T169 aligned
-  environment/budgets/local-path rules to contract-v1.5.3, staged acceptance
+  environment/budgets/local-path rules to contract-v1.5.3 (including the
+  3.25 GiB/3328m Postgres container cap under the 3.5 GiB budget), staged
+  acceptance
   executed by T164; S4 200k legacy stretch non-blocking) are required before
   any performance claim. T161's local same-host
   decision microbenchmark (fixed 31 ms signer, 48 decisions, 8 concurrent clients;
