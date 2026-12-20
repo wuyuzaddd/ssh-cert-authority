@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,12 +48,24 @@ type auditChainLinker struct {
 	// without issuing an empty scan over already-linked history.
 	boundedBatches bool
 	morePending    atomic.Bool
+	// forceFull makes drain passes use the full ordered pending-row fetch. It
+	// is set for startup/periodic sweeps, after any link failure, and on a hint
+	// prefix conflict so hints can never reorder around or starve older visible
+	// rows. It is cleared only after a drain completes without error.
+	forceFull atomic.Bool
 	// hintMu/hintGroups queue exact committed event IDs from normal writes so
 	// the linker fetches them by primary key instead of rescanning the partial
-	// unlinked index across already-linked history. The periodic sweep remains
-	// the recovery path for direct/unnotified/legacy rows.
+	// unlinked index across already-linked history. Groups stay whole for
+	// requeue-on-failure; every hinted fetch still verifies against the database
+	// that these rows form the complete oldest visible append_seq prefix. The
+	// periodic sweep remains the recovery path for direct/unnotified/legacy rows.
 	hintMu     sync.Mutex
 	hintGroups [][]string
+	// hintsEnabled is false for OpenWithoutBackgroundLinker handles: they never
+	// start a writer and must not accumulate unprocessed hints. Notifications on
+	// such handles are inert; waits only poll the database for linkage performed
+	// by the CA service linker/periodic sweep.
+	hintsEnabled bool
 }
 
 func newAuditChainLinker(store *Store, window time.Duration) *auditChainLinker {
@@ -64,20 +77,57 @@ func newAuditChainLinker(store *Store, window time.Duration) *auditChainLinker {
 		ctx:           ctx,
 		cancel:        cancel,
 		notifyCh:      make(chan struct{}, 1),
+		hintsEnabled:  true,
 	}
 	linker.linkBatch = func(ctx context.Context) (map[string]struct{}, error) {
 		if store == nil {
 			return map[string]struct{}{}, nil
 		}
-		ids, hintsMore := linker.takeHintIDs(auditLinkMaxRows)
-		if len(ids) > 0 {
-			linked, more, err := store.linkUnlinkedAuditBatchForIDs(ctx, ids)
-			linker.morePending.Store(hintsMore || more)
-			return linked, err
+		if linker.forceFull.Load() {
+			linked, more, _, err := store.linkUnlinkedAuditBatchStatus(ctx)
+			if err != nil {
+				return nil, err
+			}
+			linker.dropLinkedHintGroups(linked)
+			linker.morePending.Store(more)
+			return linked, nil
 		}
-		linked, more, err := store.linkUnlinkedAuditBatchStatus(ctx)
+		groups, ids, hintsMore := linker.takeHintGroups(auditLinkMaxRows)
+		if len(ids) > 0 {
+			linked, _, conflict, err := store.linkUnlinkedAuditBatchForIDs(ctx, ids)
+			if err != nil {
+				// Keep the groups for a later attempt, but do not let hints
+				// bypass whatever older rows may now be visible: force the full
+				// ordered drain on the next pass.
+				linker.requeueHintGroups(groups)
+				linker.forceFull.Store(true)
+				return nil, err
+			}
+			if conflict {
+				// Older or interleaved visible pending rows exist. Requeue the
+				// hints and route through the full ordered fetch immediately;
+				// forceFull keeps subsequent drain iterations on that path.
+				linker.requeueHintGroups(groups)
+				linker.forceFull.Store(true)
+				linked, more, _, err := store.linkUnlinkedAuditBatchStatus(ctx)
+				if err != nil {
+					return nil, err
+				}
+				linker.dropLinkedHintGroups(linked)
+				linker.morePending.Store(more)
+				return linked, nil
+			}
+			linker.dropLinkedHintGroups(linked)
+			linker.morePending.Store(hintsMore)
+			return linked, nil
+		}
+		linked, more, _, err := store.linkUnlinkedAuditBatchStatus(ctx)
+		if err != nil {
+			return nil, err
+		}
+		linker.dropLinkedHintGroups(linked)
 		linker.morePending.Store(more)
-		return linked, err
+		return linked, nil
 	}
 	linker.boundedBatches = store != nil
 	return linker
@@ -101,9 +151,17 @@ func (l *auditChainLinker) close() {
 // Notify wakes the background linker after a durable commit. It never blocks
 // the caller and never depends on the caller's request context.
 func (l *auditChainLinker) Notify() {
-	if l == nil {
+	if l == nil || !l.hintsEnabled {
 		return
 	}
+	// A plain notify has no exact IDs (for example a waiter observing direct
+	// or unnotified pending rows); force the next pass through the full ordered
+	// fetch so those rows cannot be starved by a continuous hint queue.
+	l.forceFull.Store(true)
+	l.wake()
+}
+
+func (l *auditChainLinker) wake() {
 	select {
 	case l.notifyCh <- struct{}{}:
 	default:
@@ -111,27 +169,30 @@ func (l *auditChainLinker) Notify() {
 }
 
 // NotifyIDs queues the event IDs of one committed audit-writing transaction
-// and wakes the linker. Groups stay whole so a device batch is never split.
+// and wakes the linker. Groups stay whole so a device batch is never split and
+// can be requeued intact if the link attempt fails.
 func (l *auditChainLinker) NotifyIDs(ids []string) {
-	if l == nil || len(ids) == 0 {
+	if l == nil || !l.hintsEnabled || len(ids) == 0 {
 		return
 	}
 	l.hintMu.Lock()
 	l.hintGroups = append(l.hintGroups, append([]string(nil), ids...))
 	l.hintMu.Unlock()
-	l.Notify()
+	l.wake()
 }
 
-// takeHintIDs removes whole queued transaction groups up to limit rows and
-// reports whether more hinted groups remain.
-func (l *auditChainLinker) takeHintIDs(limit int) ([]string, bool) {
+// takeHintGroups removes whole queued transaction groups up to limit rows and
+// reports the removed groups, their flattened event IDs, and whether more
+// hinted groups remain. The groups are returned so failures/prefix conflicts
+// can requeue them without losing boundaries.
+func (l *auditChainLinker) takeHintGroups(limit int) ([][]string, []string, bool) {
 	if limit <= 0 {
 		limit = auditLinkMaxRows
 	}
 	l.hintMu.Lock()
 	defer l.hintMu.Unlock()
 	if len(l.hintGroups) == 0 {
-		return nil, false
+		return nil, nil, false
 	}
 	n := 0
 	total := 0
@@ -143,12 +204,57 @@ func (l *auditChainLinker) takeHintIDs(limit int) ([]string, bool) {
 		total += add
 		n++
 	}
+	groups := make([][]string, n)
 	ids := make([]string, 0, total)
-	for _, group := range l.hintGroups[:n] {
+	for i, group := range l.hintGroups[:n] {
+		groups[i] = append([]string(nil), group...)
 		ids = append(ids, group...)
 	}
 	l.hintGroups = append([][]string(nil), l.hintGroups[n:]...)
-	return ids, len(l.hintGroups) > 0
+	return groups, ids, len(l.hintGroups) > 0
+}
+
+// requeueHintGroups restores failed/conflicting groups at the front of the
+// queue so their commit order relative to newly arrived hints is preserved.
+func (l *auditChainLinker) requeueHintGroups(groups [][]string) {
+	if l == nil || len(groups) == 0 {
+		return
+	}
+	l.hintMu.Lock()
+	defer l.hintMu.Unlock()
+	merged := make([][]string, 0, len(groups)+len(l.hintGroups))
+	for _, group := range groups {
+		merged = append(merged, append([]string(nil), group...))
+	}
+	for _, group := range l.hintGroups {
+		merged = append(merged, append([]string(nil), group...))
+	}
+	l.hintGroups = merged
+}
+
+// dropLinkedHintGroups discards queued groups whose every event has already
+// been linked (for example by a forced full sweep). Partially linked groups
+// stay whole; the next hinted fetch simply reads the still-unlinked subset.
+func (l *auditChainLinker) dropLinkedHintGroups(linked map[string]struct{}) {
+	if l == nil || len(linked) == 0 {
+		return
+	}
+	l.hintMu.Lock()
+	defer l.hintMu.Unlock()
+	kept := make([][]string, 0, len(l.hintGroups))
+	for _, group := range l.hintGroups {
+		allLinked := len(group) > 0
+		for _, id := range group {
+			if _, ok := linked[id]; !ok {
+				allLinked = false
+				break
+			}
+		}
+		if !allLinked {
+			kept = append(kept, group)
+		}
+	}
+	l.hintGroups = kept
 }
 
 func (l *auditChainLinker) run() {
@@ -159,6 +265,9 @@ func (l *auditChainLinker) run() {
 	}
 	sweep := time.NewTicker(sweepInterval)
 	defer sweep.Stop()
+	// Startup recovers any rows left unlinked by a crash in deterministic
+	// append_seq order rather than through hints.
+	l.forceFull.Store(true)
 	startup := true
 	retry := time.Duration(0)
 	for {
@@ -183,7 +292,10 @@ func (l *auditChainLinker) run() {
 				case <-sweep.C:
 					// Safety sweep recovers committed rows whose post-commit
 					// notification was missed (for example an ambiguous commit
-					// error after the server applied the transaction).
+					// error after the server applied the transaction) and
+					// prioritizes older pending rows even under continuous
+					// notifications.
+					l.forceFull.Store(true)
 				}
 			}
 		}
@@ -232,15 +344,18 @@ func (l *auditChainLinker) drain() error {
 		linked, err := l.linkBatch(ctx)
 		cancel()
 		if err != nil {
+			l.forceFull.Store(true)
 			return err
 		}
 		if len(linked) == 0 {
 			if l.boundedBatches && l.morePending.Load() {
 				continue
 			}
+			l.forceFull.Store(false)
 			return nil
 		}
 		if l.boundedBatches && !l.morePending.Load() {
+			l.forceFull.Store(false)
 			return nil
 		}
 	}
@@ -279,47 +394,59 @@ func readAuditChainHead(ctx context.Context, b *baseRepo) (int64, string, error)
 // one statement. Any concurrent linker/backfill head advance makes the
 // optimistic attempt retry from a fresh snapshot.
 func (s *Store) linkUnlinkedAuditBatch(ctx context.Context) (map[string]struct{}, error) {
-	linked, _, err := s.linkUnlinkedAuditBatchStatus(ctx)
+	linked, _, _, err := s.linkUnlinkedAuditBatchStatus(ctx)
 	return linked, err
 }
 
+// auditLinkFetchResult is the result of one pending-row fetch inside the link
+// transaction. hintConflict means hinted rows are not the complete oldest
+// visible append_seq prefix and the caller must use the full ordered fetch.
+type auditLinkFetchResult struct {
+	pending      []pendingAuditLink
+	more         bool
+	hintConflict bool
+}
+
+type auditLinkFetcher func(context.Context, *baseRepo, bool) (auditLinkFetchResult, error)
+
 // linkUnlinkedAuditBatchStatus links one bounded batch from the periodic
 // sweep/full fetch and reports whether more pending rows remain.
-func (s *Store) linkUnlinkedAuditBatchStatus(ctx context.Context) (map[string]struct{}, bool, error) {
+func (s *Store) linkUnlinkedAuditBatchStatus(ctx context.Context) (map[string]struct{}, bool, bool, error) {
 	return s.linkUnlinkedAuditBatchWithFetcher(ctx,
-		func(ctx context.Context, b *baseRepo, hasSchema0026 bool) ([]pendingAuditLink, bool, error) {
+		func(ctx context.Context, b *baseRepo, hasSchema0026 bool) (auditLinkFetchResult, error) {
 			return fetchUnlinkedAuditRows(ctx, b, auditLinkMaxRows, hasSchema0026)
 		})
 }
 
 // linkUnlinkedAuditBatchForIDs links the exact committed outbox rows notified
-// by normal writes, avoiding a partial-index scan over linked history while
-// preserving append_seq ordering and whole-batch atomicity.
-func (s *Store) linkUnlinkedAuditBatchForIDs(ctx context.Context, eventIDs []string) (map[string]struct{}, bool, error) {
+// by normal writes, avoiding a partial-index scan over linked history. The
+// fetch verifies that the hinted rows are the complete oldest visible
+// append_seq prefix; otherwise it reports hintConflict without writing.
+func (s *Store) linkUnlinkedAuditBatchForIDs(ctx context.Context, eventIDs []string) (map[string]struct{}, bool, bool, error) {
 	if len(eventIDs) == 0 {
-		return map[string]struct{}{}, false, nil
+		return map[string]struct{}{}, false, false, nil
 	}
 	return s.linkUnlinkedAuditBatchWithFetcher(ctx,
-		func(ctx context.Context, b *baseRepo, hasSchema0026 bool) ([]pendingAuditLink, bool, error) {
+		func(ctx context.Context, b *baseRepo, hasSchema0026 bool) (auditLinkFetchResult, error) {
 			return fetchUnlinkedAuditRowsByIDs(ctx, b, eventIDs, hasSchema0026)
 		})
 }
 
 func (s *Store) linkUnlinkedAuditBatchWithFetcher(ctx context.Context,
-	fetch func(context.Context, *baseRepo, bool) ([]pendingAuditLink, bool, error),
-) (map[string]struct{}, bool, error) {
+	fetch auditLinkFetcher,
+) (map[string]struct{}, bool, bool, error) {
 	hasAppendSeq, err := s.auditAppendSeqColumn(ctx)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if !hasAppendSeq {
-		return map[string]struct{}{}, false, nil
+		return map[string]struct{}{}, false, false, nil
 	}
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
 		tx, err := s.pool.Begin(ctx)
 		if err != nil {
-			return nil, false, wrapStorageError(err)
+			return nil, false, false, wrapStorageError(err)
 		}
 		// The link commit stays fully synchronous: never weaken
 		// synchronous_commit/fsync/full_page_writes here. If a crash happens
@@ -330,24 +457,29 @@ func (s *Store) linkUnlinkedAuditBatchWithFetcher(ctx context.Context,
 		hasSchema0026, err := b.auditSchemaHas0026(ctx)
 		if err != nil {
 			_ = tx.Rollback(ctx)
-			return nil, false, err
+			return nil, false, false, err
 		}
 		// Fetch and project pending rows, read the expected head and compute
 		// hashes before taking the chain-head row lock. The lock is then held
 		// only for the head verification, row/head UPDATE and commit.
-		pending, more, err := fetch(ctx, b, hasSchema0026)
+		fetched, err := fetch(ctx, b, hasSchema0026)
 		if err != nil {
 			_ = tx.Rollback(ctx)
-			return nil, false, err
+			return nil, false, false, err
 		}
+		if fetched.hintConflict {
+			_ = tx.Rollback(ctx)
+			return map[string]struct{}{}, false, true, nil
+		}
+		pending, more := fetched.pending, fetched.more
 		if len(pending) == 0 {
 			_ = tx.Rollback(ctx)
-			return map[string]struct{}{}, false, nil
+			return map[string]struct{}{}, false, false, nil
 		}
 		headSeq, headHash, err := readAuditChainHead(ctx, b)
 		if err != nil {
 			_ = tx.Rollback(ctx)
-			return nil, false, err
+			return nil, false, false, err
 		}
 		lastSeq, lastHash := headSeq, headHash
 		ids := make([]string, len(pending))
@@ -359,7 +491,7 @@ func (s *Store) linkUnlinkedAuditBatchWithFetcher(ctx context.Context,
 			recordHash, err := pending[i].prepared.RecordHash(lastHash)
 			if err != nil {
 				_ = tx.Rollback(ctx)
-				return nil, false, err
+				return nil, false, false, err
 			}
 			lastSeq++
 			ids[i] = pending[i].eventID
@@ -373,7 +505,7 @@ func (s *Store) linkUnlinkedAuditBatchWithFetcher(ctx context.Context,
 		lockedSeq, lockedHash, err := b.lockAuditChainHead(ctx)
 		if err != nil {
 			_ = tx.Rollback(ctx)
-			return nil, false, err
+			return nil, false, false, err
 		}
 		if lockedSeq != headSeq || lockedHash != headHash {
 			// Another linker/backfill process advanced the head between our
@@ -423,7 +555,7 @@ func (s *Store) linkUnlinkedAuditBatchWithFetcher(ctx context.Context,
 			ids, seqs, prevs, hashes, lastSeq, lastHash)
 		if err != nil {
 			_ = tx.Rollback(ctx)
-			return nil, false, fmt.Errorf("link audit events: %w", err)
+			return nil, false, false, fmt.Errorf("link audit events: %w", err)
 		}
 		for resultRows.Next() {
 			var (
@@ -434,14 +566,14 @@ func (s *Store) linkUnlinkedAuditBatchWithFetcher(ctx context.Context,
 				&st.attempts, &st.nextAttemptAt, &st.lastError, &headCount); err != nil {
 				resultRows.Close()
 				_ = tx.Rollback(ctx)
-				return nil, false, fmt.Errorf("scan linked audit export state: %w", err)
+				return nil, false, false, fmt.Errorf("scan linked audit export state: %w", err)
 			}
 			linkedStates[eventID] = st
 		}
 		if err := resultRows.Err(); err != nil {
 			resultRows.Close()
 			_ = tx.Rollback(ctx)
-			return nil, false, fmt.Errorf("link audit events: %w", err)
+			return nil, false, false, fmt.Errorf("link audit events: %w", err)
 		}
 		resultRows.Close()
 		updatedCount := int64(len(linkedStates))
@@ -459,7 +591,7 @@ func (s *Store) linkUnlinkedAuditBatchWithFetcher(ctx context.Context,
 				st, ok := linkedStates[pending[i].eventID]
 				if !ok {
 					_ = tx.Rollback(ctx)
-					return nil, false, fmt.Errorf("link audit events: missing post-update state for %s", pending[i].eventID)
+					return nil, false, false, fmt.Errorf("link audit events: missing post-update state for %s", pending[i].eventID)
 				}
 				linkedRows[i] = linkedAuditExportRow{
 					Seq: seqs[i], BatchID: pending[i].batchID, State: st.outboxState,
@@ -469,18 +601,18 @@ func (s *Store) linkUnlinkedAuditBatchWithFetcher(ctx context.Context,
 			}
 			if err := recordAuditExportRangesTx(ctx, b, linkedRows); err != nil {
 				_ = tx.Rollback(ctx)
-				return nil, false, err
+				return nil, false, false, err
 			}
 		}
 		if err := tx.Commit(ctx); err != nil {
-			return nil, false, wrapStorageError(err)
+			return nil, false, false, wrapStorageError(err)
 		}
-		return linked, more, nil
+		return linked, more, false, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("link audit events: retry attempts exhausted")
 	}
-	return nil, false, lastErr
+	return nil, false, false, lastErr
 }
 
 type pendingAuditLink struct {
@@ -524,15 +656,17 @@ func pendingAuditLinkFetchQuery(hasSchema0026 bool) string {
 		LIMIT $1`
 }
 
-// pendingAuditLinkFetchByIDsQuery fetches only the committed event IDs
-// notified by normal writes (primary key lookup), still in deterministic
-// append_seq order.
+// pendingAuditLinkFetchByIDsQuery fetches notified committed event IDs. It
+// deliberately omits the chain_seq predicate and orders by event_id so the
+// planner uses the primary-key index rather than scanning dead entries in the
+// partial unlinked index across linked history; the caller filters
+// chain_seq=0 in Go and checks the deterministic append_seq prefix in SQL.
 func pendingAuditLinkFetchByIDsQuery(hasSchema0026 bool) string {
 	return `
-		SELECT ` + pendingAuditLinkSelectColumns(hasSchema0026) + `
+		SELECT ` + pendingAuditLinkSelectColumns(hasSchema0026) + `, chain_seq
 		FROM audit_events
-		WHERE chain_seq = 0 AND event_id = ANY($1::uuid[])
-		ORDER BY append_seq, append_pos, event_id
+		WHERE event_id = ANY($1::uuid[])
+		ORDER BY event_id
 		LIMIT $2`
 }
 
@@ -624,44 +758,149 @@ func scanPendingAuditLinks(rows pgx.Rows, hasSchema0026 bool, limit int) ([]pend
 // fetchUnlinkedAuditRows reads and prepares unlinked outbox rows in chain
 // insertion order for the periodic sweep/optimistic linker path. It returns
 // whether more pending rows remained beyond the bounded batch.
-func fetchUnlinkedAuditRows(ctx context.Context, b *baseRepo, limit int, hasSchema0026 bool) ([]pendingAuditLink, bool, error) {
+func fetchUnlinkedAuditRows(ctx context.Context, b *baseRepo, limit int, hasSchema0026 bool) (auditLinkFetchResult, error) {
 	if limit <= 0 {
 		limit = auditLinkMaxRows
 	}
 	rows, err := b.q.Query(ctx, pendingAuditLinkFetchQuery(hasSchema0026), limit+1)
 	if err != nil {
-		return nil, false, fmt.Errorf("read unlinked audit events: %w", err)
+		return auditLinkFetchResult{}, fmt.Errorf("read unlinked audit events: %w", err)
 	}
 	defer rows.Close()
 	pending, err := scanPendingAuditLinks(rows, hasSchema0026, limit+1)
 	if err != nil {
-		return nil, false, err
+		return auditLinkFetchResult{}, err
 	}
 	more := len(pending) > limit
 	trimmed, err := trimPendingAuditLinkGroup(pending, limit)
 	if err != nil {
-		return nil, false, err
+		return auditLinkFetchResult{}, err
 	}
-	return trimmed, more, nil
+	return auditLinkFetchResult{pending: trimmed, more: more}, nil
 }
 
-// fetchUnlinkedAuditRowsByIDs reads notified committed rows by primary key.
-// The caller queues whole transaction groups and limits the total, so no
-// group is ever split here.
-func fetchUnlinkedAuditRowsByIDs(ctx context.Context, b *baseRepo, eventIDs []string, hasSchema0026 bool) ([]pendingAuditLink, bool, error) {
+// scanNotifiedPendingAuditLinks scans the primary-key hinted query (which
+// includes chain_seq as its last column), skips rows already linked, and
+// prepares the remaining pending rows.
+func scanNotifiedPendingAuditLinks(rows pgx.Rows, hasSchema0026 bool, limit int) ([]pendingAuditLink, error) {
+	pending := make([]pendingAuditLink, 0, limit)
+	for rows.Next() {
+		var (
+			event         audit.Event
+			payload       []byte
+			batchID       *string
+			publishedAt   *time.Time
+			nextAttemptAt *time.Time
+			attempts      int32
+			lastError     string
+			appendSeq     int64
+			appendPos     int32
+			chainSeq      int64
+		)
+		if hasSchema0026 {
+			var (
+				payloadCompact  []byte
+				payloadEncoding int16
+			)
+			if err := rows.Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
+				&event.EventTime, &event.RecordedAt, &payload, &payloadCompact, &payloadEncoding,
+				&batchID, &event.Source, &event.ProjectionVersion,
+				&event.OutboxState, &publishedAt, &attempts, &nextAttemptAt, &lastError,
+				&appendSeq, &appendPos, &chainSeq); err != nil {
+				return nil, fmt.Errorf("scan notified audit event: %w", err)
+			}
+			decoded, err := decodeCompactPayload(payloadEncoding, payloadCompact, payload)
+			if err != nil {
+				return nil, err
+			}
+			event.Payload = decoded
+		} else {
+			if err := rows.Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
+				&event.EventTime, &event.RecordedAt, &event.Payload, &batchID, &event.Source,
+				&event.ProjectionVersion, &event.OutboxState, &publishedAt, &attempts,
+				&nextAttemptAt, &lastError, &appendSeq, &appendPos, &chainSeq); err != nil {
+				return nil, fmt.Errorf("scan notified audit event: %w", err)
+			}
+		}
+		if chainSeq != 0 {
+			continue
+		}
+		if batchID != nil {
+			event.BatchID = *batchID
+		}
+		prepared, err := audit.PrepareEventPreferred(event)
+		if err != nil {
+			return nil, err
+		}
+		event.PublishedAt = publishedAt
+		event.WORMAttempts = int(attempts)
+		event.NextAttemptAt = nextAttemptAt
+		event.LastError = lastError
+		pending = append(pending, pendingAuditLink{
+			eventID: event.EventID, batchID: event.BatchID, state: event.OutboxState,
+			publishedAt: publishedAt, attempts: attempts, nextAttemptAt: nextAttemptAt,
+			lastError: lastError, appendSeq: appendSeq, appendPos: appendPos, prepared: prepared,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read notified audit events: %w", err)
+	}
+	return pending, nil
+}
+
+// fetchUnlinkedAuditRowsByIDs reads notified committed rows by primary key and
+// verifies that they are the complete oldest visible append_seq prefix before
+// returning them in deterministic (append_seq, append_pos, event_id) order.
+// This prevents hinted notification order/late notifications from linking a
+// newer event before any older visible pending row.
+func fetchUnlinkedAuditRowsByIDs(ctx context.Context, b *baseRepo, eventIDs []string, hasSchema0026 bool) (auditLinkFetchResult, error) {
 	if len(eventIDs) == 0 {
-		return nil, false, nil
+		return auditLinkFetchResult{}, nil
 	}
 	rows, err := b.q.Query(ctx, pendingAuditLinkFetchByIDsQuery(hasSchema0026), eventIDs, len(eventIDs))
 	if err != nil {
-		return nil, false, fmt.Errorf("read notified unlinked audit events: %w", err)
+		return auditLinkFetchResult{}, fmt.Errorf("read notified unlinked audit events: %w", err)
 	}
 	defer rows.Close()
-	pending, err := scanPendingAuditLinks(rows, hasSchema0026, len(eventIDs))
+	pending, err := scanNotifiedPendingAuditLinks(rows, hasSchema0026, len(eventIDs))
 	if err != nil {
-		return nil, false, err
+		return auditLinkFetchResult{}, err
 	}
-	return pending, false, nil
+	if len(pending) == 0 {
+		return auditLinkFetchResult{}, nil
+	}
+	sort.Slice(pending, func(i, j int) bool {
+		if pending[i].appendSeq != pending[j].appendSeq {
+			return pending[i].appendSeq < pending[j].appendSeq
+		}
+		if pending[i].appendPos != pending[j].appendPos {
+			return pending[i].appendPos < pending[j].appendPos
+		}
+		return pending[i].eventID < pending[j].eventID
+	})
+	// Hints are safe only when they cover every visible pending row whose
+	// append_seq is at or below the newest hinted row (including the whole
+	// append_seq group of the newest row). Otherwise an older or interleaved
+	// row is waiting and the caller must use the full ordered fetch.
+	pendingIDs := make([]string, len(pending))
+	for i := range pending {
+		pendingIDs[i] = pending[i].eventID
+	}
+	maxSeq := pending[len(pending)-1].appendSeq
+	var conflict bool
+	if err := b.q.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM audit_events
+			WHERE chain_seq = 0
+			  AND append_seq <= $1
+			  AND event_id <> ALL($2::uuid[])
+		)`, maxSeq, pendingIDs).Scan(&conflict); err != nil {
+		return auditLinkFetchResult{}, fmt.Errorf("check older unlinked audit rows: %w", err)
+	}
+	if conflict {
+		return auditLinkFetchResult{hintConflict: true}, nil
+	}
+	return auditLinkFetchResult{pending: pending}, nil
 }
 
 // linkUnlinkedRowsTx links up to limit pending outbox rows in insertion order

@@ -356,8 +356,8 @@ func preparedFromParts(projected map[string]any, preimage []byte) *PreparedEvent
 // the stored payload already matches that exact 22-key shape and its envelope
 // values agree with the row columns. It produces exactly the PreparedEvent
 // PrepareEvent would (same projection and hash preimages) and otherwise falls
-// back to the generic projector. Used by the background linker/backfill hot
-// path for device audit batches.
+// back to the generic projector. Used by the background linker's pending-row
+// scan; backfill still calls PrepareEvent.
 func PrepareEventPreferred(event Event) (*PreparedEvent, error) {
 	version, err := NormalizeProjectionVersion(event.ProjectionVersion)
 	if err != nil {

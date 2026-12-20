@@ -21,9 +21,11 @@ func OpenStore(ctx context.Context, dsn string) (*postgres.Store, error) {
 }
 
 // OpenHarnessStore opens the external load-harness database handle without a
-// local background audit-chain linker. The CA service owns the single chain
-// writer; the harness only seeds/verifies/cleans up, and a competing harness
-// linker would duplicate link attempts, retries and WAL under measurement.
+// local background audit-chain linker or hint queue. The CA service owns the
+// single chain writer; the harness only seeds/verifies/cleans up, and its
+// chain waits/exports only poll for linkage by the CA linker/periodic sweep.
+// A competing harness linker would duplicate link attempts, retries and WAL
+// under measurement.
 func OpenHarnessStore(ctx context.Context, dsn string) (*postgres.Store, error) {
 	return openStore(ctx, dsn, false)
 }

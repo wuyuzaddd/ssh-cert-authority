@@ -236,9 +236,10 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 
 // OpenWithoutBackgroundLinker connects to Postgres with the default pool for
 // client/load-harness processes that only seed, verify or clean up data. It
-// keeps the linker object so chain waiters can still notify/poll an external
-// CA service's single writer, but this process does not start a competing
-// writer against the measured CA database.
+// does not start a background audit-chain writer and does not queue linker
+// hints: notifications from this handle are inert. Chain waiters (for example
+// WORM export) only poll the database, relying on the CA service's linker and
+// periodic sweep in another process to link pending rows.
 func OpenWithoutBackgroundLinker(ctx context.Context, dsn string) (*Store, error) {
 	return openStore(ctx, dsn, 64, false)
 }
@@ -268,6 +269,11 @@ func openStore(ctx context.Context, dsn string, maxConns int, startLinker bool) 
 	}
 	store := &Store{pool: pool, baseRepo: &baseRepo{q: unavailableQuerier{q: pool}}}
 	store.linker = newAuditChainLinker(store, defaultAuditLinkWindow)
+	if !startLinker {
+		// Waiters on this handle only poll; hints/notifications are inert so an
+		// unstarted linker cannot accumulate an unprocessed hint queue.
+		store.linker.hintsEnabled = false
+	}
 	store.baseRepo.linker = store.linker
 	if startLinker {
 		store.linker.start()

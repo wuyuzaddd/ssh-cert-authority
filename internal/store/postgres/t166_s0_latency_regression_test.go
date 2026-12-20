@@ -1,11 +1,15 @@
 package postgres
 
 import (
+	"bytes"
 	"compress/flate"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,11 +175,241 @@ func TestIntegrationT166LinkerKeepsBatchContiguousAcrossFetchLimitAndLateCommit(
 var atT166 = time.Date(2026, 12, 20, 1, 5, 0, 0, time.UTC)
 
 // T166 performance regression: compact payload/response/batch encoding is on
-// the audit ingest and request hot path. It must use the fast DEFLATE level
-// (same encoding 1 compatibility, bounded CPU) rather than DefaultCompression.
-func TestT166CompactEncodingUsesFastFlateLevel(t *testing.T) {
-	if compactFlateLevel != flate.BestSpeed {
-		t.Fatalf("compactFlateLevel = %d, want flate.BestSpeed (%d)", compactFlateLevel, flate.BestSpeed)
+// the audit ingest and request hot path. It must produce the fast DEFLATE
+// BestSpeed stream (same encoding 1 compatibility) rather than
+// DefaultCompression, while continuing to decode DefaultCompression streams
+// written by pre-T166 nodes/backfill fixtures.
+func TestT166CompactEncodingMatchesBestSpeedAndReadsDefaultStreams(t *testing.T) {
+	raw := []byte(`{"SchemaVersion":"1.0","EventType":"REQUEST_RECEIVED",` +
+		`"Payload":"` + strings.Repeat("audit-payload-compression-", 80) + `"}`)
+	compact, encoding, err := encodeCompactPayload(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if encoding != compactEncodingFlate {
+		t.Fatalf("encoding = %d, want compact DEFLATE %d", encoding, compactEncodingFlate)
+	}
+	var want bytes.Buffer
+	writer, err := flate.NewWriter(&want, flate.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(compact, want.Bytes()) {
+		t.Fatalf("compact payload bytes (%d) are not the BestSpeed DEFLATE stream (%d); got prefix %x want prefix %x",
+			len(compact), want.Len(), compact[:min(16, len(compact))], want.Bytes()[:min(16, want.Len())])
+	}
+	// Independent standard-library reader must accept the stored stream.
+	reader := flate.NewReader(bytes.NewReader(compact))
+	independent, err := io.ReadAll(reader)
+	if closeErr := reader.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		t.Fatalf("independent flate decode: %v", err)
+	}
+	if !bytes.Equal(independent, raw) {
+		t.Fatal("independent flate decode mismatch")
+	}
+	// Store decoder must accept both the new BestSpeed stream and a legacy
+	// DefaultCompression stream written before T166.
+	decoded, err := decodeCompactPayload(encoding, compact, nil)
+	if err != nil {
+		t.Fatalf("decode BestSpeed stream: %v", err)
+	}
+	if !bytes.Equal(decoded, raw) {
+		t.Fatal("decodeCompactPayload BestSpeed mismatch")
+	}
+	var legacy bytes.Buffer
+	legacyWriter, err := flate.NewWriter(&legacy, flate.DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyWriter.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(compact, legacy.Bytes()) {
+		t.Fatal("BestSpeed stream unexpectedly equals DefaultCompression stream")
+	}
+	legacyDecoded, err := decodeCompactPayload(compactEncodingFlate, legacy.Bytes(), nil)
+	if err != nil {
+		t.Fatalf("decode legacy DefaultCompression stream: %v", err)
+	}
+	if !bytes.Equal(legacyDecoded, raw) {
+		t.Fatal("decodeCompactPayload legacy mismatch")
+	}
+}
+
+func TestT166CompactDeterministicEncodingAndFallbacks(t *testing.T) {
+	emptyCompact, emptyEncoding, err := encodeCompactValue(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyEncoding != compactEncodingRaw || emptyCompact == nil || len(emptyCompact) != 0 {
+		t.Fatalf("empty encode = %x/%d, want non-nil empty raw", emptyCompact, emptyEncoding)
+	}
+	small := []byte("tiny")
+	rawCompact, rawEncoding, err := encodeCompactValue(small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rawEncoding != compactEncodingRaw || !bytes.Equal(rawCompact, small) {
+		t.Fatalf("small encode = %q/%d, want raw %q", rawCompact, rawEncoding, small)
+	}
+	raw := []byte(`{"EventType":"REQUEST_RECEIVED","Field":"` + strings.Repeat("abcdef0123456789", 64) + `"}`)
+	wantCompact, wantEncoding, err := encodeCompactPayload(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantEncoding != compactEncodingFlate {
+		t.Fatalf("representative encoding = %d, want flate", wantEncoding)
+	}
+	for i := 0; i < 20; i++ {
+		compact, encoding, err := encodeCompactPayload(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if encoding != wantEncoding || !bytes.Equal(compact, wantCompact) {
+			t.Fatalf("iteration %d changed deterministic encoding: %d/%x vs %d/%x", i, encoding, compact, wantEncoding, wantCompact)
+		}
+	}
+}
+
+func BenchmarkT166CompactPayloadEncode(b *testing.B) {
+	raw := []byte(`{"Subject_UUID":"22222222-2222-4222-8222-222222222222",` +
+		`"Subject_Account":"alice@example.com","Subject_Type":"HUMAN",` +
+		`"ConnectionMode":"DIRECT","Initiator_UUID":"c0000000-0000-4000-8000-000000000001",` +
+		`"Initiator_Hostname":"cli-alice","Initiator_IP":"10.0.0.10",` +
+		`"Target_UUID":"80000000-0000-4000-8000-000000000001",` +
+		`"Target_Hostname":"prod-db","Target_IP":"10.0.0.20",` +
+		`"App_Context":"ssh","App_Context_Source":"DECLARED",` +
+		`"Principals":["alice"],"TTL_Seconds":300,"Request_Origin":"CLI"}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := encodeCompactPayload(raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// T166 linker fetch regression: once linked history exists, a normal write's
+// notified linker fetch must use the primary key and touch only the pending
+// row rather than scanning the partial unlinked index / heap history.
+func TestIntegrationT166LinkerFetchSkipsLinkedHistory(t *testing.T) {
+	store := t166OpenSchemaStore(t)
+	ctx := context.Background()
+	pool := store.Pool()
+	// 1,500 linked history rows with a realistic payload, then one pending row
+	// carrying the hinted ID under test.
+	t166SeedPendingRows(t, pool, "a166", 1, false, 1500, nil)
+	if _, err := pool.Exec(ctx, `
+		UPDATE audit_events SET chain_seq = append_seq,
+		       prev_record_hash = repeat('a', 64), record_hash = repeat('b', 64)
+		WHERE chain_seq = 0`); err != nil {
+		t.Fatalf("mark linked history: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE audit_chain SET last_seq = 1500, last_hash = repeat('b', 64)
+		WHERE id = 1`); err != nil {
+		t.Fatalf("advance audit_chain head for linked history: %v", err)
+	}
+	pendingID := t166EventID("b166", 1)
+	t166SeedPendingRows(t, pool, "b166", 5000, false, 1, nil)
+	if _, err := pool.Exec(ctx, `ANALYZE audit_events`); err != nil {
+		t.Fatalf("analyze audit_events: %v", err)
+	}
+
+	query := "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + pendingAuditLinkFetchByIDsQuery(true)
+	var raw []byte
+	if err := pool.QueryRow(ctx, query, []string{pendingID}, 1).Scan(&raw); err != nil {
+		t.Fatalf("explain hinted fetch: %v", err)
+	}
+	var explained []struct {
+		Plan struct {
+			NodeType         string `json:"Node Type"`
+			RelationName     string `json:"Relation Name"`
+			IndexName        string `json:"Index Name"`
+			ActualRows       int64  `json:"Actual Rows"`
+			SharedHitBlocks  int64  `json:"Shared Hit Blocks"`
+			SharedReadBlocks int64  `json:"Shared Read Blocks"`
+			Plans            []struct {
+				NodeType         string `json:"Node Type"`
+				RelationName     string `json:"Relation Name"`
+				IndexName        string `json:"Index Name"`
+				ActualRows       int64  `json:"Actual Rows"`
+				SharedHitBlocks  int64  `json:"Shared Hit Blocks"`
+				SharedReadBlocks int64  `json:"Shared Read Blocks"`
+			} `json:"Plans"`
+		} `json:"Plan"`
+	}
+	if err := json.Unmarshal(raw, &explained); err != nil {
+		t.Fatalf("parse explain JSON: %v (%s)", err, raw)
+	}
+	if len(explained) != 1 {
+		t.Fatalf("explain entries = %d, want 1", len(explained))
+	}
+	plan := explained[0].Plan
+	var blocks, rows int64
+	usesPK, usedUnlinkedIndex, seqScan := false, false, false
+	visit := func(nodeType, relation, index string, hit, read, actual int64) {
+		blocks += hit + read
+		if actual > rows {
+			rows = actual
+		}
+		if strings.Contains(index, "audit_events_pkey") {
+			usesPK = true
+		}
+		if strings.Contains(index, "audit_events_unlinked_idx") {
+			usedUnlinkedIndex = true
+		}
+		if nodeType == "Seq Scan" && relation == "audit_events" {
+			seqScan = true
+		}
+	}
+	visit(plan.NodeType, plan.RelationName, plan.IndexName, plan.SharedHitBlocks, plan.SharedReadBlocks, plan.ActualRows)
+	for _, child := range plan.Plans {
+		visit(child.NodeType, child.RelationName, child.IndexName, child.SharedHitBlocks, child.SharedReadBlocks, child.ActualRows)
+	}
+	if !usesPK || usedUnlinkedIndex || seqScan {
+		t.Fatalf("hinted fetch plan pkey=%v unlinkedIdx=%v seqScan=%v; want primary-key lookup only: %s", usesPK, usedUnlinkedIndex, seqScan, raw)
+	}
+	if rows > 1 {
+		t.Fatalf("hinted fetch returned %d rows, want <= 1", rows)
+	}
+	if blocks > 30 {
+		t.Fatalf("hinted fetch read %d shared blocks over 1,500 linked rows, want <= 30", blocks)
+	}
+	// Exercise the real hinted fetch/prefix check/link path too.
+	linked, _, conflict, err := store.linkUnlinkedAuditBatchForIDs(ctx, []string{pendingID})
+	if err != nil {
+		t.Fatalf("hinted link: %v", err)
+	}
+	if conflict {
+		t.Fatal("hinted link unexpectedly reported a prefix conflict")
+	}
+	if len(linked) != 1 {
+		t.Fatalf("hinted link linked %d rows, want 1", len(linked))
+	}
+	if _, ok := linked[pendingID]; !ok {
+		t.Fatalf("hinted link did not link %s: %v", pendingID, linked)
+	}
+	var linkedCount, pendingCount int64
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FILTER (WHERE chain_seq > 0), count(*) FILTER (WHERE chain_seq = 0)
+		FROM audit_events`).Scan(&linkedCount, &pendingCount); err != nil {
+		t.Fatal(err)
+	}
+	if linkedCount != 1501 || pendingCount != 0 {
+		t.Fatalf("post-link linked/pending = %d/%d, want 1501/0", linkedCount, pendingCount)
 	}
 }
 
@@ -223,24 +457,37 @@ func TestT166LinkerDrainStopsWhenBoundedBatchIsShort(t *testing.T) {
 	}
 }
 
-func TestT166LinkerHintGroupsStayWhole(t *testing.T) {
+func TestT166LinkerHintGroupsStayWholeAndRequeue(t *testing.T) {
 	linker := newAuditChainLinker(nil, 0)
 	linker.NotifyIDs([]string{"a", "b"})
 	linker.NotifyIDs([]string{"c", "d"})
 	linker.NotifyIDs([]string{"e"})
-	ids, more := linker.takeHintIDs(2)
+	groups, ids, more := linker.takeHintGroups(2)
+	if len(groups) != 1 || len(groups[0]) != 2 || len(ids) != 2 || ids[0] != "a" || ids[1] != "b" || !more {
+		t.Fatalf("first takeHintGroups(2) = %v ids=%v more=%v, want [[a b]] more=true", groups, ids, more)
+	}
+	// Requeue failed groups at the front; subsequent new hints remain behind.
+	linker.requeueHintGroups(groups)
+	linker.NotifyIDs([]string{"f"})
+	groups, ids, more = linker.takeHintGroups(2)
+	if len(groups) != 1 || len(ids) != 2 || ids[0] != "a" || ids[1] != "b" || !more {
+		t.Fatalf("after requeue takeHintGroups(2) = %v ids=%v more=%v, want [a b] more=true", groups, ids, more)
+	}
+	linker.requeueHintGroups(groups)
+	// Taking with limit 2 must still keep [c d] whole and leave [e], [f].
+	groups, ids, more = linker.takeHintGroups(2)
 	if len(ids) != 2 || ids[0] != "a" || ids[1] != "b" || !more {
-		t.Fatalf("first takeHintIDs(2) = %v more=%v, want [a b] more=true", ids, more)
+		t.Fatalf("second take = %v more=%v", ids, more)
 	}
-	ids, more = linker.takeHintIDs(2)
+	groups, ids, more = linker.takeHintGroups(2)
 	if len(ids) != 2 || ids[0] != "c" || ids[1] != "d" || !more {
-		t.Fatalf("second takeHintIDs(2) = %v more=%v, want [c d] more=true", ids, more)
+		t.Fatalf("third take = %v more=%v", ids, more)
 	}
-	ids, more = linker.takeHintIDs(2)
-	if len(ids) != 1 || ids[0] != "e" || more {
-		t.Fatalf("third takeHintIDs(2) = %v more=%v, want [e] more=false", ids, more)
+	groups, ids, more = linker.takeHintGroups(2)
+	if len(ids) != 2 || ids[0] != "e" || ids[1] != "f" || more {
+		t.Fatalf("fourth take = %v more=%v, want [e f] more=false", ids, more)
 	}
-	if ids, more = linker.takeHintIDs(2); len(ids) != 0 || more {
-		t.Fatalf("empty takeHintIDs = %v more=%v", ids, more)
+	if groups, ids, more = linker.takeHintGroups(2); len(groups) != 0 || len(ids) != 0 || more {
+		t.Fatalf("empty takeHintGroups = %v/%v more=%v", groups, ids, more)
 	}
 }
