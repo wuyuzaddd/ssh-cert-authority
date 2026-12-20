@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"runtime"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -314,8 +316,6 @@ func (b *baseRepo) appendAuditBatch(ctx context.Context, events []audit.Event) e
 		return err
 	}
 	normalized := make([]audit.Event, len(events))
-	payloadCompacts := make([][]byte, len(events))
-	payloadEncodings := make([]int16, len(events))
 	for i, event := range events {
 		version, err := audit.NormalizeProjectionVersion(event.ProjectionVersion)
 		if err != nil {
@@ -328,13 +328,70 @@ func (b *baseRepo) appendAuditBatch(ctx context.Context, events []audit.Event) e
 			}
 		}
 		event.PreparedProjection = nil
-		compact, encoding, err := encodeCompactPayload(event.Payload)
-		if err != nil {
+		normalized[i] = event
+	}
+	payloadCompacts := make([][]byte, len(normalized))
+	payloadEncodings := make([]int16, len(normalized))
+	compressPayloads := func(start, end int) error {
+		for i := start; i < end; i++ {
+			compact, encoding, err := encodeCompactPayload(normalized[i].Payload)
+			if err != nil {
+				return err
+			}
+			payloadCompacts[i] = compact
+			payloadEncodings[i] = encoding
+		}
+		return nil
+	}
+	// Audit batches are large and highly parallel payload compression stays
+	// deterministic (results indexed by wire order); use the CA's CPU budget
+	// instead of serializing all 500 DEFLATE streams on one request goroutine.
+	workers := 1
+	if len(normalized) >= 64 {
+		workers = runtime.GOMAXPROCS(0)
+		if workers > 4 {
+			workers = 4
+		}
+		if workers > len(normalized) {
+			workers = len(normalized)
+		}
+	}
+	if workers <= 1 {
+		if err := compressPayloads(0, len(normalized)); err != nil {
 			return err
 		}
-		payloadCompacts[i] = compact
-		payloadEncodings[i] = encoding
-		normalized[i] = event
+	} else {
+		var (
+			wg       sync.WaitGroup
+			errMu    sync.Mutex
+			firstErr error
+		)
+		chunk := (len(normalized) + workers - 1) / workers
+		for w := 0; w < workers; w++ {
+			start := w * chunk
+			end := start + chunk
+			if end > len(normalized) {
+				end = len(normalized)
+			}
+			if start >= end {
+				break
+			}
+			wg.Add(1)
+			go func(start, end int) {
+				defer wg.Done()
+				if err := compressPayloads(start, end); err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					errMu.Unlock()
+				}
+			}(start, end)
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return firstErr
+		}
 	}
 
 	// A device batch is one contiguous chain unit. Allocate one append_seq for
@@ -354,6 +411,7 @@ func (b *baseRepo) appendAuditBatch(ctx context.Context, events []audit.Event) e
 		"event_id", "schema_version", "request_id", "event_type", "event_time", "recorded_at",
 		"payload_compact", "payload_encoding", "chain_seq", "prev_record_hash", "record_hash",
 		"outbox_state", "batch_id", "source", "projection_version", "append_seq", "append_pos",
+		"export_tracked",
 	}
 	const copyChunk = 500
 	for start := 0; start < len(normalized); start += copyChunk {
@@ -368,7 +426,7 @@ func (b *baseRepo) appendAuditBatch(ctx context.Context, events []audit.Event) e
 				event.EventID, event.SchemaVersion, event.RequestID, string(event.EventType),
 				event.EventTime, event.RecordedAt, payloadCompacts[i], payloadEncodings[i],
 				0, "", "", "PENDING", nullableText(event.BatchID), auditSource(event.Source),
-				event.ProjectionVersion, appendSeq, int32(i),
+				event.ProjectionVersion, appendSeq, int32(i), true,
 			})
 		}
 		n, err := b.q.CopyFrom(ctx, pgx.Identifier{"audit_events"}, columns, pgx.CopyFromRows(rows))
@@ -379,7 +437,11 @@ func (b *baseRepo) appendAuditBatch(ctx context.Context, events []audit.Event) e
 			return fmt.Errorf("append audit outbox: copied %d rows, want %d", n, len(rows))
 		}
 	}
-	b.noteAuditWritten()
+	eventIDs := make([]string, len(normalized))
+	for i := range normalized {
+		eventIDs[i] = normalized[i].EventID
+	}
+	b.noteAuditWritten(eventIDs...)
 	return nil
 }
 

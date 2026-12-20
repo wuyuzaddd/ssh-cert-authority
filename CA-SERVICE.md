@@ -449,6 +449,43 @@ copied back on conversion. The unused `audit_events_batch_idx` was dropped;
 `event_id` primary key, partial chain-sequence uniqueness and the unlinked
 index remain.
 
+T166 (`wuyuzaddd/ssh-ca-center#186`, S13-fix-10) diagnosed the S0
+`stage0-5k` latency regression after T160 and applied bounded fixes without
+changing the wire/API/Schema, export/hash/idempotency semantics, durability or
+contract-v1.5.2 thresholds/profiles: compact encoding uses `flate.BestSpeed`
+(still raw DEFLATE encoding 1), bounded channel pools for writers/readers
+instead of GC-cleared `sync.Pool` churn, single-slice output and deterministic
+parallel batch payload compression; the load harness opens its DB handle
+without starting a background audit linker or queueing hints
+(`OpenWithoutBackgroundLinker` / `OpenHarnessStore`; its chain waits/exports
+only poll while the CA service linker/periodic sweep links rows); the deferred
+linker trims incomplete `append_seq` groups so a device batch links
+contiguously, coalesces at 250 ms, fetches notified committed rows by PK in
+whole transaction groups, and returns post-update export columns in the same
+UPDATE. Hinted rows are sorted by `(append_seq, append_pos, event_id)` and
+checked in-transaction against the partial unlinked index for any older or
+interleaved visible pending row; conflicts or link errors requeue whole hint
+groups and force the full ordered fetch/drain, and startup/plain
+notifications/periodic sweep also force full ordered fetch, so continuous
+hints cannot starve or reorder older visible rows. Legacy range materialization
+forces the partial index-only plan and restores the caller setting; the linker
+uses `audit.PrepareEventPreferred` (existing canonical fast parser, generic
+fallback; backfill still uses `PrepareEvent`) and new rows insert
+`export_tracked=true`. Commits `b7f575d`, `85fa8bb`, `fd6f478`, `553fc6a`.
+Isolated `/data` S0 PASS evidence on `553fc6a`:
+`/data/sshca-loadtest/evidence/t166-review-final-stage0-5k-20261220T060314Z`
+(`report.json` SHA-256
+`f2ccf08c6f545869793d6d3c7f87e1c2c43327581f8072f1f5f8e8a4fc45e251`;
+interactive p95/p99 105.83/205.05 ms, audit p95/p99 497.70/661.17 ms, warmup
+and measurement 0 failed, export verified, cleanup PASS).
+`scripts/upgrade-rollback-smoke.sh` waits up to 30 s after each schema-0026
+pre/post certificate request for `audit_events.chain_seq = 0` rows to drain
+before snapshotting/exporting the chain head (local smoke PASS log SHA-256
+`207449553dc52e9c2a8e8a3619f56d3ffe855e2f93aebda4790ba1587060209a`); the
+250 ms coalescing window is kept because lowering it multiplies link commits/
+fsync/lock cycles without shortening the async HTTP 202 path. T164 remains the
+staged S0→S1→S2 runner; no S2/S3/S4 acceptance is claimed.
+
 T66 makes the signed payload the authority for UUID envelope text. **T68 release
 note:** audit rows or WORM files written before T66 that carried uppercase
 signed UUIDs may have hashed the lowercase `uuid`-column spelling; their record

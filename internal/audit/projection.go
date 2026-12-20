@@ -352,6 +352,37 @@ func preparedFromParts(projected map[string]any, preimage []byte) *PreparedEvent
 	return prepared
 }
 
+// PrepareEventPreferred uses the fast canonical REQUEST_RECEIVED parser when
+// the stored payload already matches that exact 22-key shape and its envelope
+// values agree with the row columns. It produces exactly the PreparedEvent
+// PrepareEvent would (same projection and hash preimages) and otherwise falls
+// back to the generic projector. Used by the background linker's pending-row
+// scan; backfill still calls PrepareEvent.
+func PrepareEventPreferred(event Event) (*PreparedEvent, error) {
+	version, err := NormalizeProjectionVersion(event.ProjectionVersion)
+	if err != nil {
+		return nil, fmt.Errorf("project audit event %s: %w", event.EventID, err)
+	}
+	if version == ProjectionVersionCurrent && event.EventType == EventTypeRequestReceived &&
+		event.PrevRecordHash == "" && event.RecordHash == "" &&
+		len(event.Payload) > 0 && event.Payload[0] == '{' {
+		if parsed, next, ok := parseFastEvent(event.Payload, 0, make(timestampParseCache, 4)); ok &&
+			next == len(event.Payload) && parsed.Prepared != nil {
+			rowTime := event.EventTime.UTC().Truncate(time.Microsecond)
+			parsedTime := parsed.EventTime.UTC().Truncate(time.Microsecond)
+			rowRecorded := event.RecordedAt.UTC().Truncate(time.Microsecond)
+			parsedRecorded := parsed.RecordedAt.UTC().Truncate(time.Microsecond)
+			if SameUUIDValue(event.EventID, parsed.EventID) &&
+				SameUUIDValue(event.RequestID, parsed.RequestID) &&
+				(event.SchemaVersion == "" || event.SchemaVersion == SchemaVersion) &&
+				rowTime.Equal(parsedTime) && rowRecorded.Equal(parsedRecorded) {
+				return parsed.Prepared, nil
+			}
+		}
+	}
+	return PrepareEvent(event)
+}
+
 // ValidateEventForStorage validates the projection inputs without building the
 // canonical hash preimage. The deferred chain linker builds the preimage later.
 func ValidateEventForStorage(event Event) error {

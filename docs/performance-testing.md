@@ -1212,6 +1212,229 @@ purge-anchor/head semantics or offline verification. It adds migration
 
 
 
+### T166 S0 latency regression, linker ordering and export hotspots (S13-fix-10)
+
+T166 (`wuyuzaddd/ssh-ca-center#186`) diagnosed the S0 `stage0-5k` regression
+after the T160 baseline PASS (`55b29b7`) and fixed the code hotspots while
+preserving `contract-v1.5.2` thresholds/profiles, the frozen `contract-v1.5.0`
+wire/API/Schema, export JSONL/manifest/sidecar format, chain hashes,
+idempotency semantics, durability (`synchronous_commit=on`, `fsync=on`,
+`full_page_writes=on`) and immutable migration `0026` (no new migration).
+
+- **Isolated A/B/bisect evidence (fixed S0 profile, only idle `sshca-pg`,
+  `/data/sshca-loadtest/work` empty, 12 vCPU/8 GiB/no-swap local ZFS `/data`,
+  all runs recorded including failures):**
+  - Candidate `7753370` (merged T163): C1
+    `/data/sshca-loadtest/evidence/t166-repro-stage0-5k-20261220T022426Z`
+    FAIL `LATENCY_AUDIT_P95` only (audit p95 662.10 ms, p99 820.72; interactive
+    p95/p99 94.77/185.46; throughput 249.94 req/s; report SHA-256
+    `61425bb32c4214a6e4651b3c218aef0e541ac4ad1e13b86ceb6558a9649b5dab`).
+    C2 `t166-candidate-stage0-5k-20261220T023940Z` FAIL audit p95 714.98,
+    interactive p99 627.21 and `AUDIT_EXPORT` (batch `2a033907-…` not
+    contiguous in chain; report SHA-256 `11621906259192ae36cd7a5da9a5444b179a0c71b5a2506b27cfcf05bb5e3b32`).
+    P1 diagnostic profile `t166-profile-stage0-5k-20261220T025348Z` FAIL audit
+    p95 649.85 plus the same batch-contiguity export failure (report SHA-256
+    `0ee0e69f924d36c007ab4a230fdb747fcdfb3d32841541fdff638261fce2fd10`).
+  - Baseline `55b29b7` B1
+    `/data/sshca-loadtest/evidence/t166-baseline-stage0-5k-20261220T023257Z`
+    PASS (interactive p95/p99 187.53/439.51 ms, audit 461.27/771.70 ms,
+    throughput 249.82 req/s; report SHA-256
+    `0da5ce86d3ae7d4515d503f6acd30b6f2ed25feff4c9328e979ae765819efdf2`).
+    B2 `t166-baseline-stage0-5k-20261220T024739Z` FAIL under a transient host
+    stall (230 TLS handshake device-cert DB lookups hit the CA 2 s auth
+    timeout at 02:49:41–42, 300 failed, interactive p99 3277 ms; report SHA-256
+    `cbbc8d2569ea200a57d155e64cca430427a428a69ce08aa972b7527949740038`);
+    recorded honestly, not waived as a threshold change.
+- **Profile and root causes (temporary uncommitted pprof + pg_stat_statements
+  diagnostics; exact temporary changes and hashes recorded in the issue/logs;
+  no debug endpoint or GUC change shipped):**
+  - Temporary CA CPU profile (170 s, 261.77 CPU-s): T163 compact
+    `encodeCompactValue` on `flate.DefaultCompression` took 59.91 s (22.89%;
+    `appendAuditBatch` 33.66, `buildStoredAuditArrays` 9.26, idempotency
+    response 9.23, canonical batch 6.09) on the audit request/linker path;
+    linker fetch decode + `PrepareEvent` took 20.53 s. The 500-event payload
+    compression tail was p90 74 ms / p95 94 ms in a timing breakdown, and
+    `sync.Pool` writer eviction on GC recreated ~0.8 MiB compressor tables on
+    the hot path.
+  - Temporary PG stats showed `materializeLegacyAuditExportRanges`'s existence
+    check using a stale empty-table Seq Scan of `audit_events` on every
+    claim/mark (1,499 calls, 214.2 s exec time, 56.6 M shared blocks), and the
+    T162 harness `Store` starting a second background linker against the CA
+    (6,479 chain-head lock attempts vs 4,972 updates/retries, 210,989
+    `audit_events` updates/dead tuples).
+  - T162's deferred linker bounded fetch could split one device batch across
+    chain extensions when a lower-`append_seq` transaction committed between
+    `LIMIT 1000` passes, producing a non-contiguous batch that export correctly
+    refused (C2/P1).
+- **Minimal fixes (`b7f575d` + `85fa8bb` + `fd6f478` + `553fc6a`):**
+  - Compact `flate.BestSpeed` (still encoding 1 DEFLATE; readers/backfill and
+    byte-compatible export unchanged), bounded channel writer/reader recycling
+    instead of GC-cleared `sync.Pool`, single-slice output without the extra
+    bytes.Buffer copy, and deterministic parallel compression of a 500-event
+    batch payload; new rows insert `export_tracked=true` to avoid legacy
+    partial-index churn.
+  - `postgres.OpenWithoutBackgroundLinker` / `loadtest.OpenHarnessStore`: the
+    external harness handle starts no competing chain writer and queues no
+    hints/notifications (inert); its chain waits/exports only poll the
+    database while the CA service's linker/periodic sweep links pending rows
+    (production `Open`/CA behavior unchanged).
+  - Full ordered linker fetch uses `LIMIT+1` and trims a trailing incomplete
+    `append_seq` group so device batches always link atomically/contiguously;
+    bounded-fetch `more` stops drain without redundant empty scans; coalescing
+    window 5 ms to 250 ms reduces link commits/chain-head/WAL pressure; normal
+    writes pass exact committed event IDs as whole transaction groups so the
+    linker fetches notified rows by primary-key lookup instead of scanning the
+    partial unlinked index across linked history (periodic sweep remains
+    recovery); link UPDATE returns post-update legacy export columns in the
+    same statement (removing a second per-link SELECT).
+  - Hinted linking is order-safe and live (`553fc6a`): notified rows are
+    read by primary key (`ORDER BY event_id` so the planner uses
+    `audit_events_pkey`), sorted in Go by `(append_seq, append_pos, event_id)`,
+    and checked inside the link transaction by a bounded `EXISTS` query against
+    the partial unlinked index for any visible pending row with
+    `append_seq <= max_hinted_append_seq` not in the hinted set. A conflict, or
+    any link error, requeues the whole hint groups at the queue front, sets a
+    sticky `forceFull` drain flag, and routes through full ordered fetch until
+    the drain completes without error; startup, plain notifications/waiters,
+    and the 1 s periodic sweep also force full ordered fetch, so continuous
+    hints can neither starve older rows nor place newer rows ahead of older
+    visible rows. Whole-group trimming still applies to full/fallback fetches;
+    fully linked stale hint groups are dropped.
+  - `materializeLegacyAuditExportRanges` forces the partial index-only plan for
+    its existence query inside the transaction and restores the caller's
+    setting before returning (self-wraps if called outside a tx).
+  - `audit.PrepareEventPreferred` reuses the canonical REQUEST_RECEIVED fast
+    parser when the stored payload matches its exact shape and row envelope,
+    falling back to the generic projector otherwise (unit-tested byte/hash
+    equivalence). It is used by the background linker pending-row scan;
+    backfill still calls `PrepareEvent`.
+- **Committed regression tests:**
+  - `internal/store/postgres/t166_s0_latency_regression_test.go`:
+    `TestIntegrationT166LinkerFetchSkipsLinkedHistory` (EXPLAIN ANALYZE
+    BUFFERS on the hinted PK query over 1,500 linked rows: primary-key lookup
+    only, ≤30 shared blocks, ≤1 actual row, plus real hinted link),
+    `TestT166CompactEncodingMatchesBestSpeedAndReadsDefaultStreams`
+    (deterministic BestSpeed byte stream equality, independent flate decode,
+    store decode of both new BestSpeed and legacy DefaultCompression streams),
+    `TestT166CompactDeterministicEncodingAndFallbacks` (empty/raw fallback and
+    repeated deterministic encoding), `BenchmarkT166CompactPayloadEncode`,
+    batch contiguity across fetch limit/late commit, drain-stop, whole-group
+    trim and hint group/requeue unit tests.
+  - `internal/store/postgres/t166_linker_hints_test.go`:
+    `TestIntegrationT166HintLinkerPriorsOlderVisibleRows` (continuous newer
+    notifications cannot starve an older pending row),
+    `TestIntegrationT166HintFailureRequeuesAndForcesFullOrder` (injected link
+    failure preserves/requeues hint groups and recovery orders a late
+    lower-`append_seq` new hint behind older rows),
+    `TestIntegrationT166HintLinkerConcurrentCommitNotifyOrder` (older committed
+    row whose NotifyIDs was preempted links before a newer hinted row;
+    reverse-ordered notifications normalize to append_seq order),
+    `TestIntegrationT166HintFallbackPreservesWholeBatchGroup` (hint conflict
+    falls back to bounded full fetch and keeps a 500-row batch contiguous).
+  - `internal/loadtest/store_integration_test.go`:
+    `TestIntegrationT166HarnessStoreDoesNotStartBackgroundLinker` (harness
+    store leaves a durable outbox row unlinked, its wait only polls/times out,
+    and an external CA-style `postgres.Open` linker then links it).
+  - `internal/audit/t166_preferred_test.go`: prepared-event fast-path JSON/hash
+    equivalence and generic fallback.
+- **TDD/fail-before/pass-after evidence (clean-tree provenance; the earlier
+  draft `t166-fail-before.log`/`t166-compact-fail-before.log` came from
+  modified trees and are superseded, not cited as baseline):**
+  - Clean base `77533700d1187fb332d14a2c47ff83423e453b11` plus test-only probe
+    patch `/tmp/opencode/t166/review/base-7753370-testprobe.patch` SHA-256
+    `b0a17052bdd2f50f52cb46c4ed92a477e403eda7e10941b4ecbc8c7eb1a5978c`
+    (probe file hashes `0fb3c02ae4a6ef50f18a79a1ff4d22337a4e8ca3399036a6a0bd3b2ac0167232`
+    and `46c8e773d0df3aef4a9bd3878e05d151e46650330572d9527b5a12f89c281fe7`):
+    commands `SSHCA_TEST_DATABASE_URL=<isolated temp PG> go test -count=1 -v
+    ./internal/store/postgres -run '^TestT166ReviewProbe'` and the same for
+    `./internal/loadtest`; log
+    `/tmp/opencode/t166/review/base-7753370-testprobe.log` SHA-256
+    `229f3b026f2185b58f3b8645dd2c4b5e0c97f80e5e786767e3e4a07309dc58bc`:
+    all four probes FAIL on base — compact output 110 bytes ≠ BestSpeed 128
+    bytes, full pending fetch 151 shared blocks >30 over 1,500 linked rows,
+    batch chain range `[801,1301]` spans 501 positions for 500 rows, and base
+    harness `OpenStore` links the outbox row to `chain_seq=1`.
+  - Previous T166 review HEAD `2ee9bddcd870f0fb5c325d94473bc544bf8fb2f7` plus
+    test-only probe patch
+    `/tmp/opencode/t166/review/prev-2ee9bdd-testprobe.patch` SHA-256
+    `099759f8f4d0f32e3f5f256a7bb318d87b8f914ad52241731378bc55ce474d2d`
+    (probe file hash `b115696920659375f894806a8a0b06ebb5aa0a408065f11460e561aeffba277b`);
+    command `SSHCA_TEST_DATABASE_URL=<isolated temp PG> go test -count=1 -v
+    ./internal/store/postgres -run '^TestT166ReviewProbe'`; log
+    `/tmp/opencode/t166/review/prev-2ee9bdd-testprobe.log` SHA-256
+    `76e71bd26f90af4bbb000cd42cb8e785622eb19f09dc91631d67b921b507d08c`:
+    both HARD-1 probes FAIL — older visible row `chain_seq=0` while newer
+    hinted row `chain_seq=1`, and failed link left hint groups `0` instead of
+    requeued `1`.
+  - Final pass-after commands/log
+    `/tmp/opencode/t166/review/pass-after-553fc6a.log` SHA-256
+    `9ffcbc6293fb4065487e909e8163259f5675aefa1f4051784aeb0d5ef7952b6c`:
+    all T166 store tests and harness test PASS; benchmark
+    `BenchmarkT166CompactPayloadEncode-12` 13,539 ns/op, 408 B/op, 2 allocs/op
+    (100x). On the tree committed as `553fc6a`, full `SSHCA_TEST_DATABASE_URL=<isolated temp PG>
+    scripts/agent-test.sh ./...` PASS, `SKIP_LINES=0`, log
+    `/tmp/opencode/t166/review/agent-test.log` SHA-256
+    `128456f2b56dc467272ccba8f77807e0fcc8f0ae1f3e7a68d94186b8062e75ef`.
+    Verbose full Postgres package: `127 PASS / 0 SKIP / 0 FAIL` log
+    `/tmp/opencode/t166/review/postgres-verbose.log` SHA-256
+    `2129b1627bfbcc737f3dcf5b352001b4739802696188d2cd9bde13fda3f4df39`. Race `-race -count=5` on targeted
+    `internal/store/postgres` (`T166|T162|T163|T165|Compact`),
+    `internal/audit`, `internal/loadtest` unit (including harness test), plus
+    loadtest E2E `-race -count=1` PASS; log
+    `/tmp/opencode/t166/review/race.log` SHA-256 `d513e8b027c392a8849547f1cc95d07791fa437c641bc3cfd4a7bb60edefbd1e`.
+- **Final committed-HEAD isolated S0 (`553fc6ae41f8dd9403c1f0e76d4cb17f93ca0dc0`,
+  contract-v1.5.2):** **PASS** on
+  `/data/sshca-loadtest/evidence/t166-review-final-stage0-5k-20261220T060314Z`
+  (`report.json` SHA-256
+  `f2ccf08c6f545869793d6d3c7f87e1c2c43327581f8072f1f5f8e8a4fc45e251`;
+  `summary.txt` `df13d3de04d312704b049828cc6e60bec8aae120a106bee268c92ff0b67d9f60`;
+  `round-1/archive.json` `f47480ad7bec889c24c47bfd88a587f2366c6e91b0c15fa65c264a8e49576b25`;
+  `round-1/report.json` `54a76b5bcc43a6a1da32c1c4f653a7073222e675d10c57c4995362fe4c4851c0`;
+  report `git_commit` = `553fc6ae41f8dd9403c1f0e76d4cb17f93ca0dc0`, `passed=true`,
+  `findings=null`): 29,996/29,996 measurement requests legal, 0 failed/5xx,
+  success 1.0, throughput 249.97 req/s, warmup 7,500/7,500 legal with 0 failed
+  (post-window 4 legal excluded), audit 1,250.00 events/s (187,500 accepted
+  unique, 0 duplicates/rejected/errors; export_verified true, 751 files;
+  measurement 150,000/150,000 accepted/exported), ETag 304 8,280/8,280 and
+  200 4,920/4,920 with controlled bundle change, interactive p50/p95/p99
+  13.10/105.83/205.05 ms, audit p50/p95/p99 179.43/497.70/661.17 ms; component
+  measurement peaks PG 3.62/4 CPU & 906,997,760 B/3 GiB RSS, CA 2.77/4 &
+  122,122,240 B/1.5 GiB, mocks 0.19/1 & 27,144,192 B/0.5 GiB, harness 0.90/2 &
+  124,194,816 B/1.5 GiB; storage PG data+WAL 944,968,461 B/4 GiB, temp
+  969,936 B/1 GiB, total 945,938,397 B/5 GiB, free 37,258,133,504 B; cleanup
+  PASS (vacuum/checkpoint/local stage removed, db 418,167,831→11,312,151 B,
+  container/workdir removed, leftover processes 0). Isolation before/after:
+  only idle `sshca-pg`, `/data/sshca-loadtest/work` empty, worktree clean at
+  `553fc6a`; snapshots
+  `/data/sshca-loadtest/evidence/t166-diag/t166-review-final-s0-553fc6a/{before,after}.txt`
+  SHA-256 `dc34b60ab84cb06d4e7e28e751b16971fdea00ddffeba6d933d4d2701289902c` /
+  `302d78169e40a731551fc2fbb5399649c290299dc9efc5e57a5c32a16ada2172`.
+  No warmup/measurement failures. T164 remains the staged S0→S1→S2 acceptance
+  runner; no S2/S3/S4 pass is claimed.
+- **CI compose-smoke follow-up and coalescing-window evaluation:** the
+  `compose-smoke` upgrade/rollback job failed in `verify_audit_dir pre`
+  (`ca-audit-export: chain head is seq=2 ... want seq=1`) because
+  `POST /v1/certificates` returns 202 after committing the durable outbox row
+  while the asynchronous background linker (250 ms coalescing window) had not
+  yet advanced `audit_chain`; the smoke snapshotted seq=1 and then exported/
+  verified seq=2. `scripts/upgrade-rollback-smoke.sh` now waits up to 30 s
+  after each schema-0026 certificate request (pre and post) for
+  `SELECT count(*) FROM audit_events WHERE chain_seq = 0` to reach 0, failing
+  clearly on timeout with the remaining count, before `capture_state`/export/
+  verify; the pre-0018 fixture restore needs no wait. Script assets tests and
+  deployment/Compose docs were updated; local full
+  `SSHCA_CONTRACT_DIR=<contract-v1.5.2> scripts/upgrade-rollback-smoke.sh`
+  PASS log `/tmp/opencode/t166/review/compose-smoke-local.log` SHA-256
+  `207449553dc52e9c2a8e8a3619f56d3ffe855e2f93aebda4790ba1587060209a`.
+  `defaultAuditLinkWindow` stays 250 ms: the unchanged CA code S0 on `553fc6a`
+  PASSES with audit p95/p99 497.70/661.17 ms, PG peak 3.62/4 CPU, CA 2.77/4,
+  storage 945,938,397 B and cleanup PASS; lowering to 25–50 ms would multiply
+  background link transactions/fsync/lock/WAL cycles 5–10× without shortening
+  the async HTTP 202 request path, while the bounded wait now makes smoke
+  freshness explicit. No thresholds/profiles changed; only the smoke script,
+  asset tests and docs changed after `553fc6a`, so that S0 evidence remains the
+  final CA-code S0 result.
+
 ## Performance-sensitive rerun rule
 
 Per contract `docs/agents/review-checklist.md` and the baseline §5, changes to

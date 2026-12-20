@@ -325,6 +325,8 @@ func TestT155ReleaseDeploymentDocsSamplesAndUpgradeSmoke(t *testing.T) {
 		"0024_s13_shared_trust_lock.sql",
 		"0026_s13_audit_storage_compaction.sql",
 		"secondary-route backfill",
+		"background audit-chain linker runs asynchronously",
+		"chain_seq = 0",
 		"Performance baseline: NOT met",
 		"staged plan",
 		"T164",
@@ -355,6 +357,8 @@ func TestT155ReleaseDeploymentDocsSamplesAndUpgradeSmoke(t *testing.T) {
 		"previous-schema fixture",
 		"0019–0026",
 		"secondary-route backfill",
+		"background audit linker",
+		"chain_seq = 0",
 		"export PROJECT=sshca-demo",
 		`docker compose -p "$PROJECT" -f compose.yaml`,
 	} {
@@ -435,6 +439,11 @@ func TestT155ReleaseDeploymentDocsSamplesAndUpgradeSmoke(t *testing.T) {
 		"IMAGE_PREFIX",
 		"/run/sshca-audit-dsn",
 		"dropdb -U sshca --if-exists --force sshca_restore",
+		"wait_audit_chain_settled",
+		"SELECT count(*) FROM audit_events WHERE chain_seq = 0",
+		`wait_audit_chain_settled "$idem"`,
+		"deadline=$((SECONDS + 30))",
+		"timed out after 30s waiting for background audit linker to settle",
 	} {
 		if !strings.Contains(string(scriptData), want) {
 			t.Errorf("upgrade-rollback-smoke.sh is missing %q", want)

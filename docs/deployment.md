@@ -283,7 +283,14 @@ repeatable part of this path against an **isolated fresh** Compose stack
   idempotent `BackfillAuditStorage` pass); state/device/
   bundle/KRL/audit-chain head stay identical, pre- and post-upgrade audit
   events are exported and independently verified offline with
-  `ca-audit-export -action verify`/`ca-audit-verify`;
+  `ca-audit-export -action verify`/`ca-audit-verify`. Because
+  `POST /v1/certificates` returns 202 after committing the durable outbox row
+  while the background audit-chain linker runs asynchronously, after each
+  schema-0026 certificate request (pre- and post-upgrade) the smoke waits up to
+  30 s for no unlinked audit rows (`SELECT count(*) FROM audit_events WHERE
+  chain_seq = 0` = 0), failing clearly on timeout, before snapshotting the
+  audit-chain head or exporting/verifying; the restored pre-0018 fixture needs
+  no such wait;
 - rollback: the backup is restored into a scratch database (asserting
   pre-upgrade schema `0018` + matching device/audit-chain state) and then into
   the live isolated database with the current CA restarted (re-applying the

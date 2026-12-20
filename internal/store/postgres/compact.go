@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"sync"
 	"unicode/utf8"
 )
 
@@ -20,24 +19,82 @@ const (
 	compactEncodingFlate   int16 = 1
 	compactEncodingRaw     int16 = 2
 	compactMaxLastErrorLen       = 2000
+	// compactFlateLevel trades a small amount of stored size for bounded CPU
+	// on the request/linker hot path. The stream remains standard DEFLATE
+	// (encoding 1), so every reader/backfill/verifier is byte-compatible.
+	compactFlateLevel = flate.BestSpeed
 	// compactMaxDecodedBytes bounds any single decoded value so a malformed or
 	// adversarial small compressed value cannot expand without limit. It is
 	// above the frozen maximum audit batch line (4/3 x 8 MiB + 256 KiB).
 	compactMaxDecodedBytes = 16 << 20
 )
 
-var (
-	flateWriterPool = sync.Pool{
-		New: func() any {
-			writer, err := flate.NewWriter(io.Discard, flate.DefaultCompression)
-			if err != nil {
-				panic(err)
+// flateWriterPool is a bounded channel rather than sync.Pool: sync.Pool is
+// cleared on every GC and recreating a flate.Writer allocates its large
+// compressor tables (~0.8 MiB) on the audit request path, causing GC/latency
+// spikes under load. Recycled writers are reset to io.Discard between uses.
+var flateWriterPool = make(chan *flate.Writer, 16)
+
+// flateReaderPool is likewise a bounded channel so GC does not discard reader
+// state on the linker/read hot path; readers are Closed and Reset between uses.
+var flateReaderPool = make(chan io.ReadCloser, 16)
+
+func acquireFlateReader(src io.Reader) io.ReadCloser {
+	select {
+	case reader := <-flateReaderPool:
+		if resetter, ok := reader.(flate.Resetter); ok {
+			if err := resetter.Reset(src, nil); err == nil {
+				return reader
 			}
-			return writer
-		},
+			_ = reader.Close()
+		}
+	default:
 	}
-	flateReaderPool = sync.Pool{}
-)
+	return flate.NewReader(src)
+}
+
+func releaseFlateReader(reader io.ReadCloser) {
+	if reader == nil {
+		return
+	}
+	_ = reader.Close()
+	select {
+	case flateReaderPool <- reader:
+	default:
+	}
+}
+
+func acquireFlateWriter() *flate.Writer {
+	select {
+	case writer := <-flateWriterPool:
+		return writer
+	default:
+		writer, err := flate.NewWriter(io.Discard, compactFlateLevel)
+		if err != nil {
+			panic(err)
+		}
+		return writer
+	}
+}
+
+func releaseFlateWriter(writer *flate.Writer) {
+	writer.Reset(io.Discard)
+	select {
+	case flateWriterPool <- writer:
+	default:
+	}
+}
+
+// byteSliceWriter appends DEFLATE output directly into one slice, avoiding a
+// bytes.Buffer header and result copy on every compact value.
+type byteSliceWriter struct {
+	b []byte
+}
+
+func (w *byteSliceWriter) Write(p []byte) (int, error) {
+	w.b = append(w.b, p...)
+	return len(p), nil
+}
 
 // encodeCompactValue compresses raw with DEFLATE unless the result is not
 // smaller, in which case the raw bytes are stored with encoding 2. The returned
@@ -47,24 +104,28 @@ func encodeCompactValue(raw []byte) ([]byte, int16, error) {
 	if len(raw) == 0 {
 		return []byte{}, compactEncodingRaw, nil
 	}
-	writer := flateWriterPool.Get().(*flate.Writer)
-	var buf bytes.Buffer
-	buf.Grow(len(raw) / 2)
-	writer.Reset(&buf)
+	writer := acquireFlateWriter()
+	initialCap := len(raw)/2 + 128
+	if initialCap > 64<<10 {
+		// Small compressed bodies are common (repetitive audit payloads);
+		// avoid over-allocating half of a large batch record up front.
+		initialCap = 64 << 10
+	}
+	out := byteSliceWriter{b: make([]byte, 0, initialCap)}
+	writer.Reset(&out)
 	_, writeErr := writer.Write(raw)
 	closeErr := writer.Close()
-	writer.Reset(io.Discard)
-	flateWriterPool.Put(writer)
+	releaseFlateWriter(writer)
 	if writeErr != nil {
 		return nil, 0, fmt.Errorf("compress compact value: %w", writeErr)
 	}
 	if closeErr != nil {
 		return nil, 0, fmt.Errorf("finish compact value: %w", closeErr)
 	}
-	if buf.Len() >= len(raw) {
+	if len(out.b) >= len(raw) {
 		return append([]byte(nil), raw...), compactEncodingRaw, nil
 	}
-	return append([]byte(nil), buf.Bytes()...), compactEncodingFlate, nil
+	return out.b, compactEncodingFlate, nil
 }
 
 // decodeCompactValue decodes one stored compact/legacy value. Encoding 0 falls
@@ -85,26 +146,9 @@ func decodeCompactValue(encoding int16, compact, legacy []byte, what string) ([]
 			return nil, fmt.Errorf("%s: compact value is NULL", what)
 		}
 		source := bytes.NewReader(compact)
-		var reader io.ReadCloser
-		if pooled := flateReaderPool.Get(); pooled != nil {
-			reader = pooled.(io.ReadCloser)
-			if resetter, ok := reader.(flate.Resetter); ok {
-				if err := resetter.Reset(source, nil); err != nil {
-					flateReaderPool.Put(reader)
-					return nil, fmt.Errorf("reset %s reader: %w", what, err)
-				}
-			} else {
-				reader = flate.NewReader(source)
-			}
-		} else {
-			reader = flate.NewReader(source)
-		}
+		reader := acquireFlateReader(source)
 		decoded, err := io.ReadAll(io.LimitReader(reader, compactMaxDecodedBytes+1))
-		if closeErr := reader.Close(); err == nil {
-			err = closeErr
-		}
-		// flate readers can be Reset after Close; keep the allocation pooled.
-		flateReaderPool.Put(reader)
+		releaseFlateReader(reader)
 		if err != nil {
 			return nil, fmt.Errorf("decompress %s: %w", what, err)
 		}
