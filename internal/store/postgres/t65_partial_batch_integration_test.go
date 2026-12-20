@@ -59,14 +59,10 @@ func TestIntegrationT65PartialBatchIsNotExported(t *testing.T) {
 			if len(eventIDs) != 3 {
 				t.Fatalf("batch rows = %d, want 3", len(eventIDs))
 			}
-			if _, err := store.Pool().Exec(ctx, `
-				UPDATE audit_events
-				SET outbox_state = 'PUBLISHED', published_at = now(), next_attempt_at = NULL
-				WHERE event_id = $1`, eventIDs[tc.published]); err != nil {
+			now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+			if err := store.MarkAuditExportPublished(ctx, []string{eventIDs[tc.published]}, now); err != nil {
 				t.Fatalf("pre-publish row: %v", err)
 			}
-
-			now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 			claim, err := store.ClaimPendingAuditExport(ctx, now, 100)
 			if err != nil {
 				t.Fatalf("ClaimPendingAuditExport: %v", err)
@@ -120,21 +116,19 @@ func TestIntegrationT65PartialBatchIsNotExported(t *testing.T) {
 			}
 
 			for _, eventID := range eventIDs {
-				var state, lastError string
-				if err := store.Pool().QueryRow(ctx, `
-					SELECT outbox_state, last_error FROM audit_events WHERE event_id = $1`,
-					eventID).Scan(&state, &lastError); err != nil {
+				event, _, err := store.GetAuditEvent(ctx, eventID)
+				if err != nil {
 					t.Fatal(err)
 				}
 				if eventID == eventIDs[tc.published] {
-					if state != "PUBLISHED" {
-						t.Fatalf("pre-published row %s state = %s, want PUBLISHED", eventID, state)
+					if event.OutboxState != "PUBLISHED" {
+						t.Fatalf("pre-published row %s state = %s, want PUBLISHED", eventID, event.OutboxState)
 					}
 					continue
 				}
-				if state != "FAILED" || !strings.Contains(lastError, "partial batch") {
+				if event.OutboxState != "FAILED" || !strings.Contains(event.LastError, "partial batch") {
 					t.Fatalf("due row %s = state %s error %q, want FAILED/partial batch",
-						eventID, state, lastError)
+						eventID, event.OutboxState, event.LastError)
 				}
 			}
 		})

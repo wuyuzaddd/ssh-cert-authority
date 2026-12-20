@@ -208,12 +208,15 @@ type DeprecateCAKeyInput struct {
 	Reason            string
 }
 
-// RevokeCAKeyInput removes a key from the trust bundle immediately.
+// RevokeCAKeyInput removes a key from the trust bundle immediately. Emergency
+// is the explicit contract override that allows revoking a DEPRECATED key
+// before its grace_period_ends_at; otherwise premature contraction fails closed.
 type RevokeCAKeyInput struct {
 	KeyID     string
 	RevokedAt time.Time
 	Reason    string
 	Actor     string
+	Emergency bool
 }
 
 const trustEventDetailsMaxBytes = 8 << 10
@@ -233,6 +236,47 @@ var (
 func ValidateCAKeyID(keyID string) error {
 	if !trustKeyIDPattern.MatchString(keyID) {
 		return fmt.Errorf("%w: key_id must be 1-128 characters of [A-Za-z0-9._:-]", ErrCAKeyInvalid)
+	}
+	return nil
+}
+
+// ResolveCAKeyGracePeriod applies the DEPRECATED grace floor
+// deprecated_at + max TTL + clock skew and validates an explicit grace end.
+// Both TrustService and the admin dry-run planner call this so their grace
+// gate cannot drift.
+func ResolveCAKeyGracePeriod(cfg TrustConfig, deprecatedAt, requestedGrace time.Time) (time.Time, error) {
+	cfg = cfg.normalize()
+	deprecatedAt = deprecatedAt.UTC()
+	floor := deprecatedAt.Add(cfg.MaxTTL).Add(cfg.ClockSkew)
+	grace := requestedGrace.UTC()
+	if requestedGrace.IsZero() {
+		grace = floor
+	}
+	if grace.Before(floor) {
+		return time.Time{}, fmt.Errorf("%w: grace_period_ends_at %s is before %s",
+			ErrCAKeyGraceTooShort, grace.Format(time.RFC3339), floor.Format(time.RFC3339))
+	}
+	return grace, nil
+}
+
+// ValidateCAKeyRevocation enforces the CA-key revocation invariants shared by
+// TrustService and the admin dry-run planner: valid transition, at least one
+// remaining ACTIVE key, and the DEPRECATED grace gate unless emergency is set.
+func ValidateCAKeyRevocation(key *CAKey, keys []*CAKey, now time.Time, emergency bool) error {
+	if !key.CanTransitionTo(CAKeyRevoked) {
+		return fmt.Errorf("%w: %s -> REVOKED", ErrCAKeyStateTransition, key.Status)
+	}
+	if key.Status == CAKeyActive && countActive(keys) <= 1 {
+		return fmt.Errorf("%w: cannot revoke the last ACTIVE key", ErrCAKeyLastActive)
+	}
+	if key.Status == CAKeyDeprecated && !emergency {
+		if key.GracePeriodEndsAt == nil {
+			return fmt.Errorf("%w: DEPRECATED key has no grace_period_ends_at", ErrCAKeyGraceActive)
+		}
+		if now.Before(*key.GracePeriodEndsAt) {
+			return fmt.Errorf("%w: grace_period_ends_at %s", ErrCAKeyGraceActive,
+				key.GracePeriodEndsAt.UTC().Format(time.RFC3339))
+		}
 	}
 	return nil
 }
@@ -362,13 +406,9 @@ func (s *TrustService) DeprecateCAKey(ctx context.Context, in DeprecateCAKeyInpu
 		if replacement.Status != CAKeyActive {
 			return fmt.Errorf("%w: replacement %q is %s, want ACTIVE", ErrCAKeyReplacementInvalid, replacement.KeyID, replacement.Status)
 		}
-		floor := deprecatedAt.Add(s.cfg.MaxTTL).Add(s.cfg.ClockSkew)
-		grace := in.GracePeriodEndsAt.UTC()
-		if in.GracePeriodEndsAt.IsZero() {
-			grace = floor
-		}
-		if grace.Before(floor) {
-			return fmt.Errorf("%w: grace_period_ends_at %s is before %s", ErrCAKeyGraceTooShort, grace.Format(time.RFC3339), floor.Format(time.RFC3339))
+		grace, err := ResolveCAKeyGracePeriod(s.cfg, deprecatedAt, in.GracePeriodEndsAt)
+		if err != nil {
+			return err
 		}
 		key.Status = CAKeyDeprecated
 		key.DeprecatedAt = &deprecatedAt
@@ -398,7 +438,9 @@ func (s *TrustService) DeprecateCAKey(ctx context.Context, in DeprecateCAKeyInpu
 }
 
 // RevokeCAKey removes an ACTIVE or DEPRECATED key from trust. It refuses to
-// revoke the last ACTIVE key so a bundle can never end up with no usable key.
+// revoke the last ACTIVE key so a bundle can never end up with no usable key,
+// and refuses to contract a DEPRECATED key before grace_period_ends_at unless
+// the caller explicitly requests an emergency revocation.
 func (s *TrustService) RevokeCAKey(ctx context.Context, in RevokeCAKeyInput) (*CAKey, error) {
 	if strings.TrimSpace(in.Reason) == "" {
 		return nil, fmt.Errorf("%w: revocation reason is required", ErrCAKeyInvalid)
@@ -421,12 +463,14 @@ func (s *TrustService) RevokeCAKey(ctx context.Context, in RevokeCAKeyInput) (*C
 		if err != nil {
 			return err
 		}
-		if !key.CanTransitionTo(CAKeyRevoked) {
-			return fmt.Errorf("%w: %s -> REVOKED", ErrCAKeyStateTransition, key.Status)
+		if err := ValidateCAKeyRevocation(key, keys, now, in.Emergency); err != nil {
+			return err
 		}
-		if key.Status == CAKeyActive && countActive(keys) <= 1 {
-			return fmt.Errorf("%w: cannot revoke the last ACTIVE key", ErrCAKeyLastActive)
-		}
+		// Record only an emergency override that actually bypassed an active
+		// DEPRECATED grace period; a flag passed for an ACTIVE key is not an
+		// emergency revocation.
+		emergencyOverride := in.Emergency && key.Status == CAKeyDeprecated &&
+			(key.GracePeriodEndsAt == nil || now.Before(*key.GracePeriodEndsAt))
 		key.Status = CAKeyRevoked
 		key.RevokedAt = &revokedAt
 		key.RevocationReason = in.Reason
@@ -437,7 +481,9 @@ func (s *TrustService) RevokeCAKey(ctx context.Context, in RevokeCAKeyInput) (*C
 		if err != nil {
 			return err
 		}
-		if err := s.appendTrustEvent(ctx, repo, TrustEventCAKeyRevoked, bundle.Version, key.KeyID, in.Actor, in.Reason, nil); err != nil {
+		if err := s.appendTrustEvent(ctx, repo, TrustEventCAKeyRevoked, bundle.Version, key.KeyID, in.Actor, in.Reason, map[string]any{
+			"emergency": emergencyOverride,
+		}); err != nil {
 			return err
 		}
 		updated = key
@@ -584,6 +630,26 @@ func (s *TrustService) GetKRL(ctx context.Context) (*KRLVersion, error) {
 
 func (s *TrustService) getKRL(ctx context.Context, actor, reason string) (*KRLVersion, error) {
 	now := s.clock().UTC()
+	// Fast path for the steady state (a persisted KRL and no unassigned
+	// revocations): both reads are immutable observations, so GET does not
+	// need a transaction or the trust advisory lock. Read pending revocations
+	// before the latest version: a revocation and its KRL rebuild commit
+	// atomically (clearing pending), so observing no pending first and then the
+	// latest version cannot miss a committed rebuild. If a pending row is
+	// observed, enter the locked rebuild path.
+	pending, pendingErr := s.repo.ListPendingRevocations(ctx, 1)
+	if pendingErr != nil {
+		return nil, pendingErr
+	}
+	if len(pending) == 0 {
+		latest, getErr := s.repo.GetLatestKRLVersion(ctx)
+		if getErr == nil {
+			return latest, nil
+		}
+		if !errors.Is(getErr, ErrNotFound) {
+			return nil, getErr
+		}
+	}
 	var out *KRLVersion
 	err := s.repo.WithTx(ctx, func(repo Repository) error {
 		if err := repo.LockTrust(ctx); err != nil {

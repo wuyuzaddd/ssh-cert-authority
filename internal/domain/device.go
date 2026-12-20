@@ -2,8 +2,8 @@ package domain
 
 import (
 	"encoding/json"
+	"fmt"
 	"regexp"
-	"strings"
 	"time"
 )
 
@@ -112,9 +112,12 @@ type EnrollmentToken struct {
 	SubjectAccount   string
 	SubjectType      SubjectType
 	OwnerSubjectUUID string
-	ExpiresAt        time.Time
-	UsedAt           *time.Time
-	CreatedAt        time.Time
+	// CreatedBy records the operator/automation that provisioned the token.
+	// The plaintext token is never stored or logged.
+	CreatedBy string
+	ExpiresAt time.Time
+	UsedAt    *time.Time
+	CreatedAt time.Time
 }
 
 // PendingRevocation is a certificate serial queued for the next KRL generated
@@ -190,20 +193,26 @@ func ValidateHostname(s string) bool {
 // after the shared identity/type guard, so there is no catch-all branch with
 // unreachable outcomes.
 func ValidateSubjectBinding(s Subject) error {
-	if !IsUUID(s.UUID) || strings.TrimSpace(s.Account) == "" || !s.Type.Valid() {
-		return ErrSubjectInvalid
+	if !IsUUID(s.UUID) {
+		return fmt.Errorf("%w: subject_uuid must be a canonical UUID", ErrSubjectInvalid)
+	}
+	if err := ValidateSubjectAccount(s.Account); err != nil {
+		return err
+	}
+	if !s.Type.Valid() {
+		return fmt.Errorf("%w: subject_type must be HUMAN or SERVICE", ErrSubjectInvalid)
 	}
 	switch s.Type {
 	case SubjectTypeHuman:
 		// Humans must not carry an owner binding.
 		if s.OwnerSubjectUUID != "" {
-			return ErrSubjectInvalid
+			return fmt.Errorf("%w: owner_subject_uuid must not be set for HUMAN subjects", ErrSubjectInvalid)
 		}
 	case SubjectTypeService:
 		// A workload must have an accountable human owner, and that owner can
 		// never be the workload itself.
 		if !IsUUID(s.OwnerSubjectUUID) || s.OwnerSubjectUUID == s.UUID {
-			return ErrSubjectInvalid
+			return fmt.Errorf("%w: owner_subject_uuid must be a canonical UUID for SERVICE subjects and differ from subject_uuid", ErrSubjectInvalid)
 		}
 	}
 	return nil

@@ -10,9 +10,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 )
+
+var exportWriterPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(io.Discard, 256*1024)
+	},
+}
 
 // ErrExportFileConflict is returned when the deterministic export file name is
 // already taken by a file with different content. Export files are immutable:
@@ -37,7 +44,12 @@ func writeExportFile(dir, name string, encode func(io.Writer) error) (path, chec
 	}
 
 	hasher := sha256.New()
-	writer := bufio.NewWriterSize(io.MultiWriter(tmp, hasher), 256*1024)
+	writer := exportWriterPool.Get().(*bufio.Writer)
+	writer.Reset(io.MultiWriter(tmp, hasher))
+	defer func() {
+		writer.Reset(io.Discard)
+		exportWriterPool.Put(writer)
+	}()
 	if err := encode(writer); err != nil {
 		cleanup()
 		return "", "", false, err
@@ -76,11 +88,14 @@ func writeExportFile(dir, name string, encode func(io.Writer) error) (path, chec
 	if err := os.Remove(tmpName); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", "", false, fmt.Errorf("remove temporary WORM file: %w", err)
 	}
-	if err := syncDir(dir); err != nil {
-		return "", "", false, fmt.Errorf("fsync WORM directory: %w", err)
-	}
+	// Persist the sidecar before one final directory fsync covers both the
+	// immutable JSONL link/removal and the sidecar rename. A crash in between
+	// leaves at worst an adopted file whose retry rewrites the sidecar.
 	if err := writeChecksum(dir, name, checksum); err != nil {
 		return "", "", false, err
+	}
+	if err := syncDir(dir); err != nil {
+		return "", "", false, fmt.Errorf("fsync WORM directory: %w", err)
 	}
 	return finalPath, checksum, adopted, nil
 }
@@ -125,7 +140,7 @@ func writeChecksum(dir, fileName, checksum string) error {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("rename checksum: %w", err)
 	}
-	return syncDir(dir)
+	return nil
 }
 
 func syncDir(dir string) error {

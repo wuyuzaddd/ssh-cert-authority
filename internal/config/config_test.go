@@ -115,6 +115,7 @@ func TestIntegerKeyTableIsConsistent(t *testing.T) {
 func TestIntegerKeyApplyTargets(t *testing.T) {
 	const probe = 123
 	expected := map[string]Config{
+		"SSHCA_DATABASE_MAX_CONNS":          {DatabaseMaxConns: probe},
 		"SSHCA_DEFAULT_TTL_SECONDS":         {DefaultTTL: probe * time.Second},
 		"SSHCA_MAX_TTL_SECONDS":             {MaxTTL: probe * time.Second},
 		"SSHCA_BREAK_GLASS_MAX_TTL_SECONDS": {BreakGlassMaxTTL: probe * time.Second},

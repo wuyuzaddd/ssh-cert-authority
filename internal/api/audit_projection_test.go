@@ -236,17 +236,12 @@ func emitCertificateRevokedEventFor(t *testing.T, fixture revokedEventFixture) a
 		}); err != nil {
 			t.Fatalf("seed entitlement: %v", err)
 		}
-		if err := store.CreateDevice(ctx, device); err != nil {
-			t.Fatalf("create device: %v", err)
-		}
+	}
+	if err := store.CreateDevice(ctx, device); err != nil {
+		t.Fatalf("create device: %v", err)
 	}
 	if err := requests.MarkIssued(ctx, created.ID, created.Revision, certJSON); err != nil {
 		t.Fatalf("mark issued: %v", err)
-	}
-	if fixture.request.CertificatePurpose != domain.PurposeBreakGlassCache {
-		if err := store.CreateDevice(ctx, device); err != nil {
-			t.Fatalf("create device: %v", err)
-		}
 	}
 	if _, _, err := devices.Revoke(ctx, fixture.deviceUUID, domain.RevokeInput{
 		Reason: "device stolen",

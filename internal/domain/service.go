@@ -116,6 +116,33 @@ func (s *Service) ListPendingRequestsForApprover(ctx context.Context, subjectUUI
 	return s.repo.ListPendingRequests(ctx, subjectUUID, deviceUUID, after, limit)
 }
 
+// ListPendingRequestsForApproverWithApprovals returns the candidate page and
+// its approvals in one repository call when the store supports it, falling back
+// to the two-call path for older stores.
+func (s *Service) ListPendingRequestsForApproverWithApprovals(ctx context.Context, subjectUUID, deviceUUID string, after *RequestCursor, limit int) ([]*Request, map[string][]Approval, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	if bulk, ok := s.repo.(interface {
+		ListPendingRequestsWithApprovals(context.Context, string, string, *RequestCursor, int) ([]*Request, map[string][]Approval, error)
+	}); ok {
+		return bulk.ListPendingRequestsWithApprovals(ctx, subjectUUID, deviceUUID, after, limit)
+	}
+	requests, err := s.ListPendingRequestsForApprover(ctx, subjectUUID, deviceUUID, after, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	ids := make([]string, len(requests))
+	for i, req := range requests {
+		ids[i] = req.ID
+	}
+	approvals, err := s.ListApprovalsForRequests(ctx, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	return requests, approvals, nil
+}
+
 // ListApprovals loads the immutable decision rows for one request.
 func (s *Service) ListApprovals(ctx context.Context, requestID string) ([]Approval, error) {
 	return s.repo.ListApprovals(ctx, requestID)
@@ -149,8 +176,20 @@ func (s *Service) ListApprovalsForRequests(ctx context.Context, requestIDs []str
 // CreateRequest validates and persists a new request. The caller supplies a
 // canonical request hash and Idempotency-Key; replays return the first stored
 // response and set replayed=true.
+type createRequestAtomicRepository interface {
+	CreateRequestWithIdempotencyAndAudit(context.Context, *Request, *IdempotencyRecord, []audit.Event) (bool, error)
+}
+
 func (s *Service) CreateRequest(ctx context.Context, req *Request, idempotencyKey, requestHash string) (result *Request, replayed bool, err error) {
-	statusCode, body, replayed, err := runIdempotent(ctx, s.repo, s.clock, s.cfg.IdempotencyTTL, "createCertificateRequest", idempotencyKey, requestHash,
+	if atomic, ok := s.repo.(createRequestAtomicRepository); ok {
+		return s.createRequestAtomic(ctx, atomic, req, idempotencyKey, requestHash)
+	}
+	var (
+		emitNow time.Time
+	)
+	statusCode, body, replayed, err := runIdempotentWithExpiryAndAudit(ctx, s.repo, s.clock,
+		func(at time.Time) time.Time { return at.Add(s.cfg.IdempotencyTTL) },
+		"createCertificateRequest", idempotencyKey, requestHash,
 		func(repo Repository) (int, []byte, error) {
 			now := s.clock().UTC()
 			if err := s.prepareNewRequest(req, now); err != nil {
@@ -159,40 +198,15 @@ func (s *Service) CreateRequest(ctx context.Context, req *Request, idempotencyKe
 			if err := repo.CreateRequest(ctx, req); err != nil {
 				return 0, nil, err
 			}
-			if err := s.emit(ctx, repo, req, audit.EventTypeRequestReceived, now, Actor{}, nil); err != nil {
-				return 0, nil, err
-			}
-			if req.PolicyDenied {
-				if err := s.emit(ctx, repo, req, audit.EventTypeIssuanceFailed, now, Actor{}, map[string]any{
-					"failure_code": "POLICY_DENIED",
-					"reason":       "policy denied issuance",
-				}); err != nil {
-					return 0, nil, err
-				}
-			}
-			if req.Status == StatusApproved && !req.EntitlementApproved {
-				// The CA is the approver on the authorized auto-sign path. Name
-				// the request Subject as the approver and the initiating device
-				// as the decision device so the projected event satisfies the
-				// contract's approval fields without inventing a human actor.
-				autoSignActor := Actor{
-					SubjectUUID: req.Audit.SubjectUUID,
-					Account:     req.Audit.SubjectAccount,
-					DeviceUUID:  req.Audit.InitiatorUUID,
-					AuthMethod:  AuthMethodLocalGrant,
-				}
-				if err := s.emit(ctx, repo, req, audit.EventTypeApprovalGranted, now, autoSignActor, map[string]any{
-					"reason":         "AUTO_SIGN_AUTHORIZED",
-					"Request_Origin": "SYSTEM",
-				}); err != nil {
-					return 0, nil, err
-				}
-			}
 			encoded, err := json.Marshal(req)
 			if err != nil {
 				return 0, nil, err
 			}
+			emitNow = now
 			return 202, encoded, nil
+		},
+		func() ([]audit.Event, error) {
+			return s.createRequestAuditEvents(ctx, req, emitNow)
 		})
 	if err != nil {
 		return nil, false, err
@@ -200,34 +214,180 @@ func (s *Service) CreateRequest(ctx context.Context, req *Request, idempotencyKe
 	if statusCode != 202 {
 		return nil, false, fmt.Errorf("unexpected create status %d", statusCode)
 	}
+	if !replayed {
+		return req, false, nil
+	}
 	var stored Request
 	if err := json.Unmarshal(body, &stored); err != nil {
 		return nil, false, err
 	}
-	return &stored, replayed, nil
+	return &stored, true, nil
+}
+
+func (s *Service) createRequestAuditEvents(ctx context.Context, req *Request, emitNow time.Time) ([]audit.Event, error) {
+	events := make([]audit.Event, 0, 2)
+	received, err := s.buildEmitEvent(ctx, req, audit.EventTypeRequestReceived, emitNow, Actor{}, nil)
+	if err != nil {
+		return nil, err
+	}
+	events = append(events, received)
+	if req.PolicyDenied {
+		failed, err := s.buildEmitEvent(ctx, req, audit.EventTypeIssuanceFailed, emitNow, Actor{}, map[string]any{
+			"failure_code": "POLICY_DENIED",
+			"reason":       "policy denied issuance",
+		})
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, failed)
+	}
+	if req.Status == StatusApproved && !req.EntitlementApproved {
+		autoSignActor := Actor{
+			SubjectUUID: req.Audit.SubjectUUID,
+			Account:     req.Audit.SubjectAccount,
+			DeviceUUID:  req.Audit.InitiatorUUID,
+			AuthMethod:  AuthMethodLocalGrant,
+		}
+		granted, err := s.buildEmitEvent(ctx, req, audit.EventTypeApprovalGranted, emitNow, autoSignActor, map[string]any{
+			"reason":         "AUTO_SIGN_AUTHORIZED",
+			"Request_Origin": "SYSTEM",
+		})
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, granted)
+	}
+	return events, nil
+}
+
+func (s *Service) createRequestAtomic(ctx context.Context, atomic createRequestAtomicRepository, req *Request, idempotencyKey, requestHash string) (*Request, bool, error) {
+	if idempotencyKey == "" || requestHash == "" {
+		return nil, false, ErrInvalidRequest
+	}
+	const scope = "createCertificateRequest"
+	var (
+		statusCode int
+		body       []byte
+		replayed   bool
+		resultReq  *Request
+	)
+	err := s.repo.WithTx(ctx, func(repo Repository) error {
+		now := s.clock().UTC()
+		if err := s.prepareNewRequest(req, now); err != nil {
+			if replayErr := readIdempotentReplay(ctx, repo, scope, idempotencyKey, requestHash, &statusCode, &body, &replayed); replayErr != nil {
+				if errors.Is(replayErr, ErrNotFound) {
+					return err
+				}
+				return replayErr
+			}
+			return nil
+		}
+		encoded, err := json.Marshal(req)
+		if err != nil {
+			return err
+		}
+		events, err := s.createRequestAuditEvents(ctx, req, now)
+		if err != nil {
+			return err
+		}
+		rec := &IdempotencyRecord{
+			Scope: scope, Key: idempotencyKey, RequestHash: requestHash,
+			StatusCode: 202, Response: encoded, CreatedAt: now,
+			ExpiresAt: now.Add(s.cfg.IdempotencyTTL),
+		}
+		combined, ok := repo.(createRequestAtomicRepository)
+		if !ok {
+			return fmt.Errorf("atomic create repository unavailable inside transaction")
+		}
+		inserted, err := combined.CreateRequestWithIdempotencyAndAudit(ctx, req, rec, events)
+		if err != nil {
+			return err
+		}
+		if !inserted {
+			if err := readIdempotentReplay(ctx, repo, scope, idempotencyKey, requestHash, &statusCode, &body, &replayed); err != nil {
+				return err
+			}
+			return nil
+		}
+		statusCode, body, replayed = 202, encoded, false
+		resultReq = req
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if statusCode != 202 {
+		return nil, false, fmt.Errorf("unexpected create status %d", statusCode)
+	}
+	if !replayed {
+		return resultReq, false, nil
+	}
+	var stored Request
+	if err := json.Unmarshal(body, &stored); err != nil {
+		return nil, false, err
+	}
+	return &stored, true, nil
 }
 
 // Decide records an approval/denial and advances the state machine. It is
 // idempotent per (request, Idempotency-Key).
 func (s *Service) Decide(ctx context.Context, requestID string, expectedRevision int64, actor Actor, decision Decision, reason, idempotencyKey, requestHash string) (result *Request, replayed bool, err error) {
+	return s.decide(ctx, requestID, expectedRevision, actor, decision, reason, idempotencyKey, requestHash, nil, nil)
+}
+
+// DecideWithPreloaded is Decide with the request and approval rows the HTTP
+// routing check just loaded. The transaction still updates with the caller's
+// expected revision, so a concurrent decision that changed the row makes the
+// UPDATE fail and roll back the entire decision (including the approval row,
+// idempotency record and audit event). It saves two repeat SELECTs per decision.
+func (s *Service) DecideWithPreloaded(ctx context.Context, requestID string, expectedRevision int64, actor Actor, decision Decision, reason, idempotencyKey, requestHash string, preloadedReq *Request, preloadedApprovals []Approval) (result *Request, replayed bool, err error) {
+	return s.decide(ctx, requestID, expectedRevision, actor, decision, reason, idempotencyKey, requestHash, preloadedReq, preloadedApprovals)
+}
+
+type decideAtomicRepository interface {
+	UpdateRequestWithApprovalAndIdempotencyAndAudit(context.Context, *Request, int64, *Approval, *IdempotencyRecord, []audit.Event) (bool, error)
+}
+
+func (s *Service) decide(ctx context.Context, requestID string, expectedRevision int64, actor Actor, decision Decision, reason, idempotencyKey, requestHash string, preloadedReq *Request, preloadedApprovals []Approval) (result *Request, replayed bool, err error) {
 	if decision != DecisionApprove && decision != DecisionDeny {
 		return nil, false, ErrInvalidRequest
 	}
 	if !ValidDecisionReason(reason) {
 		return nil, false, ErrInvalidRequest
 	}
+	if atomic, ok := s.repo.(decideAtomicRepository); ok {
+		return s.decideAtomic(ctx, atomic, requestID, expectedRevision, actor, decision, reason, idempotencyKey, requestHash, preloadedReq, preloadedApprovals)
+	}
 	now := s.clock().UTC()
 	scope := "decideApproval:" + requestID
-
-	statusCode, body, replayed, err := runIdempotent(ctx, s.repo, s.clock, s.cfg.IdempotencyTTL, scope, idempotencyKey, requestHash,
+	var (
+		decidedReq *Request
+		eventType  = audit.EventTypeApprovalGranted
+	)
+	if decision == DecisionDeny {
+		eventType = audit.EventTypeApprovalDenied
+	}
+	statusCode, body, replayed, err := runIdempotentWithExpiryAndAudit(ctx, s.repo, s.clock,
+		func(at time.Time) time.Time { return at.Add(s.cfg.IdempotencyTTL) },
+		scope, idempotencyKey, requestHash,
 		func(repo Repository) (int, []byte, error) {
-			req, err := repo.GetRequest(ctx, requestID)
-			if err != nil {
-				return 0, nil, err
-			}
-			existing, err := repo.ListApprovals(ctx, requestID)
-			if err != nil {
-				return 0, nil, err
+			var (
+				req      *Request
+				existing []Approval
+				err      error
+			)
+			if preloadedReq != nil {
+				req = preloadedReq
+				existing = preloadedApprovals
+			} else {
+				req, err = repo.GetRequest(ctx, requestID)
+				if err != nil {
+					return 0, nil, err
+				}
+				existing, err = repo.ListApprovals(ctx, requestID)
+				if err != nil {
+					return 0, nil, err
+				}
 			}
 			approvals := make([]Approval, 0, len(existing))
 			for _, a := range existing {
@@ -247,9 +407,6 @@ func (s *Service) Decide(ctx context.Context, requestID string, expectedRevision
 				}
 			}
 
-			if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
-				return 0, nil, err
-			}
 			approvalID, err := s.newID()
 			if err != nil {
 				return 0, nil, err
@@ -266,37 +423,186 @@ func (s *Service) Decide(ctx context.Context, requestID string, expectedRevision
 				DecidedAt:           now,
 				RequestRevision:     expectedRevision,
 			}
-			if err := repo.CreateApproval(ctx, &approval); err != nil {
-				return 0, nil, err
-			}
-
-			eventType := audit.EventTypeApprovalGranted
-			if decision == DecisionDeny {
-				eventType = audit.EventTypeApprovalDenied
-			}
-			if err := s.emit(ctx, repo, req, eventType, now, actor, map[string]any{
-				"decision": decision,
-				"reason":   reason,
-			}); err != nil {
-				return 0, nil, err
+			if combined, ok := repo.(interface {
+				UpdateRequestAndCreateApproval(context.Context, *Request, int64, *Approval) error
+			}); ok {
+				if err := combined.UpdateRequestAndCreateApproval(ctx, req, expectedRevision, &approval); err != nil {
+					return 0, nil, err
+				}
+			} else {
+				if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
+					return 0, nil, err
+				}
+				if err := repo.CreateApproval(ctx, &approval); err != nil {
+					return 0, nil, err
+				}
 			}
 			encoded, err := json.Marshal(req)
 			if err != nil {
 				return 0, nil, err
 			}
+			decidedReq = req
 			return 200, encoded, nil
+		},
+		func() ([]audit.Event, error) {
+			event, err := s.buildEmitEvent(ctx, decidedReq, eventType, now, actor, map[string]any{
+				"decision": decision,
+				"reason":   reason,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return []audit.Event{event}, nil
 		})
 	if err != nil {
-		return nil, false, err
-	}
-	var stored Request
-	if err := json.Unmarshal(body, &stored); err != nil {
 		return nil, false, err
 	}
 	if statusCode != 200 {
 		return nil, false, fmt.Errorf("unexpected decision status %d", statusCode)
 	}
-	return &stored, replayed, nil
+	if !replayed {
+		return decidedReq, false, nil
+	}
+	var stored Request
+	if err := json.Unmarshal(body, &stored); err != nil {
+		return nil, false, err
+	}
+	return &stored, true, nil
+}
+
+func (s *Service) decideAtomic(ctx context.Context, atomic decideAtomicRepository, requestID string, expectedRevision int64, actor Actor, decision Decision, reason, idempotencyKey, requestHash string, preloadedReq *Request, preloadedApprovals []Approval) (*Request, bool, error) {
+	now := s.clock().UTC()
+	scope := "decideApproval:" + requestID
+	eventType := audit.EventTypeApprovalGranted
+	if decision == DecisionDeny {
+		eventType = audit.EventTypeApprovalDenied
+	}
+	if idempotencyKey == "" || requestHash == "" {
+		return nil, false, ErrInvalidRequest
+	}
+	var (
+		statusCode int
+		body       []byte
+		replayed   bool
+		decidedReq *Request
+	)
+	err := s.repo.WithTx(ctx, func(repo Repository) error {
+		var (
+			req      *Request
+			existing []Approval
+			err      error
+		)
+		if preloadedReq != nil {
+			req = preloadedReq
+			existing = preloadedApprovals
+		} else {
+			req, err = repo.GetRequest(ctx, requestID)
+			if err != nil {
+				if replayErr := readIdempotentReplay(ctx, repo, scope, idempotencyKey, requestHash, &statusCode, &body, &replayed); replayErr != nil {
+					if errors.Is(replayErr, ErrNotFound) {
+						return err
+					}
+					return replayErr
+				}
+				return nil
+			}
+			existing, err = repo.ListApprovals(ctx, requestID)
+			if err != nil {
+				if replayErr := readIdempotentReplay(ctx, repo, scope, idempotencyKey, requestHash, &statusCode, &body, &replayed); replayErr != nil {
+					if errors.Is(replayErr, ErrNotFound) {
+						return err
+					}
+					return replayErr
+				}
+				return nil
+			}
+		}
+		approvals := make([]Approval, 0, len(existing))
+		for _, a := range existing {
+			if a.Decision == DecisionApprove {
+				approvals = append(approvals, a)
+			}
+		}
+		var stateErr error
+		switch decision {
+		case DecisionApprove:
+			stateErr = req.Approve(now, expectedRevision, actor, approvals)
+		case DecisionDeny:
+			stateErr = req.Deny(now, expectedRevision, actor, reason)
+		}
+		if stateErr != nil {
+			if replayErr := readIdempotentReplay(ctx, repo, scope, idempotencyKey, requestHash, &statusCode, &body, &replayed); replayErr != nil {
+				if errors.Is(replayErr, ErrNotFound) {
+					return stateErr
+				}
+				return replayErr
+			}
+			return nil
+		}
+		approvalID, err := s.newID()
+		if err != nil {
+			return err
+		}
+		approval := Approval{
+			ID:                  approvalID,
+			RequestID:           requestID,
+			ApproverSubjectUUID: actor.SubjectUUID,
+			ApproverAccount:     actor.Account,
+			ApproverDeviceUUID:  actor.DeviceUUID,
+			Decision:            decision,
+			Reason:              reason,
+			AuthMethod:          actor.AuthMethod,
+			DecidedAt:           now,
+			RequestRevision:     expectedRevision,
+		}
+		encoded, err := json.Marshal(req)
+		if err != nil {
+			return err
+		}
+		event, err := s.buildEmitEvent(ctx, req, eventType, now, actor, map[string]any{
+			"decision": decision,
+			"reason":   reason,
+		})
+		if err != nil {
+			return err
+		}
+		rec := &IdempotencyRecord{
+			Scope: scope, Key: idempotencyKey, RequestHash: requestHash,
+			StatusCode: 200, Response: encoded, CreatedAt: now,
+			ExpiresAt: now.Add(s.cfg.IdempotencyTTL),
+		}
+		combined, ok := repo.(decideAtomicRepository)
+		if !ok {
+			return fmt.Errorf("atomic decision repository unavailable inside transaction")
+		}
+		inserted, err := combined.UpdateRequestWithApprovalAndIdempotencyAndAudit(ctx, req, expectedRevision, &approval, rec, []audit.Event{event})
+		if err != nil {
+			return err
+		}
+		if !inserted {
+			if err := readIdempotentReplay(ctx, repo, scope, idempotencyKey, requestHash, &statusCode, &body, &replayed); err != nil {
+				return err
+			}
+			return nil
+		}
+		statusCode, body, replayed = 200, encoded, false
+		decidedReq = req
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if statusCode != 200 {
+		return nil, false, fmt.Errorf("unexpected decision status %d", statusCode)
+	}
+	if !replayed {
+		return decidedReq, false, nil
+	}
+	var stored Request
+	if err := json.Unmarshal(body, &stored); err != nil {
+		return nil, false, err
+	}
+	return &stored, true, nil
 }
 
 // RecordRoutingDenial writes one APPROVAL_ROUTING_DENIED audit outbox event for
@@ -349,33 +655,22 @@ func (s *Service) LookupCreateRequestIdempotency(ctx context.Context, idempotenc
 	if idempotencyKey == "" || requestHash == "" {
 		return nil, false, ErrInvalidRequest
 	}
-	var body []byte
-	var found bool
-	err := s.repo.WithTx(ctx, func(repo Repository) error {
-		if err := repo.LockIdempotency(ctx, "createCertificateRequest", idempotencyKey); err != nil {
-			return err
-		}
-		existing, err := repo.GetIdempotency(ctx, "createCertificateRequest", idempotencyKey)
-		switch {
-		case err == nil:
-			if existing.RequestHash != requestHash {
-				return ErrIdempotencyConflict
-			}
-			body = append([]byte(nil), existing.Response...)
-			found = true
-			return nil
-		case errors.Is(err, ErrNotFound):
-			return nil
-		default:
-			return err
-		}
-	})
+	// A read-only replay probe does not need a transaction or advisory lock:
+	// a same-key first execution still serializes under LockIdempotency in
+	// CreateRequest and returns the stored record (or conflict) there. This
+	// keeps the hot path at one indexed SELECT instead of BEGIN + advisory
+	// lock + SELECT + COMMIT on every certificate request.
+	existing, err := s.repo.GetIdempotency(ctx, "createCertificateRequest", idempotencyKey)
+	if errors.Is(err, ErrNotFound) {
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, false, err
 	}
-	if !found {
-		return nil, false, nil
+	if existing.RequestHash != requestHash {
+		return nil, false, ErrIdempotencyConflict
 	}
+	body := append([]byte(nil), existing.Response...)
 	var stored Request
 	if err := json.Unmarshal(body, &stored); err != nil {
 		return nil, false, err
@@ -383,24 +678,143 @@ func (s *Service) LookupCreateRequestIdempotency(ctx context.Context, idempotenc
 	return &stored, true, nil
 }
 
-// MarkIssued records a successful signing result. For BREAK_GLASS_CACHE it
-// locks device then entitlement, reloads the request/entitlement/device and
-// revalidates authorization and certificate timing before inserting the
-// break_glass_cache row in the same transaction as the request transition and
-// CERTIFICATE_ISSUED audit event. A validation failure commits the terminal
-// FAILED state (INTERNAL_ERROR, retryable=false, ISSUANCE_FAILED) with no
-// cache row, certificate or CERTIFICATE_ISSUED event; infrastructure failures
-// such as a cache insert conflict still roll back so an APPROVED request can
-// be retried. STANDARD issuance keeps its existing path.
+type markIssuedAuthFailure string
+
+const (
+	markIssuedAuthDevice     markIssuedAuthFailure = "device"
+	markIssuedAuthBreakGlass markIssuedAuthFailure = "break_glass"
+)
+
+// commitMarkIssuedAuthFailure commits the terminal FAILED state and
+// ISSUANCE_FAILED audit event for an authorization that no longer holds at
+// MarkIssued commit time. It writes no certificate, cache row or
+// CERTIFICATE_ISSUED event.
+func (s *Service) commitMarkIssuedAuthFailure(ctx context.Context, repo Repository, req *Request, now time.Time, expectedRevision int64, message string) error {
+	failure := Failure{
+		Code:      "INTERNAL_ERROR",
+		Message:   message,
+		Retryable: false,
+	}
+	if err := req.MarkFailed(now, expectedRevision, failure); err != nil {
+		return err
+	}
+	if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
+		return err
+	}
+	return s.emit(ctx, repo, req, audit.EventTypeIssuanceFailed, now, Actor{}, map[string]any{
+		"failure_code": failure.Code,
+	})
+}
+
+// MarkIssued records a successful signing result. Every purpose acquires the
+// per-device authority lock, reloads the request and revalidates the initiator
+// device before committing. For BREAK_GLASS_CACHE it also locks the
+// entitlement, reloads the entitlement and revalidates authorization and
+// certificate timing before inserting the break_glass_cache row in the same
+// transaction as the request transition and CERTIFICATE_ISSUED audit event. A
+// validation failure (including a missing/revoked initiating device or changed
+// BreakGlass authorization) commits the terminal FAILED state
+// (INTERNAL_ERROR, retryable=false, ISSUANCE_FAILED) with no certificate,
+// cache row or CERTIFICATE_ISSUED event; infrastructure failures such as a
+// cache insert conflict still roll back so an APPROVED request can be retried.
 func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevision int64, certificateJSON []byte) error {
+	_, err := s.markIssued(ctx, requestID, expectedRevision, certificateJSON)
+	return err
+}
+
+// MarkIssuedRequest is MarkIssued returning the post-transaction request state.
+// HTTP's issue path uses it to avoid a redundant GetRequest round trip after a
+// successful or auth-failed issuance. Older RequestService implementations only
+// expose MarkIssued and keep the explicit reload.
+func (s *Service) MarkIssuedRequest(ctx context.Context, requestID string, expectedRevision int64, certificateJSON []byte) (*Request, error) {
+	return s.markIssued(ctx, requestID, expectedRevision, certificateJSON)
+}
+
+func (s *Service) markIssued(ctx context.Context, requestID string, expectedRevision int64, certificateJSON []byte) (*Request, error) {
 	now := s.clock().UTC()
-	authorizationFailed := false
+	authFailure := markIssuedAuthFailure("")
+	var resultReq *Request
 	err := s.repo.WithTx(ctx, func(repo Repository) error {
-		req, err := repo.GetRequest(ctx, requestID)
-		if err != nil {
-			return err
+		type issuanceCombinedRepository interface {
+			LockAndGetRequestAndDeviceForIssuance(context.Context, string) (*Request, *Device, error)
+		}
+		type issuanceFastRepository interface {
+			LockDeviceAuthorityForRequest(context.Context, string) error
+			GetRequestAndDeviceForIssuance(context.Context, string) (*Request, *Device, error)
+		}
+		combined, combinedOK := repo.(issuanceCombinedRepository)
+		fast, fastOK := repo.(issuanceFastRepository)
+		var req *Request
+		var preloadedDevice *Device
+		var err error
+		if combinedOK {
+			req, preloadedDevice, err = combined.LockAndGetRequestAndDeviceForIssuance(ctx, requestID)
+			if err != nil {
+				return err
+			}
+			fastOK = true
+		} else if fastOK {
+			if err := fast.LockDeviceAuthorityForRequest(ctx, requestID); err != nil {
+				return err
+			}
+			req, preloadedDevice, err = fast.GetRequestAndDeviceForIssuance(ctx, requestID)
+			if err != nil {
+				return err
+			}
+		} else {
+			req, err = repo.GetRequest(ctx, requestID)
+			if err != nil {
+				return err
+			}
 		}
 		if req.CertificatePurpose != PurposeBreakGlassCache {
+			// Serialize standard issuance with device revocation using the same
+			// per-device authority lock as the revocation-to-KRL queueing path.
+			// If revocation commits first this transaction sees the revoked
+			// device and fails closed; if issuance commits first the revocation
+			// transaction runs afterwards and queues the new serial for the KRL.
+			if !fastOK {
+				deviceUUID := strings.ToLower(req.Audit.InitiatorUUID)
+				if deviceUUID != "" {
+					if err := repo.LockDeviceAuthority(ctx, deviceUUID); err != nil {
+						return err
+					}
+				}
+				// Reload after taking the lock so a concurrent revoke or revision
+				// change is visible to the authorization and state checks.
+				req, err = repo.GetRequest(ctx, requestID)
+				if err != nil {
+					return err
+				}
+			}
+			if req.Status != StatusApproved {
+				return ErrRequestNotPending
+			}
+			if req.Revision != expectedRevision {
+				return ErrRevisionConflict
+			}
+			var (
+				device    *Device
+				deviceErr error
+			)
+			if fastOK {
+				device = preloadedDevice
+			} else {
+				device, deviceErr = repo.GetDevice(ctx, req.Audit.InitiatorUUID)
+			}
+			if deviceErr != nil && !errors.Is(deviceErr, ErrDeviceNotFound) && !errors.Is(deviceErr, ErrNotFound) {
+				return deviceErr
+			}
+			if deviceErr != nil || device == nil || device.Revoked() ||
+				!strings.EqualFold(device.UUID, req.Audit.InitiatorUUID) {
+				if err := s.commitMarkIssuedAuthFailure(ctx, repo, req, now, expectedRevision,
+					ErrIssuanceDeviceRevoked.Error()); err != nil {
+					return err
+				}
+				authFailure = markIssuedAuthDevice
+				resultReq = req
+				return nil
+			}
 			if err := req.MarkIssued(now, expectedRevision, certificateJSON); err != nil {
 				return err
 			}
@@ -408,25 +822,43 @@ func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevi
 			if err != nil {
 				return err
 			}
-			if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
-				return err
-			}
 			if cacheEntry != nil {
 				return fmt.Errorf("standard certificate unexpectedly produced a break glass cache entry")
 			}
-			return s.emit(ctx, repo, req, audit.EventTypeCertificateIssued, now, Actor{}, nil)
+			issuedEvent, err := s.buildEmitEvent(ctx, req, audit.EventTypeCertificateIssued, now, Actor{}, nil)
+			if err != nil {
+				return err
+			}
+			if combined, ok := repo.(interface {
+				UpdateRequestWithAudit(context.Context, *Request, int64, audit.Event) error
+			}); ok {
+				if err := combined.UpdateRequestWithAudit(ctx, req, expectedRevision, issuedEvent); err != nil {
+					return err
+				}
+			} else {
+				if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
+					return err
+				}
+				if err := repo.AppendAudit(ctx, issuedEvent); err != nil {
+					return err
+				}
+			}
+			resultReq = req
+			return nil
 		}
 
 		// Unified lock order: device_uuid before entitlement_id. Reload every
 		// authority after taking both locks so a concurrent revoke cannot slip
 		// between validation and commit.
-		deviceUUID := strings.ToLower(req.Audit.InitiatorUUID)
-		entitlementID := NormalizeBreakGlassEntitlementID(req.BreakGlassEntitlementID)
-		if deviceUUID != "" {
-			if err := repo.LockBreakGlassDevice(ctx, deviceUUID); err != nil {
-				return err
+		if !fastOK {
+			deviceUUID := strings.ToLower(req.Audit.InitiatorUUID)
+			if deviceUUID != "" {
+				if err := repo.LockDeviceAuthority(ctx, deviceUUID); err != nil {
+					return err
+				}
 			}
 		}
+		entitlementID := NormalizeBreakGlassEntitlementID(req.BreakGlassEntitlementID)
 		if entitlementID != "" {
 			if err := repo.LockBreakGlassEntitlement(ctx, entitlementID); err != nil {
 				return err
@@ -444,23 +876,12 @@ func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevi
 		}
 		cacheEntry, validationErr := validateBreakGlassMarkIssued(ctx, repo, req, certificateJSON, now)
 		if validationErr != nil {
-			failure := Failure{
-				Code:      "INTERNAL_ERROR",
-				Message:   ErrBreakGlassAuthorizationChanged.Error(),
-				Retryable: false,
-			}
-			if err := req.MarkFailed(now, expectedRevision, failure); err != nil {
+			if err := s.commitMarkIssuedAuthFailure(ctx, repo, req, now, expectedRevision,
+				ErrBreakGlassAuthorizationChanged.Error()); err != nil {
 				return err
 			}
-			if err := repo.UpdateRequest(ctx, req, expectedRevision); err != nil {
-				return err
-			}
-			if err := s.emit(ctx, repo, req, audit.EventTypeIssuanceFailed, now, Actor{}, map[string]any{
-				"failure_code": failure.Code,
-			}); err != nil {
-				return err
-			}
-			authorizationFailed = true
+			authFailure = markIssuedAuthBreakGlass
+			resultReq = req
 			return nil
 		}
 		if err := req.MarkIssued(now, expectedRevision, certificateJSON); err != nil {
@@ -477,15 +898,23 @@ func (s *Service) MarkIssued(ctx context.Context, requestID string, expectedRevi
 		if err := repo.CreateBreakGlassCacheEntry(ctx, cacheEntry); err != nil {
 			return fmt.Errorf("insert break glass cache entry: %w", err)
 		}
-		return s.emit(ctx, repo, req, audit.EventTypeCertificateIssued, now, Actor{}, nil)
+		if err := s.emit(ctx, repo, req, audit.EventTypeCertificateIssued, now, Actor{}, nil); err != nil {
+			return err
+		}
+		resultReq = req
+		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if authorizationFailed {
-		return ErrBreakGlassAuthorizationChanged
+	switch authFailure {
+	case markIssuedAuthBreakGlass:
+		return resultReq, ErrBreakGlassAuthorizationChanged
+	case markIssuedAuthDevice:
+		return resultReq, ErrIssuanceDeviceRevoked
+	default:
+		return resultReq, nil
 	}
-	return nil
 }
 
 // validateBreakGlassMarkIssued rechecks the full BreakGlass cache issuance
@@ -789,10 +1218,10 @@ func (s *Service) prepareNewRequest(req *Request, now time.Time) error {
 	return nil
 }
 
-func (s *Service) emit(ctx context.Context, repo Repository, req *Request, eventType audit.EventType, at time.Time, actor Actor, extra map[string]any) error {
+func (s *Service) buildEmitEvent(ctx context.Context, req *Request, eventType audit.EventType, at time.Time, actor Actor, extra map[string]any) (audit.Event, error) {
 	eventID, err := s.newID()
 	if err != nil {
-		return err
+		return audit.Event{}, err
 	}
 	payload := map[string]any{
 		"RequestID":           req.ID,
@@ -825,7 +1254,7 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 	if eventType == audit.EventTypeCertificateIssued {
 		issuedFields, err := certificateIssuedAuditFields(req)
 		if err != nil {
-			return err
+			return audit.Event{}, err
 		}
 		for key, value := range issuedFields {
 			payload[key] = value
@@ -934,9 +1363,9 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return audit.Event{}, err
 	}
-	return repo.AppendAudit(ctx, audit.Event{
+	return audit.Event{
 		EventID:       eventID,
 		SchemaVersion: audit.SchemaVersion,
 		RequestID:     req.ID,
@@ -944,7 +1373,15 @@ func (s *Service) emit(ctx context.Context, repo Repository, req *Request, event
 		EventTime:     at,
 		RecordedAt:    s.clock().UTC(),
 		Payload:       encoded,
-	})
+	}, nil
+}
+
+func (s *Service) emit(ctx context.Context, repo Repository, req *Request, eventType audit.EventType, at time.Time, actor Actor, extra map[string]any) error {
+	event, err := s.buildEmitEvent(ctx, req, eventType, at, actor, extra)
+	if err != nil {
+		return err
+	}
+	return repo.AppendAudit(ctx, event)
 }
 
 // certificateIssuedAuditFields flattens the stored contract IssuedCertificate

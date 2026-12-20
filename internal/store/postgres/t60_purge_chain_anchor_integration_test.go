@@ -96,7 +96,7 @@ func TestIntegrationAuditChainPurgePrefixAndRestart(t *testing.T) {
 
 	events := t60Append(t, store, 5)
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	t60MarkPublished(t, store.Pool(), []int64{1, 2, 3}, now.Add(-2*time.Hour))
+	t60MarkPublished(t, store, []int64{1, 2, 3}, now.Add(-2*time.Hour))
 
 	removed, err := store.PurgePublishedAuditEvents(ctx, now.Add(-time.Hour), 1000)
 	if err != nil {
@@ -154,7 +154,7 @@ func TestIntegrationAuditChainPurgeAllAndRestart(t *testing.T) {
 
 	events := t60Append(t, store, 3)
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	t60MarkPublished(t, store.Pool(), []int64{1, 2, 3}, now.Add(-2*time.Hour))
+	t60MarkPublished(t, store, []int64{1, 2, 3}, now.Add(-2*time.Hour))
 
 	removed, err := store.PurgePublishedAuditEvents(ctx, now.Add(-time.Hour), 1000)
 	if err != nil {
@@ -208,11 +208,13 @@ func TestIntegrationAuditChainPurgeStopsAtHole(t *testing.T) {
 
 	events := t60Append(t, store, 5)
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	t60MarkPublished(t, store.Pool(), []int64{1, 2, 4, 5}, now.Add(-2*time.Hour))
-	if _, err := store.Pool().Exec(ctx, `
-		UPDATE audit_events SET outbox_state = 'FAILED', published_at = NULL,
-		    next_attempt_at = $1, last_error = 'export failed'
-		WHERE chain_seq = 3`, now); err != nil {
+	t60MarkPublished(t, store, []int64{1, 2, 4, 5}, now.Add(-2*time.Hour))
+	var failedEventID string
+	if err := store.Pool().QueryRow(ctx, `
+		SELECT event_id::text FROM audit_events WHERE chain_seq = 3`).Scan(&failedEventID); err != nil {
+		t.Fatalf("read seq 3 event id: %v", err)
+	}
+	if err := store.MarkAuditExportFailed(ctx, []string{failedEventID}, now, now, "export failed"); err != nil {
 		t.Fatalf("mark seq 3 FAILED: %v", err)
 	}
 
@@ -249,7 +251,7 @@ func TestIntegrationAuditChainPurgeStopsAtGap(t *testing.T) {
 
 	events := t60Append(t, store, 5)
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	t60MarkPublished(t, store.Pool(), []int64{1, 2, 4, 5}, now.Add(-2*time.Hour))
+	t60MarkPublished(t, store, []int64{1, 2, 4, 5}, now.Add(-2*time.Hour))
 	// Simulate a pre-existing hole: remove seq 3 entirely, leaving 1,2,4,5.
 	if _, err := store.Pool().Exec(ctx, `DELETE FROM audit_events WHERE chain_seq = 3`); err != nil {
 		t.Fatalf("delete seq 3: %v", err)
@@ -285,7 +287,7 @@ func TestIntegrationAuditChainAnchorTamper(t *testing.T) {
 
 	events := t60Append(t, store, 4)
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	t60MarkPublished(t, store.Pool(), []int64{1, 2}, now.Add(-2*time.Hour))
+	t60MarkPublished(t, store, []int64{1, 2}, now.Add(-2*time.Hour))
 	if _, err := store.PurgePublishedAuditEvents(ctx, now.Add(-time.Hour), 1000); err != nil {
 		t.Fatalf("purge prefix: %v", err)
 	}
@@ -343,7 +345,7 @@ func TestIntegrationAuditChainPurgeSerializesWithAppend(t *testing.T) {
 
 	t60Append(t, store, 4)
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	t60MarkPublished(t, store.Pool(), []int64{1, 2}, now.Add(-2*time.Hour))
+	t60MarkPublished(t, store, []int64{1, 2}, now.Add(-2*time.Hour))
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 9)
@@ -418,12 +420,24 @@ func t60AppendFrom(t *testing.T, store *postgres.Store, n int) audit.Event {
 	return audit.Event{}
 }
 
-func t60MarkPublished(t *testing.T, pool *pgxpool.Pool, seqs []int64, at time.Time) {
+func t60MarkPublished(t *testing.T, store *postgres.Store, seqs []int64, at time.Time) {
 	t.Helper()
-	if _, err := pool.Exec(context.Background(), `
-		UPDATE audit_events
-		SET outbox_state = 'PUBLISHED', published_at = $2, next_attempt_at = NULL, last_error = ''
-		WHERE chain_seq = ANY($1)`, seqs, at); err != nil {
+	rows, err := store.Pool().Query(context.Background(), `
+		SELECT event_id::text FROM audit_events WHERE chain_seq = ANY($1)`, seqs)
+	if err != nil {
+		t.Fatalf("read audit rows to publish: %v", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := store.MarkAuditExportPublished(context.Background(), ids, at); err != nil {
 		t.Fatalf("mark audit rows published: %v", err)
 	}
 }

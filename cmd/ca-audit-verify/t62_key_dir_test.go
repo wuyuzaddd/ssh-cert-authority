@@ -41,7 +41,7 @@ func TestRunVerifiesMultiDeviceExportWithKeyDirectory(t *testing.T) {
 		devices[index].pem = publicPEM
 		devices[index].file = t62CLIWriteExportFile(t, exportDir, private, devices[index].uuid,
 			fmt.Sprintf("b0000000-0000-4000-8000-%012d", index+1),
-			fmt.Sprintf("e0000000-0000-4000-8000-%012d", index+1), index+1)
+			fmt.Sprintf("e0000000-0000-4000-8000-%012d", index+1), 1)
 		if err := os.WriteFile(filepath.Join(keyDir, devices[index].uuid+".pem"), []byte(publicPEM), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -127,6 +127,7 @@ func t62CLIEvent(index int) map[string]any {
 func t62CLIWriteExportFile(t *testing.T, dir string, private ed25519.PrivateKey, deviceUUID, batchID, eventID string, seq int) string {
 	t.Helper()
 	event := t62CLIEvent(seq)
+	event["EventID"] = eventID
 	sentAt := "2026-12-12T12:00:00Z"
 	canonical, err := audit.CanonicalizeValue(map[string]any{
 		"batch_id":    batchID,

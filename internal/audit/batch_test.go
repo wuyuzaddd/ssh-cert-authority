@@ -313,6 +313,7 @@ func validEvent(index int) map[string]any {
 		"Initiator_UUID":     "40000000-0000-4000-8000-000000000001",
 		"Initiator_Hostname": "win-alice",
 		"Initiator_IP":       "10.0.0.10",
+		"Initiator_Platform": "WINDOWS",
 		"Target_UUID":        "50000000-0000-4000-8000-000000000001",
 		"Target_Hostname":    "prod-db",
 		"Target_IP":          "10.0.0.20",

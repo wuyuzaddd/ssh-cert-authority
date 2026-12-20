@@ -67,6 +67,7 @@ func TestRetentionPurgesExpiredRequestsInOrder(t *testing.T) {
 // request (for example ISSUED) is never turned into a Gone tombstone.
 func TestPurgeOnlyTargetsExpiredRequests(t *testing.T) {
 	h := newHarness(t)
+	seedStandardInitiatorDevice(t, h)
 	req := h.create(nil)
 	approved, _, err := h.svc.Decide(context.Background(), req.ID, req.Revision, actor(approver1UUID, "alice"), domain.DecisionApprove, "", "approve-1", "hash-1")
 	if err != nil {

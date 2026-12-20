@@ -23,6 +23,25 @@ type RequestService interface {
 	ListApprovals(ctx context.Context, requestID string) ([]domain.Approval, error)
 }
 
+// IssuedRequestMarker is implemented by the domain service to return the
+// post-issuance request state without a follow-up GetRequest query. Older
+// RequestService doubles keep using MarkIssued plus GetRequest.
+type IssuedRequestMarker interface {
+	MarkIssuedRequest(ctx context.Context, requestID string, expectedRevision int64, certificateJSON []byte) (*domain.Request, error)
+}
+
+// DeviceSubjectAuthenticator is an optional device-service capability that
+// returns the authenticated device and its Subject together.
+type DeviceSubjectAuthenticator interface {
+	AuthenticateDeviceWithSubject(ctx context.Context, token, mtlsFingerprint string) (*domain.Device, *domain.Subject, error)
+}
+
+// DeviceRequestAuthenticator is an optional device-service capability that
+// returns the authenticated device and a request row in one lookup.
+type DeviceRequestAuthenticator interface {
+	AuthenticateDeviceWithRequest(ctx context.Context, token, mtlsFingerprint, requestID string) (*domain.Device, *domain.Request, error)
+}
+
 // IdempotentRequestLookup is implemented by the domain service so the
 // certificate-create handler can return a stored idempotent result before
 // re-validating time-sensitive inputs (for example an entitlement later
@@ -31,11 +50,24 @@ type IdempotentRequestLookup interface {
 	LookupCreateRequestIdempotency(ctx context.Context, idempotencyKey, requestHash string) (*domain.Request, bool, error)
 }
 
+// PreloadedDecisionService is implemented by the domain service to reuse the
+// request/approval rows already loaded for the routing check. Older service
+// doubles keep using Decide.
+type PreloadedDecisionService interface {
+	DecideWithPreloaded(ctx context.Context, requestID string, expectedRevision int64, actor domain.Actor, decision domain.Decision, reason, idempotencyKey, requestHash string, req *domain.Request, approvals []domain.Approval) (*domain.Request, bool, error)
+}
+
 // RoutedPendingApprovalLister is implemented by the domain service to include
 // the device's primary route and two-person secondary routes, not just the
 // request Subject. The optional interface keeps older test doubles working.
 type RoutedPendingApprovalLister interface {
 	ListPendingRequestsForApprover(ctx context.Context, subjectUUID, deviceUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, error)
+}
+
+// PendingApprovalPageLoader combines pending candidates and their approvals in
+// one lookup. It is optional so older RequestService doubles keep working.
+type PendingApprovalPageLoader interface {
+	ListPendingRequestsForApproverWithApprovals(ctx context.Context, subjectUUID, deviceUUID string, after *domain.RequestCursor, limit int) ([]*domain.Request, map[string][]domain.Approval, error)
 }
 
 // PendingApprovalBatchLoader is implemented by request services that can load

@@ -304,6 +304,27 @@ func (s *Store) DeviceEvents() []domain.DeviceEvent {
 	return out
 }
 
+// EnrollmentTokens returns a copy of the stored enrollment tokens for
+// assertions (including unused tokens and their hash-only metadata).
+func (s *Store) EnrollmentTokens() []*domain.EnrollmentToken {
+	defer s.lock()()
+	out := make([]*domain.EnrollmentToken, 0, len(s.state.enrollmentTokens))
+	for _, token := range s.state.enrollmentTokens {
+		out = append(out, clone(token))
+	}
+	return out
+}
+
+// Devices returns a copy of the stored devices for assertions.
+func (s *Store) Devices() []*domain.Device {
+	defer s.lock()()
+	out := make([]*domain.Device, 0, len(s.state.devices))
+	for _, device := range s.state.devices {
+		out = append(out, clone(device))
+	}
+	return out
+}
+
 // BreakGlassCacheEntries returns a copy of every BreakGlass cache row
 // (including cleared and expired rows) for assertions.
 func (s *Store) BreakGlassCacheEntries() []domain.BreakGlassCacheEntry {
