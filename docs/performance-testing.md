@@ -6,10 +6,17 @@ reference environment, fixed workload profile, measurement method and storage
 budgets are owned by the contract repository's
 [`docs/performance-baseline.md`](https://github.com/wuyuzaddd/ssh-ca-center/blob/main/docs/performance-baseline.md)
 at `contract-v1.5.3`, which defines staged S0–S4 profiles (current target S2 =
-50,000 devices; CI profile 50k/batch 500) and local ZFS `/data` evidence with
-no NAS. This document explains how to run and operate the CA implementation.
+50,000 devices; CI profile 50k/batch 500), the T167 VMware Linux VM reference
+environment (16 vCPU/16 GiB/no-swap/local ext4), Postgres 3.5 GiB RSS and
+staged 6/7 GiB storage budgets; legacy `/data` ZFS is only a compatibility
+environment under those same 6/7 GiB budgets. The contract pin is synced to
+`contract-v1.5.3`, but the current harness/runbook implementation and tables
+below remain pre-T169 (they mirror the earlier contract-v1.5.2 12C/8 GiB ZFS
+`/data` environment, PG 3.0 GiB RSS and 4/5 GiB local storage budgets) until
+T169 updates them. This document explains how to run and operate the CA
+implementation.
 T160 (`wuyuzaddd/ssh-ca-center#180`) aligned the harness profile table with
-the contract-v1.5.3 staged S0–S4 profiles (`stage0-5k`, `stage1-20k`,
+the then-current contract-v1.5.2 staged S0–S4 profiles (`stage0-5k`, `stage1-20k`,
 `stage2-50k`, `stage3-100k`), the 50k/batch-500 `ci` profile, PR `smoke` and
 the legacy 200k `full` stretch. The measurement-correctness fixes in T160
 (anchored ≥1s rolling CPU windows, measurement-window-only component budgets
@@ -19,7 +26,8 @@ instead of silent `scheduler_queue_full` drops, endpoint×phase×error-class
 aggregation, and measurement-only audit integrity with separate warmup
 accounting) are implemented, but **staged acceptance execution is still owned
 by T164 and has not yet passed**; report `BaselineContract: contract-v1.5.3`
-records the contract version pin, not a capacity-pass claim. The harness does
+records the active contract version pin (synced by T168), not a capacity-pass
+claim. The harness does
 not relax thresholds or change the frozen wire contract.
 
 ## Components
@@ -89,7 +97,10 @@ performance evidence.
 ## Fixed profiles and assertions
 
 The process reads the fixed profiles from `internal/loadtest/profile.go`, which
-mirrors `docs/performance-baseline.md` at `contract-v1.5.3`:
+currently mirrors the pre-T169 contract-v1.5.2 profile table and budgets from
+`docs/performance-baseline.md` (the active contract pin is synced to
+`contract-v1.5.3`; T169 will adopt the v1.5.3 VM environment and PG 3.5 GiB /
+6–7 GiB budgets):
 
 | Profile | Devices / subjects / targets | HTTP rate | Warmup / measure | Rounds | Audit | Thresholds / use |
 |---|---|---:|---|---:|---|---|
@@ -101,11 +112,13 @@ mirrors `docs/performance-baseline.md` at `contract-v1.5.3`:
 | `ci` | 50,000 / 5,000 / 2,500 | 250 req/s | 30 s / 120 s | 1 | 500 events/batch, 1,250 events/s | §2.2 CI scale ≥247.5 req/s / ≥1,237.5 events/s; PG ≤2 GiB, temp ≤0.5 GiB |
 | `full` | 200,000 / 20,000 / 10,000 | 1,000 req/s | 60 s / 300 s | 3 | 500 events/batch, 5,000 events/s | legacy S4 non-blocking stretch (same §4 thresholds) |
 
-All staged profiles and `ci` use batch size 500 and the §1.2 local/CI
-component budgets (Postgres 4 CPU/3.0 GiB, CA 4 CPU/1.5 GiB, mocks 1 CPU/0.5
-GiB, harness 2 CPU/1.5 GiB); staged S0–S4 local storage budgets are Postgres
-data+WAL ≤4 GiB, temp ≤1 GiB, total local peak ≤5 GiB, free reserve ≥2 GiB.
-The CI profile keeps its §2.2 storage budgets (Postgres data+WAL ≤2 GiB, temp
+Under the current pre-T169 harness (contract-v1.5.2 budgets), all staged
+profiles and `ci` use batch size 500 and the §1.2 local/CI component budgets
+(Postgres 4 CPU/3.0 GiB, CA 4 CPU/1.5 GiB, mocks 1 CPU/0.5 GiB, harness 2
+CPU/1.5 GiB); staged S0–S4 local storage budgets are Postgres data+WAL ≤4 GiB,
+temp ≤1 GiB, total local peak ≤5 GiB, free reserve ≥2 GiB (contract-v1.5.3's
+staged 6/7 GiB budgets are pending T169). The CI profile keeps its §2.2
+storage budgets (Postgres data+WAL ≤2 GiB, temp
 ≤0.5 GiB; total peak derived as Postgres+temp ≤2.5 GiB, free reserve ≥2 GiB).
 `smoke` keeps its 0.5 GiB local peak budget and component limits.
 
@@ -459,7 +472,9 @@ changing server/API/wire/contract semantics:
   exactly per contract-v1.5.2 §1.1/§2.1; `ci` redefined to the §2.2 50k
   devices / 250 req/s / 1,250 events/s / batch 500 profile with PG ≤2 GiB and
   temp ≤0.5 GiB; `smoke` (§2.3) and legacy 200k `full` parameters/budgets are
-  unchanged; all profiles report `BaselineContract: contract-v1.5.3` (pin synced by T168). Endpoint
+  unchanged; at T160 all profiles reported `BaselineContract: contract-v1.5.2`
+  (T168 synced the active pin/report constant to `contract-v1.5.3`;
+  environment/budget alignment remains T169). Endpoint
   rates follow the explicit audit/interactive arithmetic above.
 - **Sampler:** CPU/RSS counter timestamps are anchored to the read instant
   (before/after midpoint); peaks use cumulative counters over ≥1 s rolling
@@ -619,10 +634,12 @@ observation only and does **not** replace the T164 staged-profile acceptance or
 the contract §5 rerun/cite requirement; the performance baseline remains NOT
 met until T164 runs on merged final code.
 
-### Local staged/full-profile runbook (12 cores / 8 GiB, no swap)
+### Local staged/full-profile runbook (current pre-T169 12 cores / 8 GiB, no swap)
 
 1. Confirm no other heavy processes are running (`uptime`/`free -m`); the
-   reference measurement assumes an otherwise idle 12C/8G host. Local non-CI
+   current pre-T169 measurement assumes an otherwise idle 12C/8G host
+   (contract-v1.5.3's VM reference is 16 vCPU/16 GiB/no-swap/local ext4 pending
+   T169). Local non-CI
    runs store Postgres data/WAL and temp state under
    `/data/sshca-loadtest/work/<profile>.XXXXXX` and evidence under
    `/data/sshca-loadtest/evidence/<profile>-<stamp>` on the tuned local
@@ -630,10 +647,12 @@ met until T164 runs on merged final code.
    fallback). Confirm `/data` has at least ~8 GiB free; the script still
    enforces the profile storage budget (`≤4 GiB Postgres+WAL`, `≤1 GiB`
    temporary files, total `≤5 GiB` and `≥2 GiB` free for staged profiles;
-   `≤2 GiB`/`≤0.5 GiB` for `ci`; 0.5 GiB local peak for `smoke`). The staged
-   baseline targets local `/data` ZFS storage; legacy ext4 SSD reference is
-   optional/future, and the actual storage/IO deviation is recorded in the
-   report/handoff without relaxing data, budgets or thresholds.
+   `≤2 GiB`/`≤0.5 GiB` for `ci`; 0.5 GiB local peak for `smoke`). The current
+   pre-T169 harness targets local `/data` ZFS storage; contract-v1.5.3 defines
+   the VMware VM local ext4 reference with legacy `/data` ZFS compatibility
+   under 6/7 GiB budgets (T169 will update harness behavior/paths), and the
+   actual storage/IO deviation is recorded in the report/handoff without
+   relaxing data, budgets or thresholds.
 2. Put the contract checkout at `contract-v1.5.3` outside the CA repo and set
    `SSHCA_CONTRACT_DIR`.
 3. No NAS mount is required or auto-detected: evidence defaults under
