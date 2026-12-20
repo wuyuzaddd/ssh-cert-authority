@@ -482,27 +482,38 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   encode/decode cost on audit request/linker path, harness Store background
   linker competing with CA, deferred-linker partial-batch/late-commit chain
   split (AUDIT_EXPORT), and stale-stats Seq Scan export range materialization.
-  Fixed in `b7f575d`, `85fa8bb`, `fd6f478` (BestSpeed + bounded writer/reader
-  channel pools + parallel deterministic payload compression, harness
-  `OpenWithoutBackgroundLinker`, whole-group linker fetch/trim/drain more flag,
-  PK hints for notified rows, RETURNING export state, 250ms coalesce, partial
-  index-only materialization, fast canonical `PrepareEventPreferred`); no
-  wire/Schema/export/hash/idempotency/durability/threshold/profile/migration
-  change. Tests: fail-before logs
-  `/tmp/opencode/t166/t166-fail-before.log` (`56c1e73a…`) and
-  `t166-compact-fail-before.log` (`cd308195…`); full `scripts/agent-test.sh
-  ./...` with isolated temp PG PASS (`t166-agent-test-final3.log`,
-  `ff5f5364…`); verbose Postgres 121 PASS/0 SKIP/0 FAIL
-  (`t166-postgres-verbose.log`, `17fc3c89…`); race `-count=5` postgres
-  targeted/audit/loadtest + E2E race PASS (`t166-race-final3.log`,
-  `b1c36bf3…`). Final committed-HEAD isolated S0 PASS on `fd6f478`:
-  `/data/sshca-loadtest/evidence/t166-final-stage0-5k-20261220T051114Z`
-  (`report.json` `72d6e898…`; interactive p95/p99 94.40/171.32, audit
-  460.44/621.72 ms, 249.97 req/s, 1,250 events/s, 187,500 accepted exact,
-  export verified 750 files, ETag 100%, storage 947.4 MB<5 GiB, cleanup PASS;
-  26 warmup-only TLS-auth timeout failures at 05:11:41 recorded honestly, all
-  measurement assertions passed). T164 staged rerun remains pending; S2/S3/S4
-  not claimed. (2026-12-20 T166)
+  Fixed in `b7f575d`, `85fa8bb`, `fd6f478`, `553fc6a` (BestSpeed + bounded
+  writer/reader channel pools + parallel deterministic payload compression,
+  harness `OpenWithoutBackgroundLinker`/`OpenHarnessStore` with no linker or
+  hint queue and poll-only waits, whole-group linker fetch/trim/drain more
+  flag, whole-group hints fetched by PK and sorted by `(append_seq,
+  append_pos, event_id)` with bounded partial-index prefix check, requeue on
+  failure/conflict, forceFull full ordered drain for startup/sweep/plain
+  notify/failure, RETURNING export state, 250ms coalesce, partial index-only
+  materialization, fast canonical `PrepareEventPreferred` with backfill still
+  on `PrepareEvent`); no wire/Schema/export/hash/idempotency/durability/
+  threshold/profile/migration change. Review regression tests committed:
+  real linked-history EXPLAIN shared-block/plan test, BestSpeed byte/decode/
+  determinism/benchmark tests, hint older-row starvation, failure requeue +
+  late lower-seq new hint, preempted commit/notify and reverse notification
+  ordering, hinted whole-batch fallback, harness no-linker behavior. Clean-tree
+  fail-before probes on base `7753370`
+  (`/tmp/opencode/t166/review/base-7753370-testprobe.log`, `229f3b02…`; patch
+  `b0a17052…`) and previous `2ee9bdd` (`prev-2ee9bdd-testprobe.log`,
+  `76e71bd2…`; patch `099759f8…`); pass-after
+  `pass-after-553fc6a.log` (`9ffcbc62…`); full isolated temp-PG
+  `scripts/agent-test.sh ./...` PASS (`agent-test.log`, `128456f2…`, 0 skips);
+  verbose Postgres 127 PASS/0 SKIP/0 FAIL (`postgres-verbose.log`,
+  `2129b162…`); race `-count=5` postgres targeted/audit/loadtest + E2E race
+  PASS (`race.log`, `d513e8b0…`); go vet and contract-v1.5.2 pin PASS. Final
+  committed-HEAD isolated S0 PASS on `553fc6a`:
+  `/data/sshca-loadtest/evidence/t166-review-final-stage0-5k-20261220T060314Z`
+  (`report.json` `f2ccf08c…`, summary `df13d3de…`, archive `f47480ad…`;
+  interactive p50/p95/p99 13.10/105.83/205.05 ms, audit p95/p99
+  497.70/661.17 ms, 249.97 req/s, 1,250 events/s, 187,500 accepted unique,
+  export verified 751 files, ETag 100%, warmup 7,500/7,500 legal 0 failed,
+  measurement 0 failed/5xx, storage 945,938,397 B <5 GiB, cleanup PASS). T164
+  staged rerun remains pending; S2/S3/S4 not claimed. (2026-12-20 T166)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define

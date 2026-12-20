@@ -456,20 +456,29 @@ contract-v1.5.2 thresholds/profiles: compact encoding uses `flate.BestSpeed`
 (still raw DEFLATE encoding 1), bounded channel pools for writers/readers
 instead of GC-cleared `sync.Pool` churn, single-slice output and deterministic
 parallel batch payload compression; the load harness opens its DB handle
-without a competing background audit linker (`OpenWithoutBackgroundLinker` /
-`OpenHarnessStore`); the deferred linker trims incomplete `append_seq` groups
-so a device batch links contiguously, fetches notified committed rows by PK,
-returns post-update export columns in the same UPDATE, and coalesces at 250 ms;
-legacy range materialization forces the partial index-only plan and restores
-the caller setting; the linker uses `audit.PrepareEventPreferred` (existing
-canonical fast parser, generic fallback) and new rows insert
-`export_tracked=true`. Commits `b7f575d`, `85fa8bb`, `fd6f478`. Isolated
-`/data` S0 PASS evidence
-`/data/sshca-loadtest/evidence/t166-final-stage0-5k-20261220T051114Z`
+without starting a background audit linker or queueing hints
+(`OpenWithoutBackgroundLinker` / `OpenHarnessStore`; its chain waits/exports
+only poll while the CA service linker/periodic sweep links rows); the deferred
+linker trims incomplete `append_seq` groups so a device batch links
+contiguously, coalesces at 250 ms, fetches notified committed rows by PK in
+whole transaction groups, and returns post-update export columns in the same
+UPDATE. Hinted rows are sorted by `(append_seq, append_pos, event_id)` and
+checked in-transaction against the partial unlinked index for any older or
+interleaved visible pending row; conflicts or link errors requeue whole hint
+groups and force the full ordered fetch/drain, and startup/plain
+notifications/periodic sweep also force full ordered fetch, so continuous
+hints cannot starve or reorder older visible rows. Legacy range materialization
+forces the partial index-only plan and restores the caller setting; the linker
+uses `audit.PrepareEventPreferred` (existing canonical fast parser, generic
+fallback; backfill still uses `PrepareEvent`) and new rows insert
+`export_tracked=true`. Commits `b7f575d`, `85fa8bb`, `fd6f478`, `553fc6a`.
+Isolated `/data` S0 PASS evidence on `553fc6a`:
+`/data/sshca-loadtest/evidence/t166-review-final-stage0-5k-20261220T060314Z`
 (`report.json` SHA-256
-`72d6e898d20eca307d61f7db5071ec298f5fe7e2f163eb651deafa64117b5203`;
-interactive p95/p99 94.40/171.32 ms, audit 460.44/621.72 ms, cleanup PASS).
-T164 remains the staged S0→S1→S2 runner; no S2/S3/S4 acceptance is claimed.
+`f2ccf08c6f545869793d6d3c7f87e1c2c43327581f8072f1f5f8e8a4fc45e251`;
+interactive p95/p99 105.83/205.05 ms, audit p95/p99 497.70/661.17 ms, warmup
+and measurement 0 failed, export verified, cleanup PASS). T164 remains the
+staged S0→S1→S2 runner; no S2/S3/S4 acceptance is claimed.
 
 T66 makes the signed payload the authority for UUID envelope text. **T68 release
 note:** audit rows or WORM files written before T66 that carried uppercase
