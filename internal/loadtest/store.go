@@ -17,7 +17,27 @@ import (
 
 // OpenStore connects to Postgres and runs the embedded CA migrations.
 func OpenStore(ctx context.Context, dsn string) (*postgres.Store, error) {
-	store, err := postgres.Open(ctx, dsn)
+	return openStore(ctx, dsn, true)
+}
+
+// OpenHarnessStore opens the external load-harness database handle without a
+// local background audit-chain linker. The CA service owns the single chain
+// writer; the harness only seeds/verifies/cleans up, and a competing harness
+// linker would duplicate link attempts, retries and WAL under measurement.
+func OpenHarnessStore(ctx context.Context, dsn string) (*postgres.Store, error) {
+	return openStore(ctx, dsn, false)
+}
+
+func openStore(ctx context.Context, dsn string, startLinker bool) (*postgres.Store, error) {
+	var (
+		store *postgres.Store
+		err   error
+	)
+	if startLinker {
+		store, err = postgres.Open(ctx, dsn)
+	} else {
+		store, err = postgres.OpenWithoutBackgroundLinker(ctx, dsn)
+	}
 	if err != nil {
 		return nil, err
 	}

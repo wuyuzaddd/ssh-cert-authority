@@ -93,7 +93,7 @@ func runProfile(ctx context.Context, cfg *RunConfig, spec BenchmarkProfile) (*Re
 	if err != nil {
 		return nil, err
 	}
-	store, err := OpenStore(ctx, cfg.DatabaseURL)
+	store, err := OpenHarnessStore(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return nil, err
 	}

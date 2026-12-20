@@ -20,6 +20,10 @@ const (
 	compactEncodingFlate   int16 = 1
 	compactEncodingRaw     int16 = 2
 	compactMaxLastErrorLen       = 2000
+	// compactFlateLevel trades a small amount of stored size for bounded CPU
+	// on the request/linker hot path. The stream remains standard DEFLATE
+	// (encoding 1), so every reader/backfill/verifier is byte-compatible.
+	compactFlateLevel = flate.BestSpeed
 	// compactMaxDecodedBytes bounds any single decoded value so a malformed or
 	// adversarial small compressed value cannot expand without limit. It is
 	// above the frozen maximum audit batch line (4/3 x 8 MiB + 256 KiB).
@@ -29,7 +33,7 @@ const (
 var (
 	flateWriterPool = sync.Pool{
 		New: func() any {
-			writer, err := flate.NewWriter(io.Discard, flate.DefaultCompression)
+			writer, err := flate.NewWriter(io.Discard, compactFlateLevel)
 			if err != nil {
 				panic(err)
 			}
@@ -49,7 +53,13 @@ func encodeCompactValue(raw []byte) ([]byte, int16, error) {
 	}
 	writer := flateWriterPool.Get().(*flate.Writer)
 	var buf bytes.Buffer
-	buf.Grow(len(raw) / 2)
+	initialCap := len(raw)/2 + 64
+	if initialCap > 64<<10 {
+		// Small compressed bodies are common (repetitive audit payloads);
+		// avoid over-allocating half of a large batch record up front.
+		initialCap = 64 << 10
+	}
+	buf.Grow(initialCap)
 	writer.Reset(&buf)
 	_, writeErr := writer.Write(raw)
 	closeErr := writer.Close()
@@ -64,7 +74,9 @@ func encodeCompactValue(raw []byte) ([]byte, int16, error) {
 	if buf.Len() >= len(raw) {
 		return append([]byte(nil), raw...), compactEncodingRaw, nil
 	}
-	return append([]byte(nil), buf.Bytes()...), compactEncodingFlate, nil
+	// The buffer is local and never reused; returning its bytes avoids a
+	// second full copy/allocation on the request/linker hot path.
+	return buf.Bytes(), compactEncodingFlate, nil
 }
 
 // decodeCompactValue decodes one stored compact/legacy value. Encoding 0 falls

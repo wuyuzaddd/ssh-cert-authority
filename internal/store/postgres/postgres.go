@@ -222,15 +222,29 @@ func unwrapPool(q querier) (*pgxpool.Pool, bool) {
 
 var _ domain.Repository = (*Store)(nil)
 
-// Open connects to Postgres and verifies connectivity.
+// Open connects to Postgres and verifies connectivity, starting the
+// background audit-chain linker used by the CA service.
 func Open(ctx context.Context, dsn string) (*Store, error) {
 	return OpenWithMaxConns(ctx, dsn, 64)
+}
+
+// OpenWithoutBackgroundLinker connects to Postgres with the default pool for
+// client/load-harness processes that only seed, verify or clean up data. It
+// keeps the linker object so chain waiters can still notify/poll an external
+// CA service's single writer, but this process does not start a competing
+// writer against the measured CA database.
+func OpenWithoutBackgroundLinker(ctx context.Context, dsn string) (*Store, error) {
+	return openStore(ctx, dsn, 64, false)
 }
 
 // OpenWithMaxConns connects to Postgres with an explicit pool ceiling. The
 // default pgxpool ceiling is max(4, NumCPU), which under the CA's 4-CPU budget
 // serializes unrelated API requests behind long audit batch transactions.
 func OpenWithMaxConns(ctx context.Context, dsn string, maxConns int) (*Store, error) {
+	return openStore(ctx, dsn, maxConns, true)
+}
+
+func openStore(ctx context.Context, dsn string, maxConns int, startLinker bool) (*Store, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("parse database url: %w", err)
@@ -249,7 +263,9 @@ func OpenWithMaxConns(ctx context.Context, dsn string, maxConns int) (*Store, er
 	store := &Store{pool: pool, baseRepo: &baseRepo{q: unavailableQuerier{q: pool}}}
 	store.linker = newAuditChainLinker(store, defaultAuditLinkWindow)
 	store.baseRepo.linker = store.linker
-	store.linker.start()
+	if startLinker {
+		store.linker.start()
+	}
 	return store, nil
 }
 
@@ -553,8 +569,8 @@ func (b *baseRepo) UpdateRequestWithAudit(ctx context.Context, r *domain.Request
 			INSERT INTO audit_events
 				(event_id, schema_version, request_id, event_type, event_time, recorded_at,
 				 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id, source,
-				 projection_version, payload_compact, payload_encoding)
-			SELECT $9, $10, $11, $12, $13, $14, NULL, 0, '', '', 'PENDING', $15, $16, $17, $18, $19
+				 projection_version, payload_compact, payload_encoding, export_tracked)
+			SELECT $9, $10, $11, $12, $13, $14, NULL, 0, '', '', 'PENDING', $15, $16, $17, $18, $19, true
 			FROM updated
 		)
 		SELECT count(*) FROM updated`,
@@ -1243,7 +1259,7 @@ func (a storedAuditArrays) args() []any {
 const auditInsertSelect = `SELECT v.event_id::uuid, v.schema_version, v.request_id::uuid, v.event_type,
 	               v.event_time, v.recorded_at, NULL::jsonb, 0, '', '', 'PENDING',
 	               NULLIF(v.batch_id, '')::uuid, v.source, v.projection_version,
-	               v.payload_compact, v.payload_encoding
+	               v.payload_compact, v.payload_encoding, true
 	        FROM %s
 	        CROSS JOIN unnest(
 	                %s::text[], %s::text[], %s::text[], %s::text[], %s::timestamptz[],
@@ -1299,7 +1315,7 @@ func (b *baseRepo) PutIdempotencyAndAppendAudit(ctx context.Context, rec *domain
 			INSERT INTO audit_events
 				(event_id, schema_version, request_id, event_type, event_time, recorded_at,
 				 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id, source,
-				 projection_version, payload_compact, payload_encoding)
+				 projection_version, payload_compact, payload_encoding, export_tracked)
 			`+auditInsertSelectSQL("inserted", 9)+`
 		)
 		SELECT count(*) FROM inserted`, args...).Scan(&insertedCount)
@@ -1405,7 +1421,7 @@ func (b *baseRepo) CreateRequestWithIdempotencyAndAudit(ctx context.Context, r *
 			INSERT INTO audit_events
 				(event_id, schema_version, request_id, event_type, event_time, recorded_at,
 				 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id, source,
-				 projection_version, payload_compact, payload_encoding)
+				 projection_version, payload_compact, payload_encoding, export_tracked)
 			`+auditInsertSelectSQL("inserted_req CROSS JOIN inserted_idem", 64)+`
 		)
 		SELECT count(*) FROM inserted_idem`, args...).Scan(&idemCount)
@@ -1484,7 +1500,7 @@ func (b *baseRepo) UpdateRequestWithApprovalAndIdempotencyAndAudit(ctx context.C
 			INSERT INTO audit_events
 				(event_id, schema_version, request_id, event_type, event_time, recorded_at,
 				 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id, source,
-				 projection_version, payload_compact, payload_encoding)
+				 projection_version, payload_compact, payload_encoding, export_tracked)
 			`+auditInsertSelectSQL("(SELECT 1 FROM inserted_idem WHERE EXISTS (SELECT 1 FROM updated)) AS gate", 27)+`
 		)
 		SELECT (SELECT count(*) FROM inserted_idem), (SELECT count(*) FROM updated)`, args...).Scan(&idemCount, &updatedCount)
@@ -1572,8 +1588,8 @@ func (b *baseRepo) appendAudit(ctx context.Context, event audit.Event) error {
 		INSERT INTO audit_events
 			(event_id, schema_version, request_id, event_type, event_time, recorded_at,
 			 payload, chain_seq, prev_record_hash, record_hash, outbox_state, batch_id, source,
-			 projection_version, payload_compact, payload_encoding)
-		VALUES ($1,$2,$3,$4,$5,$6,NULL,0,'','','PENDING',$7,$8,$9,$10,$11)`,
+			 projection_version, payload_compact, payload_encoding, export_tracked)
+		VALUES ($1,$2,$3,$4,$5,$6,NULL,0,'','','PENDING',$7,$8,$9,$10,$11,true)`,
 		event.EventID, event.SchemaVersion, event.RequestID, string(event.EventType),
 		event.EventTime, event.RecordedAt,
 		nullableText(event.BatchID), auditSource(event.Source), event.ProjectionVersion,

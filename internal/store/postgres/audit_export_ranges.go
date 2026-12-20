@@ -147,12 +147,34 @@ func (b *baseRepo) auditExportRangesTableExists(ctx context.Context) (bool, erro
 // index makes the no-op check O(1) in steady state. The same grouping is used
 // by migration 0026 for existing rows.
 func (b *baseRepo) materializeLegacyAuditExportRanges(ctx context.Context) error {
+	if !b.inTx {
+		return b.withSelfTx(ctx, func(tx *baseRepo) error {
+			return tx.materializeLegacyAuditExportRanges(ctx)
+		})
+	}
+	// The harness (and bulk loaders) can analyze audit_events while empty, so
+	// stale zero-row statistics otherwise make this check choose a full Seq
+	// Scan of the hot audit table on every claim/mark. The partial
+	// audit_events_export_legacy_idx is empty in steady state, so force the
+	// index-only plan for this single existence query and restore the caller's
+	// setting before any other statement in the transaction runs.
+	var previous string
+	if err := b.q.QueryRow(ctx, `SHOW enable_seqscan`).Scan(&previous); err != nil {
+		return fmt.Errorf("read enable_seqscan: %w", err)
+	}
+	if _, err := b.q.Exec(ctx, `SELECT set_config('enable_seqscan', 'off', true)`); err != nil {
+		return fmt.Errorf("disable seqscan for legacy audit export check: %w", err)
+	}
 	var untracked bool
-	if err := b.q.QueryRow(ctx, `
+	err := b.q.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM audit_events
 			WHERE chain_seq > 0 AND NOT export_tracked
-		)`).Scan(&untracked); err != nil {
+		)`).Scan(&untracked)
+	if _, restoreErr := b.q.Exec(ctx, `SELECT set_config('enable_seqscan', $1, true)`, previous); err == nil && restoreErr != nil {
+		err = restoreErr
+	}
+	if err != nil {
 		return fmt.Errorf("check legacy audit export rows: %w", err)
 	}
 	if !untracked {
