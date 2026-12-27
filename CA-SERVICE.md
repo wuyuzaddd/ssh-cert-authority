@@ -210,10 +210,16 @@ through the same out-of-band operator path.
   index/wire/API/contract/threshold/durability/T169 budget (`cmd/ca-admin`
   pools out of scope); deterministic T172 integration tests fail before on
   base `bb887e0` and pass after. Mandatory fixed-code VM 3-round `stage2-50k`
-  diagnostic with targeted three-query plan capture for T171+T172 remains
-  pending and blocks T172 merge and T164 unblock; official staged acceptance
-  executed by T164 `wuyuzaddd/ssh-ca-center#184` remains pending (stage
-  report/rerun pending; no S2 pass claim); S4 200k legacy stretch
+  diagnostic with targeted three-query plan capture for T171+T172 PASSED
+  (non-official evidence
+  `/data/sshca-loadtest/evidence/t172-vmdiag-stage2-50k-20261227T071654Z/`,
+  report SHA `9bf09b2d...`, 3/3 rounds passed, 1.8M accepted/exported, zero
+  timeouts/loss, PG CPU 3.24/3.46/3.78 cores, targeted plans Index Only Scan
+  `audit_events_pkey`/Index Scan `audit_events_unlinked_idx`/Index Scan
+  `idempotency_keys_pkey` with `generic=0 custom=7`); T172 PR/CI/merge remains;
+  official staged acceptance executed by T164 `wuyuzaddd/ssh-ca-center#184`
+  remains pending (stage report/rerun pending; no official S2 pass claim); S4
+  200k legacy stretch
   non-blocking) are required before any performance claim. T161's local same-host
   decision microbenchmark (fixed 31 ms signer, 48 decisions, 8 concurrent clients;
   saved diagnostic logs `/tmp/opencode/t161-perf-baseline.log` and
@@ -529,8 +535,11 @@ plans tracked by T172 `wuyuzaddd/ssh-ca-center#192` (fixed locally by setting
 preserving pgx named statement cache and T171 `DescribeExec`; no SQL/schema/
 API/threshold/durability changes, `cmd/ca-admin` out of scope); mandatory
 fixed-code VM 3-round diagnostic plus targeted `FindExistingAuditEvents`/
-pending-link/idempotency plan capture and T164 official rerun/stage report
-remain pending; no S2/S3/S4 acceptance is claimed.
+pending-link/idempotency plan capture PASSED (non-official
+`t172-vmdiag-stage2-50k-20261227T071654Z`, report SHA `9bf09b2d...`, 3/3
+rounds, zero timeout/loss, all budgets PASS, targeted plans Index Only
+Scan/Index Scan generic=0); T172 PR/CI/merge and T164 official rerun/stage
+report remain pending; no official S2/S3/S4 acceptance is claimed.
 
 T66 makes the signed payload the authority for UUID envelope text. **T68 release
 note:** audit rows or WORM files written before T66 that carried uppercase
@@ -1039,9 +1048,10 @@ KMS/HSM automatic key swap remains an external operator follow-up (see
 `TODO.md`). T151 does not claim the contract performance baseline is met; §5
 rerun/cite and staged S2 50k acceptance (harness environment/budgets aligned
 to contract-v1.5.3 by T169; T171 audit lookup plan-cache fix and T172 pooled
-session custom-plan fix await mandatory fixed-code VM validation and targeted
-three-query plan capture; staged acceptance T164) remain required before a
-performance claim.
+session custom-plan fix have mandatory fixed-code VM 3-round diagnostic PASS
+recorded non-officially in `t172-vmdiag-stage2-50k-20261227T071654Z` with
+targeted three-query plans; T172 PR/merge and official staged acceptance T164
+remain pending) remain required before a performance claim.
 
 ## Tests
 

@@ -1886,22 +1886,23 @@ durability or T169 budget changes are made, and no T169 budget is reverted.
   removing 103,989 rows despite `PRIMARY KEY (scope, idempotency_key)`.
   These systemic stale-plan findings are tracked in
   `wuyuzaddd/ssh-ca-center#192` (T172: pooled session
-  `plan_cache_mode=force_custom_plan`); their fix, fixed-code VM diagnostic
-  and T164 `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2 rerun/stage
-  report remain pending. No VM diagnostic or official S2 pass is claimed.
+  `plan_cache_mode=force_custom_plan`; fixed-code 3-round VM diagnostic PASS
+  recorded below in the T172 section, non-official). T164
+  `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2 rerun/stage report remains
+  pending; no official S2 pass is claimed.
 - **Fix:** execute `FindExistingAuditEvents` per call with
   `pgx.QueryExecModeDescribeExec` (`b.q.Query(ctx, sql,
   pgx.QueryExecModeDescribeExec, eventIDs)`). It uses the unnamed prepared
   statement, leaves no named target statement in `pg_prepared_statements`, and
   plans freshly per call with the actual parameter array (500 UUIDs), avoiding
   the stale generic Seq Scan so the plan uses the primary-key index at
-  production table scale (fixed-code EXPLAIN/auto_explain remains pending VM
-  confirmation; pre-fix auto_explain is recorded above; systemic T172
-  pooled-session custom-plan follow-up is implemented locally and its mandatory
-  VM diagnostic remains pending, see below). This adds a second
-  Describe/Execute round trip per audit
-  batch, so audit p95/p99 and PostgreSQL CPU still need confirmation in the
-  pending VM diagnostic. SQL text, `UNION ALL` tombstone
+  production table scale (pre-fix auto_explain is recorded above; systemic
+  T172 pooled-session custom-plan follow-up and its mandatory combined
+  fixed-code 3-round VM diagnostic PASS are recorded below, non-official).
+  This adds a second Describe/Execute round trip per audit batch; the combined
+  fixed-code VM diagnostic measured audit p95/p99 and PostgreSQL CPU within
+  budget (see T172 section), while T164 official acceptance remains pending.
+  SQL text, `UNION ALL` tombstone
   branch, `audit.UUIDValueKey` classification maps, error wrapping and context
   cancellation semantics are unchanged.
 - **Regression tests:** the new
@@ -2014,27 +2015,50 @@ harness change is made, and T171's `FindExistingAuditEvents`
   with `DescribeExec` + force_custom_plan together. Local fail-before/pass-after
   and verification logs (including the local probe) are under
   `/tmp/opencode/T172-logs/` (not committed).
-- **Pending mandatory VM validation and T164:** without merging the T172 PR,
-  deploy the T172 branch build on the T171-merged base `bb887e0` under
-  `contract-v1.5.3` to the VM and run a quiet-VM 3-round `stage2-50k`
-  diagnostic with `auto_explain`/normal logs and monitor. It must PASS zero
-  audit timeout/loss, no stale Seq Scan on `FindExistingAuditEvents`,
-  `pendingAuditLinkFetchQuery` or `idempotency_keys`, round export/link
-  completion without linker stall, audit/interactive latency/throughput
-  thresholds, PG CPU/RSS/storage budgets, ETag and cleanup. In addition to
-  logs/monitor, capture targeted three-query plan evidence at representative
-  round state: controlled prepared-statement `pg_prepared_statements`
-  counters (`generic_plans=0`) plus `EXPLAIN (ANALYZE, BUFFERS)`/plan capture
-  for `FindExistingAuditEvents` (prepared call; e.g. `Index Only Scan using
-  audit_events_pkey`), the pending-link full-sweep shape (e.g.
-  `Index Scan`/`Index Only Scan using audit_events_unlinked_idx`), and the
-  idempotency lookup (e.g. `Index Scan using idempotency_keys_pkey`), with
-  plan-text hashes and artifact paths recorded alongside the logs. Any VM
-  failure (including planning-overhead CPU/latency regression, stale plan,
-  timeout/loss or budget overrun) blocks T172 merge/close and T164 unblock; do
-  not relax thresholds or durability. The T164
+- **Mandatory VM validation PASS (non-official, 2026-12-27):** without
+  merging the T172 PR, the T172 branch build `c404bc8` on the T171-merged base
+  `bb887e0` was deployed to VM `192.168.5.133` under `contract-v1.5.3` with
+  the unmodified harness (`scripts/loadtest.sh --profile stage2-50k --rounds
+  3`) on a quiet VM. Host compact evidence:
+  `/data/sshca-loadtest/evidence/t172-vmdiag-stage2-50k-20261227T071654Z/`
+  (full WORM round archives remain on VM); `report.json` SHA-256
+  `9bf09b2dcc7cdd4a5d62a2a3208a4208265c75c4cf7c5bd8107329476f98a98c`,
+  `summary.txt` `26372a94886bf33a04e3a60b209aecebb16fd4b19dc7c37903d08847de515ad4`,
+  `console.log` `973b2a29ed5f995b923bb31b88263afacc6753fb999711e18d75591eedbfd70c`,
+  `monitor.log` `39ae74974b1fdd42185f752c3cdb5c6550a2e9750efc0a6a4a22abaf90e26ceb`,
+  `postgres.log` `f606cb74ee0831ba043beb943725dbdea04ab54c64dde4e4a923b5bb86590914`.
+  All three rounds passed (`passed=true`, findings none): requests
+  299,997/299,997/299,994 legal, 0 failed/5xx, success 1.0, throughput
+  999.99/999.99/999.98 req/s, audit 5000 events/s; interactive p95/p99
+  15.594/25.400, 17.364/27.553, 21.314/57.683 ms; audit p95/p99
+  57.168/80.090, 59.510/83.636, 64.066/173.964 ms (R3 max 1,696.8/1,244.4 ms,
+  still within thresholds); audit integrity 1,800,000 accepted/exported per
+  round, zero timeouts/loss/duplicates/rejects/errors, `export_verified=true`,
+  chain head seq 1,980,000; ETag 82,800/82,800 conditional 304 and
+  49,200/49,200 unconditional 200 with 0 violations; PG peak RSS
+  3,489,660,928/3,489,665,024/3,489,660,928 B < 3,758,096,384 B, PG CPU
+  3.24/3.46/3.78 cores < 4.0 (R3 has only ~0.22 core headroom); storage PG
+  data+WAL 6,093,937,877/6,090,849,493/6,088,080,597 B < 6,442,450,944 B,
+  total 6,103,193,782/6,109,357,465/6,115,840,647 B < 7,516,192,768 B;
+  cleanup/vacuum/checkpoint/local-stage removal all PASS. PG log had no
+  statement cancels/timeouts; monitor showed no sustained multi-second query
+  stalls (only setup COPY/ANALYZE, WALWrite commit waits max 1.186 s, brief
+  IO:DataFileRead; `pendingAuditLinkFetchQuery` shape samples max 0.168 s,
+  `FindExistingAuditEvents` shape max 0.022 s). Targeted plans captured each
+  round at full table state (audit_events=1,980,000, idempotency_keys=144,000)
+  with `plan_cache_mode=force_custom_plan`, 6 warmup EXECUTEs +
+  `EXPLAIN (ANALYZE, BUFFERS)`: `generic_plans=0 custom_plans=7` for each;
+  `FindExistingAuditEvents` shape used `Index Only Scan using
+  audit_events_pkey` (1.015/1.184/1.310 ms), pending-link full-sweep shape
+  used `Index Scan using audit_events_unlinked_idx` (10.607/11.411/11.399 ms),
+  idempotency lookup used `Index Scan using idempotency_keys_pkey`
+  (0.023/0.021/0.037 ms); plan file SHA-256
+  `dfc78a78824c12810e07b270b5d6983d74dd3f8793817e30a0bf0512b4e4f1be`,
+  `cc67eee1d658bbbf8e5d0f91fbe07a67e9b20e12375ff80fe7d23a5e18f2ddb3`,
+  `920710a29d40c9e4303de4368c5e26b7b39b0a66735f890fe20cb9f729b82466`.
+  This is a fixed-code VM diagnostic, not official staged acceptance: T164
   `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2 3-round rerun/stage report
-  remains pending and no VM or official S2 pass is claimed yet.
+  remains pending and no official S2 pass is claimed yet.
 
 ## Performance-sensitive rerun rule
 

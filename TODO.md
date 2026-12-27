@@ -636,9 +636,12 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   PID152 stale Seq Scan max 3,727 ms, cancel 06:09:31.971, 500-event batch
   loss; also exposed linker full-sweep/idempotency stale plans tracked as T172
   `wuyuzaddd/ssh-ca-center#192`); local logs under `/tmp/opencode/T171-logs/`.
-  **Pending: T172 systemic stale-plan fix/VM diagnostic, fixed-code 3-round VM
-  diagnostic, and T164 `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2
-  rerun/stage report; no official S2 pass is claimed.** (2026-12-27 T171)
+  T172 systemic stale-plan fix + mandatory combined fixed-code 3-round VM
+  diagnostic PASS recorded (non-official, `t172-vmdiag-stage2-50k-20261227T071654Z`,
+  report SHA `9bf09b2d...`, targeted plans Index Only Scan/Index Scan with
+  generic=0); T172 PR/CI/merge and T164 `wuyuzaddd/ssh-ca-center#184` official
+  S0→S1→S2 rerun/stage report remain pending; no official S2 pass is claimed.
+  (2026-12-27 T171)
 - [ ] **Pooled session custom-plan fix (S13-fix-16 / T172)** —
   `wuyuzaddd/ssh-ca-center#192` on `fix/t172-custom-plan-cache`, base
   `integration/s13` `bb887e0` (T171 merged). Pre-fix `auto_explain` VM
@@ -672,15 +675,19 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   full/race/verbose Postgres/loadtest/script/vet/gofmt/pin logs under
   `/tmp/opencode/T172-logs/` (not committed). Docs updated
   (`docs/performance-testing.md`, `AGENTS.md`, `CA-SERVICE.md`).
-  **Pending: mandatory quiet-VM 3-round `stage2-50k` diagnostic on
-  `bb887e0`+T172 with `contract-v1.5.3` (auto_explain/normal logs + monitor +
-  targeted `EXPLAIN (ANALYZE, BUFFERS)`/`pg_prepared_statements` plan capture
-  for `FindExistingAuditEvents`, pending-link full sweep and idempotency
-  lookup; zero audit timeout/loss, no stale Seq Scan, export/link completion,
-  latency/throughput/PG CPU/RSS/storage/ETag/cleanup budgets including
-  planning overhead). T172 must not be merged/closed until VM PASS; T172
-  blocks T164 `wuyuzaddd/ssh-ca-center#184` official rerun/stage report; no
-  S2 pass claim.** (2026-12-27 T172 local implementation)
+  Mandatory quiet-VM 3-round `stage2-50k` diagnostic PASS recorded (non-official)
+  on unmerged branch `c404bc8` / `bb887e0` / `contract-v1.5.3`:
+  `/data/sshca-loadtest/evidence/t172-vmdiag-stage2-50k-20261227T071654Z/`
+  (report SHA `9bf09b2dcc7cdd4a5d62a2a3208a4208265c75c4cf7c5bd8107329476f98a98c`,
+  3/3 rounds passed, 1.8M events accepted/exported, zero timeouts/loss,
+  interactive p95/p99 max 21.3/57.7 ms, audit p95/p99 max 64.1/174.0 ms,
+  PG CPU 3.24/3.46/3.78 of 4.0 cores, PG peak RSS 3,489,660,928-3,489,665,024 B,
+  storage 6,088,080,597-6,093,937,877 B, ETag/cleanup PASS, targeted plans
+  `Index Only Scan audit_events_pkey` / `Index Scan audit_events_unlinked_idx`
+  / `Index Scan idempotency_keys_pkey` with `generic=0 custom=7` in all 3
+  rounds). **Remaining: T172 PR/CI/merge, then T164
+  `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2 3-round rerun/stage report;
+  no official S2 pass claim.** (2026-12-27 T172 VM PASS)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define
