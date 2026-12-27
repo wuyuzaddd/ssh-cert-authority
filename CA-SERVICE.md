@@ -216,11 +216,14 @@ through the same out-of-band operator path.
   report SHA `9bf09b2d...`, 3/3 rounds passed, 1.8M accepted/exported, zero
   timeouts/loss, PG CPU 3.24/3.46/3.78 cores, targeted plans Index Only Scan
   `audit_events_pkey`/Index Scan `audit_events_unlinked_idx`/Index Scan
-  `idempotency_keys_pkey` with `generic=0 custom=7`); T172 PR/CI/merge remains;
-  official staged acceptance executed by T164 `wuyuzaddd/ssh-ca-center#184`
-  remains pending (stage report/rerun pending; no official S2 pass claim); S4
-  200k legacy stretch
-  non-blocking) are required before any performance claim. T161's local same-host
+  `idempotency_keys_pkey` with `generic=0 custom=7`); T172 merged PR
+  https://github.com/wuyuzaddd/ssh-cert-authority/pull/21 at
+  `c4d574ef35032c70848f4f704534f277854a0210`; official staged acceptance
+  executed by T164 `wuyuzaddd/ssh-ca-center#184` PASSED on 2026-12-27 on
+  `c4d574e` / `contract-v1.5.3` (S0 5k, S1 20k, S2 50k 3/3 rounds; see
+  docs/performance-testing.md); S3 100k not run pending explicit user
+  confirmation; S4 200k legacy stretch non-blocking) are required before any
+  S3/S4 capacity claim. T161's local same-host
   decision microbenchmark (fixed 31 ms signer, 48 decisions, 8 concurrent clients;
   saved diagnostic logs `/tmp/opencode/t161-perf-baseline.log` and
   `/tmp/opencode/t161-perf-shared.log`) recorded exclusive 0023 baseline runs

@@ -35,8 +35,8 @@ cached named prepared statements keep custom planning on current table state
 (see the T172 section below). Fixed-code VM validation for T171+T172 (including
 targeted three-query plan capture) PASSED on 2026-12-27 and is recorded
 non-officially below; the T164 `wuyuzaddd/ssh-ca-center#184` official
-S0→S1→S2 rerun/stage report remains pending and no official S2 pass is
-claimed. T160 (`wuyuzaddd/ssh-ca-center#180`) aligned the harness profile table with
+S0→S1→S2 rerun/stage report ALSO PASSED on 2026-12-27 on merged `c4d574e` /
+`contract-v1.5.3` (see the T164 official section below). T160 (`wuyuzaddd/ssh-ca-center#180`) aligned the harness profile table with
 the then-current contract-v1.5.2 staged S0–S4 profiles (`stage0-5k`, `stage1-20k`,
 `stage2-50k`, `stage3-100k`), the 50k/batch-500 `ci` profile, PR `smoke` and
 the legacy 200k `full` stretch. The measurement-correctness fixes in T160
@@ -1673,8 +1673,9 @@ BUFFERS)` evidence. T171 subsequently confirmed and fixed the stale cached
 generic `Seq Scan on audit_events` plan as the `FindExistingAuditEvents`
 timeout cause (see T171 below); R3's separate ~7 s global all-endpoint stall
 remains a separate environment event not fixed or isolated by T171. T164
-#184's official S0→S1→S2 3-round rerun/stage report remains the sole
-acceptance gate and is pending.
+`wuyuzaddd/ssh-ca-center#184`'s official S0→S1→S2 3-round rerun/stage report
+was the sole acceptance gate; it PASSED on 2026-12-27 on merged `c4d574e` /
+`contract-v1.5.3` (see the T164 official section below).
 
 **T169 first VM diagnostic result (non-official `stage2-50k --rounds 1` on
 commit `e54f085`, contract-v1.5.3, 2026-12-20):** host evidence
@@ -1708,8 +1709,9 @@ contract budget therefore produces a boundary overrun (same class as T164's
 unchanged 3.5 GiB contract budget, no-swap preserved) while the profile
 `PostgresRSSBytes` budget stays 3,758,096,384 B and thresholds/load/durability
 are unchanged. This diagnostic is **not** official staged acceptance; T164's
-official S0→S1→S2 3-round rerun remains required and S2 is not claimed passed.
-A second VM diagnostic after the 3328m cap change was then run and is recorded
+official S0→S1→S2 3-round rerun was subsequently required and PASSED on
+2026-12-27 on merged `c4d574e` / `contract-v1.5.3` (see the T164 official
+section below). A second VM diagnostic after the 3328m cap change was then run and is recorded
 next.
 
 **T169 second VM diagnostic result (non-official `stage2-50k --rounds 1` on
@@ -1771,9 +1773,10 @@ a single-round non-official diagnostic taken before T171; T171 later confirmed
 the stale cached generic `Seq Scan on audit_events` plan as the
 `FindExistingAuditEvents` timeout root cause (see T171 below), while R3's
 separate global stall remains an environment event not fixed by T171.
-**T164 #184's official S0→S1→S2 3-round rerun/stage report was the sole
-acceptance gate; it PASSED on 2026-12-27 on merged `c4d574e` /
-`contract-v1.5.3` (see the T164 official section below; S2 3/3 rounds PASS).**
+**T164 `wuyuzaddd/ssh-ca-center#184`'s official S0→S1→S2 3-round
+rerun/stage report was the sole acceptance gate; it PASSED on 2026-12-27 on
+merged `c4d574e` / `contract-v1.5.3` (see the T164 official section below;
+S2 3/3 rounds PASS).**
 
 **T169 local verification (logs under `/tmp/opencode/T169-logs/`, not
 committed):** fail-before on clean base `a91f970`/`contract-v1.5.3` with the
@@ -1816,9 +1819,10 @@ the second diagnostic on `804b192` passed all assertions with PG peak
 timeout/loss and fresh-ID primary-key-only query plan evidence. T169 provides
 the aligned harness, path/storage metadata, script/regression tests and
 diagnosis record; because diag2 is a single-round `--rounds 1` diagnostic taken
-before T171, the official T164 3-round rerun remains required after T171/T172
-fixed-code VM validation, and if it shows timeout/loss or storage >6 GiB,
-record an explicit blocker rather than relaxing thresholds or durability.
+before T171, the official T164 3-round rerun was required after T171/T172
+fixed-code VM validation; it PASSED on 2026-12-27 on merged `c4d574e` /
+`contract-v1.5.3` (see the T164 official section below), without relaxing
+thresholds or durability.
 
 ### T171 audit lookup plan-cache fix (S13-fix-15)
 
@@ -1894,8 +1898,9 @@ durability or T169 budget changes are made, and no T169 budget is reverted.
   `wuyuzaddd/ssh-ca-center#192` (T172: pooled session
   `plan_cache_mode=force_custom_plan`; fixed-code 3-round VM diagnostic PASS
   recorded below in the T172 section, non-official). T164
-  `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2 rerun/stage report remains
-  pending; no official S2 pass is claimed.
+  `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2 rerun/stage report
+  subsequently PASSED on 2026-12-27 on merged `c4d574e` / `contract-v1.5.3`
+  (see T164 official section below); no S3/S4 acceptance is claimed.
 - **Fix:** execute `FindExistingAuditEvents` per call with
   `pgx.QueryExecModeDescribeExec` (`b.q.Query(ctx, sql,
   pgx.QueryExecModeDescribeExec, eventIDs)`). It uses the unnamed prepared
@@ -2106,7 +2111,7 @@ S2 `stage2-50k` order on one merged HEAD and contract tag:
 - **Results (all `passed=true`, findings none, exit 0):**
   - S0 `stage0-5k` (1 round): 30,000/30,000 legal, 0 failed/5xx, success 1.0,
     250.0 req/s, 1250 audit events/s; interactive p95/p99 10.184/16.398 ms;
-    audit p95/p99 58.346 ms max 64.477 ms; 150,000 measurement events
+    audit p95/p99 36.215/58.346 ms max 64.477 ms; 150,000 measurement events
     accepted/exported (187,500 sent incl. warmup), `export_verified=true`,
     missing/duplicates/errors 0, chain head 206,250; ETag 8,280/8,280 304 +
     4,920/4,920 200; PG RSS 1,393,188,864 B, PG CPU 1.23/4 cores; storage PG
@@ -2135,7 +2140,8 @@ S2 `stage2-50k` order on one merged HEAD and contract tag:
     6,092,430,549/6,092,086,485/6,095,846,613 B < 6,442,450,944 B, temp
     9,255,890/18,507,917/27,759,938 B < 1 GiB, total
     6,101,686,439/6,110,594,402/6,123,606,551 B < 7,516,192,768 B, end free
-    40.4/35.9/31.4 GiB ≥ 2 GiB; cleanup/vacuum/checkpoint/local-stage removal
+    40,358,068,224/35,900,665,856/31,443,152,896 B (37.6/33.4/29.3 GiB) ≥
+    2 GiB; cleanup/vacuum/checkpoint/local-stage removal
     PASS each round (DB bytes after 29,752,343/29,826,071/29,891,607).
 - **Earlier same-day official FAIL retained:** the first 2026-12-27 official
   run on pre-fix `2d3e70b` passed S0/S1 but failed S2 (R2 stale
