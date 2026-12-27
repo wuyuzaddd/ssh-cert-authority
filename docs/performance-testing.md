@@ -33,9 +33,10 @@ idempotency lookup tracked by T172 (`wuyuzaddd/ssh-ca-center#192`). T172 sets
 `plan_cache_mode=force_custom_plan` on every `openStore` pooled session so all
 cached named prepared statements keep custom planning on current table state
 (see the T172 section below). Fixed-code VM validation for T171+T172 (including
-targeted three-query plan capture) and the T164
-`wuyuzaddd/ssh-ca-center#184` official rerun/stage report remain pending and
-no S2 pass is claimed. T160 (`wuyuzaddd/ssh-ca-center#180`) aligned the harness profile table with
+targeted three-query plan capture) PASSED on 2026-12-27 and is recorded
+non-officially below; the T164 `wuyuzaddd/ssh-ca-center#184` official
+S0→S1→S2 rerun/stage report remains pending and no official S2 pass is
+claimed. T160 (`wuyuzaddd/ssh-ca-center#180`) aligned the harness profile table with
 the then-current contract-v1.5.2 staged S0–S4 profiles (`stage0-5k`, `stage1-20k`,
 `stage2-50k`, `stage3-100k`), the 50k/batch-500 `ci` profile, PR `smoke` and
 the legacy 200k `full` stretch. The measurement-correctness fixes in T160
@@ -2043,8 +2044,8 @@ harness change is made, and T171's `FindExistingAuditEvents`
   cleanup/vacuum/checkpoint/local-stage removal all PASS. PG log had no
   statement cancels/timeouts; monitor showed no sustained multi-second query
   stalls (only setup COPY/ANALYZE, WALWrite commit waits max 1.186 s, brief
-  IO:DataFileRead; `pendingAuditLinkFetchQuery` shape samples max 0.168 s,
-  `FindExistingAuditEvents` shape max 0.022 s). Targeted plans captured each
+  IO:DataFileRead; monitor sampling did not capture the fast target query
+  shapes, whose plans are verified separately below). Targeted plans captured each
   round at full table state (audit_events=1,980,000, idempotency_keys=144,000)
   with `plan_cache_mode=force_custom_plan`, 6 warmup EXECUTEs +
   `EXPLAIN (ANALYZE, BUFFERS)`: `generic_plans=0 custom_plans=7` for each;
