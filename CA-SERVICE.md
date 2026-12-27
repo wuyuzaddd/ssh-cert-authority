@@ -538,8 +538,15 @@ fixed-code VM 3-round diagnostic plus targeted `FindExistingAuditEvents`/
 pending-link/idempotency plan capture PASSED (non-official
 `t172-vmdiag-stage2-50k-20261227T071654Z`, report SHA `9bf09b2d...`, 3/3
 rounds, zero timeout/loss, all budgets PASS, targeted plans Index Only
-Scan/Index Scan generic=0); T172 PR/CI/merge and T164 official rerun/stage
-report remain pending; no official S2/S3/S4 acceptance is claimed.
+Scan/Index Scan generic=0); T172 merged PR
+https://github.com/wuyuzaddd/ssh-cert-authority/pull/21 at
+`c4d574ef35032c70848f4f704534f277854a0210`; **T164 official S0→S1→S2 staged
+acceptance PASSED on 2026-12-27 on `c4d574e` / `contract-v1.5.3`** (S2 3/3
+rounds, 1.8M audit events accepted/exported per round, zero timeout/loss,
+host evidence `/data/sshca-loadtest/evidence/t164-official-*-20261227T080211Z/`;
+see docs/performance-testing.md). S3 100k not run pending explicit user
+confirmation; S4 non-blocking; manual gates not executed; no S3/S4 acceptance
+is claimed.
 
 T66 makes the signed payload the authority for UUID envelope text. **T68 release
 note:** audit rows or WORM files written before T66 that carried uppercase
@@ -1050,8 +1057,11 @@ rerun/cite and staged S2 50k acceptance (harness environment/budgets aligned
 to contract-v1.5.3 by T169; T171 audit lookup plan-cache fix and T172 pooled
 session custom-plan fix have mandatory fixed-code VM 3-round diagnostic PASS
 recorded non-officially in `t172-vmdiag-stage2-50k-20261227T071654Z` with
-targeted three-query plans; T172 PR/merge and official staged acceptance T164
-remain pending) remain required before a performance claim.
+targeted three-query plans; T172 merged PR
+https://github.com/wuyuzaddd/ssh-cert-authority/pull/21; T164 official staged
+S0→S1→S2 acceptance PASSED 2026-12-27 on `c4d574e`/`contract-v1.5.3`, S2 3/3
+rounds) — S3 100k remains unrun pending explicit user confirmation; S4
+non-blocking; manual gates not executed; do not claim S3/S4 capacity.
 
 ## Tests
 

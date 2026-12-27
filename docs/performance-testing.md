@@ -47,14 +47,17 @@ instead of silent `scheduler_queue_full` drops, endpoint×phase×error-class
 aggregation, and measurement-only audit integrity with separate warmup
 accounting) remain implemented in the current harness. Report
 `BaselineContract: contract-v1.5.3` records the active contract version pin
-(synced by T168), not a capacity-pass claim; **staged acceptance execution is
-still owned by T164 and has not passed** (T164's 2026-12-20 VM trial was a
-diagnostic trial whose S2 failed storage/RSS and an audit timeout; T171 later
-confirmed and fixed the audit lookup's cached generic Seq Scan plan cache, but
-T164 #184's official rerun/stage report remains pending; see the T169 static
-diagnosis and first/second single-round VM diagnostics below, which are not
-official acceptance). The harness does not
-relax thresholds or change the frozen wire contract.
+(synced by T168), not a capacity-pass claim; **T164 official staged
+acceptance PASSED on 2026-12-27** on merged
+`c4d574ef35032c70848f4f704534f277854a0210` / `contract-v1.5.3` (S0 5k, S1 20k,
+S2 50k 3/3 rounds; see the T164 official section below). Earlier 2026-12-20
+VM trials and the first 2026-12-27 official S2 attempt failed (stale audit
+plan timeout and external VM console/htop interference) and are retained as
+historical diagnostics; T171/T172 fixed the query-plan cache defects before
+the passing rerun. S3 100k has not been run and requires explicit user
+confirmation after S2; S4 200k remains a non-blocking stretch; manual gates
+remain not executed; T156 closeout pending. The harness does not relax
+thresholds or change the frozen wire contract.
 
 ## Components
 
@@ -2057,9 +2060,92 @@ harness change is made, and T171's `FindExistingAuditEvents`
   `dfc78a78824c12810e07b270b5d6983d74dd3f8793817e30a0bf0512b4e4f1be`,
   `cc67eee1d658bbbf8e5d0f91fbe07a67e9b20e12375ff80fe7d23a5e18f2ddb3`,
   `920710a29d40c9e4303de4368c5e26b7b39b0a66735f890fe20cb9f729b82466`.
-  This is a fixed-code VM diagnostic, not official staged acceptance: T164
-  `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2 3-round rerun/stage report
-  remains pending and no official S2 pass is claimed yet.
+  This is a fixed-code VM diagnostic, not official staged acceptance; the
+  subsequent T164 `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2 3-round
+  rerun PASSED on merged `c4d574e` (see the T164 official section below); S3
+  was not run and requires user confirmation.
+
+### T164 official staged acceptance (2026-12-27, PASS)
+
+Official staged acceptance ran in strict S0 `stage0-5k` → S1 `stage1-20k` →
+S2 `stage2-50k` order on one merged HEAD and contract tag:
+
+- **Code / contract:** CA `integration/s13` commit
+  `c4d574ef35032c70848f4f704534f277854a0210` (T171+T172 merged; T169
+  budgets/tune/durability preserved), contract `contract-v1.5.3` commit
+  `64c110d713f2c2c538900bc425860a11a4d6ea69` (wire unchanged
+  `contract-v1.5.0`). Harness `scripts/loadtest.sh` unmodified; wrapper
+  `/home/wyz/trial/tmp/t164_official_run.sh` ran the profile defaults
+  (S2 3 rounds) and wrote pre/post isolation snapshots and
+  `meta/hashes.txt` with SHA-256 + WORM manifest/tree hashes.
+- **Environment:** VM `192.168.5.133` `testVM`, 16 vCPU / 15,961 MiB / no swap
+  / local ext4, quiet during run (user closed tty1 `htop`/console; no other
+  workload), `SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial`, Postgres 4 CPU /
+  3.25 GiB container cap, `max_wal_size=2GB`/`min_wal_size=256MB`,
+  `fsync=on`/`full_page_writes=on`/`synchronous_commit=on`.
+- **Evidence:** host compact copies (WORM payloads remain on VM):
+  `/data/sshca-loadtest/evidence/t164-official-stage0-5k-20261227T080211Z/`,
+  `/data/sshca-loadtest/evidence/t164-official-stage1-20k-20261227T080211Z/`,
+  `/data/sshca-loadtest/evidence/t164-official-stage2-50k-20261227T080211Z/`
+  (each has `report.json`, `summary.txt`, `logs/`, `round-*/`, `meta/` and
+  verified `SHA256SUMS`; remote VM full evidence paths are the corresponding
+  `/home/wyz/trial/evidence/t164-official-*-20261227T080211Z/`).
+  Stage report SHA-256: S0 `report.json`
+  `82894a17a1b1d161a552da2d766af547d88159c30c7bf46c8e18e358e0554501`,
+  `summary.txt` `ba00840070c499af01881a7a231fb48d51eee3df476a4d93879ef5d92799106a`,
+  `postgres.log` `2a789405c2842baa9a5d7b1156c821290f20ab3bf0cd0fdcd494919cebadd76f`;
+  S1 `report.json` `d3951ece347e8f001bbf9c0e96324128fd6f412ae5169c4d4176535da6557318`,
+  `summary.txt` `eebbfdbbd07daf8e97c8cb576068ac6806b8069508572709fb2984552f7e59a8`,
+  `postgres.log` `f5b8cc1b78f3401817001854ed0e1e55df2cacf7c60568c6fc0e2cabc6501715`;
+  S2 `report.json` `757a480d439adfbf0ded07d2ff2d436be9b9cf14ad615677a52b9bf3e52a80b0`,
+  `summary.txt` `68d5b6aa0f1fe642c690d7524430c20827e20db2c93ad04f75fbf239d2678b03`,
+  `postgres.log` `3efcb9fd79b11f6404806d0294d1c68afd3455f3193bfcfa5bb6ba158c270138`.
+- **Results (all `passed=true`, findings none, exit 0):**
+  - S0 `stage0-5k` (1 round): 30,000/30,000 legal, 0 failed/5xx, success 1.0,
+    250.0 req/s, 1250 audit events/s; interactive p95/p99 10.184/16.398 ms;
+    audit p95/p99 58.346 ms max 64.477 ms; 150,000 measurement events
+    accepted/exported (187,500 sent incl. warmup), `export_verified=true`,
+    missing/duplicates/errors 0, chain head 206,250; ETag 8,280/8,280 304 +
+    4,920/4,920 200; PG RSS 1,393,188,864 B, PG CPU 1.23/4 cores; storage PG
+    945,855,701 B, total 946,823,320 B; cleanup PASS (418,937,879→11,222,039
+    B).
+  - S1 `stage1-20k` (1 round): 59,999/59,999 legal, success 1.0, 499.992 req/s,
+    2500 audit events/s; interactive p95/p99 11.670/22.366 ms; audit p95/p99
+    44.542/66.011 ms (max 252.240 ms); 300,000 measurement events
+    accepted/exported (375,000 incl. warmup), `export_verified=true`,
+    missing/duplicates/errors 0, chain head 412,500; ETag 16,560/16,560 304 +
+    9,840/9,840 200; PG RSS 2,895,372,288 B, PG CPU 3.98/4 cores; storage PG
+    1,863,449,813 B, total 1,865,381,185 B; cleanup PASS
+    (833,215,511→17,202,199 B).
+  - S2 `stage2-50k` (3 rounds, all PASS): R1/R2/R3 requests
+    299,998/299,998/299,997 legal, 0 failed/5xx, success 1.0, throughput
+    999.993/999.993/999.990 req/s, audit 5000 events/s; interactive p95/p99
+    14.549/24.212, 15.954/26.381, 13.257/21.483 ms; audit p95/p99
+    53.675/72.682, 55.987/88.990, 48.977/77.460 ms (max 126.025/166.750/331.480
+    ms); every round 1,800,000 audit events accepted/exported (1,500,000
+    measurement) with `export_verified=true`, missing/duplicates/errors 0,
+    chain head 1,980,000; ETag every round 82,800/82,800 304 + 49,200/49,200
+    200 with 0 violations; PG peak RSS
+    3,489,640,448/3,489,660,928/3,489,660,928 B < 3,758,096,384 B; PG CPU
+    2.91/3.27/2.95 of 4.0 cores; CA CPU 1.70/1.82/1.88 of 4.0; mocks/harness
+    within budgets; no OOM/restart; storage PG data+WAL
+    6,092,430,549/6,092,086,485/6,095,846,613 B < 6,442,450,944 B, temp
+    9,255,890/18,507,917/27,759,938 B < 1 GiB, total
+    6,101,686,439/6,110,594,402/6,123,606,551 B < 7,516,192,768 B, end free
+    40.4/35.9/31.4 GiB ≥ 2 GiB; cleanup/vacuum/checkpoint/local-stage removal
+    PASS each round (DB bytes after 29,752,343/29,826,071/29,891,607).
+- **Earlier same-day official FAIL retained:** the first 2026-12-27 official
+  run on pre-fix `2d3e70b` passed S0/S1 but failed S2 (R2 stale
+  `FindExistingAuditEvents` generic Seq Scan timeout losing 500 events; R3
+  separate `FindExistingAuditEvents` cancel plus ~7–8 s global stall from
+  user-opened tty1 `htop`/console interference) and is recorded in the T164
+  issue and T169/T171/T172 evidence; T171/T172 fixed the stale-plan root cause
+  and the passing rerun above had no such interference.
+- **Limits / next:** S3 100k has not been run; it requires explicit user
+  confirmation after this smooth S2 pass. S4 200k remains non-blocking.
+  Manual gates (real target-host sshd, real CA+mTLS Linux/Windows BreakGlass
+  offline activation) remain **not executed**; macOS CI remains deferred and
+  is not claimed green. T156 final closeout remains pending.
 
 ## Performance-sensitive rerun rule
 
