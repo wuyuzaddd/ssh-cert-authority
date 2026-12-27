@@ -22,8 +22,10 @@ unchanged. Deterministic local path handling (`scripts/loadtest_storage.py`),
 start-of-run free-space/IO-probe metadata, the 3.25 GiB/no-swap Postgres
 container cap inside the unchanged 3.5 GiB RSS budget, staged
 `max_wal_size=2GB`/`min_wal_size=256MB` and the
-checkpoint/audit-tail regression diagnostics are implemented in T169; they are
-fix scope for the T164 official acceptance rerun, not a capacity pass.
+checkpoint/audit-tail regression diagnostics are implemented in T169; they were
+fix scope for the T164 official acceptance rerun (subsequently PASSED on
+2026-12-27 on merged `c4d574e` / `contract-v1.5.3`; see T164 section below),
+not a capacity pass on their own.
 T171 (`wuyuzaddd/ssh-ca-center#191`) fixes the `FindExistingAuditEvents`
 query-plan cache bug behind the T164 R2/R3 audit timeouts by executing that
 lookup with a fresh per-call custom plan (`pgx.QueryExecModeDescribeExec`);
@@ -56,8 +58,13 @@ plan timeout and external VM console/htop interference) and are retained as
 historical diagnostics; T171/T172 fixed the query-plan cache defects before
 the passing rerun. S3 100k has not been run and requires explicit user
 confirmation after S2; S4 200k remains a non-blocking stretch; manual gates
-remain not executed; T156 closeout pending. The harness does not relax
-thresholds or change the frozen wire contract.
+remain not executed; macOS CI is deferred/manual and not claimed green; Android
+S14 not started; Emergency CA is optional product v1.1 scope (not a contract
+version/no endpoints). T156 final closeout verification/handoff and CI/PR-merge
+disposition are recorded in local `.scratch/s13-handoff.md` and
+https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (do not claim a future
+T156 branch CI run). The harness does not relax thresholds or change the frozen wire
+contract.
 
 ## Components
 
@@ -445,15 +452,15 @@ evidence directory.
   wraps the signer-key guard check plus the signer call in a trust-advisory-
   lock transaction so CA-key deprecate/revoke cannot commit between check and
   sign; this adds trust-lock/transaction work to the issuance/signer path.
-  **T151 explicitly does NOT satisfy the contract baseline §5 rerun/cite
-  requirement.** The historical T154 smoke/CI-scale reports below and any
-  not-yet-rerun full profile predate this T151 change; they must not be cited
-  as evidence for the T151 code. Under contract-v1.5.3 staged acceptance, a
-  fresh stage-profile run (current target S2 50k; profiles aligned by T160,
-  staged acceptance tracked by T164) must pass on merged final code before any
-  capacity claim;
-  the legacy S4 200k full profile is a non-blocking stretch. The baseline is
-  still NOT met and no T151-only performance pass is claimed here.
+  **T151 itself explicitly does NOT satisfy the contract baseline §5
+  rerun/cite requirement.** The historical T154 smoke/CI-scale reports below
+  and any not-yet-rerun pre-T151 full profile predate this T151 change; they
+  must not be cited as evidence for the T151 code. Final staged acceptance was
+  later recorded by T164 official S0→S1→S2 PASS on 2026-12-27 on merged
+  `c4d574ef35032c70848f4f704534f277854a0210` / `contract-v1.5.3` (S2 50k 3/3
+  rounds; see the T164 official section below); no T151-only performance pass
+  is claimed here. The legacy S4 200k full profile remains a non-blocking
+  stretch and is not claimed passed.
 
 ### T157 audit-batch performance remediation and equivalence scope
 
@@ -487,8 +494,10 @@ docs-only pin; wire unchanged):
 > partial unlinked index (T163 later adds `0026` for compact storage/export
 > ranges; `0025` stays reserved).
 > This is a correctness/lock-convoy change only: **no T162 performance
-> acceptance pass is claimed, and T164 staged-profile acceptance remains
-> pending.**
+> acceptance pass is claimed by T162 itself**; official staged acceptance was
+> later PASSED by T164 S0→S1→S2 on 2026-12-27 on merged
+> `c4d574ef35032c70848f4f704534f277854a0210` / `contract-v1.5.3` (see the T164
+> official section below).
 
 - **Bulk audit ingest (historical T157; bypassed by T162 deferred
   linking):** `IngestBatch` resolves all event IDs in one
@@ -586,9 +595,10 @@ changing server/API/wire/contract semantics:
   timeouts are distinguished from sent-unaccepted batches (ledger add timing).
 - **CI:** the reusable `load-baseline.yml` workflow now runs the contract §2.2
   50k `ci` profile; PR smoke remains the §2.3 lightweight profile. Staged
-  acceptance runs (S0→S1→S2, S3 only after S2 pass + user confirmation) and
-  their stage reports remain T164 work; legacy 200k `full` remains a
-  non-blocking stretch.
+  acceptance runs S0→S1→S2 (S3 only after S2 pass + user confirmation) and
+  their stage reports were executed by T164 and PASSED on 2026-12-27 on merged
+  `c4d574e` / `contract-v1.5.3` (see the T164 official section below); S3 was
+  not run and legacy 200k `full` remains a non-blocking stretch.
 
 ## Commands
 
@@ -627,7 +637,8 @@ SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial \
 
 # Current acceptance target S2 (50k devices, 1,000 req/s, 5,000 audit
 # events/s, batch 500, 60s warmup + 300s measure, 3 independently-judged
-# rounds; staged 6/7 GiB budgets). Acceptance runs and stage reports are T164.
+# rounds; staged 6/7 GiB budgets). T164 official S0→S1→S2 PASS recorded
+# 2026-12-27 on merged c4d574e / contract-v1.5.3 (see T164 section).
 SSHCA_CONTRACT_DIR=/path/to/ssh-ca-center-contract-v1.5.3 \
 SSHCA_LOADTEST_LOCAL_ROOT=/home/wyz/trial \
   scripts/loadtest.sh --profile stage2-50k
@@ -730,9 +741,10 @@ diagnostic logs from the temporary benchmark test:
 
 This supports the T157/T161 diagnosis that the global exclusive trust lock
 serialized ~31 ms signer latency at ~30 req/s. It is supporting local
-observation only and does **not** replace the T164 staged-profile acceptance or
-the contract §5 rerun/cite requirement; the performance baseline remains NOT
-met until T164 runs on merged final code.
+observation only and does **not** replace the T164 official staged-profile
+acceptance or the contract §5 rerun/cite requirement; the T164 official
+S0→S1→S2 acceptance subsequently PASSED on 2026-12-27 on merged `c4d574e` /
+`contract-v1.5.3` (see the T164 official section below).
 
 ### Local staged/full-profile runbook (contract-v1.5.3 VM reference: 16 vCPU / 16 GiB / no swap / local ext4)
 
@@ -805,20 +817,28 @@ thresholds or durations to make a run pass; any environment/hardware deviation
 must be recorded in the report/issue and a contract docs-only revision is
 required before changing the baseline.
 
-### Current evidence status (honest, not a release baseline claim)
+### Current evidence status (official staged acceptance PASS; earlier failures historical)
 
-**The performance baseline is NOT met.** Historical T154/T156 artifacts below
-were archived on the S13 NAS (`/mnt/sshca-nas/tmp/sshca-s13/`, now unmounted);
-local runs since T169 use the resolved local root (`SSHCA_LOADTEST_LOCAL_ROOT`,
-for example `/home/wyz/trial` on the VMware ext4 VM reference, or legacy
+**Official staged acceptance PASSED.** T164
+(`https://github.com/wuyuzaddd/ssh-ca-center/issues/184`) official S0→S1→S2
+acceptance PASSED on 2026-12-27 on merged `c4d574e` / `contract-v1.5.3`
+(final `integration/s13` `687b19d` includes T171/T172 fixes merged via PRs
+https://github.com/wuyuzaddd/ssh-cert-authority/pull/20 and
+https://github.com/wuyuzaddd/ssh-cert-authority/pull/21 and T164 docs PR
+https://github.com/wuyuzaddd/ssh-cert-authority/pull/22; S2 50k 3/3 rounds;
+see the T164 official section below). S3 100k has not been run and requires
+explicit user confirmation after S2; S4 200k remains a non-blocking stretch;
+manual gates remain not executed. Historical T154/T156 artifacts below were
+archived on the S13 NAS (`/mnt/sshca-nas/tmp/sshca-s13/`, now unmounted); local
+runs since T169 use the resolved local root (`SSHCA_LOADTEST_LOCAL_ROOT`, for
+example `/home/wyz/trial` on the VMware ext4 VM reference, or legacy
 `/data/sshca-loadtest` ZFS) with evidence under `<root>/evidence/` (hashes are
 SHA-256 unless stated otherwise). Historical runs at earlier commits predate
 T160's staged-profile/measurement fixes (and the T169 budget/environment
 alignment) and are retained for traceability only; they are not current
-staged-profile capacity evidence. T160 smoke/stage0 evidence (historical,
-under `/data`) and T164 staged acceptance (S0→S1→S2; S3 only after S2 + user
-confirmation) are tracked separately below/issue `wuyuzaddd/ssh-ca-center#180`;
-T164's VM trial and T169's diagnosis are recorded in the T169 section below.
+staged-profile capacity evidence. T160/T157/T163/T164-trial/T169 failures and
+diagnostics below are historical and were superseded by T171/T172 fixes and
+the T164 official PASS.
 
 #### T160 harness/profile validation evidence on `/data` (commit `3cb77050390cddcc5c040d3d792a3b4ab48ea7c8`)
 
@@ -859,11 +879,11 @@ full/smoke/CI artifacts below predate T160 and are historical only.
   dispatch lag avg ~1–2 ms (max under ~110 ms), 25 post-window completions
   excluded; measurement-window resources passed (Postgres 3.93/4 cores 819 MiB/3 GiB, CA 2.18/4 108 MiB/1.5 GiB, mocks 0.17/1
   26 MiB/0.5 GiB, harness 1.01/2 143 MiB/1.5 GiB; storage Postgres 1.41 GB/
-  4 GiB, temp 0.97 MB/1 GiB, total 1.41 GB/5 GiB, free 39.58 GB). This is a
-  genuine stage threshold FAIL on this branch/base commit (not a contract
-  staged acceptance pass); T164 stage acceptance remains pending, and the
-  remaining server/lock performance tickets and/or further remediation must be
-  evaluated before S0/S1/S2 can pass.
+  4 GiB, temp 0.97 MB/1 GiB, total 1.41 GB/5 GiB, free 39.58 GB). This was a
+  genuine stage threshold FAIL on this branch/base commit at that time (not a
+  contract staged acceptance pass); later T171/T172 query-plan fixes and the
+  T164 official S0→S1→S2 PASS on 2026-12-27 on merged `c4d574e` /
+  `contract-v1.5.3` superseded this historical diagnostic.
 
 #### T160 review-fix revalidation on `/data` (commit `55b29b746deb982f3971226d0fb94099fa077f1e`)
 
@@ -906,8 +926,10 @@ Fixes are in commits `94e07a1` and `55b29b7` (on top of `e6ffe60`):
   artifact regression.
 - Report `schema_version` bumped to **1.1** (additive over 1.0; 1.0 readers
   keep existing fields). Pre-T160 caveats in `docs/deployment.md`,
-  `docs/performance-testing.md` and `CA-SERVICE.md` were corrected to say
-  profiles are aligned by T160 and staged acceptance remains T164.
+  `docs/performance-testing.md` and `CA-SERVICE.md` were corrected to point
+  staged acceptance to T164, which later PASSED official S0→S1→S2 on
+  2026-12-27 on merged `c4d574e` / `contract-v1.5.3` (see the T164 official
+  section below).
 
 Fail-before evidence: temporary reproducible probes run against pre-fix
 commit `e6ffe60` in an isolated archive (not committed; log
@@ -957,10 +979,12 @@ Validation at `55b29b7`:
   25.7 MiB, harness 0.93/2 144 MiB; full-round RSS peaks tracked separately
   (Postgres 1.03 GiB, harness 323 MiB); storage Postgres 1.41 GB/4 GiB, temp
   0.97 MB/1 GiB, total 1.41 GB/5 GiB, free 39.48 GB. Latency is close to the
-  thresholds (audit p95 480.5 ms vs 500 ms); this is a single-round validation
-  run, not S2/T164 staged acceptance, and earlier pre-fix run at `3cb7705`
-  failed latency thresholds (p95/p99 276.63/689.06, audit p95 557.72 ms), so
-  full staged S0→S1→S2 acceptance and margin remain T164 work.
+  thresholds (audit p95 480.5 ms vs 500 ms); this was a single-round validation
+  run, not S2/T164 staged acceptance at that time, and an earlier pre-fix run at
+  `3cb7705` failed latency thresholds (p95/p99 276.63/689.06, audit p95
+  557.72 ms). T164 official S0→S1→S2 acceptance subsequently PASSED on
+  2026-12-27 on merged `c4d574e` / `contract-v1.5.3`; this historical T160
+  single-round result is retained as traceability only.
 
 #### T160 second re-review fixes and merged-T161 validation (commit `b789e974af93438348c5ac363372bd0351fccd94`)
 
@@ -1040,7 +1064,9 @@ Validation at merged commit `b789e974af93438348c5ac363372bd0351fccd94`:
   earlier single-round PASS at `55b29b7` remains a separate evidence point,
   not a waiver. Another host container (`sshca-t162-fix-pg`) was present
   during this validation; the reference environment requires an idle host,
-  but the result is recorded unchanged and T164 owns full staged acceptance.
+  but the result is recorded unchanged as a historical T160 diagnostic; T164
+  official S0→S1→S2 acceptance later PASSED on 2026-12-27 on merged `c4d574e` /
+  `contract-v1.5.3` (see the T164 official section below).
 - Full/race/contract tests after merge: `SSHCA_TEST_DATABASE_URL=...
   scripts/agent-test.sh ./...` PASS; `-race -count=5 ./internal/loadtest/...`
   PASS (`253.1s`); `SSHCA_CONTRACT_DIR=... scripts/agent-test.sh` with the
@@ -1119,9 +1145,11 @@ defaults used `/data/sshca-loadtest/work/<profile>.XXXXXX` and
     phase logged 445–618 s write time per ~1.1 GB, far outside the reference
     ext4 SSD behavior. Cleanup passed every round (container/workdir removed,
     0 leftover processes, local staging removed, vacuum/checkpoint, evidence
-    retained on `/data`); the full profile is **not** a baseline pass and the
-    performance baseline remains NOT met pending further CA/Postgres hot-path
-    and chain-contention remediation plus an adequate reference-storage run.
+    retained on `/data`); this historical full profile run is **not** a baseline
+    pass and the performance baseline was NOT met at that time; later
+    T171/T172 fixes and T164 official S0→S1→S2 PASS on 2026-12-27 on merged
+    `c4d574e` / `contract-v1.5.3` superseded it for the staged target, while
+    legacy 200k `full` remains non-blocking and is not claimed passed.
 
 #### T157 final branch smoke/CI evidence at merge HEAD `7349d0d` (contract-v1.5.2 pin)
 
@@ -1146,7 +1174,8 @@ the pre-T160 CI profile were rerun on `/data` at commit
   resources PASS (Postgres 4.00/4, CA 2.43/4, harness 1.82/2, mocks 0.18/1;
   PG data+WAL 1.62 GB/2 GiB, temp 959 KB/512 MiB, total 1.63 GB/2.5 GiB), cleanup
   PASS. This is not a contract-v1.5.2 staged-profile or full-profile capacity
-  pass; T164 owns staged acceptance.
+  pass; T164 official S0→S1→S2 acceptance later PASSED on 2026-12-27 on merged
+  `c4d574e` / `contract-v1.5.3` (see the T164 official section below).
 
 Historical pre-review artifacts (superseded by the reviewed runs below; kept
 for traceability):
@@ -1191,10 +1220,12 @@ Post-review reviewed evidence on NAS:
   with no hardware deviations); it is not a baseline pass.
 - Historical release full-profile note: T154/T156 had not produced a passing
   full profile; the T157 full profile above ran 3 rounds on `/data` and FAILED
-  0/3. Under contract-v1.5.2 the current staged target is S2 50k (profiles
-  aligned by T160; T164 runs staged acceptance) and S4 200k legacy full is a
-  non-blocking stretch. Do not claim the capacity baseline is met until
-  reviewed staged acceptance passes and is archived.
+  0/3. Under contract-v1.5.3 the current staged target is S2 50k (profiles
+  aligned by T160, budgets by T169) and T164 official S0→S1→S2 acceptance
+  PASSED on 2026-12-27 on merged `c4d574e` / `contract-v1.5.3`; legacy S4 200k
+  full is a non-blocking stretch and is not claimed passed. Historical failure
+  evidence above is retained for traceability only and must not be cited as a
+  current capacity-pass result.
 
 ### T163 audit/idempotency storage compaction and range export state
 
@@ -1263,7 +1294,7 @@ purge-anchor/head semantics or offline verification. It adds migration
   updated only for the new internal storage/state representation and remain
   green (including legacy schema 0018 fallback).
 
-**T163 measurement evidence (single-round/partial; not S2 acceptance — T164 owns final staged acceptance):**
+**T163 measurement evidence (single-round/partial; not S2 acceptance — T164 official S0→S1→S2 acceptance later PASSED on 2026-12-27 on merged `c4d574e` / `contract-v1.5.3`):**
 
 - **Single-round harness on `/data` (`stage2-50k --rounds 1`, report recorded
   on top of base `6baf6733` working tree):** evidence
@@ -1349,8 +1380,11 @@ purge-anchor/head semantics or offline verification. It adds migration
   was updated for 0026/`storage-legacy`/0018→0026 assertions but could not be
   executed locally because the Docker Compose build could not download Go
   modules (proxy timeout); its migration/fixture SQL is covered by the new Go
-  integration test and `deploy/compose` asset tests. The S2 baseline remains
-  NOT met and no S2/S3/S4 pass is claimed; T164 owns staged acceptance.
+  integration test and `deploy/compose` asset tests. This T163 measurement is a
+  historical partial result; no S2/S3/S4 pass is claimed by T163. T164 official
+  S0→S1→S2 acceptance later PASSED on 2026-12-27 on merged `c4d574e` /
+  `contract-v1.5.3` (see the T164 official section below); S3 remains unrun
+  and S4 is non-blocking.
 
 
 
@@ -1551,8 +1585,10 @@ idempotency semantics, durability (`synchronous_commit=on`, `fsync=on`,
   `/data/sshca-loadtest/evidence/t166-diag/t166-review-final-s0-553fc6a/{before,after}.txt`
   SHA-256 `dc34b60ab84cb06d4e7e28e751b16971fdea00ddffeba6d933d4d2701289902c` /
   `302d78169e40a731551fc2fbb5399649c290299dc9efc5e57a5c32a16ada2172`.
-  No warmup/measurement failures. T164 remains the staged S0→S1→S2 acceptance
-  runner; no S2/S3/S4 pass is claimed.
+  No warmup/measurement failures. Historical T166 S0 result; T164 official
+  S0→S1→S2 acceptance later PASSED on 2026-12-27 on merged `c4d574e` /
+  `contract-v1.5.3` (see the T164 official section below); S3 was not run and
+  S3/S4 are not claimed passed.
 - **CI compose-smoke follow-up and coalescing-window evaluation:** the
   `compose-smoke` upgrade/rollback job failed in `verify_audit_dir pre`
   (`ca-audit-export: chain head is seq=2 ... want seq=1`) because
@@ -1805,10 +1841,12 @@ load params/durability weakened.
 T171 later confirmed the stale cached generic `Seq Scan on audit_events` plan
 of `FindExistingAuditEvents` as the query-timeout root cause and fixed it (see
 the T171 section below), while R3's separate ~7 s global stall remains a
-separate environment event. T164 #184's official S0→S1→S2 (3-round) rerun and
-stage report were the sole acceptance gate; T164 official staged acceptance
-PASSED on 2026-12-27 on merged `c4d574e` / `contract-v1.5.3` (see the T164
-official section below; this T169 section retains its at-time status). Both T169
+separate environment event. T164
+(https://github.com/wuyuzaddd/ssh-ca-center/issues/184) official S0→S1→S2
+(3-round) rerun and stage report were the sole acceptance gate; T164 official
+staged acceptance PASSED on 2026-12-27 on merged `c4d574e` / `contract-v1.5.3`
+(see the T164 official section below; this T169 section retains its at-time
+status). Both T169
 non-official single-round VM diagnostics are complete: the first passed
 latency/throughput/audit/ETag/storage/cleanup with no audit timeout/loss but
 failed only the Postgres RSS boundary from a 3.5 GiB cgroup cap; T169 lowered
@@ -2154,7 +2192,12 @@ S2 `stage2-50k` order on one merged HEAD and contract tag:
   confirmation after this smooth S2 pass. S4 200k remains non-blocking.
   Manual gates (real target-host sshd, real CA+mTLS Linux/Windows BreakGlass
   offline activation) remain **not executed**; macOS CI remains deferred and
-  is not claimed green. T156 final closeout remains pending.
+  is not claimed green; Android S14 not started; Emergency CA is optional
+  product v1.1 scope (not a contract version/no endpoints). T156 final closeout
+  verification/handoff and CI/PR-merge disposition are recorded in local
+  `.scratch/s13-handoff.md` and
+  https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (not committed; do not
+  claim a future T156 branch CI run).
 
 ## Performance-sensitive rerun rule
 
@@ -2167,11 +2210,12 @@ load harness itself must rerun or cite the baseline before merge/release:
   touch those paths (use the contract-v1.5.3 staged `stage0-5k`/`stage1-20k`/
   `stage2-50k` profiles as applicable, or the §2.2 `ci` 50k profile for light
   verification), with the report/evidence cited in the PR/issue;
-- the current target staged profile (S2 50k, 3 rounds; staged acceptance
-  execution/reporting owned by T164) before an S13/release capacity claim and
-  for any change to the fixed data/load/environment/threshold specification
-  (which additionally requires a reviewed contract docs-only change first);
-  the S4 200k legacy full profile is a non-blocking stretch.
+- the current target staged profile (S2 50k, 3 rounds; T164 official
+  S0→S1→S2 acceptance PASSED on 2026-12-27 on merged `c4d574e` /
+  `contract-v1.5.3`) before an S13/release capacity claim and for any change to
+  the fixed data/load/environment/threshold specification (which additionally
+  requires a reviewed contract docs-only change first); the S4 200k legacy
+  full profile is a non-blocking stretch.
 
 Changes that alter the dataset size, workload mix, reference environment,
 measurement method or thresholds must not be landed by editing the harness

@@ -1,16 +1,75 @@
 # TODO — /v1 CA service
 
-> **Current status (2026-12-27):** T164 official staged S0→S1→S2 acceptance
-> PASSED on merged CA `c4d574ef35032c70848f4f704534f277854a0210` /
-> `contract-v1.5.3` (S2 50k 3/3 rounds; evidence
-> `/data/sshca-loadtest/evidence/t164-official-*-20261227T080211Z/`). S3 100k
-> has not been run and requires explicit user confirmation; S4 200k remains
-> non-blocking; manual gates remain not executed; T156 closeout pending.
-> Entries below retain their historical at-time status.
+> **Current status (2026-12-27):** S13 final closeout (T156,
+> https://github.com/wuyuzaddd/ssh-ca-center/issues/175) on `integration/s13`
+> `687b19d242444558b67c9102e59a3b13612ab423` (includes T171 PR
+> https://github.com/wuyuzaddd/ssh-cert-authority/pull/20, T172 PR
+> https://github.com/wuyuzaddd/ssh-cert-authority/pull/21 and T164 docs PR
+> https://github.com/wuyuzaddd/ssh-cert-authority/pull/22) at docs-only
+> `contract-v1.5.3` (contract commit
+> `64c110d713f2c2c538900bc425860a11a4d6ea69`; wire `contract-v1.5.0` unchanged).
+> T164 official staged S0→S1→S2 acceptance PASSED on 2026-12-27 on merged CA
+> `c4d574ef35032c70848f4f704534f277854a0210` / `contract-v1.5.3` (S2 50k 3/3
+> rounds; host compact evidence
+> `/data/sshca-loadtest/evidence/t164-official-*-20261227T080211Z/`, S2 report
+> SHA-256 `757a480d439adfbf0ded07d2ff2d436be9b9cf14ad615677a52b9bf3e52a80b0`,
+> summary `68d5b6aa0f1fe642c690d7524430c20827e20db2c93ad04f75fbf239d2678b03`).
+> T169 budgets/tune/durability are preserved. S3 100k has not been run and
+> requires explicit user confirmation; S4 200k remains non-blocking; manual
+> gates (real target-host sshd, real CA+mTLS Linux/Windows BreakGlass offline
+> activation) remain not executed; production KMS/HSM auto key swap remains an
+> operator follow-up; macOS CI is deferred/manual and not green; Android S14 is
+> not started; Emergency CA is an optional product v1.1 milestone (not a contract
+> version and no endpoints). T156 final verification/handoff and closeout
+> CI/PR-merge disposition are recorded in local `.scratch/s13-handoff.md` and
+> https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (do not claim a future
+> T156 branch CI run). Entries below retain their historical at-time status.
 
 This file tracks follow-ups for the new `/v1` service built on top of the
 `wuyuzaddd/ssh-cert-authority` fork. The legacy `sign_certd` package remains for
 signer/certificate-encoding reuse only; it is not the `/v1` API.
+
+## v1.1 and deferred scope (S13/T156 closeout)
+
+Items explicitly outside the final S13 staged acceptance / deferred to the
+optional v1.1 product milestone or operator follow-up (no S3/S4 or manual-gate
+pass is claimed here):
+
+- [ ] **Emergency CA (optional product v1.1 milestone)** — optional product
+      v1.1 scope only; not a contract version change and no endpoints are added
+      in `contract-v1.5.x` (wire remains `contract-v1.5.0`). Not implemented or
+      claimed by S13.
+- [ ] **Android S14** — not started; no Android acceptance claim.
+- [ ] **macOS client CI** — deferred/manual and not claimed green by S13.
+- [ ] **Production KMS/HSM automatic key swap** — operator follow-up; T151
+      drills trust metadata lifecycle and a mock OpenBao two-key switch, not
+      production KMS/HSM key creation/rotation automation.
+- [ ] **SIEM/WORM connectors** — external SIEM forwarding and deployment-specific
+      WORM/NAS connectors remain deployment/operator integration; internal WORM
+      export, verification and retention tooling are delivered.
+- [ ] **WORM `PurgeFiles` prefix-order gap** — pre-existing gap tracked in this
+      file: prefix purge must verify/update the contiguous manifest/published
+      chain prefix and anchor/head before deletion.
+- [ ] **`audit.VerifyChainHead` production caller gap** — tracked in this file:
+      needs an independently persisted expected head before wiring into
+      startup/export/purge (deferred to S8).
+- [ ] **Reverse-proxy mTLS** — tracked below: a TLS-terminating proxy must
+      forward the verified client certificate and the service must validate it;
+      do not trust a bare header.
+- [ ] **Manual acceptance gates (not executed)** — real target-host sshd manual
+      end-to-end acceptance and real CA + client BreakGlass offline activation
+      (Linux/Windows) remain unexecuted; record date/operator/commit/tag/
+      environment/evidence in the handoff/release record before claiming them.
+- [ ] **S3 100k staged profile / S4 200k legacy stretch** — S3 has not been run
+      and requires explicit user confirmation after S2; S4 200k legacy `full`
+      remains a non-blocking stretch. T164 official S0→S1→S2 PASS on merged
+      `c4d574e` / `contract-v1.5.3` is the current target result.
+- [ ] **Other existing CA TODO items** — remain open as listed in this file:
+      device-management audit contract, OPA approval-capability gating, device
+      attestation, idempotency cleanup, OpenAPI generated types, device CA key
+      HSM/rotation, contract type sourcing in CI, revocation notifications to
+      GUI peers, strong process binding, and the remaining unchecked entries
+      above/below.
 
 ## v2 follow-ups
 
@@ -193,12 +252,12 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       locks/revalidates the initiating device on the per-device authority lock
       and fails closed terminally (`FAILED INTERNAL_ERROR`/`ISSUANCE_FAILED`,
       no certificate) when the device is missing/revoked first. No wire
-      contract change. **Performance gate:** T151 does NOT satisfy the contract
-      `docs/performance-baseline.md` §5 rerun/cite requirement; the historical
-      T154 evidence predates T151 and remains NOT met, and a fresh CI-scale run
-      plus the release full-profile rerun on merged final code is a mandatory
-      release gate in T156 before any capacity/performance claim.
-      (2026-12-16/17 T151)
+      contract change. **Performance gate (historical T151 status):** T151 itself
+      does NOT satisfy the contract `docs/performance-baseline.md` §5 rerun/cite
+      requirement; historical T154 evidence predates T151 and failed thresholds.
+      Final staged S0→S1→S2 acceptance was later recorded by T164 on 2026-12-27
+      on merged `c4d574e` / `contract-v1.5.3` (see docs/performance-testing.md
+      and the T164 entry below). (2026-12-16/17 T151)
 - [x] **Compose integration stack and zero-to-deploy smoke (S13/T148)** —
       root `compose.yaml` + `deploy/compose/` start Postgres, the real CA
       service, mock OpenBao Transit KMS, mock IdP/CMDB attributes and a Linux
@@ -210,7 +269,7 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
       CI. Postgres data/WAL stay in the local Docker volume; mock components are
       development-only boundaries documented in `deploy/compose/README.md`.
       (2026-12-16 T148)
-- [x] **Release deployment docs, production config sample and upgrade/rollback smoke (S13/T155)** — added `docs/deployment.md` with prerequisites, secret/KMS/IdP boundaries, Postgres local data/WAL vs NAS, zero-to-deploy, live-stack post-upgrade verification commands **distinct from isolated smoke scripts**, backup/upgrade/rollback limits (no automatic rollback, forward-only migrations), honest performance NOT met/T156 pending and unexecuted manual gates; added non-secret `deploy/production/ca.env.example` (production `openbao-transit`, no mock endpoints/secrets); linked from `deploy/compose/README.md`; added `scripts/upgrade-rollback-smoke.sh` (isolated fresh per-run project/unique image tags, enrollment, deterministic previous-schema fixture [initially 0017 with migration 0018 omitted; updated by T165 to the 0018 boundary with migrations 0019–0023 reverted; now 0019–0024 reverted by T161, including `append_seq`, secondary-route and shared-lock function backfill checks], `pg_dump` backup with DSN mounted via 0600 temp file rather than host args/inspect env, current-image real forward migrations through `0024` preserving device/bundle/KRL/audit state, pre/post-upgrade audit events verified offline with `ca-audit-verify`/`ca-audit-export -action verify`, scratch + live backup-restore rollback; does not claim previous-binary image rollback or arbitrary schema downgrade) wired into `compose-smoke.yml` and asset tests. Verified locally: `scripts/agent-test.sh`, `scripts/compose-smoke.sh`, `scripts/upgrade-rollback-smoke.sh`. (2026-12-17 T155)
+- [x] **Release deployment docs, production config sample and upgrade/rollback smoke (S13/T155)** — added `docs/deployment.md` with prerequisites, secret/KMS/IdP boundaries, Postgres local data/WAL vs NAS, zero-to-deploy, live-stack post-upgrade verification commands **distinct from isolated smoke scripts**, backup/upgrade/rollback limits (no automatic rollback, forward-only migrations), historical at-time performance-not-met/staged-acceptance-pending note (superseded by T164 official S0→S1→S2 PASS on 2026-12-27 on merged `c4d574e` / `contract-v1.5.3`) and unexecuted manual gates; added non-secret `deploy/production/ca.env.example` (production `openbao-transit`, no mock endpoints/secrets); linked from `deploy/compose/README.md`; added `scripts/upgrade-rollback-smoke.sh` (isolated fresh per-run project/unique image tags, enrollment, deterministic previous-schema fixture [initially 0017 with migration 0018 omitted; updated by T165 to the 0018 boundary with migrations 0019–0023 reverted; now 0019–0024 reverted by T161, including `append_seq`, secondary-route and shared-lock function backfill checks], `pg_dump` backup with DSN mounted via 0600 temp file rather than host args/inspect env, current-image real forward migrations through `0024` preserving device/bundle/KRL/audit state, pre/post-upgrade audit events verified offline with `ca-audit-verify`/`ca-audit-export -action verify`, scratch + live backup-restore rollback; does not claim previous-binary image rollback or arbitrary schema downgrade) wired into `compose-smoke.yml` and asset tests. Verified locally: `scripts/agent-test.sh`, `scripts/compose-smoke.sh`, `scripts/upgrade-rollback-smoke.sh`. (2026-12-17 T155)
 - [ ] **Load harness and performance acceptance (S13/T154)** —
   Implementation delivered: `cmd/ca-loadtest` + `internal/loadtest` +
   `scripts/loadtest.sh` drive the real CA over HTTPS/mTLS with deterministic
@@ -270,10 +329,12 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   `b2ff8a0b6375ff30af6ad43190c7e83cc4e0a7b0924307e7dbcbbc1caef46fd2`: legal
   success 0.1658, HTTP throughput 40.23 req/s, audit 125 events/s, p95
   5,005 ms, audit accepted 29,750/68,750, export incomplete, harness peak CPU
-  2.354/2.0 cores, cleanup PASS). T154/T156 did not produce a passing release
-  full profile; the T157 full profile on `/data` later ran 3 rounds and FAILED
-  0/3 (see T157 below). Do not claim the performance baseline is met until a
-  reviewed full profile passes on an adequate reference environment.
+  2.354/2.0 cores, cleanup PASS). Historical T154/T156 artifacts above did not
+  produce a passing release full profile; the historical T157 full profile on
+  `/data` later ran 3 rounds and FAILED 0/3 (see T157 below). Preserve those as
+  historical; the final staged target was subsequently recorded by T164
+  official S0→S1→S2 PASS on 2026-12-27 on merged `c4d574e` / `contract-v1.5.3`.
+  Legacy 200k `full` remains a non-blocking stretch and is not claimed passed.
   Contract docs-only errata (no wire/API/schema change; `contract-v1.5.1` tag
   not moved): `GET /v1/approvals/pending` is a 200 snapshot with no ETag/304
   semantics; baseline §2.1/§3/§4 and the harness assert 200-only and the
@@ -327,8 +388,9 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   228.56/486.05 ms near 250/500, audit p95 480.50 ms near 500). Earlier
   pre-fix evidence at `3cb7705` had smoke PASS and stage0 FAIL latency only
   (reports retained on `/data` and documented in docs/performance-testing.md).
-  Staged S0–S4/S2 acceptance remains T164; legacy 200k `full` is a
-  non-blocking stretch. Fail-before temporary probes at `ad4f7a4` and
+  Staged S0–S4/S2 acceptance was later recorded by T164 official S0→S1→S2 PASS
+  on merged `c4d574e` / `contract-v1.5.3` (2026-12-27; see T164 below); legacy
+  200k `full` is a non-blocking stretch. Fail-before temporary probes at `ad4f7a4` and
   review baseline `e6ffe60` failed staged profiles/CI 50k, warmup audit
   leakage, failure-sample starvation, `scheduler_queue_full` drops, sampler
   23.38/12-core overreport, cgroup `memory.peak` leak and cancellation
@@ -370,9 +432,11 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   success 1.0, 249.78 req/s, 1,245.83 audit events/s, resources PASS/no
   anomalies, no dropped/dispatch_timeout; p95/p99 311.11/736.77 ms, audit
   p95/p99 605.12/1,216.90 ms). Earlier `55b29b7` smoke/stage0 PASS evidence
-  remains separately documented in docs/performance-testing.md. T164 staged
-  S2 acceptance remains pending; S4 legacy full is non-blocking.
-  (2026-12-19 T160)
+  remains separately documented in docs/performance-testing.md. Historical
+  at-time note: T164 staged S2 acceptance was then pending; the T164 official
+  S0→S1→S2 acceptance later PASSED on 2026-12-27 on merged `c4d574e` /
+  `contract-v1.5.3` (see T164 below). S4 legacy full is non-blocking and not
+  claimed passed. (2026-12-19 T160)
 - [ ] **Audit batch performance remediation (S13-fix-1 / T157)** —
   Implemented bulk audit ingest/outbox-link/query-canonicalization/harness
   performance work on `fix/t157-s13-audit-batch-performance` with unchanged
@@ -393,8 +457,10 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   Cleanup passed all rounds (0 leftovers, workdir/container removed). Blocker:
   mutation-path starvation on `audit_chain`/outbox-linker under 5k events/s
   against the fixed 4-CPU CA/Postgres budgets plus storage budget/checkpoint
-  behavior on ZFS `/data` vs reference ext4 SSD; full baseline remains NOT met.
-  (2026-12-19 T157)
+  behavior on ZFS `/data` vs reference ext4 SSD. This is a historical failure
+  (full baseline was NOT met at that time); T171/T172 later fixed the stale
+  plan-cache defects and T164 official S0→S1→S2 PASSED on 2026-12-27 on merged
+  `c4d574e` / `contract-v1.5.3` (see T164 below). (2026-12-19 T157)
 - [x] **Shared issuance trust lock (S13-fix-5 / T161)** — migration
   `0024_s13_shared_trust_lock.sql` replaces the body of
   `sshca_lock_trust_and_get_ca_key` with `pg_advisory_xact_lock_shared` on the
@@ -412,9 +478,10 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   `/tmp/opencode/t161-perf-shared.log`; 48 decisions, 8 concurrent, fixed
   31 ms signer) recorded exclusive 0023 runs 24.79/28.42/27.92 req/s vs shared
   0024 runs 73.78/48.78/37.10 req/s (host-load variance; 0 failures; every
-  shared run above baseline; supporting only). No wire/API/schema change;
-  T164 staged acceptance still required and baseline remains NOT met.
-  (2026-12-19 T161)
+  shared run above baseline; supporting only). No wire/API/schema change.
+  Historical at-time status: staged acceptance was pending and the baseline was
+  NOT met then; T164 official S0→S1→S2 acceptance later PASSED on 2026-12-27 on
+  merged `c4d574e` / `contract-v1.5.3` (see T164 below). (2026-12-19 T161)
 - [x] **Audit-chain linker decoupling / lock convoy fix (S13-fix-6 / T162)** —
   `wuyuzaddd/ssh-ca-center#182` on `fix/t162-audit-chain-linker`: removed the
   post-commit synchronous linker wait from `Store.WithTx` (mutations and signed
@@ -439,8 +506,10 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   deterministic two-linker optimistic head-move retry barrier. No new migration
   (0019 already provides `append_seq`/`append_pos`/partial index; current
   latest is `0024` from T161, `0025` reserved), no
-  wire/API/export-format/hash change, no durability weakening, and **no performance acceptance pass is
-  claimed** — T164 staged-profile acceptance remains pending.
+  wire/API/export-format/hash change, no durability weakening, and **no
+  performance acceptance pass is claimed by T162 itself** — T164 staged-profile
+  acceptance was pending at that time and later PASSED for official S0→S1→S2 on
+  2026-12-27 on merged `c4d574e` / `contract-v1.5.3` (see T164 below).
   (2026-12-19 T162)
 - [x] **Audit/idempotency storage compaction and range export state
   (S13-fix-7 / T163)** — `wuyuzaddd/ssh-ca-center#183` on
@@ -488,8 +557,9 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   non-committed tools (logs/evidence provenance in docs/performance-testing.md). `scripts/upgrade-rollback-smoke.sh`
   fixture/assertions updated for 0026 but Docker Compose build could not run
   locally due module-download proxy timeout; migration SQL covered by Go
-  integration/asset tests. S2 baseline remains NOT met; T164 owns staged
-  acceptance. (2026-12-19 T163)
+  integration/asset tests. Historical at-time status: S2 baseline was NOT met
+  then; T164 official S0→S1→S2 acceptance later PASSED on 2026-12-27 on merged
+  `c4d574e` / `contract-v1.5.3` (see T164 below). (2026-12-19 T163)
 - [x] **S0 latency regression / hotspot diagnosis and fix (S13-fix-10 / T166)**
   — `wuyuzaddd/ssh-ca-center#186` on `fix/t166-s0-latency-regression` (base
   `7753370`): isolated S0 A/B (55b29b7 PASS audit p95 461.27; 7753370 FAIL
@@ -540,8 +610,10 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   PG 3.62/4 CPU and storage 945.9 MB; lowering to 25–50 ms multiplies link
   commits/fsync/lock/WAL cycles without shortening the async 202 path, and the
   bounded wait now covers smoke freshness; no threshold/profile changes and
-  only smoke script/assets/docs changed after `553fc6a`. T164 staged rerun
-  remains pending; S2/S3/S4 not claimed. (2026-12-20 T166)
+  only smoke script/assets/docs changed after `553fc6a`. Historical at-time
+  note: T164 staged rerun was then pending; T164 official S0→S1→S2 acceptance
+  later PASSED on 2026-12-27 on merged `c4d574e` / `contract-v1.5.3`; S3 is
+  unrun and S3/S4 are not claimed. (2026-12-20 T166)
 - [x] **Contract-v1.5.3 harness alignment and S2 checkpoint/audit-tail
   diagnosis (S13-fix-13 / T169)** — aligned CA profiles/container/paths/PG
   tune to contract-v1.5.3 without changing thresholds/load params/durability/
@@ -601,8 +673,10 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   diagnostics taken before T171: T171 later confirmed the stale cached generic
   `Seq Scan on audit_events` plan as the `FindExistingAuditEvents` timeout
   root cause and fixed it; R3's separate ~7 s global stall remains a separate
-  environment event. **T164 #184 official S0→S1→S2 3-round rerun/stage report
-  remains sole acceptance** and S2/S3/S4 are not claimed passed. Fail-before/pass-after and
+  environment event. **T164 official** (https://github.com/wuyuzaddd/ssh-ca-center/issues/184)
+  S0→S1→S2 3-round rerun/stage report was the sole acceptance gate and later
+  PASSED on 2026-12-27 on merged `c4d574e` / `contract-v1.5.3` (see T164
+  below); S3 was not run and S3/S4 are not claimed passed. Fail-before/pass-after and
   full/race/pin verification logs recorded in T169 handoff. Local verification
   PASS: fresh full `scripts/agent-test.sh -count=1 ./...` with
   `SSHCA_TEST_DATABASE_URL` (all packages, zero cached, 10 storage + 7 script
@@ -650,8 +724,14 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   T172 systemic stale-plan fix merged (PR
   https://github.com/wuyuzaddd/ssh-cert-authority/pull/21 commit `c4d574e`)
   after mandatory fixed-code 3-round VM diagnostic PASS; T164 official
-  S0→S1→S2 PASS on `c4d574e`/`contract-v1.5.3` recorded below. (2026-12-27
-  T171)
+  S0→S1→S2 PASS on `c4d574e`/`contract-v1.5.3` recorded below. T171 PR
+  https://github.com/wuyuzaddd/ssh-cert-authority/pull/20 merged as `bb887e0`;
+  final `integration/s13` `687b19d` includes T171/T172 and T164 docs PR
+  https://github.com/wuyuzaddd/ssh-cert-authority/pull/22; T156 closeout
+  verification/handoff and CI/PR disposition recorded in local
+  `.scratch/s13-handoff.md` and
+  https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (not committed).
+  (2026-12-27 T171)
 - [x] **Pooled session custom-plan fix (S13-fix-16 / T172)** —
   `wuyuzaddd/ssh-ca-center#192` on `fix/t172-custom-plan-cache`, base
   `integration/s13` `bb887e0` (T171 merged). Pre-fix `auto_explain` VM
@@ -697,7 +777,14 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   / `Index Scan idempotency_keys_pkey` with `generic=0 custom=7` in all 3
   rounds). Merged PR https://github.com/wuyuzaddd/ssh-cert-authority/pull/21
   as `c4d574ef35032c70848f4f704534f277854a0210`; T164 official
-  S0→S1→S2 PASS recorded below. (2026-12-27 T172)
+  S0→S1→S2 PASS recorded below. Final `integration/s13` `687b19d` includes
+  T171 PR https://github.com/wuyuzaddd/ssh-cert-authority/pull/20 (merge
+  `bb887e0`), T172 PR https://github.com/wuyuzaddd/ssh-cert-authority/pull/21
+  and T164 docs PR https://github.com/wuyuzaddd/ssh-cert-authority/pull/22;
+  T156 closeout verification/handoff and CI/PR disposition recorded in local
+  `.scratch/s13-handoff.md` and
+  https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (not committed).
+  (2026-12-27 T172)
 - [x] **Official staged performance acceptance (S13-fix-8 / T164)** —
   `wuyuzaddd/ssh-ca-center#184` on merged CA
   `c4d574ef35032c70848f4f704534f277854a0210` / `contract-v1.5.3` (T169
@@ -720,7 +807,12 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   cleanup PASS; earlier 2026-12-27 pre-fix S2 FAIL (T171/T172 causes + htop
   external stall) retained in issue/docs. S3 100k not run pending explicit
   user confirmation; S4 200k non-blocking; manual gates not executed; macOS
-  CI deferred; T156 closeout pending. (2026-12-27 T164)
+  CI deferred; Android S14 not started; Emergency CA is optional product v1.1
+  scope (not a contract version/no endpoints). T156 final closeout
+  verification/handoff and CI/PR-merge disposition are recorded in local
+  `.scratch/s13-handoff.md` and
+  https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (do not claim a future
+  T156 branch CI run). (2026-12-27 T164)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define

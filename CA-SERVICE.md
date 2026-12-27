@@ -180,21 +180,25 @@ through the same out-of-band operator path.
   afterwards, so there is no lock-order inversion or deadlock. Signer
   failure/timeout/context cancellation/DB error rolls back and releases the
   shared lock without writing issuance state. This lock/transaction work still
-  means T151/T161 explicitly do **not** satisfy the contract
-  `docs/performance-baseline.md` §5 rerun/cite gate. The historical T154
-  reports predate T151/T161, the baseline remains NOT met, and fresh staged-profile
-  runs on merged code (contract-v1.5.3 pin; S0-S4 current target S2 50k where
-  profiles were aligned by T160 under contract-v1.5.2 and T169 aligned
-  environment/budgets/local-path rules to contract-v1.5.3 (including the
-  3.25 GiB/3328m Postgres container cap under the 3.5 GiB budget); T169's
-  second non-official single-round VM diagnostic on `804b192` (`stage2-50k
+  means T151/T161 themselves explicitly do **not** satisfy the contract
+  `docs/performance-baseline.md` §5 rerun/cite gate; the historical T154
+  reports predate T151/T161. Final staged acceptance was later recorded by
+  T164 official S0→S1→S2 PASS on 2026-12-27 on merged `c4d574e` /
+  `contract-v1.5.3` (S2 50k 3/3 rounds; see docs/performance-testing.md and
+  `TODO.md`), after T171/T172 fixed the stale query-plan defects. Profile and
+  budget background retained for traceability: contract-v1.5.3 pin; S0-S4
+  current target S2 50k where profiles were aligned by T160 under
+  contract-v1.5.2 and T169 aligned environment/budgets/local-path rules to
+  contract-v1.5.3 (including the 3.25 GiB/3328m Postgres container cap under
+  the 3.5 GiB budget); T169's second non-official single-round VM diagnostic on
+  `804b192` (`stage2-50k
   --rounds 1`, host evidence
   `/data/sshca-loadtest/evidence/t169-vm-diag2-stage2-50k-20261220T120016Z/`,
   `report.json` SHA-256
   `1e7a5e717d87646a08c47a116266f7ffea4a277b0eab02330ff8b9c118c5747b`) passed
   all assertions with PG peak 3,489,697,792 B < 3,758,096,384 B, storage
   6,096,469,205 B < 6,442,450,944 B and zero audit timeout/loss/errors;
-  T171 (`wuyuzaddd/ssh-ca-center#191`) fixes `FindExistingAuditEvents` to plan
+  T171 (`https://github.com/wuyuzaddd/ssh-ca-center/issues/191`) fixes `FindExistingAuditEvents` to plan
   freshly per call with `pgx.QueryExecModeDescribeExec` after confirming the
   cached named statement kept a stale empty/small-table generic `Seq Scan on
   audit_events` plan (T164 R2/R3 timeouts; T171 monitor PID472/PID496), with
@@ -203,7 +207,7 @@ through the same out-of-band operator path.
   the stale Seq Scan (`t171-ae-aborted-stage2-50k-20261227T055404Z`, PID152
   max 3,727 ms, cancel 06:09:31.971, 500-event loss) and exposed linker
   full-sweep/idempotency stale plans tracked by T172
-  (`wuyuzaddd/ssh-ca-center#192`). T172 sets
+  (`https://github.com/wuyuzaddd/ssh-ca-center/issues/192`). T172 sets
   `plan_cache_mode=force_custom_plan` on every `openStore` pooled session
   (`Open`/`OpenWithMaxConns`/`OpenWithoutBackgroundLinker`), keeps pgx named
   statement cache and T171 `DescribeExec`, and changes no SQL/schema/migration/
@@ -219,11 +223,12 @@ through the same out-of-band operator path.
   `idempotency_keys_pkey` with `generic=0 custom=7`); T172 merged PR
   https://github.com/wuyuzaddd/ssh-cert-authority/pull/21 at
   `c4d574ef35032c70848f4f704534f277854a0210`; official staged acceptance
-  executed by T164 `wuyuzaddd/ssh-ca-center#184` PASSED on 2026-12-27 on
-  `c4d574e` / `contract-v1.5.3` (S0 5k, S1 20k, S2 50k 3/3 rounds; see
-  docs/performance-testing.md); S3 100k not run pending explicit user
-  confirmation; S4 200k legacy stretch non-blocking) are required before any
-  S3/S4 capacity claim. T161's local same-host
+  executed by T164
+  (`https://github.com/wuyuzaddd/ssh-ca-center/issues/184`) PASSED on
+  2026-12-27 on `c4d574e` / `contract-v1.5.3` (S0 5k, S1 20k, S2 50k 3/3
+  rounds; see docs/performance-testing.md); S3 100k not run pending explicit
+  user confirmation; S4 200k legacy stretch non-blocking; no S3/S4 capacity is
+  claimed. T161's local same-host
   decision microbenchmark (fixed 31 ms signer, 48 decisions, 8 concurrent clients;
   saved diagnostic logs `/tmp/opencode/t161-perf-baseline.log` and
   `/tmp/opencode/t161-perf-shared.log`) recorded exclusive 0023 baseline runs
@@ -1057,16 +1062,22 @@ evidence is asserted against the exact `Authentication key ... revoked by file
 convergence/contraction is an operator check on bundle-derived artifacts (no
 client bundle-watermark report API exists in the frozen contract); production
 KMS/HSM automatic key swap remains an external operator follow-up (see
-`TODO.md`). T151 does not claim the contract performance baseline is met; §5
-rerun/cite and staged S2 50k acceptance (harness environment/budgets aligned
-to contract-v1.5.3 by T169; T171 audit lookup plan-cache fix and T172 pooled
-session custom-plan fix have mandatory fixed-code VM 3-round diagnostic PASS
-recorded non-officially in `t172-vmdiag-stage2-50k-20261227T071654Z` with
-targeted three-query plans; T172 merged PR
-https://github.com/wuyuzaddd/ssh-cert-authority/pull/21; T164 official staged
-S0→S1→S2 acceptance PASSED 2026-12-27 on `c4d574e`/`contract-v1.5.3`, S2 3/3
-rounds) — S3 100k remains unrun pending explicit user confirmation; S4
-non-blocking; manual gates not executed; do not claim S3/S4 capacity.
+`TODO.md`). T151 itself does not claim the contract performance baseline is
+met; final §5 staged S2 50k acceptance was delivered by T164 official staged
+S0→S1→S2 PASS on 2026-12-27 on `c4d574e`/`contract-v1.5.3` (S2 3/3 rounds),
+after T169 aligned harness environment/budgets to contract-v1.5.3 and
+T171/T172 fixed stale query plans (mandatory fixed-code VM 3-round diagnostic
+PASS recorded non-officially in
+`t172-vmdiag-stage2-50k-20261227T071654Z` with targeted three-query plans;
+T171 PR https://github.com/wuyuzaddd/ssh-cert-authority/pull/20 merged as
+`bb887e0`; T172 PR https://github.com/wuyuzaddd/ssh-cert-authority/pull/21
+merged as `c4d574e`; final `integration/s13` `687b19d` includes T164 docs PR
+https://github.com/wuyuzaddd/ssh-cert-authority/pull/22). T156 final closeout
+verification/handoff and CI/PR-merge disposition are recorded in local
+`.scratch/s13-handoff.md` and
+https://github.com/wuyuzaddd/ssh-ca-center/issues/175. S3 100k remains unrun
+pending explicit user confirmation; S4 200k non-blocking; manual gates not
+executed; do not claim S3/S4 capacity.
 
 ## Tests
 
