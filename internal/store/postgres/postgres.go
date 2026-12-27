@@ -259,6 +259,15 @@ func openStore(ctx context.Context, dsn string, maxConns int, startLinker bool) 
 	if maxConns > 0 {
 		cfg.MaxConns = int32(maxConns)
 	}
+	// Plan every execution against current table state and bound parameters.
+	// With plan_cache_mode=auto PostgreSQL promotes a cached named prepared
+	// statement to a generic plan built while tables were empty/small (for
+	// example after the harness round-start TRUNCATE/VACUUM ANALYZE); as the
+	// tables grow without re-ANALYZE that stale generic Seq Scan stays cached on
+	// long-lived pooled sessions. Keep pgx's named statement cache (no extra
+	// Parse/Describe round trip per query). Planning overhead on hot paths must
+	// be validated by the mandatory VM diagnostic before acceptance.
+	cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_custom_plan"
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("connect postgres: %w", err)

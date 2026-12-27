@@ -203,10 +203,18 @@ through the same out-of-band operator path.
   the stale Seq Scan (`t171-ae-aborted-stage2-50k-20261227T055404Z`, PID152
   max 3,727 ms, cancel 06:09:31.971, 500-event loss) and exposed linker
   full-sweep/idempotency stale plans tracked by T172
-  (`wuyuzaddd/ssh-ca-center#192`); fixed-code VM diagnostic and official
-  staged acceptance executed by T164 `wuyuzaddd/ssh-ca-center#184` remain
-  pending (stage report/rerun pending; no S2 pass claim); S4 200k legacy
-  stretch non-blocking) are required before any performance claim. T161's local same-host
+  (`wuyuzaddd/ssh-ca-center#192`). T172 sets
+  `plan_cache_mode=force_custom_plan` on every `openStore` pooled session
+  (`Open`/`OpenWithMaxConns`/`OpenWithoutBackgroundLinker`), keeps pgx named
+  statement cache and T171 `DescribeExec`, and changes no SQL/schema/migration/
+  index/wire/API/contract/threshold/durability/T169 budget (`cmd/ca-admin`
+  pools out of scope); deterministic T172 integration tests fail before on
+  base `bb887e0` and pass after. Mandatory fixed-code VM 3-round `stage2-50k`
+  diagnostic with targeted three-query plan capture for T171+T172 remains
+  pending and blocks T172 merge and T164 unblock; official staged acceptance
+  executed by T164 `wuyuzaddd/ssh-ca-center#184` remains pending (stage
+  report/rerun pending; no S2 pass claim); S4 200k legacy stretch
+  non-blocking) are required before any performance claim. T161's local same-host
   decision microbenchmark (fixed 31 ms signer, 48 decisions, 8 concurrent clients;
   saved diagnostic logs `/tmp/opencode/t161-perf-baseline.log` and
   `/tmp/opencode/t161-perf-shared.log`) recorded exclusive 0023 baseline runs
@@ -516,9 +524,13 @@ row repro 1,589.5 ms vs index scan); dedup SQL/classification/error semantics
 are unchanged. T164 `wuyuzaddd/ssh-ca-center#184` remains the staged
 S0→S1→S2 runner; pre-fix `auto_explain` evidence is recorded in T171 docs
 (`t171-ae-aborted-stage2-50k-20261227T055404Z`) and exposed additional stale
-plans tracked by T172 `wuyuzaddd/ssh-ca-center#192`; fixed-code VM
-validation, official rerun/stage report remain pending; no S2/S3/S4
-acceptance is claimed.
+plans tracked by T172 `wuyuzaddd/ssh-ca-center#192` (fixed locally by setting
+`plan_cache_mode=force_custom_plan` on all `openStore` pooled sessions,
+preserving pgx named statement cache and T171 `DescribeExec`; no SQL/schema/
+API/threshold/durability changes, `cmd/ca-admin` out of scope); mandatory
+fixed-code VM 3-round diagnostic plus targeted `FindExistingAuditEvents`/
+pending-link/idempotency plan capture and T164 official rerun/stage report
+remain pending; no S2/S3/S4 acceptance is claimed.
 
 T66 makes the signed payload the authority for UUID envelope text. **T68 release
 note:** audit rows or WORM files written before T66 that carried uppercase
@@ -1026,8 +1038,9 @@ client bundle-watermark report API exists in the frozen contract); production
 KMS/HSM automatic key swap remains an external operator follow-up (see
 `TODO.md`). T151 does not claim the contract performance baseline is met; §5
 rerun/cite and staged S2 50k acceptance (harness environment/budgets aligned
-to contract-v1.5.3 by T169; T171 audit lookup plan-cache fix awaits fixed-code
-VM validation; staged acceptance T164) remain required before a
+to contract-v1.5.3 by T169; T171 audit lookup plan-cache fix and T172 pooled
+session custom-plan fix await mandatory fixed-code VM validation and targeted
+three-query plan capture; staged acceptance T164) remain required before a
 performance claim.
 
 ## Tests

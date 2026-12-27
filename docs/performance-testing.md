@@ -29,8 +29,12 @@ query-plan cache bug behind the T164 R2/R3 audit timeouts by executing that
 lookup with a fresh per-call custom plan (`pgx.QueryExecModeDescribeExec`);
 pre-fix `auto_explain` VM evidence confirmed the stale generic Seq Scan and
 also exposed stale generic plans on the audit-linker full sweep and
-idempotency lookup tracked by T172 (`wuyuzaddd/ssh-ca-center#192`). Fixed-code
-VM validation and the T164 #184 official rerun/stage report remain pending and
+idempotency lookup tracked by T172 (`wuyuzaddd/ssh-ca-center#192`). T172 sets
+`plan_cache_mode=force_custom_plan` on every `openStore` pooled session so all
+cached named prepared statements keep custom planning on current table state
+(see the T172 section below). Fixed-code VM validation for T171+T172 (including
+targeted three-query plan capture) and the T164
+`wuyuzaddd/ssh-ca-center#184` official rerun/stage report remain pending and
 no S2 pass is claimed. T160 (`wuyuzaddd/ssh-ca-center#180`) aligned the harness profile table with
 the then-current contract-v1.5.2 staged S0–S4 profiles (`stage0-5k`, `stage1-20k`,
 `stage2-50k`, `stage3-100k`), the 50k/batch-500 `ci` profile, PR `smoke` and
@@ -1806,9 +1810,9 @@ the second diagnostic on `804b192` passed all assertions with PG peak
 timeout/loss and fresh-ID primary-key-only query plan evidence. T169 provides
 the aligned harness, path/storage metadata, script/regression tests and
 diagnosis record; because diag2 is a single-round `--rounds 1` diagnostic taken
-before T171, the official T164 3-round rerun remains required after T171's VM
-validation, and if it shows timeout/loss or storage >6 GiB, record an explicit
-blocker rather than relaxing thresholds or durability.
+before T171, the official T164 3-round rerun remains required after T171/T172
+fixed-code VM validation, and if it shows timeout/loss or storage >6 GiB,
+record an explicit blocker rather than relaxing thresholds or durability.
 
 ### T171 audit lookup plan-cache fix (S13-fix-15)
 
@@ -1892,7 +1896,9 @@ durability or T169 budget changes are made, and no T169 budget is reverted.
   plans freshly per call with the actual parameter array (500 UUIDs), avoiding
   the stale generic Seq Scan so the plan uses the primary-key index at
   production table scale (fixed-code EXPLAIN/auto_explain remains pending VM
-  confirmation; pre-fix auto_explain is recorded above). This adds a second
+  confirmation; pre-fix auto_explain is recorded above; systemic T172
+  pooled-session custom-plan follow-up is implemented locally and its mandatory
+  VM diagnostic remains pending, see below). This adds a second
   Describe/Execute round trip per audit
   batch, so audit p95/p99 and PostgreSQL CPU still need confirmation in the
   pending VM diagnostic. SQL text, `UNION ALL` tombstone
@@ -1915,6 +1921,115 @@ durability or T169 budget changes are made, and no T169 budget is reverted.
   uppercase batch acceptance. Local fail-before/pass-after and verification logs
   are saved under `/tmp/opencode/T171-logs/` (not committed); these tests do
   not replace the fixed-code VM diagnostic or T164 official acceptance rerun.
+  T172 (`wuyuzaddd/ssh-ca-center#192`) is the systemic follow-up for the
+  additional stale generic plans exposed by the same pre-fix `auto_explain`
+  run (see below).
+
+### T172 pooled session custom-plan fix (S13-fix-16)
+
+T172 (`wuyuzaddd/ssh-ca-center#192` on branch
+`fix/t172-custom-plan-cache`, base `integration/s13` `bb887e0` with T171
+merged) sets PostgreSQL session planning mode only; no SQL text, schema,
+migration, index, wire/API, contract, threshold, budget, durability or T169
+harness change is made, and T171's `FindExistingAuditEvents`
+`pgx.QueryExecModeDescribeExec` fix remains unchanged.
+
+- **Root cause and pre-fix evidence:** the same pre-fix `auto_explain` VM
+  diagnostic recorded above
+  (`/data/sshca-loadtest/evidence/t171-ae-aborted-stage2-50k-20261227T055404Z/`,
+  `postgres-auto-explain.log` SHA-256
+  `d4f21ea0f25b125c4b7c725363b8f5cc76b1bea3a1b6950d1fe8790563499094`,
+  abort `report.json` SHA-256
+  `ac925d1597f0dbbf7c20ea781df4dc87b4403777ff75f8d632eeee240030e7ee`,
+  `meta/console.log` SHA-256
+  `af11d6b8499e1cb1f76a8754d02ea0592776a4e1c8e301129b93a7ef893972fb`,
+  `meta/monitor.log` SHA-256
+  `1183bc8071505048bba1d623c9c18c89c425b1252b7d8a44ad0c5aac12e80cbc`)
+  exposed two additional stale generic plans outside T171's target query:
+  PID 479 `pendingAuditLinkFetchQuery` (`SELECT ... FROM audit_events WHERE
+  chain_seq = 0 ORDER BY append_seq, append_pos, event_id LIMIT $1`, LIMIT
+  parameter `1001`) had 543 samples 06:08:06.762–06:35:21.909Z, max
+  `6,698.4 ms`, `Seq Scan on audit_events (cost=0.00..0.00 rows=1 width=324)`
+  removing `1,588,462` rows while partial index `audit_events_unlinked_idx`
+  existed; PID 477 idempotency lookup
+  (`WHERE scope = $1 AND idempotency_key = $2`) took `216.448 ms` with a stale
+  Seq Scan removing `103,989` rows despite
+  `PRIMARY KEY (scope, idempotency_key)`. Both share the T171 root cause: pgx
+  default `QueryExecModeCacheStatement` caches a named prepared statement, and
+  PG `plan_cache_mode=auto` promotes it after 5 executions to a generic plan
+  built on round-start empty/small-table `TRUNCATE` + `VACUUM ANALYZE`
+  statistics; as the table grows without re-ANALYZE (autovacuum off) that
+  generic Seq Scan stays cached on long-lived pooled sessions.
+- **Local probe:** `/tmp/opencode/planprobe/main.go` copied as
+  `/tmp/opencode/T172-logs/planprobe-main.go.txt` (SHA-256
+  `b972deb33f66095fbb8ed47a5caa497a8716c4e0eb37a4fb00c462d2cfa00775`) against
+  `sshca-pg` (pgx v5.7.2 / PostgreSQL 16), scratch table `t172_probe`
+  (`PRIMARY KEY (k)`), 6 empty-table calls then 200,000 rows inserted without
+  `ANALYZE`, produced `/tmp/opencode/T172-logs/local-plan-mode-probe.log`
+  (SHA-256
+  `69d8668d6f9f0a4d85c550b6ee2b5332eb904348d7dab0c910a9ea83d7f06fb8`):
+  default `auto` -> `generic_plans=1 custom_plans=5`, lookup `139.88 ms`
+  (observed `145.604054 ms` local log, stale generic Seq Scan); with
+  `plan_cache_mode=force_custom_plan` -> `generic_plans=0 custom_plans=6`,
+  same lookup `2.46 ms` (observed `2.752805 ms`, fresh custom index plan).
+- **Fix:** `internal/store/postgres/postgres.go` `openStore` sets
+  `cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_custom_plan"`
+  before `pgxpool.NewWithConfig`, so every pooled session created through
+  `Open`, `OpenWithMaxConns` and `OpenWithoutBackgroundLinker` forces custom
+  planning. pgx's named prepared statement cache is kept (no extra
+  Parse/Describe round trip per query), and T171 `DescribeExec` remains in
+  place for `FindExistingAuditEvents`. `cmd/ca-admin` pools are out of scope
+  and unmodified (no hot service query was proven outside `openStore`); no
+  T169 budget/threshold/durability setting is changed. Custom planning adds
+  per-execution planning overhead on hot paths, so audit/interactive
+  p95/p99, zero audit loss/timeout, PG CPU/RSS/storage and all budgets must be
+  measured on VM before merge/T164.
+- **Deterministic regression tests:** new
+  `internal/store/postgres/t172_custom_plan_integration_test.go`:
+  `TestIntegrationT172PooledSessionForceCustomPlan` uses package-internal
+  `openStore(ctx, dsn, 1, false)` (no background linker, isolated from
+  production rows) and scratch tables with autovacuum disabled mirroring the
+  pending-link full-sweep shape with partial index `WHERE chain_seq = 0`, the
+  idempotency lookup with primary key `(scope, idempotency_key)`, and a
+  representative request lookup with primary key. After empty-table
+  `VACUUM (ANALYZE)` and 6 sequential executions, a same-session
+  `SimpleProtocol` observer asserts `generic_plans=0` and `custom_plans>=6`
+  for each target statement; it then inserts 60,000 rows per table without
+  `ANALYZE`, re-runs each lookup, and asserts `EXPLAIN (FORMAT JSON) EXECUTE`
+  uses the expected partial/primary-key indexes with no Seq Scan and keeps
+  `generic_plans=0`. It also asserts the observer prepares no statement and
+  that all scratch tables were dropped. `TestIntegrationT172PublicOpenPathsPlanCacheMode`
+  verifies `SHOW plan_cache_mode = force_custom_plan` through `Open`,
+  `OpenWithMaxConns` and `OpenWithoutBackgroundLinker`. Fail-before on base
+  `bb887e0` without the RuntimeParams change reports `generic_plans=1
+  custom_plans=5` and `SHOW plan_cache_mode = "auto"`; pass-after reports
+  `generic_plans=0 custom_plans=6` (grown lookups `>=7`) and indexes
+  `t172_pending_probe_unlinked_idx` / `t172_idempotency_probe_pkey` /
+  `t172_request_probe_pkey`. Existing T171 tests remain unchanged and pass
+  with `DescribeExec` + force_custom_plan together. Local fail-before/pass-after
+  and verification logs (including the local probe) are under
+  `/tmp/opencode/T172-logs/` (not committed).
+- **Pending mandatory VM validation and T164:** without merging the T172 PR,
+  deploy the T172 branch build on the T171-merged base `bb887e0` under
+  `contract-v1.5.3` to the VM and run a quiet-VM 3-round `stage2-50k`
+  diagnostic with `auto_explain`/normal logs and monitor. It must PASS zero
+  audit timeout/loss, no stale Seq Scan on `FindExistingAuditEvents`,
+  `pendingAuditLinkFetchQuery` or `idempotency_keys`, round export/link
+  completion without linker stall, audit/interactive latency/throughput
+  thresholds, PG CPU/RSS/storage budgets, ETag and cleanup. In addition to
+  logs/monitor, capture targeted three-query plan evidence at representative
+  round state: controlled prepared-statement `pg_prepared_statements`
+  counters (`generic_plans=0`) plus `EXPLAIN (ANALYZE, BUFFERS)`/plan capture
+  for `FindExistingAuditEvents` (prepared call; e.g. `Index Only Scan using
+  audit_events_pkey`), the pending-link full-sweep shape (e.g.
+  `Index Scan`/`Index Only Scan using audit_events_unlinked_idx`), and the
+  idempotency lookup (e.g. `Index Scan using idempotency_keys_pkey`), with
+  plan-text hashes and artifact paths recorded alongside the logs. Any VM
+  failure (including planning-overhead CPU/latency regression, stale plan,
+  timeout/loss or budget overrun) blocks T172 merge/close and T164 unblock; do
+  not relax thresholds or durability. The T164
+  `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2 3-round rerun/stage report
+  remains pending and no VM or official S2 pass is claimed yet.
 
 ## Performance-sensitive rerun rule
 

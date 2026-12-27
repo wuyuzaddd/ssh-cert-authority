@@ -639,6 +639,48 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   **Pending: T172 systemic stale-plan fix/VM diagnostic, fixed-code 3-round VM
   diagnostic, and T164 `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2
   rerun/stage report; no official S2 pass is claimed.** (2026-12-27 T171)
+- [ ] **Pooled session custom-plan fix (S13-fix-16 / T172)** —
+  `wuyuzaddd/ssh-ca-center#192` on `fix/t172-custom-plan-cache`, base
+  `integration/s13` `bb887e0` (T171 merged). Pre-fix `auto_explain` VM
+  diagnostic (`t171-ae-aborted-stage2-50k-20261227T055404Z`, log SHA
+  `d4f21ea0...`) exposed additional stale generic Seq Scans beyond T171's
+  target: PID 479 `pendingAuditLinkFetchQuery` (543 samples, max 6,698.4 ms,
+  1,588,462 rows removed despite partial index `audit_events_unlinked_idx`)
+  and PID 477 `idempotency_keys` lookup (216.448 ms, 103,989 rows removed
+  despite PK `(scope, idempotency_key)`). Root cause is pgx default cached
+  named prepared statements + PG `plan_cache_mode=auto` generic-plan
+  promotion built on empty/small round-start tables then stale as tables grow
+  without re-ANALYZE. Fix: `openStore` sets
+  `RuntimeParams["plan_cache_mode"]="force_custom_plan"` for all pooled
+  sessions (`Open`, `OpenWithMaxConns`, `OpenWithoutBackgroundLinker`), keeping
+  pgx named statement cache (no extra round trip) and T171
+  `pgx.QueryExecModeDescribeExec`; no SQL/schema/migration/index/wire/API/
+  contract/threshold/durability/T169 budget changes, `cmd/ca-admin` pools out
+  of scope. Local probe log `/tmp/opencode/T172-logs/local-plan-mode-probe.log`
+  (SHA `69d8668d...`): default `generic=1 custom=5` lookup 145.6 ms vs
+  force_custom_plan `generic=0 custom=6` 2.75 ms. New
+  `internal/store/postgres/t172_custom_plan_integration_test.go`:
+  `TestIntegrationT172PooledSessionForceCustomPlan` (isolated
+  `openStore(...,1,false)`, scratch pending/idempotency/request tables,
+  autovacuum off, empty `VACUUM ANALYZE` + 6 calls -> `generic_plans=0
+  custom_plans>=6`, 60k grown rows without ANALYZE -> `EXPLAIN FORMAT JSON
+  EXECUTE` partial/PK index with no Seq Scan, cleanup verified) and
+  `TestIntegrationT172PublicOpenPathsPlanCacheMode` (`SHOW plan_cache_mode =
+  force_custom_plan` via all three public open paths). Fail-before on base
+  `bb887e0`: `generic_plans=1 custom_plans=5` and `SHOW plan_cache_mode=auto`
+  (`/tmp/opencode/T172-logs/fail-before-base-bb887e0.log`); pass-after and
+  full/race/verbose Postgres/loadtest/script/vet/gofmt/pin logs under
+  `/tmp/opencode/T172-logs/` (not committed). Docs updated
+  (`docs/performance-testing.md`, `AGENTS.md`, `CA-SERVICE.md`).
+  **Pending: mandatory quiet-VM 3-round `stage2-50k` diagnostic on
+  `bb887e0`+T172 with `contract-v1.5.3` (auto_explain/normal logs + monitor +
+  targeted `EXPLAIN (ANALYZE, BUFFERS)`/`pg_prepared_statements` plan capture
+  for `FindExistingAuditEvents`, pending-link full sweep and idempotency
+  lookup; zero audit timeout/loss, no stale Seq Scan, export/link completion,
+  latency/throughput/PG CPU/RSS/storage/ETag/cleanup budgets including
+  planning overhead). T172 must not be merged/closed until VM PASS; T172
+  blocks T164 `wuyuzaddd/ssh-ca-center#184` official rerun/stage report; no
+  S2 pass claim.** (2026-12-27 T172 local implementation)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define
