@@ -631,11 +631,14 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   `TestIntegrationT171AuditPlanCacheSemanticsMaxConns64` verifies
   classification, exact `ErrAuditEventConflict` and fresh ingest. Docs
   (`docs/performance-testing.md`, AGENTS, CA-SERVICE, TODO) record root
-  cause/fix/evidence; local logs under `/tmp/opencode/T171-logs/`. **Pending:
-  pre-fix `auto_explain` VM run evidence path/SHA/plan node (do not claim
-  confirmation), fixed-code 3-round VM diagnostic overhead/timeout check, and
-  T164 #184 official S0→S1→S2 rerun/stage report; no VM diagnostic or official
-  S2 pass is claimed.** (2026-12-27 T171)
+  cause/fix/evidence; pre-fix `auto_explain` VM confirmation recorded
+  (`t171-ae-aborted-stage2-50k-20261227T055404Z`, log SHA `d4f21ea0...`:
+  PID152 stale Seq Scan max 3,727 ms, cancel 06:09:31.971, 500-event batch
+  loss; also exposed linker full-sweep/idempotency stale plans tracked as T172
+  `wuyuzaddd/ssh-ca-center#192`); local logs under `/tmp/opencode/T171-logs/`.
+  **Pending: T172 systemic stale-plan fix/VM diagnostic, fixed-code 3-round VM
+  diagnostic, and T164 `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2
+  rerun/stage report; no official S2 pass is claimed.** (2026-12-27 T171)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define

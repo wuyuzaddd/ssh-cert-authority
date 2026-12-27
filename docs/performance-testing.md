@@ -26,7 +26,10 @@ checkpoint/audit-tail regression diagnostics are implemented in T169; they are
 fix scope for the T164 official acceptance rerun, not a capacity pass.
 T171 (`wuyuzaddd/ssh-ca-center#191`) fixes the `FindExistingAuditEvents`
 query-plan cache bug behind the T164 R2/R3 audit timeouts by executing that
-lookup with a fresh per-call custom plan (`pgx.QueryExecModeDescribeExec`); its
+lookup with a fresh per-call custom plan (`pgx.QueryExecModeDescribeExec`);
+pre-fix `auto_explain` VM evidence confirmed the stale generic Seq Scan and
+also exposed stale generic plans on the audit-linker full sweep and
+idempotency lookup tracked by T172 (`wuyuzaddd/ssh-ca-center#192`). Fixed-code
 VM validation and the T164 #184 official rerun/stage report remain pending and
 no S2 pass is claimed. T160 (`wuyuzaddd/ssh-ca-center#180`) aligned the harness profile table with
 the then-current contract-v1.5.2 staged S0–S4 profiles (`stage0-5k`, `stage1-20k`,
@@ -1849,17 +1852,39 @@ durability or T169 budget changes are made, and no T169 budget is reverted.
   (R2 p95 71.28 ms/1 timeout, R3 p95 60.72 ms/1 timeout) and cgroup CPU
   throttling/IO PSI were negligible. This is consistent with one connection
   caching the stale generic Seq Scan while others use the primary-key index.
-- **auto_explain/VM status (pending, not claimed):** the pre-fix
-  `auto_explain` 2-round VM run (`auto_explain.log_min_duration=200 ms`,
-  started ~2026-12-27T05:52Z) was still in progress at ticket creation; its
-  evidence path/SHA-256 and captured plan node remain **pending** and must be
-  recorded when available (or explicitly noted if it did not capture
-  `FindExistingAuditEvents`). Do not claim auto_explain confirmation until
-  recorded. Likewise, a 3-round stage2 VM diagnostic on this fix branch and
-  T164 #184's official S0→S1→S2 rerun/stage report are still pending; no VM
-  diagnostic or official S2 pass is claimed here. Local reproduction plus the
-  monitor/PostgreSQL-log evidence above establish the stale generic Seq Scan
-  plan cache.
+- **Pre-fix `auto_explain` confirmation (captured 2026-12-27):** the
+  pre-fix 2-round VM diagnostic (`auto_explain.log_min_duration=200 ms`,
+  `log_analyze/buffers/timing/nested_statements=on`, code `2d3e70b` /
+  `contract-v1.5.3`, copied `/home/wyz/trial/ca-t171ae`) captured the stale
+  generic plan directly. Host evidence
+  `/data/sshca-loadtest/evidence/t171-ae-aborted-stage2-50k-20261227T055404Z/`
+  (`postgres-auto-explain.log` SHA-256
+  `d4f21ea0f25b125c4b7c725363b8f5cc76b1bea3a1b6950d1fe8790563499094`,
+  abort-generated `report.json` SHA-256
+  `ac925d1597f0dbbf7c20ea781df4dc87b4403777ff75f8d632eeee240030e7ee`,
+  `meta/console.log` SHA-256
+  `af11d6b8499e1cb1f76a8754d02ea0592776a4e1c8e301129b93a7ef893972fb`,
+  `meta/monitor.log` SHA-256
+  `1183bc8071505048bba1d623c9c18c89c425b1252b7d8a44ad0c5aac12e80cbc`).
+  Round 1 passed; round 2 lost one 500-event batch (`1,499,500/1,500,000`
+  accepted) with PostgreSQL canceling `FindExistingAuditEvents` at
+  `2026-12-27 06:09:31.971Z` (PID 152). `auto_explain` recorded PID 152
+  `Seq Scan on audit_events (cost=0.00..1.47 rows=8 width=64)` taking
+  `3,727.428 ms` with `Rows Removed by Filter: 1,142,902` (46 samples
+  06:06:08.576–06:09:20.021Z, max 3,727.441 ms, `rows=0`). The same run also
+  exposed additional stale generic plans not fixed by T171: PID 479
+  `pendingAuditLinkFetchQuery` (`chain_seq = 0 ... LIMIT 1001`) had 543
+  samples 06:08:06.762–06:35:21.909Z, max 6,698.4 ms, `Seq Scan on
+  audit_events (cost=0.00..0.00 rows=1 width=324)` removing 1,588,462 rows
+  instead of using partial index `audit_events_unlinked_idx`, keeping
+  round-2 export blocked >23 min until the diagnostic was stopped (signal
+  143); PID 477 `idempotency_keys` lookup had a 216.448 ms stale Seq Scan
+  removing 103,989 rows despite `PRIMARY KEY (scope, idempotency_key)`.
+  These systemic stale-plan findings are tracked in
+  `wuyuzaddd/ssh-ca-center#192` (T172: pooled session
+  `plan_cache_mode=force_custom_plan`); their fix, fixed-code VM diagnostic
+  and T164 `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2 rerun/stage
+  report remain pending. No VM diagnostic or official S2 pass is claimed.
 - **Fix:** execute `FindExistingAuditEvents` per call with
   `pgx.QueryExecModeDescribeExec` (`b.q.Query(ctx, sql,
   pgx.QueryExecModeDescribeExec, eventIDs)`). It uses the unnamed prepared
@@ -1867,7 +1892,8 @@ durability or T169 budget changes are made, and no T169 budget is reverted.
   plans freshly per call with the actual parameter array (500 UUIDs), avoiding
   the stale generic Seq Scan so the plan uses the primary-key index at
   production table scale (fixed-code EXPLAIN/auto_explain remains pending VM
-  confirmation). This adds a second Describe/Execute round trip per audit
+  confirmation; pre-fix auto_explain is recorded above). This adds a second
+  Describe/Execute round trip per audit
   batch, so audit p95/p99 and PostgreSQL CPU still need confirmation in the
   pending VM diagnostic. SQL text, `UNION ALL` tombstone
   branch, `audit.UUIDValueKey` classification maps, error wrapping and context
@@ -1888,7 +1914,7 @@ durability or T169 budget changes are made, and no T169 budget is reverted.
   lowercase tombstone batches with no batch/event rows written, and fresh
   uppercase batch acceptance. Local fail-before/pass-after and verification logs
   are saved under `/tmp/opencode/T171-logs/` (not committed); these tests do
-  not replace the pending VM diagnostic or T164 official acceptance rerun.
+  not replace the fixed-code VM diagnostic or T164 official acceptance rerun.
 
 ## Performance-sensitive rerun rule
 

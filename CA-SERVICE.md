@@ -199,8 +199,12 @@ through the same out-of-band operator path.
   cached named statement kept a stale empty/small-table generic `Seq Scan on
   audit_events` plan (T164 R2/R3 timeouts; T171 monitor PID472/PID496), with
   unchanged SQL/classification/error semantics and no schema/index/wire/
-  threshold/durability changes; pre-fix `auto_explain`, fixed-code VM
-  diagnostic and official staged acceptance executed by T164 #184 remain
+  threshold/durability changes; pre-fix `auto_explain` VM evidence confirms
+  the stale Seq Scan (`t171-ae-aborted-stage2-50k-20261227T055404Z`, PID152
+  max 3,727 ms, cancel 06:09:31.971, 500-event loss) and exposed linker
+  full-sweep/idempotency stale plans tracked by T172
+  (`wuyuzaddd/ssh-ca-center#192`); fixed-code VM diagnostic and official
+  staged acceptance executed by T164 `wuyuzaddd/ssh-ca-center#184` remain
   pending (stage report/rerun pending; no S2 pass claim); S4 200k legacy
   stretch non-blocking) are required before any performance claim. T161's local same-host
   decision microbenchmark (fixed 31 ms signer, 48 decisions, 8 concurrent clients;
@@ -509,9 +513,12 @@ with `pgx.QueryExecModeDescribeExec` after confirming the cached named
 statement's stale empty/small-table generic `Seq Scan on audit_events` plan
 caused the T164 R2/R3 audit timeouts (T171 monitor PID472/PID496; local 300k
 row repro 1,589.5 ms vs index scan); dedup SQL/classification/error semantics
-are unchanged. T164 #184 remains the staged S0→S1→S2 runner with official
-rerun/stage report, fixed-code VM diagnostic and pre-fix `auto_explain`
-evidence pending; no S2/S3/S4 acceptance is claimed.
+are unchanged. T164 `wuyuzaddd/ssh-ca-center#184` remains the staged
+S0→S1→S2 runner; pre-fix `auto_explain` evidence is recorded in T171 docs
+(`t171-ae-aborted-stage2-50k-20261227T055404Z`) and exposed additional stale
+plans tracked by T172 `wuyuzaddd/ssh-ca-center#192`; fixed-code VM
+validation, official rerun/stage report remain pending; no S2/S3/S4
+acceptance is claimed.
 
 T66 makes the signed payload the authority for UUID envelope text. **T68 release
 note:** audit rows or WORM files written before T66 that carried uppercase
