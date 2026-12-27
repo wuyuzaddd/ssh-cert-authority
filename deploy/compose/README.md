@@ -217,8 +217,12 @@ an explicit trust-lifecycle drill:
   trust convergence/contraction is an operator check on artifacts derived from
   the HTTP bundle because the frozen v1.5 contract has no client
   bundle-watermark report API; production KMS/HSM automatic key swap remains an
-  operator follow-up in `TODO.md`. T151 does not claim the contract performance
-  baseline is met; §5 rerun/cite remains a mandatory T156 release gate.
+  operator follow-up in `TODO.md`. T151 itself does not satisfy the contract
+  performance baseline §5 rerun/cite gate; the historical T154 evidence
+  predates T151 and failed thresholds. T164 official staged S0→S1→S2
+  acceptance later PASSED on 2026-12-27 on merged `c4d574e` /
+  `contract-v1.5.3` (S2 3/3 rounds; see `docs/performance-testing.md`), after
+  T171/T172 fixed the stale query-plan defects exposed by the VM diagnostics.
 
 Target sshd configures `RevokedKeys /etc/ssh/revoked_keys` and its entrypoint
 initializes a valid empty KRL before any sync, so initial logins work and a
@@ -484,8 +488,35 @@ range-level export state in `audit_export_ranges`) with idempotent
 this branch, and the upgrade smoke fixture/latest-migration assertions above
 track current latest `0026`.
 
-**Release status (honest):** performance baseline is NOT met (T154 CI-scale
-failed thresholds; T151 changed the issuance hot path; full profile pending
-T156); production KMS/HSM auto key swap remains an operator follow-up; real
-target-host sshd and real CA+client BreakGlass manual gates are not executed
-by Compose/CI; macOS remains deferred/manual.
+**Release status (honest):** T164 official staged S0→S1→S2 acceptance PASSED
+on 2026-12-27 on merged CA
+`c4d574ef35032c70848f4f704534f277854a0210` / `contract-v1.5.3` (final
+`integration/s13` `687b19d242444558b67c9102e59a3b13612ab423` includes T171 PR
+https://github.com/wuyuzaddd/ssh-cert-authority/pull/20, T172 PR
+https://github.com/wuyuzaddd/ssh-cert-authority/pull/21 and T164 docs PR
+https://github.com/wuyuzaddd/ssh-cert-authority/pull/22; T169
+budgets/tune/durability preserved). S2 50k passed 3/3 rounds: 299,998/
+299,998/299,997 legal requests, 0 failed/5xx, 999.993/999.993/999.990 req/s,
+5,000 audit events/s, 1.8M events accepted/exported per round with zero
+timeout/loss/duplicate/error, `export_verified=true`, chain head 1,980,000,
+interactive p95/p99 14.549/24.212, 15.954/26.381, 13.257/21.483 ms, audit
+p95/p99 53.675/72.682, 55.987/88.990, 48.977/77.460 ms, ETag/cleanup PASS,
+PG RSS ≤3,489,660,928 B < 3,758,096,384 B, PG CPU 2.91/3.27/2.95 of 4.0,
+storage 6,092,086,485–6,095,846,613 B < 6,442,450,944 B; S2 report SHA-256
+`757a480d439adfbf0ded07d2ff2d436be9b9cf14ad615677a52b9bf3e52a80b0`, summary
+`68d5b6aa0f1fe642c690d7524430c20827e20db2c93ad04f75fbf239d2678b03`; host
+compact evidence
+`/data/sshca-loadtest/evidence/t164-official-*-20261227T080211Z/` (S0 PASS
+30k/250 req/s/1,250 audit/s, S1 PASS 59,999/499.992 req/s/2,500 audit/s).
+Historical T154/T157/T160 and early T164 failures/diagnostics were fixed by
+T171/T172 query-plan cache fixes before that pass. S3 100k has not been run
+and requires explicit user confirmation; S4 200k remains a non-blocking
+stretch; no S3/S4 acceptance is claimed. T156 final closeout
+verification/handoff and CI/PR-merge disposition are tracked in local
+`.scratch/s13-handoff.md` and
+https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (do not claim a future
+T156 branch CI run). Production KMS/HSM auto key swap remains an operator
+follow-up; real target-host sshd and real CA+client BreakGlass manual gates
+are not executed by Compose/CI; macOS remains deferred/manual and not claimed
+green; Android S14 not started; Emergency CA is optional product v1.1 scope
+(not a contract version/no endpoints).

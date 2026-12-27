@@ -86,9 +86,15 @@ CA-key deprecate/revoke cannot commit between them. Real-Postgres race coverage
 is in `TestIntegrationT151StandardIssuanceAndDeviceRevokeRace`,
 `TestIntegrationT151RenewalBreakGlassAndCleanupRace` and
 `TestIntegrationT151SignerGuardSerializesWithTrustMutations` (run under
-`-race`). T151 does not satisfy the contract performance baseline §5
-rerun/cite gate; the baseline remains NOT met and fresh CI-scale/full-profile
-runs on merged code are mandatory in T156.
+`-race`). T151 itself does not satisfy the contract performance baseline §5
+rerun/cite gate; historical T154 evidence predates T151. T164 official staged
+S0→S1→S2 acceptance later PASSED on 2026-12-27 on merged
+`c4d574ef35032c70848f4f704534f277854a0210` / `contract-v1.5.3` (S2 3/3 rounds,
+1.8M audit events accepted/exported per round, zero timeout/loss; see
+`docs/performance-testing.md` and `deploy/compose/README.md`), after T171/T172
+fixed the stale query-plan defects; S3 100k is unrun and S4 200k is
+non-blocking. The compose/E2E commands here cover behavioral acceptance flow
+coverage and do not themselves constitute that performance pass.
 
 No client bundle-watermark report API exists in the frozen v1.5 contract, so
 "convergence before contraction" here is explicitly an **operator check** on

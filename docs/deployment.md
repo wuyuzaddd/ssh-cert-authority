@@ -330,40 +330,67 @@ requires the backup/restore procedure.
 
 ## 5. Performance baseline and manual acceptance gates (honest status)
 
-- **Performance baseline: NOT met (staged plan).** Contract docs-only
-  `contract-v1.5.3` defines staged acceptance S0 5k → S1 20k → S2 50k (current
+- **Product v1.0.0; Performance baseline: T164 official staged S0→S1→S2 PASSED on
+  2026-12-27 (current staged target met).** Contract docs-only
+  `contract-v1.5.3` (contract commit
+  `64c110d713f2c2c538900bc425860a11a4d6ea69`; wire contract `contract-v1.5.0`
+  unchanged) defines staged acceptance S0 5k → S1 20k → S2 50k (current
   target; S3 100k conditional, S4 200k legacy non-blocking stretch), the T167
   VMware Linux VM reference environment (16 vCPU/16 GiB/no-swap/local ext4,
-  Postgres 3.5 GiB RSS, staged 6/7 GiB storage budgets; legacy `/data` ZFS is
-  compatibility-only under those budgets). T169 (`wuyuzaddd/ssh-ca-center#189`)
-  aligned the CA harness/runbook environment/budgets/path rules with
-  contract-v1.5.3 (Postgres 3.5 GiB RSS budget with `--memory=3328m
-  --memory-swap=3328m` 3.25 GiB container cap for cgroup accounting margin,
-  staged 6/7 GiB budgets, local ext4/ZFS path matrix with
-  `storage_environment` metadata and 2GB staged WAL tune; thresholds and
-  durability unchanged). T154's historical smoke passed;
-  the historical T154 200k CI-scale run failed thresholds, and no staged/full
-  capacity pass exists (T160 `wuyuzaddd/ssh-ca-center#180` aligned the CA
-  harness/runbook profiles with the then-current contract-v1.5.2 staged table
-  and measurement-correctness fixes; staged acceptance execution/reporting is
-  tracked by T164 and T164's VM trial S2 failed storage/RSS and one audit
-  timeout; the first T169 non-official single-round VM diagnostic passed
-  latency/throughput/audit/storage/cleanup but failed only Postgres RSS by
-  167,936 B at the 3584m cap, so the cap was lowered to 3328m; the second
-  non-official single-round diagnostic on `804b192`
-  (`/data/sshca-loadtest/evidence/t169-vm-diag2-stage2-50k-20261220T120016Z/`,
-  `report.json` SHA-256
-  `1e7a5e717d87646a08c47a116266f7ffea4a277b0eab02330ff8b9c118c5747b`) passed
-  all assertions (PG peak 3,489,697,792 B < 3,758,096,384 B, storage
-  6,096,469,205 B < 6,442,450,944 B, zero audit timeout/loss), while T164
-  official 3-round S2 acceptance remains pending; S4 200k legacy stretch is
-  non-blocking). T163
-  (`wuyuzaddd/ssh-ca-center#183`) added migration `0026` compact internal
-  payload/response storage and range-based export state; a direct 1.6M-event
-  `/data` measurement stayed at 3.657 GiB Postgres data+WAL (see
-  `docs/performance-testing.md` T163 evidence), while a single-round
-  `stage2-50k` harness run still failed capacity/latency assertions. Do not
-  cite old reports as a performance pass or claim capacity acceptance.
+  Postgres 3.5 GiB RSS budget 3,758,096,384 B, staged 6/7 GiB storage budgets;
+  legacy `/data` ZFS is compatibility-only under those budgets). T169
+  (`https://github.com/wuyuzaddd/ssh-ca-center/issues/189`) aligned the CA
+  harness/runbook environment/budgets/path rules with contract-v1.5.3
+  (Postgres `--memory=3328m --memory-swap=3328m` 3.25 GiB container cap under
+  the unchanged 3.5 GiB RSS budget, staged `max_wal_size=2GB`/`min_wal_size=256MB`,
+  local ext4/ZFS path matrix with `storage_environment` metadata); its
+  budgets/tune/durability are preserved. T164
+  (`https://github.com/wuyuzaddd/ssh-ca-center/issues/184`) official staged
+  acceptance ran strict S0→S1→S2 on merged CA
+  `c4d574ef35032c70848f4f704534f277854a0210` / `contract-v1.5.3`
+  (T171/T172 merged via PRs
+  https://github.com/wuyuzaddd/ssh-cert-authority/pull/20 and
+  https://github.com/wuyuzaddd/ssh-cert-authority/pull/21; final
+  `integration/s13` `687b19d242444558b67c9102e59a3b13612ab423` includes T164
+  docs PR https://github.com/wuyuzaddd/ssh-cert-authority/pull/22), quiet VM
+  16 vCPU/16 GiB/no-swap/ext4: S0 PASS (30k devices, 250 req/s, 1,250 audit
+  events/s); S1 PASS (59,999 legal, 499.992 req/s, 2,500 audit events/s); S2
+  PASS 3/3 rounds (299,998/299,998/299,997 legal, 0 failed/5xx,
+  999.993/999.993/999.990 req/s, 5,000 audit events/s, 1.8M accepted/exported
+  per round with zero timeout/loss/duplicate/error, `export_verified=true`,
+  chain head 1,980,000; interactive p95/p99 14.549/24.212, 15.954/26.381,
+  13.257/21.483 ms; audit p95/p99 53.675/72.682, 55.987/88.990, 48.977/77.460
+  ms; ETag/cleanup PASS; PG RSS ≤3,489,660,928 B < 3,758,096,384 B, PG CPU
+  2.91/3.27/2.95 of 4.0; storage 6,092,086,485–6,095,846,613 B < 6,442,450,944
+  B). Host compact evidence:
+  `/data/sshca-loadtest/evidence/t164-official-stage{0-5k,1-20k,2-50k}-20261227T080211Z/`
+  (SHA256SUMS verified; VM full WORM under
+  `/home/wyz/trial/evidence/t164-official-*-20261227T080211Z/`); S2 report
+  SHA-256 `757a480d439adfbf0ded07d2ff2d436be9b9cf14ad615677a52b9bf3e52a80b0`,
+  summary `68d5b6aa0f1fe642c690d7524430c20827e20db2c93ad04f75fbf239d2678b03`.
+  S3 100k has not been run and requires explicit user confirmation after S2;
+  S4 200k legacy `full` remains non-blocking; no S3/S4 acceptance is claimed.
+  Historical context retained as historical only: at that time the
+  **Performance baseline: NOT met** under the pre-T164 staged plan;
+  T154/T156 pre-review artifacts failed CI-scale
+  thresholds; the T157 full profile on `/data`
+  FAILED 0/3; T160 stage0-5k single-round latency failures and
+  T164 VM-trial/early-official S2 stale audit/linker query-plan failures were
+  fixed by T171/T172, while the user-console/htop interference was a separate
+  external environment event avoided by the quiet-VM official rerun; T169/T163
+  single-round or direct measurements were non-official diagnostics, not
+  acceptance passes. See `docs/performance-testing.md` for the full historical
+  record. Do not cite old historical failures or diagnostics as current
+  capacity evidence.
+- **T156 final closeout verification:** final `integration/s13`
+  `687b19d242444558b67c9102e59a3b13612ab423` includes the merged T171/T172
+  query-plan fixes (PRs 20/21 above) and T164 official PASS/docs (PR 22); CA
+  wrapper (`scripts/agent-test.sh`) and local Postgres integration verification
+  including the T171/T172 regression tests, plus final closeout CI/PR-merge
+  disposition, are tracked in the local `.scratch/s13-handoff.md` and
+  https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (not committed; do not
+  claim a future T156 branch CI run). Manual acceptance gates below remain not
+  executed.
 - **Production KMS/HSM auto key swap** remains an operator follow-up (T151
   drills the trust metadata lifecycle and a mock OpenBao two-key switch; it
   does not automate production KMS/HSM key creation/rotation).
@@ -374,7 +401,9 @@ requires the backup/restore procedure.
   evidence path in the S13 handoff/release record. CI results do not replace
   them.
 - macOS client CI remains deferred/manual and is not claimed green by this
-  release.
+  release; Android S14 has not been started. Emergency CA is an optional
+  product v1.1 milestone only (not a contract version change and no endpoints
+  in `contract-v1.5.x`).
 
 ## 6. Troubleshooting and cleanup
 
