@@ -194,7 +194,18 @@ through the same out-of-band operator path.
   `1e7a5e717d87646a08c47a116266f7ffea4a277b0eab02330ff8b9c118c5747b`) passed
   all assertions with PG peak 3,489,697,792 B < 3,758,096,384 B, storage
   6,096,469,205 B < 6,442,450,944 B and zero audit timeout/loss/errors;
-  official staged acceptance executed by T164 remains pending; S4 200k legacy
+  T171 (`wuyuzaddd/ssh-ca-center#191`) fixes `FindExistingAuditEvents` to plan
+  freshly per call with `pgx.QueryExecModeDescribeExec` after confirming the
+  cached named statement kept a stale empty/small-table generic `Seq Scan on
+  audit_events` plan (T164 R2/R3 timeouts; T171 monitor PID472/PID496), with
+  unchanged SQL/classification/error semantics and no schema/index/wire/
+  threshold/durability changes; pre-fix `auto_explain` VM evidence confirms
+  the stale Seq Scan (`t171-ae-aborted-stage2-50k-20261227T055404Z`, PID152
+  max 3,727 ms, cancel 06:09:31.971, 500-event loss) and exposed linker
+  full-sweep/idempotency stale plans tracked by T172
+  (`wuyuzaddd/ssh-ca-center#192`); fixed-code VM diagnostic and official
+  staged acceptance executed by T164 `wuyuzaddd/ssh-ca-center#184` remain
+  pending (stage report/rerun pending; no S2 pass claim); S4 200k legacy
   stretch non-blocking) are required before any performance claim. T161's local same-host
   decision microbenchmark (fixed 31 ms signer, 48 decisions, 8 concurrent clients;
   saved diagnostic logs `/tmp/opencode/t161-perf-baseline.log` and
@@ -496,8 +507,18 @@ pre/post certificate request for `audit_events.chain_seq = 0` rows to drain
 before snapshotting/exporting the chain head (local smoke PASS log SHA-256
 `207449553dc52e9c2a8e8a3619f56d3ffe855e2f93aebda4790ba1587060209a`); the
 250 ms coalescing window is kept because lowering it multiplies link commits/
-fsync/lock cycles without shortening the async HTTP 202 path. T164 remains the
-staged S0→S1→S2 runner; no S2/S3/S4 acceptance is claimed.
+fsync/lock cycles without shortening the async HTTP 202 path. T171
+(`wuyuzaddd/ssh-ca-center#191`) executes `FindExistingAuditEvents` per call
+with `pgx.QueryExecModeDescribeExec` after confirming the cached named
+statement's stale empty/small-table generic `Seq Scan on audit_events` plan
+caused the T164 R2/R3 audit timeouts (T171 monitor PID472/PID496; local 300k
+row repro 1,589.5 ms vs index scan); dedup SQL/classification/error semantics
+are unchanged. T164 `wuyuzaddd/ssh-ca-center#184` remains the staged
+S0→S1→S2 runner; pre-fix `auto_explain` evidence is recorded in T171 docs
+(`t171-ae-aborted-stage2-50k-20261227T055404Z`) and exposed additional stale
+plans tracked by T172 `wuyuzaddd/ssh-ca-center#192`; fixed-code VM
+validation, official rerun/stage report remain pending; no S2/S3/S4
+acceptance is claimed.
 
 T66 makes the signed payload the authority for UUID envelope text. **T68 release
 note:** audit rows or WORM files written before T66 that carried uppercase
@@ -1005,7 +1026,8 @@ client bundle-watermark report API exists in the frozen contract); production
 KMS/HSM automatic key swap remains an external operator follow-up (see
 `TODO.md`). T151 does not claim the contract performance baseline is met; §5
 rerun/cite and staged S2 50k acceptance (harness environment/budgets aligned
-to contract-v1.5.3 by T169; staged acceptance T164) remain required before a
+to contract-v1.5.3 by T169; T171 audit lookup plan-cache fix awaits fixed-code
+VM validation; staged acceptance T164) remain required before a
 performance claim.
 
 ## Tests

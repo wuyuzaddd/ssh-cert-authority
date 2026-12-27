@@ -586,9 +586,12 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   ~330 MiB), total 6,105,725,207 B < 7,516,192,768 B; 5 WAL checkpoints
   ~1.09 GB distance/75–209 s write, zero audit timeout/loss; fresh 500-UUID
   `FindExistingAuditEvents` plan Index Only Scan `audit_events_pkey` rows=0
-  heap fetches=0 median 5.032 ms/max 8.168 ms. Still single-round non-official:
-  exact R3 root cause not fully isolated; **T164 official S0→S1→S2 3-round
-  rerun remains sole acceptance** and S2/S3/S4 are not claimed passed. Fail-before/pass-after and
+  heap fetches=0 median 5.032 ms/max 8.168 ms. Still single-round non-official
+  diagnostics taken before T171: T171 later confirmed the stale cached generic
+  `Seq Scan on audit_events` plan as the `FindExistingAuditEvents` timeout
+  root cause and fixed it; R3's separate ~7 s global stall remains a separate
+  environment event. **T164 #184 official S0→S1→S2 3-round rerun/stage report
+  remains sole acceptance** and S2/S3/S4 are not claimed passed. Fail-before/pass-after and
   full/race/pin verification logs recorded in T169 handoff. Local verification
   PASS: fresh full `scripts/agent-test.sh -count=1 ./...` with
   `SSHCA_TEST_DATABASE_URL` (all packages, zero cached, 10 storage + 7 script
@@ -602,6 +605,40 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   `--memory=3g` and 1GB staged WAL; R3 integration diagnostic passes on base
   too because query is unchanged (honest, not claimed as a fail-before
   regression). (2026-12-20 T169)
+- [x] **Audit lookup plan-cache fix (S13-fix-15 / T171)** —
+  `wuyuzaddd/ssh-ca-center#191` on `fix/t171-audit-plan-cache`. Confirmed
+  root cause: `FindExistingAuditEvents` used pgx's default cached named
+  prepared statement; after 5 custom executions PostgreSQL
+  `plan_cache_mode=auto` cached a generic `Seq Scan on audit_events` built
+  from empty/small-table round-start `TRUNCATE` + `VACUUM ANALYZE` stats and
+  kept it as the table grew to ~1.5M rows/~3 GiB, so one pooled connection
+  scanned the full table per audit batch while others used
+  `Index Only Scan using audit_events_pkey`. Local `sshca-pg` repro (300k
+  rows, empty-table prepared statement warmup) measured Seq Scan 1,589.5 ms;
+  T164 R2/R3 audit timeouts attributed to this path, T171 3-round monitor
+  isolated sustained slow lookups to PID472 (R2 max 4.954 s) and PID496 (R3
+  max 4.741 s). Fix: execute `FindExistingAuditEvents` per call with
+  `pgx.QueryExecModeDescribeExec` (unnamed statement, no cached target
+  statement, fresh custom plan with actual 500 UUIDs, one extra round trip);
+  SQL/UNION tombstone branch/map classification/error wrapping/context
+  cancellation semantics unchanged; no schema/migration/index/wire/API/
+  threshold/durability/T169 budget changes. New
+  `internal/store/postgres/t171_audit_plan_cache_integration_test.go`:
+  `TestIntegrationT171AuditPlanCacheNoCachedStatement` fails before on base
+  `2d3e70b` (1 cached target statement in `pg_prepared_statements` after
+  6x500 fresh lookups at max_conns=1) and passes after (0) with
+  uppercase/lowercase/fresh/malformed/cancel checks;
+  `TestIntegrationT171AuditPlanCacheSemanticsMaxConns64` verifies
+  classification, exact `ErrAuditEventConflict` and fresh ingest. Docs
+  (`docs/performance-testing.md`, AGENTS, CA-SERVICE, TODO) record root
+  cause/fix/evidence; pre-fix `auto_explain` VM confirmation recorded
+  (`t171-ae-aborted-stage2-50k-20261227T055404Z`, log SHA `d4f21ea0...`:
+  PID152 stale Seq Scan max 3,727 ms, cancel 06:09:31.971, 500-event batch
+  loss; also exposed linker full-sweep/idempotency stale plans tracked as T172
+  `wuyuzaddd/ssh-ca-center#192`); local logs under `/tmp/opencode/T171-logs/`.
+  **Pending: T172 systemic stale-plan fix/VM diagnostic, fixed-code 3-round VM
+  diagnostic, and T164 `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2
+  rerun/stage report; no official S2 pass is claimed.** (2026-12-27 T171)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define
