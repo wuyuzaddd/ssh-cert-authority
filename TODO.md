@@ -1,5 +1,13 @@
 # TODO — /v1 CA service
 
+> **Current status (2026-12-27):** T164 official staged S0→S1→S2 acceptance
+> PASSED on merged CA `c4d574ef35032c70848f4f704534f277854a0210` /
+> `contract-v1.5.3` (S2 50k 3/3 rounds; evidence
+> `/data/sshca-loadtest/evidence/t164-official-*-20261227T080211Z/`). S3 100k
+> has not been run and requires explicit user confirmation; S4 200k remains
+> non-blocking; manual gates remain not executed; T156 closeout pending.
+> Entries below retain their historical at-time status.
+
 This file tracks follow-ups for the new `/v1` service built on top of the
 `wuyuzaddd/ssh-cert-authority` fork. The legacy `sign_certd` package remains for
 signer/certificate-encoding reuse only; it is not the `/v1` API.
@@ -227,9 +235,12 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   artifacts; explicit off-reference local paths are recorded in `report.notes`;
   no NAS fallback; Postgres/WAL local; T160 measurement-correctness fixes and
   T169 contract-v1.5.3 budget/tune/path alignment in place).
-  **Status: performance baseline NOT met — historical CI-scale FAIL; T157 full
-  profile on `/data` FAIL 0/3; staged S0–S4/S2 50k acceptance execution and
-  stage reports remain pending T164.** Historical
+  **Status: T164 official staged S0→S1→S2 acceptance PASSED on 2026-12-27 on
+  merged `c4d574e` / `contract-v1.5.3` (S2 3/3 rounds, evidence
+  `/data/sshca-loadtest/evidence/t164-official-*-20261227T080211Z`; see
+  docs/performance-testing.md); S3 100k not run and requires user
+  confirmation; S4 200k non-blocking; earlier historical CI-scale FAIL and
+  T157 full-profile FAIL 0/3 retained below.** Historical
   pre-review artifacts: smoke PASS at
   `5c92cfa5b9ff5830e8d81ad6f6f9b55720dff917`
   (`/mnt/sshca-nas/tmp/sshca-s13/T154-smoke/report.json`, SHA-256
@@ -636,13 +647,12 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   PID152 stale Seq Scan max 3,727 ms, cancel 06:09:31.971, 500-event batch
   loss; also exposed linker full-sweep/idempotency stale plans tracked as T172
   `wuyuzaddd/ssh-ca-center#192`); local logs under `/tmp/opencode/T171-logs/`.
-  T172 systemic stale-plan fix + mandatory combined fixed-code 3-round VM
-  diagnostic PASS recorded (non-official, `t172-vmdiag-stage2-50k-20261227T071654Z`,
-  report SHA `9bf09b2d...`, targeted plans Index Only Scan/Index Scan with
-  generic=0); T172 PR/CI/merge and T164 `wuyuzaddd/ssh-ca-center#184` official
-  S0→S1→S2 rerun/stage report remain pending; no official S2 pass is claimed.
-  (2026-12-27 T171)
-- [ ] **Pooled session custom-plan fix (S13-fix-16 / T172)** —
+  T172 systemic stale-plan fix merged (PR
+  https://github.com/wuyuzaddd/ssh-cert-authority/pull/21 commit `c4d574e`)
+  after mandatory fixed-code 3-round VM diagnostic PASS; T164 official
+  S0→S1→S2 PASS on `c4d574e`/`contract-v1.5.3` recorded below. (2026-12-27
+  T171)
+- [x] **Pooled session custom-plan fix (S13-fix-16 / T172)** —
   `wuyuzaddd/ssh-ca-center#192` on `fix/t172-custom-plan-cache`, base
   `integration/s13` `bb887e0` (T171 merged). Pre-fix `auto_explain` VM
   diagnostic (`t171-ae-aborted-stage2-50k-20261227T055404Z`, log SHA
@@ -685,9 +695,32 @@ signer/certificate-encoding reuse only; it is not the `/v1` API.
   storage 6,088,080,597-6,093,937,877 B, ETag/cleanup PASS, targeted plans
   `Index Only Scan audit_events_pkey` / `Index Scan audit_events_unlinked_idx`
   / `Index Scan idempotency_keys_pkey` with `generic=0 custom=7` in all 3
-  rounds). **Remaining: T172 PR/CI/merge, then T164
-  `wuyuzaddd/ssh-ca-center#184` official S0→S1→S2 3-round rerun/stage report;
-  no official S2 pass claim.** (2026-12-27 T172 VM PASS)
+  rounds). Merged PR https://github.com/wuyuzaddd/ssh-cert-authority/pull/21
+  as `c4d574ef35032c70848f4f704534f277854a0210`; T164 official
+  S0→S1→S2 PASS recorded below. (2026-12-27 T172)
+- [x] **Official staged performance acceptance (S13-fix-8 / T164)** —
+  `wuyuzaddd/ssh-ca-center#184` on merged CA
+  `c4d574ef35032c70848f4f704534f277854a0210` / `contract-v1.5.3` (T169
+  budgets/durability unchanged), strict S0→S1→S2 same HEAD, quiet VM
+  16 vCPU/16 GiB/no-swap/ext4. Host compact evidence
+  `/data/sshca-loadtest/evidence/t164-official-stage{0-5k,1-20k,2-50k}-20261227T080211Z/`
+  (SHA256SUMS verified; VM full WORM remains
+  `/home/wyz/trial/evidence/t164-official-*-20261227T080211Z/`): S0 PASS
+  report SHA `82894a17...`; S1 PASS report SHA `d3951ece...`; S2 PASS 3/3
+  rounds report SHA `757a480d439adfbf0ded07d2ff2d436be9b9cf14ad615677a52b9bf3e52a80b0`,
+  summary `68d5b6aa...`: requests 299,998/299,998/299,997 legal,
+  throughput 999.993/999.993/999.990 req/s, audit 5000/s, 1.8M events
+  accepted/exported per round zero timeout/loss/duplicate/error,
+  `export_verified=true`, chain head 1,980,000; interactive p95/p99
+  14.549/24.212, 15.954/26.381, 13.257/21.483 ms; audit p95/p99
+  53.675/72.682, 55.987/88.990, 48.977/77.460 ms; ETag 82800/82800 304 +
+  49200/49200 200; PG RSS 3,489,640,448-3,489,660,928 B < 3,758,096,384 B,
+  PG CPU 2.91/3.27/2.95 of 4.0; storage 6,092,086,485-6,095,846,613 B <
+  6,442,450,944 B, total 6,101,686,439-6,123,606,551 B < 7,516,192,768 B;
+  cleanup PASS; earlier 2026-12-27 pre-fix S2 FAIL (T171/T172 causes + htop
+  external stall) retained in issue/docs. S3 100k not run pending explicit
+  user confirmation; S4 200k non-blocking; manual gates not executed; macOS
+  CI deferred; T156 closeout pending. (2026-12-27 T164)
 - [x] **Approvals pending conditional semantics** — resolved by the T154
   contract docs-only erratum to `docs/performance-baseline.md` §2.1/§3/§4:
   `GET /v1/approvals/pending` returns a 200 snapshot and does not define
