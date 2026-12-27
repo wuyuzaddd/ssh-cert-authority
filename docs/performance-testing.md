@@ -24,7 +24,11 @@ container cap inside the unchanged 3.5 GiB RSS budget, staged
 `max_wal_size=2GB`/`min_wal_size=256MB` and the
 checkpoint/audit-tail regression diagnostics are implemented in T169; they are
 fix scope for the T164 official acceptance rerun, not a capacity pass.
-T160 (`wuyuzaddd/ssh-ca-center#180`) aligned the harness profile table with
+T171 (`wuyuzaddd/ssh-ca-center#191`) fixes the `FindExistingAuditEvents`
+query-plan cache bug behind the T164 R2/R3 audit timeouts by executing that
+lookup with a fresh per-call custom plan (`pgx.QueryExecModeDescribeExec`); its
+VM validation and the T164 #184 official rerun/stage report remain pending and
+no S2 pass is claimed. T160 (`wuyuzaddd/ssh-ca-center#180`) aligned the harness profile table with
 the then-current contract-v1.5.2 staged S0–S4 profiles (`stage0-5k`, `stage1-20k`,
 `stage2-50k`, `stage3-100k`), the 50k/batch-500 `ci` profile, PR `smoke` and
 the legacy 200k `full` stretch. The measurement-correctness fixes in T160
@@ -37,9 +41,11 @@ accounting) remain implemented in the current harness. Report
 `BaselineContract: contract-v1.5.3` records the active contract version pin
 (synced by T168), not a capacity-pass claim; **staged acceptance execution is
 still owned by T164 and has not passed** (T164's 2026-12-20 VM trial was a
-diagnostic trial whose S2 failed storage/RSS and an audit timeout; see the
-T169 static diagnosis and first/second single-round VM diagnostics below,
-which are not official acceptance). The harness does not
+diagnostic trial whose S2 failed storage/RSS and an audit timeout; T171 later
+confirmed and fixed the audit lookup's cached generic Seq Scan plan cache, but
+T164 #184's official rerun/stage report remains pending; see the T169 static
+diagnosis and first/second single-round VM diagnostics below, which are not
+official acceptance). The harness does not
 relax thresholds or change the frozen wire contract.
 
 ## Components
@@ -1652,8 +1658,12 @@ after the audit receipt timeout. This supports checkpoint/IO tail contention
 as the leading hypothesis only; the two T169 non-official VM diagnostics below
 recorded 2GB WAL checkpoint reduction, storage peaks, the fresh data-vs-`pg_wal`
 split and the fresh-ID `FindExistingAuditEvents` query plan/`EXPLAIN (ANALYZE,
-BUFFERS)` evidence. Exact R3 root cause is still not fully isolated; T164's
-official S0→S1→S2 3-round rerun remains the sole acceptance gate.
+BUFFERS)` evidence. T171 subsequently confirmed and fixed the stale cached
+generic `Seq Scan on audit_events` plan as the `FindExistingAuditEvents`
+timeout cause (see T171 below); R3's separate ~7 s global all-endpoint stall
+remains a separate environment event not fixed or isolated by T171. T164
+#184's official S0→S1→S2 3-round rerun/stage report remains the sole
+acceptance gate and is pending.
 
 **T169 first VM diagnostic result (non-official `stage2-50k --rounds 1` on
 commit `e54f085`, contract-v1.5.3, 2026-12-20):** host evidence
@@ -1746,8 +1756,11 @@ median 5.033 ms / max 8.168 ms (all-sample median 5.032 ms) and 63 of the 81
 Index Only samples running while the checkpointer showed `Timeout:
 CheckpointWriteDelay`. The first diagnostic's separate existing-ID lookup had
 heap fetches and 2.383–112.016 ms (not the production fresh-ID shape). This is
-a single-round non-official diagnostic; exact R3 5 s root cause
-is not fully isolated, **T164's official S0→S1→S2 3-round rerun remains the
+a single-round non-official diagnostic taken before T171; T171 later confirmed
+the stale cached generic `Seq Scan on audit_events` plan as the
+`FindExistingAuditEvents` timeout root cause (see T171 below), while R3's
+separate global stall remains an environment event not fixed by T171.
+**T164 #184's official S0→S1→S2 3-round rerun/stage report remains the
 sole acceptance gate and S2 is not claimed passed.**
 
 **T169 local verification (logs under `/tmp/opencode/T169-logs/`, not
@@ -1773,8 +1786,13 @@ tests + 7 script tests PASS) and `pass-after-contract-pin.log`
 `t169-cap3328-contract-pin.log` under the same logs directory. No thresholds/
 load params/durability weakened.
 
-**Status:** T164's official S0→S1→S2 (3-round) rerun remains the sole
-acceptance gate and S2 is not claimed fixed/passed here. Both T169
+**Status:** T169's historical single-round diagnostics are preserved above;
+T171 later confirmed the stale cached generic `Seq Scan on audit_events` plan
+of `FindExistingAuditEvents` as the query-timeout root cause and fixed it (see
+the T171 section below), while R3's separate ~7 s global stall remains a
+separate environment event. T164 #184's official S0→S1→S2 (3-round) rerun and
+stage report remain the sole acceptance gate and are pending; S2 is not
+claimed fixed/passed here. Both T169
 non-official single-round VM diagnostics are complete: the first passed
 latency/throughput/audit/ETag/storage/cleanup with no audit timeout/loss but
 failed only the Postgres RSS boundary from a 3.5 GiB cgroup cap; T169 lowered
@@ -1784,10 +1802,93 @@ the second diagnostic on `804b192` passed all assertions with PG peak
 6,442,450,944 B with recorded split/headroom, 5 WAL checkpoints, zero audit
 timeout/loss and fresh-ID primary-key-only query plan evidence. T169 provides
 the aligned harness, path/storage metadata, script/regression tests and
-diagnosis record; because diag2 is a single-round `--rounds 1` diagnostic, the
-official T164 3-round rerun remains required, and if it shows timeout/loss or
-storage >6 GiB, record an explicit blocker rather than relaxing thresholds or
-durability.
+diagnosis record; because diag2 is a single-round `--rounds 1` diagnostic taken
+before T171, the official T164 3-round rerun remains required after T171's VM
+validation, and if it shows timeout/loss or storage >6 GiB, record an explicit
+blocker rather than relaxing thresholds or durability.
+
+### T171 audit lookup plan-cache fix (S13-fix-15)
+
+T171 (`wuyuzaddd/ssh-ca-center#191` on branch `fix/t171-audit-plan-cache`,
+base `integration/s13` `2d3e70b`) fixes the `FindExistingAuditEvents`
+execution mode only; no schema, migration, index, wire/API, threshold,
+durability or T169 budget changes are made, and no T169 budget is reverted.
+
+- **Confirmed root cause:** `internal/store/postgres/audit_batches.go`
+  `FindExistingAuditEvents` called `b.q.Query(ctx, sql, eventIDs)` under pgx's
+  default `QueryExecModeCacheStatement` (named prepared statement). With
+  PostgreSQL `plan_cache_mode=auto`, after 5 custom-plan executions PostgreSQL
+  builds a generic plan from the current statistics. At each round start the
+  harness truncates `audit_events` and runs `VACUUM (ANALYZE)` on the empty
+  table (`autovacuum=off`), so a connection first used then can build and cache
+  a generic **`Seq Scan on audit_events`** plan; the named statement/plan stays
+  cached as the table grows to ~1.5M rows/~3 GiB during the round, so that one
+  pooled connection scans the whole table per audit lookup while other
+  connections plan fresh `Index Only Scan using audit_events_pkey`. Local
+  controlled reproduction in `sshca-pg` (temp table `t171_repro`, primary key
+  `event_id`, empty `VACUUM ANALYZE`, `PREPARE q(uuid[])` target SQL, 6 empty
+  executions -> `pg_prepared_statements` `generic_plans=1 custom_plans=5`;
+  insert 300,000 rows without `ANALYZE`) measured **`Seq Scan` 1,589.5 ms**
+  versus ~ms `Index Only Scan`.
+- **Observed failure attribution:** T164 official S2 on `2d3e70b` /
+  `contract-v1.5.3` had round 2 `POST /v1/audit/events` timeout `4,998.99 ms`
+  with the PostgreSQL log canceling `FindExistingAuditEvents` during
+  checkpoint (batch `e4c79f8b-...`, 500 events lost, `export_verified=false`),
+  and round 3 another `FindExistingAuditEvents` cancel at `05:00:00.612` UTC
+  during checkpoint plus a separate ~7 s global all-endpoint stall (mock-idp
+  log gap and CA `context canceled`; not fixed by this query change and its
+  environment cause remains unisolated). T171's 3-round stage2 diagnostic
+  monitor (`report.json` SHA-256
+  `a7061f9e96f9316c1347563c55859bd1d8aac1a669f0c6072ea338a59d9aa7a7`,
+  `monitor.log` SHA-256
+  `52906550e9dc23ed27955a7fd24fce3e414bd11ddaf9a2312e8e14047ee325ef`)
+  showed sustained multi-second lookups only on single backends **PID472**
+  (R2, max 4.954 s, timeout 05:28:24.050) and **PID496** (R3, max 4.741 s,
+  timeout 05:38:26.128), with active CPU alternating with
+  `LWLock:BufferMapping`/`IO:DataFileRead`; other audit batches stayed fast
+  (R2 p95 71.28 ms/1 timeout, R3 p95 60.72 ms/1 timeout) and cgroup CPU
+  throttling/IO PSI were negligible. This is consistent with one connection
+  caching the stale generic Seq Scan while others use the primary-key index.
+- **auto_explain/VM status (pending, not claimed):** the pre-fix
+  `auto_explain` 2-round VM run (`auto_explain.log_min_duration=200 ms`,
+  started ~2026-12-27T05:52Z) was still in progress at ticket creation; its
+  evidence path/SHA-256 and captured plan node remain **pending** and must be
+  recorded when available (or explicitly noted if it did not capture
+  `FindExistingAuditEvents`). Do not claim auto_explain confirmation until
+  recorded. Likewise, a 3-round stage2 VM diagnostic on this fix branch and
+  T164 #184's official S0→S1→S2 rerun/stage report are still pending; no VM
+  diagnostic or official S2 pass is claimed here. Local reproduction plus the
+  monitor/PostgreSQL-log evidence above establish the stale generic Seq Scan
+  plan cache.
+- **Fix:** execute `FindExistingAuditEvents` per call with
+  `pgx.QueryExecModeDescribeExec` (`b.q.Query(ctx, sql,
+  pgx.QueryExecModeDescribeExec, eventIDs)`). It uses the unnamed prepared
+  statement, leaves no named target statement in `pg_prepared_statements`, and
+  plans freshly per call with the actual parameter array (500 UUIDs), avoiding
+  the stale generic Seq Scan so the plan uses the primary-key index at
+  production table scale (fixed-code EXPLAIN/auto_explain remains pending VM
+  confirmation). This adds a second Describe/Execute round trip per audit
+  batch, so audit p95/p99 and PostgreSQL CPU still need confirmation in the
+  pending VM diagnostic. SQL text, `UNION ALL` tombstone
+  branch, `audit.UUIDValueKey` classification maps, error wrapping and context
+  cancellation semantics are unchanged.
+- **Regression tests:** the new
+  `internal/store/postgres/t171_audit_plan_cache_integration_test.go`
+  `TestIntegrationT171AuditPlanCacheNoCachedStatement` opens a `max_conns=1`
+  pool, reproduces the empty/truncated `VACUUM (ANALYZE)` state, runs 6
+  sequential 500-fresh-UUID lookups (past PostgreSQL's 5-custom-plan
+  threshold), and observes the same session with a `SimpleProtocol` query of
+  `pg_prepared_statements` matching the target SQL: **fail-before on base
+  `2d3e70b` shows 1 cached target statement; pass-after shows 0**. It then
+  seeds one hot row and one tombstone, verifies uppercase/lowercase UUID keys,
+  mixed 500-ID fresh/hot/tombstone classification, 1/10/500 parameter counts,
+  malformed UUID error and context-canceled error, and cleans up.
+  `TestIntegrationT171AuditPlanCacheSemanticsMaxConns64` verifies the default
+  `max_conns=64` pool, exact `ErrAuditEventConflict` for uppercase hot and
+  lowercase tombstone batches with no batch/event rows written, and fresh
+  uppercase batch acceptance. Local fail-before/pass-after and verification logs
+  are saved under `/tmp/opencode/T171-logs/` (not committed); these tests do
+  not replace the pending VM diagnostic or T164 official acceptance rerun.
 
 ## Performance-sensitive rerun rule
 

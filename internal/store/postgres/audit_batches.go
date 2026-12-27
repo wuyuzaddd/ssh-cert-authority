@@ -239,7 +239,7 @@ func (b *baseRepo) GetAuditEvent(ctx context.Context, eventID string) (*audit.Ev
 }
 
 // FindExistingAuditEvents resolves event_id existence for a whole audit batch
-// in one round trip, separating hot audit rows from purge tombstones. It is the
+// with a bulk lookup, separating hot audit rows from purge tombstones. It is the
 // bulk form used by AuditService.IngestBatch; per-event lookups remain for
 // repository implementations without this capability.
 func (b *baseRepo) FindExistingAuditEvents(ctx context.Context, eventIDs []string) (map[string]struct{}, map[string]struct{}, error) {
@@ -248,6 +248,14 @@ func (b *baseRepo) FindExistingAuditEvents(ctx context.Context, eventIDs []strin
 	if len(eventIDs) == 0 {
 		return hot, tombstoned, nil
 	}
+	// Execute with a fresh per-call custom plan using the actual batch IDs.
+	// pgx's default named prepared statement is planned after empty/small-table
+	// calls and PostgreSQL's auto plan cache can keep a generic Seq Scan on
+	// audit_events as the table grows to millions of rows, making one pooled
+	// connection scan the whole table per batch. DescribeExec uses the unnamed
+	// statement with no named statement left in pg_prepared_statements and
+	// re-plans this lookup against the current table state so the plan can use
+	// the primary-key index at production table scale.
 	rows, err := b.q.Query(ctx, `
 		SELECT event_id::text, 'HOT'
 		FROM audit_events
@@ -255,7 +263,7 @@ func (b *baseRepo) FindExistingAuditEvents(ctx context.Context, eventIDs []strin
 		UNION ALL
 		SELECT event_id::text, 'TOMBSTONE'
 		FROM audit_event_tombstones
-		WHERE event_id = ANY($1::uuid[])`, eventIDs)
+		WHERE event_id = ANY($1::uuid[])`, pgx.QueryExecModeDescribeExec, eventIDs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("find existing audit events: %w", err)
 	}
