@@ -35,12 +35,26 @@ func TestIntegrationT172PooledSessionForceCustomPlan(t *testing.T) {
 	t172CleanupProbeTables(t, ctx, store)
 	if _, err := store.Pool().Exec(ctx, `
 		CREATE TABLE t172_pending_probe (
-			id bigint NOT NULL,
+			event_id uuid PRIMARY KEY,
+			schema_version text NOT NULL,
+			request_id uuid NOT NULL,
+			event_type text NOT NULL,
+			event_time timestamptz NOT NULL,
+			recorded_at timestamptz NOT NULL,
+			payload jsonb NOT NULL,
+			payload_compact bytea,
+			payload_encoding smallint NOT NULL DEFAULT 0,
+			batch_id uuid NULL,
+			source text NOT NULL,
+			projection_version integer NOT NULL DEFAULT 0,
+			outbox_state text NOT NULL DEFAULT 'PENDING',
+			published_at timestamptz NULL,
+			worm_attempts integer NOT NULL DEFAULT 0,
+			next_attempt_at timestamptz NULL,
+			last_error text NOT NULL DEFAULT '',
 			chain_seq bigint NOT NULL DEFAULT 0,
 			append_seq bigint NOT NULL,
-			append_pos integer NOT NULL DEFAULT 0,
-			event_id uuid NOT NULL,
-			payload text NOT NULL
+			append_pos integer NOT NULL DEFAULT 0
 		) WITH (autovacuum_enabled = false)`); err != nil {
 		t.Fatalf("create pending probe table: %v", err)
 	}
@@ -54,7 +68,13 @@ func TestIntegrationT172PooledSessionForceCustomPlan(t *testing.T) {
 		CREATE TABLE t172_idempotency_probe (
 			scope text NOT NULL,
 			idempotency_key text NOT NULL,
+			request_hash text NOT NULL,
+			status_code integer NOT NULL,
 			response jsonb NOT NULL,
+			created_at timestamptz NOT NULL,
+			expires_at timestamptz NOT NULL,
+			response_compact bytea NOT NULL,
+			response_encoding smallint NOT NULL DEFAULT 0,
 			PRIMARY KEY (scope, idempotency_key)
 		) WITH (autovacuum_enabled = false)`); err != nil {
 		t.Fatalf("create idempotency probe table: %v", err)
@@ -74,16 +94,20 @@ func TestIntegrationT172PooledSessionForceCustomPlan(t *testing.T) {
 		t.Fatalf("vacuum analyze probe tables: %v", err)
 	}
 
-	// Query shapes mirror the production stale-plan statements, isolated on
-	// scratch tables so no production audit/idempotency/request rows or linker
-	// are involved (openStore was called with startLinker=false).
+	// Query shapes mirror the production stale-plan statements on the full
+	// production column lists (including compact payload/response columns),
+	// isolated on scratch tables so no production audit/idempotency/request rows
+	// or linker are involved (openStore was called with startLinker=false).
 	const (
-		pendingSQL = `SELECT id, chain_seq, append_seq, append_pos, event_id, payload
+		pendingSQL = `SELECT event_id, schema_version, request_id, event_type, event_time, recorded_at,
+			payload, payload_compact, payload_encoding, batch_id, source, projection_version,
+			outbox_state, published_at, worm_attempts, next_attempt_at, last_error, append_seq, append_pos
 			FROM t172_pending_probe
 			WHERE chain_seq = 0
 			ORDER BY append_seq, append_pos, event_id
 			LIMIT $1`
-		idempotencySQL = `SELECT scope, idempotency_key, response
+		idempotencySQL = `SELECT scope, idempotency_key, request_hash, status_code, response, created_at, expires_at,
+			response_compact, response_encoding
 			FROM t172_idempotency_probe
 			WHERE scope = $1 AND idempotency_key = $2`
 		requestSQL = `SELECT request_id, status FROM t172_request_probe WHERE request_id = $1`
@@ -110,13 +134,44 @@ func TestIntegrationT172PooledSessionForceCustomPlan(t *testing.T) {
 				defer rows.Close()
 				count := 0
 				for rows.Next() {
+					var (
+						eventID                             string
+						schemaVersion, requestID, eventType string
+						eventTime, recordedAt               time.Time
+						payload, payloadCompact             []byte
+						payloadEncoding                     int16
+						batchID                             *string
+						source                              string
+						projectionVersion, wormAttempts     int32
+						outboxState, lastError              string
+						publishedAt, nextAttemptAt          *time.Time
+						appendSeq                           int64
+						appendPos                           int32
+					)
+					if err := rows.Scan(
+						&eventID, &schemaVersion, &requestID, &eventType, &eventTime, &recordedAt,
+						&payload, &payloadCompact, &payloadEncoding, &batchID, &source, &projectionVersion,
+						&outboxState, &publishedAt, &wormAttempts, &nextAttemptAt, &lastError,
+						&appendSeq, &appendPos,
+					); err != nil {
+						t.Fatalf("scan grown pending-link row: %v", err)
+					}
+					if eventID == "" || schemaVersion == "" || requestID == "" || eventType == "" ||
+						len(payload) == 0 || len(payloadCompact) == 0 || payloadEncoding != 0 ||
+						batchID != nil || source == "" || projectionVersion != 1 ||
+						outboxState != "PENDING" || publishedAt != nil || wormAttempts != 0 ||
+						nextAttemptAt != nil || lastError != "" || appendSeq == 0 || appendPos != 0 {
+						t.Fatalf("unexpected grown pending-link row event=%q schema=%q req=%q type=%q payload=%d compact=%d enc=%d src=%q proj=%d state=%q attempts=%d seq=%d pos=%d",
+							eventID, schemaVersion, requestID, eventType, len(payload), len(payloadCompact),
+							payloadEncoding, source, projectionVersion, outboxState, wormAttempts, appendSeq, appendPos)
+					}
 					count++
 				}
 				if err := rows.Err(); err != nil {
 					t.Fatalf("read grown pending-link rows: %v", err)
 				}
-				if count != 0 {
-					t.Fatalf("grown pending-link lookup returned %d unlinked rows, want 0", count)
+				if count != 5 {
+					t.Fatalf("grown pending-link lookup returned %d unlinked rows, want 5", count)
 				}
 			},
 			explainSQL: func(name string) string {
@@ -128,24 +183,45 @@ func TestIntegrationT172PooledSessionForceCustomPlan(t *testing.T) {
 			name: "idempotency lookup",
 			like: "%FROM t172_idempotency_probe%",
 			warmup: func(round int) {
-				var response []byte
+				var (
+					scope, key, requestHash string
+					statusCode              int32
+					response                []byte
+					createdAt, expiresAt    time.Time
+					responseCompact         []byte
+					responseEncoding        int16
+				)
 				err := store.Pool().QueryRow(ctx, idempotencySQL,
-					"missing-scope", fmt.Sprintf("missing-%d", round)).Scan(&response)
+					"missing-scope", fmt.Sprintf("missing-%d", round)).Scan(
+					&scope, &key, &requestHash, &statusCode, &response, &createdAt, &expiresAt,
+					&responseCompact, &responseEncoding)
 				if !errors.Is(err, pgx.ErrNoRows) {
 					t.Fatalf("warmup idempotency lookup error = %v, want pgx.ErrNoRows", err)
 				}
 			},
 			grownLookup: func() {
 				var (
-					scope, key string
-					response   []byte
+					scope, key, requestHash string
+					statusCode              int32
+					response                []byte
+					createdAt, expiresAt    time.Time
+					responseCompact         []byte
+					responseEncoding        int16
 				)
 				if err := store.Pool().QueryRow(ctx, idempotencySQL,
-					"seed-scope", "seed-key-50000").Scan(&scope, &key, &response); err != nil {
+					"seed-scope", "seed-key-50000").Scan(
+					&scope, &key, &requestHash, &statusCode, &response, &createdAt, &expiresAt,
+					&responseCompact, &responseEncoding); err != nil {
 					t.Fatalf("grown idempotency lookup: %v", err)
 				}
-				if scope != "seed-scope" || key != "seed-key-50000" || len(response) == 0 {
-					t.Fatalf("grown idempotency lookup got (%q,%q,%s)", scope, key, string(response))
+				if scope != "seed-scope" || key != "seed-key-50000" ||
+					requestHash != "hash-50000" || statusCode != 200 ||
+					len(response) == 0 || createdAt.IsZero() || expiresAt.IsZero() ||
+					len(responseCompact) != 1 || responseCompact[0] != 0 ||
+					responseEncoding != 0 {
+					t.Fatalf("grown idempotency lookup got (%q,%q,%q,%d,%d bytes,%d bytes,enc=%d)",
+						scope, key, requestHash, statusCode, len(response),
+						len(responseCompact), responseEncoding)
 				}
 			},
 			explainSQL: func(name string) string {
@@ -198,14 +274,24 @@ func TestIntegrationT172PooledSessionForceCustomPlan(t *testing.T) {
 	// the probe tables), reproducing the round-start empty-stats stale-plan
 	// hazard deterministically.
 	if _, err := store.Pool().Exec(ctx, `
-		INSERT INTO t172_pending_probe (id, chain_seq, append_seq, append_pos, event_id, payload)
-		SELECT g, g, g, 0, md5(g::text)::uuid, repeat('x', 100)
+		INSERT INTO t172_pending_probe (
+			event_id, schema_version, request_id, event_type, event_time, recorded_at,
+			payload, payload_compact, payload_encoding, batch_id, source, projection_version,
+			outbox_state, published_at, worm_attempts, next_attempt_at, last_error,
+			chain_seq, append_seq, append_pos)
+		SELECT md5(g::text)::uuid, '1.0', md5('req-' || g)::uuid, 'TEST', now(), now(),
+		       '{}'::jsonb, decode('00', 'hex'), 0, NULL, 'test', 1,
+		       'PENDING', NULL, 0, NULL, '',
+		       CASE WHEN g <= 5 THEN 0 ELSE g END, g, 0
 		FROM generate_series(1, 60000) AS g`); err != nil {
 		t.Fatalf("grow pending probe table: %v", err)
 	}
 	if _, err := store.Pool().Exec(ctx, `
-		INSERT INTO t172_idempotency_probe (scope, idempotency_key, response)
-		SELECT 'seed-scope', 'seed-key-' || g, '{}'::jsonb
+		INSERT INTO t172_idempotency_probe (
+			scope, idempotency_key, request_hash, status_code, response, created_at,
+			expires_at, response_compact, response_encoding)
+		SELECT 'seed-scope', 'seed-key-' || g, 'hash-' || g, 200, '{}'::jsonb, now(),
+		       now() + interval '1 hour', decode('00', 'hex'), 0
 		FROM generate_series(1, 60000) AS g`); err != nil {
 		t.Fatalf("grow idempotency probe table: %v", err)
 	}
@@ -246,8 +332,8 @@ func TestIntegrationT172PooledSessionForceCustomPlan(t *testing.T) {
 			probe.name, probe.expectedIdx, nodes, prepared.Generic, prepared.Custom)
 	}
 
-	// The simple-protocol observer must not create prepared statements of its
-	// own, and the three target statements must be the only probe statements.
+	// The simple-protocol observer must not create a prepared statement of its
+	// own (no observer self-leak into the pg_prepared_statements it counts).
 	var observerStatements int
 	if err := store.Pool().QueryRow(ctx, `
 		SELECT count(*) FROM pg_prepared_statements

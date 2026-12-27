@@ -1968,10 +1968,12 @@ harness change is made, and T171's `FindExistingAuditEvents`
   `ANALYZE`, produced `/tmp/opencode/T172-logs/local-plan-mode-probe.log`
   (SHA-256
   `69d8668d6f9f0a4d85c550b6ee2b5332eb904348d7dab0c910a9ea83d7f06fb8`):
-  default `auto` -> `generic_plans=1 custom_plans=5`, lookup `139.88 ms`
-  (observed `145.604054 ms` local log, stale generic Seq Scan); with
-  `plan_cache_mode=force_custom_plan` -> `generic_plans=0 custom_plans=6`,
-  same lookup `2.46 ms` (observed `2.752805 ms`, fresh custom index plan).
+  default `auto` -> `generic_plans=1 custom_plans=5`, lookup
+  `145.604054 ms` in the saved log (stale generic Seq Scan; the earlier
+  ticket probe observed ~139.88 ms); with `plan_cache_mode=force_custom_plan`
+  -> `generic_plans=0 custom_plans=6`, same lookup `2.752805 ms` in the saved
+  log (fresh custom index plan; earlier ticket probe ~2.46 ms; timings vary
+  with host state while the plan counters/plan choice are deterministic).
 - **Fix:** `internal/store/postgres/postgres.go` `openStore` sets
   `cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_custom_plan"`
   before `pgxpool.NewWithConfig`, so every pooled session created through
@@ -1989,9 +1991,12 @@ harness change is made, and T171's `FindExistingAuditEvents`
   `TestIntegrationT172PooledSessionForceCustomPlan` uses package-internal
   `openStore(ctx, dsn, 1, false)` (no background linker, isolated from
   production rows) and scratch tables with autovacuum disabled mirroring the
-  pending-link full-sweep shape with partial index `WHERE chain_seq = 0`, the
-  idempotency lookup with primary key `(scope, idempotency_key)`, and a
-  representative request lookup with primary key. After empty-table
+  full production pending-link full-sweep select list (including
+  `payload_compact`/`payload_encoding` and partial index `WHERE chain_seq = 0`)
+  with representative pending rows, the full production idempotency select
+  list (including `response_compact`/`response_encoding` and primary key
+  `(scope, idempotency_key)`), and a representative request lookup with
+  primary key. After empty-table
   `VACUUM (ANALYZE)` and 6 sequential executions, a same-session
   `SimpleProtocol` observer asserts `generic_plans=0` and `custom_plans>=6`
   for each target statement; it then inserts 60,000 rows per table without
