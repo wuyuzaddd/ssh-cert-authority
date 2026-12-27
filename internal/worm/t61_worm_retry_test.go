@@ -78,6 +78,11 @@ func TestExportRetryAdoptsIdenticalFileAndDoesNotDuplicateChainSequence(t *testi
 	if len(manifestBefore.Entries) != 1 {
 		t.Fatalf("manifest entries after failed commit = %d, want 1", len(manifestBefore.Entries))
 	}
+	// T165 A4: the manifest entry is durable before the publish commit, so a
+	// crash/failure after publish leaves a directory that verifies immediately.
+	if _, err := VerifyDirectory(dir, publicPEM); err != nil {
+		t.Fatalf("VerifyDirectory after failed publish commit: %v", err)
+	}
 
 	retry := NewExporter(store, Config{Directory: dir, Limit: 10, Backoff: time.Minute}).
 		WithClock(func() time.Time { return now.Add(5 * time.Minute) })

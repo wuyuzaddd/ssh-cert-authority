@@ -11,8 +11,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/cloudtools/ssh-cert-authority/internal/admin"
 	"github.com/cloudtools/ssh-cert-authority/internal/domain"
@@ -22,12 +25,28 @@ import (
 const usageText = `usage: ca-admin [global flags] <command> [subcommand] [flags]
 
 commands:
-  key add        import an OpenSSH CA public key (never a private key)
+  key add        import an OpenSSH CA public key (never a private key; exit 3 if key_id already exists)
   key deprecate  move an ACTIVE CA key to DEPRECATED with a grace period
-  key revoke     move a CA key to REVOKED; a reason is required
+  key revoke     move a CA key to REVOKED; a reason is required and a DEPRECATED key
+                 cannot be revoked before grace_period_ends_at without --emergency
   bundle generate [--output FILE]
   krl generate    [--output FILE]
   krl export      --output FILE
+  enrollment-token issue  provision a one-time enrollment token
+  storage-legacy          rewrite compact audit/idempotency storage back to the
+                          pre-0026 legacy columns (rollback/smoke fixture only;
+                          normal rollback is backup/restore)
+
+enrollment-token issue flags:
+  --device-uuid UUID       device UUID bound to the token (required)
+  --client-type TYPE       WINDOWS_GUI, LINUX_GUI, LINUX_HEADLESS, ANDROID_GUI
+  --subject-uuid UUID      Subject UUID bound to the token (required)
+  --subject-account NAME   Subject account bound to the token (required)
+  --subject-type TYPE      HUMAN (default) or SERVICE
+  --owner-subject-uuid UUID  required for SERVICE subjects, forbidden for HUMAN
+  --ttl DURATION           token lifetime (default SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS or 24h)
+  --actor NAME             operator recorded as created_by (default SSHCA_ADMIN_ACTOR, USER, LOGNAME)
+  Prints the plaintext token exactly once on stdout; only its SHA-256 hash is stored.
 
 global flags:
   --database-url DSN   Postgres DSN (default SSHCA_DATABASE_URL)
@@ -77,9 +96,10 @@ func runWithOpener(args []string, stdout, stderr io.Writer, opener repositoryOpe
 	}
 
 	var (
-		change *admin.Change
-		output string
-		err    error
+		change      *admin.Change
+		output      string
+		tokenResult *admin.EnrollmentTokenResult
+		err         error
 	)
 	switch rest[0] {
 	case "key":
@@ -88,6 +108,10 @@ func runWithOpener(args []string, stdout, stderr io.Writer, opener repositoryOpe
 		change, output, err = parseBundle(rest[1:], common)
 	case "krl":
 		change, output, err = parseKRL(rest[1:], common)
+	case "enrollment-token":
+		tokenResult, err = parseEnrollmentToken(rest[1:], common)
+	case "storage-legacy":
+		err = runStorageLegacy(rest[1:], common)
 	case "help", "-h", "--help":
 		root.Usage()
 		return 0
@@ -101,9 +125,17 @@ func runWithOpener(args []string, stdout, stderr io.Writer, opener repositoryOpe
 			return 0
 		}
 		fmt.Fprintf(stderr, "ca-admin: %v\n", err)
+		if errors.Is(err, domain.ErrCAKeyExists) {
+			// Structured idempotency signal for scripts (e.g. compose bootstrap).
+			return 3
+		}
 		return 1
 	}
 
+	if tokenResult != nil {
+		printEnrollmentToken(stdout, tokenResult)
+		return 0
+	}
 	if change == nil {
 		return 0
 	}
@@ -273,6 +305,7 @@ func parseKeyRevoke(args []string, common commonFlags) (*admin.Change, string, e
 	keyID := fs.String("key-id", "", "CA key identifier")
 	revokedAt := fs.String("revoked-at", "", "revocation time (RFC3339)")
 	reason := fs.String("reason", "", "revocation reason (required)")
+	emergency := fs.Bool("emergency", false, "explicit emergency override to revoke a DEPRECATED key before grace_period_ends_at")
 	dsn, actor, dryRun := common.register(fs)
 	if err := fs.Parse(args); err != nil {
 		return nil, "", err
@@ -302,6 +335,7 @@ func parseKeyRevoke(args []string, common commonFlags) (*admin.Change, string, e
 		Reason:    *reason,
 		Actor:     actorFor(common),
 		DryRun:    common.dryRun,
+		Emergency: *emergency,
 	})
 	return change, "", err
 }
@@ -416,6 +450,98 @@ func parseKRL(args []string, common commonFlags) (*admin.Change, string, error) 
 	return change, *output, nil
 }
 
+func parseEnrollmentToken(args []string, common commonFlags) (*admin.EnrollmentTokenResult, error) {
+	if len(args) == 0 || args[0] != "issue" {
+		return nil, errors.New("enrollment-token requires the issue subcommand")
+	}
+	fs := flag.NewFlagSet("ca-admin enrollment-token issue", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	deviceUUID := fs.String("device-uuid", "", "device UUID bound to the token")
+	clientType := fs.String("client-type", "", "client type bound to the token")
+	subjectUUID := fs.String("subject-uuid", "", "subject UUID bound to the token")
+	subjectAccount := fs.String("subject-account", "", "subject account bound to the token")
+	subjectType := fs.String("subject-type", "HUMAN", "subject type: HUMAN or SERVICE")
+	ownerSubjectUUID := fs.String("owner-subject-uuid", "", "owner subject UUID for SERVICE subjects")
+	ttlRaw := fs.String("ttl", "", "token lifetime, for example 24h")
+	dsn, actor, dryRun := common.register(fs)
+	if err := fs.Parse(args[1:]); err != nil {
+		return nil, err
+	}
+	common = common.withFlags(dsn, actor, dryRun)
+	if fs.NArg() != 0 {
+		return nil, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	ttl, err := resolveEnrollmentTokenTTL(*ttlRaw)
+	if err != nil {
+		return nil, err
+	}
+	request := admin.IssueEnrollmentTokenRequest{
+		DeviceUUID:       *deviceUUID,
+		ClientType:       *clientType,
+		SubjectUUID:      *subjectUUID,
+		SubjectAccount:   *subjectAccount,
+		SubjectType:      *subjectType,
+		OwnerSubjectUUID: *ownerSubjectUUID,
+		TTL:              ttl,
+		Actor:            enrollmentTokenActor(common),
+		DryRun:           common.dryRun,
+	}
+	if err := admin.ValidateIssueEnrollmentTokenRequest(request); err != nil {
+		return nil, err
+	}
+	svc, closeStore, err := openAdmin(common)
+	if err != nil {
+		return nil, err
+	}
+	defer closeStore()
+	return svc.IssueEnrollmentToken(context.Background(), request)
+}
+
+func resolveEnrollmentTokenTTL(raw string) (time.Duration, error) {
+	if value := strings.TrimSpace(raw); value != "" {
+		ttl, err := time.ParseDuration(value)
+		if err != nil {
+			return 0, fmt.Errorf("--ttl must be a duration such as 24h: %w", err)
+		}
+		if ttl <= 0 {
+			return 0, errors.New("--ttl must be greater than zero")
+		}
+		return ttl, nil
+	}
+	if value := strings.TrimSpace(os.Getenv("SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS")); value != "" {
+		seconds, err := strconv.Atoi(value)
+		if err != nil || seconds < 1 {
+			return 0, errors.New("SSHCA_ENROLLMENT_TOKEN_TTL_SECONDS must be a positive integer")
+		}
+		return time.Duration(seconds) * time.Second, nil
+	}
+	return domain.DefaultDeviceConfig().EnrollmentTokenTTL, nil
+}
+
+func printEnrollmentToken(w io.Writer, result *admin.EnrollmentTokenResult) {
+	if result.DryRun {
+		fmt.Fprintln(w, "dry-run: no database writes")
+	} else {
+		fmt.Fprintln(w, "applied: enrollment-token issue")
+	}
+	fmt.Fprintln(w, "action: enrollment-token issue")
+	fmt.Fprintf(w, "actor: %s\n", result.Actor)
+	fmt.Fprintf(w, "device_uuid: %s\n", result.DeviceUUID)
+	fmt.Fprintf(w, "client_type: %s\n", result.ClientType)
+	fmt.Fprintf(w, "subject_uuid: %s\n", result.SubjectUUID)
+	fmt.Fprintf(w, "subject_account: %s\n", result.SubjectAccount)
+	fmt.Fprintf(w, "subject_type: %s\n", result.SubjectType)
+	if result.OwnerSubjectUUID != "" {
+		fmt.Fprintf(w, "owner_subject_uuid: %s\n", result.OwnerSubjectUUID)
+	}
+	fmt.Fprintf(w, "created_at: %s\n", result.CreatedAt.UTC().Format(time.RFC3339))
+	fmt.Fprintf(w, "expires_at: %s\n", result.ExpiresAt.UTC().Format(time.RFC3339))
+	if !result.DryRun {
+		// Plaintext token is emitted exactly once and never logged.
+		fmt.Fprintf(w, "token: %s\n", result.Token)
+	}
+}
+
 func openAdmin(common commonFlags) (*admin.Service, func(), error) {
 	dsn := common.databaseURL
 	if dsn == "" {
@@ -443,6 +569,20 @@ func actorFor(common commonFlags) string {
 	}
 	for _, key := range []string{"SSHCA_ADMIN_ACTOR", "USER", "LOGNAME"} {
 		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+			return value
+		}
+	}
+	return "ca-admin"
+}
+
+// enrollmentTokenActor preserves the raw operator value so admin validation
+// can reject control characters before they are trimmed away.
+func enrollmentTokenActor(common commonFlags) string {
+	if common.actor != "" {
+		return common.actor
+	}
+	for _, key := range []string{"SSHCA_ADMIN_ACTOR", "USER", "LOGNAME"} {
+		if value := os.Getenv(key); value != "" {
 			return value
 		}
 	}
@@ -571,4 +711,51 @@ func printChange(w io.Writer, change *admin.Change, output string) {
 			fmt.Fprintf(w, "  [ok] %s: %s\n", check.Name, check.Detail)
 		}
 	}
+}
+
+func runStorageLegacy(args []string, common commonFlags) error {
+	fs := flag.NewFlagSet("storage-legacy", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	dsn := fs.String("database-url", common.databaseURL, "Postgres DSN")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("storage-legacy accepts no positional arguments")
+	}
+	dsnValue := *dsn
+	if dsnValue == "" {
+		dsnValue = os.Getenv("SSHCA_DATABASE_URL")
+	}
+	if dsnValue == "" {
+		return errors.New("database URL is required (--database-url or SSHCA_DATABASE_URL)")
+	}
+	ctx := context.Background()
+	// Conversion-only plain pool: do not call postgres.Open, which starts the
+	// background audit-chain linker (a dry-run must be side-effect free and
+	// conversion must not race linker writes).
+	pool, err := pgxpool.New(ctx, dsnValue)
+	if err != nil {
+		return fmt.Errorf("connect postgres for storage-legacy: %w", err)
+	}
+	defer pool.Close()
+	if err := pool.Ping(ctx); err != nil {
+		return fmt.Errorf("ping postgres for storage-legacy: %w", err)
+	}
+	if common.dryRun {
+		fmt.Fprintln(os.Stdout, "storage-legacy dry-run: no rows modified")
+		return nil
+	}
+	var unlinked int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE chain_seq = 0`).Scan(&unlinked); err != nil {
+		return fmt.Errorf("check unlinked audit rows before storage-legacy: %w", err)
+	}
+	if unlinked > 0 {
+		return fmt.Errorf("storage-legacy refuses conversion: %d unlinked audit row(s) present; run Migrate and let the linker drain first", unlinked)
+	}
+	if err := postgres.ConvertAuditStorageToLegacy(ctx, pool); err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stdout, "storage-legacy complete")
+	return nil
 }

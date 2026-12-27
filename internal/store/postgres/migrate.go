@@ -70,7 +70,12 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	// Migration 0011 assigns chain_seq but cannot calculate RFC 8785/SHA-256
 	// hashes in portable SQL. Backfill legacy rows now, in final chain_seq order,
-	// and treat an unreproducible chain as a startup failure.
+	// and treat an unreproducible chain as a startup failure. Compact storage
+	// backfill runs first so every reader/backfill path sees one payload
+	// decoding surface (both encodings remain readable when interrupted).
+	if err := BackfillAuditStorage(ctx, pool); err != nil {
+		return fmt.Errorf("backfill audit storage: %w", err)
+	}
 	if err := BackfillAuditChain(ctx, pool); err != nil {
 		return fmt.Errorf("backfill audit chain: %w", err)
 	}

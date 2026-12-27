@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"sync"
+	"time"
+)
 
 // DeviceCertificateIssuer is the internal device mTLS CA. It is implemented by
 // internal/deviceca in production and by a fake in tests.
@@ -76,6 +79,9 @@ type DeviceService struct {
 	approvalPolicy ApprovalCapabilityPolicy
 	clock          func() time.Time
 	newID          func() (string, error)
+
+	approvalMu      sync.Mutex
+	approvalUpdated map[string]time.Time
 }
 
 // NewDeviceService wires a DeviceService.

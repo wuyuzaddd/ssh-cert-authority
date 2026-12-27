@@ -59,7 +59,7 @@ func (p *OPAProvider) Evaluate(ctx context.Context, in Input) (Decision, error) 
 		return Denied("", ReasonProviderUnavailable), fmt.Errorf("%w: uninitialized OPA provider", ErrProviderError)
 	}
 	if err := validateInput(in); err != nil {
-		return Denied(p.policyID, ReasonInvalidInput, truncateReason(err.Error())), fmt.Errorf("%w: %v", ErrProviderError, err)
+		return Denied(p.policyID, ReasonInvalidInput), fmt.Errorf("%w: %v", ErrProviderError, err)
 	}
 	if p.attributes != nil {
 		attrs, err := p.attributes.Lookup(ctx, in)
@@ -159,9 +159,11 @@ func (p *OPAProvider) toDecision(in Input, result opaResult) (Decision, error) {
 }
 
 func (p *OPAProvider) fail(err error) (Decision, error) {
-	// Keep the returned reasons short and stable for audit storage; the full
-	// error is still available to the caller through the error chain.
-	return Denied(p.policyID, ReasonProviderUnavailable, truncateReason(err.Error())),
+	// Decision reasons are persisted in Policy_Reasons and projected into audit
+	// events. Only a stable machine code may be stored there: provider error
+	// text can contain the OPA URL, credentials or response fragments. The
+	// wrapped error remains available to the caller for internal logging.
+	return Denied(p.policyID, ReasonProviderUnavailable),
 		fmt.Errorf("%w: %v", ErrProviderError, err)
 }
 

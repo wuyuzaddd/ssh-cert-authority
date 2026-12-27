@@ -130,13 +130,16 @@ type Repository interface {
 	ClearBreakGlassCacheForDevice(ctx context.Context, deviceUUID string, at time.Time, reason string) (int, error)
 	ClearBreakGlassCacheForEntitlement(ctx context.Context, entitlementID string, at time.Time, reason string) (int, error)
 
-	// LockBreakGlassDevice and LockBreakGlassEntitlement serialize every
-	// transaction that can observe or mutate BreakGlass cache authorization.
-	// Callers must always acquire the device lock before the entitlement lock
-	// when both are needed (device revoke locks only the device, entitlement
-	// revoke locks only the entitlement, MarkIssued locks device then
-	// entitlement) so concurrent issuance/revocation cannot deadlock.
-	LockBreakGlassDevice(ctx context.Context, deviceUUID string) error
+	// LockDeviceAuthority and LockBreakGlassEntitlement serialize every
+	// transaction that can observe or mutate device authority or BreakGlass
+	// cache authorization. LockDeviceAuthority is the general per-device
+	// authority lock shared by standard/BreakGlass issuance and device
+	// revocation. Callers must always acquire the device lock before the
+	// entitlement lock when both are needed (device revoke locks only the
+	// device, entitlement revoke locks only the entitlement, MarkIssued locks
+	// device then entitlement) so concurrent issuance/revocation cannot
+	// deadlock.
+	LockDeviceAuthority(ctx context.Context, deviceUUID string) error
 	LockBreakGlassEntitlement(ctx context.Context, entitlementID string) error
 
 	// ---------------------------------------------------- S12 breakglass ---
@@ -151,8 +154,16 @@ type Repository interface {
 
 	// ------------------------------------------------------------- trust ---
 	// S6 CA key lifecycle, monotonic bundle/KRL versions and the internal
-	// trust audit stream. LockTrust serializes these operations inside the
-	// current transaction (Postgres advisory lock; memory global mutex).
+	// trust audit stream. LockTrust takes the exclusive trust advisory lock
+	// (Postgres transaction-scoped advisory lock; memory global mutex) and
+	// serializes CA-key/bundle/KRL/trust mutations inside the current
+	// transaction. Ordinary issuance instead acquires the shared transaction
+	// lock through the guarded issuer's LockTrustAndGetCAKey capability: a
+	// shared lock blocks exclusive mutations (so revocation/rotation waits for
+	// in-flight signers) while allowing concurrent issuers to overlap. Trust
+	// transactions take only the trust lock; issuance takes device/entitlement
+	// locks later in MarkIssued, so there is no trust-vs-device lock nesting or
+	// deadlock.
 
 	LockTrust(ctx context.Context) error
 	NextBundleVersion(ctx context.Context) (int64, error)

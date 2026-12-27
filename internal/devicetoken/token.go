@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	roleDevice   = "device"
+	roleDevice   = "cli"
 	roleAdmin    = "admin"
 	roleApprover = "approver"
 
@@ -44,6 +44,7 @@ type Claims struct {
 	MTLSFingerprintSHA256 string `json:"mtls_fingerprint_sha256,omitempty"`
 	Issuer                string `json:"iss"`
 	IssuedAt              int64  `json:"iat"`
+	AuthTime              int64  `json:"auth_time,omitempty"`
 	ExpiresAt             int64  `json:"exp"`
 	JTI                   string `json:"jti"`
 }
@@ -187,6 +188,9 @@ func (m *Manager) VerifyAdminToken(token string) (Claims, error) {
 	if err != nil {
 		return Claims{}, err
 	}
+	if claims.Subject == "" {
+		return Claims{}, ErrInvalidToken
+	}
 	return *claims, nil
 }
 
@@ -216,7 +220,10 @@ func (m *Manager) VerifyApproverToken(token, mtlsFingerprint string) (Claims, er
 	if err != nil {
 		return Claims{}, err
 	}
-	if claims.Subject == "" || claims.DeviceUUID == "" || claims.AMR == "" {
+	if claims.Subject == "" || claims.DeviceUUID == "" || claims.AMR == "" || claims.AuthTime <= 0 {
+		return Claims{}, ErrInvalidToken
+	}
+	if claims.AuthTime > m.now().UTC().Add(m.skew).Unix() {
 		return Claims{}, ErrInvalidToken
 	}
 	if err := verifyFingerprint(claims, mtlsFingerprint); err != nil {
@@ -247,6 +254,7 @@ func (m *Manager) issue(spec tokenSpec) (string, time.Time, error) {
 		MTLSFingerprintSHA256: strings.ToLower(spec.fingerprint),
 		Issuer:                m.issuer,
 		IssuedAt:              now.Unix(),
+		AuthTime:              authTimeForRole(spec.role, now),
 		ExpiresAt:             expiresAt.Unix(),
 		JTI:                   randomID(),
 	})
@@ -314,6 +322,15 @@ func (m *Manager) sign(claims Claims) (string, error) {
 	mac.Write([]byte(headerPart + "." + payloadPart))
 	signature := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	return headerPart + "." + payloadPart + "." + signature, nil
+}
+
+// authTimeForRole records the local authentication time for approver tokens;
+// other bearer tokens do not make a local-authentication claim.
+func authTimeForRole(role string, now time.Time) int64 {
+	if role == roleApprover {
+		return now.Unix()
+	}
+	return 0
 }
 
 func randomID() string {

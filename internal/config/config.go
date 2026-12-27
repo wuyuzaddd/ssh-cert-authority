@@ -18,6 +18,7 @@ import (
 type Config struct {
 	ListenAddr       string
 	DatabaseURL      string
+	DatabaseMaxConns int
 	DefaultTTL       time.Duration
 	MaxTTL           time.Duration
 	BreakGlassMaxTTL time.Duration
@@ -106,6 +107,11 @@ const (
 // in the unit named by the variable (all of these use seconds except
 // SSHCA_POLL_AFTER_SECONDS).
 var intKeys = []intKey{
+	// pgxpool defaults MaxConns to max(4, NumCPU). Under GOMAXPROCS=4 that
+	// starves handlers behind audit batches and transaction commits; an
+	// explicit bounded pool keeps the CA within its 4-CPU/1.5GiB budget while
+	// leaving ample room under Postgres max_connections=200.
+	{"SSHCA_DATABASE_MAX_CONNS", 64, 1, 200, intField(func(c *Config) *int { return &c.DatabaseMaxConns })},
 	{"SSHCA_DEFAULT_TTL_SECONDS", seconds(ttl.StandardDefault), seconds(ttl.StandardMin), seconds(ttl.StandardMax), durationField(func(c *Config) *time.Duration { return &c.DefaultTTL })},
 	{"SSHCA_MAX_TTL_SECONDS", seconds(ttl.StandardMax), seconds(ttl.StandardMin), seconds(ttl.StandardMax), durationField(func(c *Config) *time.Duration { return &c.MaxTTL })},
 	{"SSHCA_BREAK_GLASS_MAX_TTL_SECONDS", seconds(ttl.BreakGlassMax), seconds(ttl.BreakGlassMin), seconds(ttl.BreakGlassMax), durationField(func(c *Config) *time.Duration { return &c.BreakGlassMaxTTL })},
@@ -160,8 +166,9 @@ func Load() (Config, error) {
 // LoadFromEnv is the testable loader; getenv is usually os.Getenv.
 func LoadFromEnv(getenv func(string) string) (Config, error) {
 	cfg := Config{
-		ListenAddr:  envString(getenv, "SSHCA_LISTEN_ADDR", "127.0.0.1:8443"),
-		DatabaseURL: envString(getenv, "SSHCA_DATABASE_URL", ""),
+		ListenAddr:       envString(getenv, "SSHCA_LISTEN_ADDR", "127.0.0.1:8443"),
+		DatabaseURL:      envString(getenv, "SSHCA_DATABASE_URL", ""),
+		DatabaseMaxConns: 64,
 
 		DeviceCACertFile: envString(getenv, "SSHCA_DEVICE_CA_CERT_FILE", ""),
 		DeviceCAKeyFile:  envString(getenv, "SSHCA_DEVICE_CA_KEY_FILE", ""),

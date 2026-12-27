@@ -144,9 +144,10 @@ func TestIntegrationT121UpgradeBackfillNewV2AndWormContinuity(t *testing.T) {
 	pool, schema := t121ScratchBeforeProjection(t)
 	ctx := context.Background()
 
+	common := `"Subject_UUID":"22222222-2222-4222-8222-222222222222","Subject_Account":"alice@example.com","Subject_Type":"HUMAN","ConnectionMode":"DIRECT","Initiator_UUID":"c0000000-0000-4000-8000-000000000001","Initiator_Hostname":"cli-alice","Initiator_IP":"10.0.0.10","Target_UUID":"80000000-0000-4000-8000-000000000001","Target_Hostname":"prod-db","Target_IP":"10.0.0.20","App_Context":"ssh","App_Context_Source":"DECLARED","Principals":["alice"],"TTL_Seconds":300,"Request_Origin":"CLI"`
 	legacyPayloads := []string{
-		`{"Subject_UUID":"22222222-2222-4222-8222-222222222222","Grant_ID":"not-a-uuid","Grant_Type":"BOGUS","Local_Grant_Status":"REJECTED:bad reason","Auto_Sign":true,"Approval_Assertion_Verified":"not-bool"}`,
-		`{"Subject_UUID":"22222222-2222-4222-8222-222222222222","Grant_ID":"f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b","Grant_Type":"LOCAL_GRANT","Local_Grant_Status":"VERIFIED","Auto_Sign":true,"Approval_Authenticated_At":"not-a-time"}`,
+		`{` + common + `,"Grant_ID":"not-a-uuid","Grant_Type":"BOGUS","Local_Grant_Status":"REJECTED:bad reason","Auto_Sign":true,"Approval_Assertion_Verified":"not-bool"}`,
+		`{` + common + `,"Grant_ID":"f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b","Grant_Type":"LOCAL_GRANT","Local_Grant_Status":"VERIFIED","Auto_Sign":true,"Approval_Authenticated_At":"not-a-time"}`,
 	}
 	prev := audit.GenesisHash
 	wantHashes := make([]string, 0, len(legacyPayloads))
@@ -207,7 +208,7 @@ func TestIntegrationT121UpgradeBackfillNewV2AndWormContinuity(t *testing.T) {
 		EventType:     audit.EventTypeIssuanceFailed,
 		EventTime:     time.Date(2026, 12, 15, 8, 1, 0, 0, time.UTC),
 		RecordedAt:    time.Date(2026, 12, 15, 8, 1, 0, 0, time.UTC),
-		Payload: []byte(`{"Subject_UUID":"22222222-2222-4222-8222-222222222222",` +
+		Payload: []byte(`{` + common + `,` +
 			`"Grant_ID":"f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b","Grant_Type":"LOCAL_GRANT",` +
 			`"Local_Grant_Status":"REJECTED:EXPIRED"}`),
 	}

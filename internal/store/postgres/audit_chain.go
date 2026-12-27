@@ -9,6 +9,20 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/audit"
 )
 
+func auditPayloadCompactColumnsExist(ctx context.Context, b *baseRepo) (bool, error) {
+	var exists bool
+	if err := b.q.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = current_schema()
+			  AND table_name = 'audit_events'
+			  AND column_name = 'payload_compact'
+		)`).Scan(&exists); err != nil {
+		return false, fmt.Errorf("inspect audit_events compact columns: %w", err)
+	}
+	return exists, nil
+}
+
 // BackfillAuditChain fills empty chain hashes for rows that predate S7 and
 // re-anchors audit_chain. It processes rows in final chain_seq order, which is
 // the order migration 0011 assigns from (recorded_at, event_id).
@@ -48,12 +62,36 @@ func BackfillAuditChain(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	anchor = anchor.Normalize()
 
+	// Any outbox rows that a process left unlinked before a crash are linked
+	// first, in insertion order, so the chain is contiguous before verification.
+	txRepo := &baseRepo{q: unavailableQuerier{q: tx}, inTx: true}
+	hasAppendSeq, err := auditAppendSeqColumnExists(ctx, txRepo)
+	if err != nil {
+		return err
+	}
+	hasCompactPayload, err := auditPayloadCompactColumnsExist(ctx, txRepo)
+	if err != nil {
+		return err
+	}
+	for {
+		linked, nextSeq, nextHash, err := linkUnlinkedRowsTx(ctx, txRepo,
+			head.LastSeq, head.LastHash, auditLinkMaxRows, hasAppendSeq, false)
+		if err != nil {
+			return err
+		}
+		if len(linked) == 0 {
+			break
+		}
+		head.LastSeq = nextSeq
+		head.LastHash = nextHash
+	}
+
 	// Rows below the anchor cannot exist: the anchor is either genesis or the
 	// first surviving row after a contiguous purge. A row below it, or a gap
 	// between the anchor and the first row, means the anchor no longer matches
 	// the stored chain. Fail closed instead of silently skipping records.
 	var minSeq *int64
-	if err := tx.QueryRow(ctx, `SELECT min(chain_seq) FROM audit_events`).Scan(&minSeq); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT min(chain_seq) FROM audit_events WHERE chain_seq > 0`).Scan(&minSeq); err != nil {
 		return fmt.Errorf("read audit chain start: %w", err)
 	}
 	if minSeq != nil && *minSeq != anchor.StartSeq {
@@ -65,31 +103,63 @@ func BackfillAuditChain(ctx context.Context, pool *pgxpool.Pool) error {
 	lastSeq := anchor.StartSeq - 1
 	lastHash := anchor.StartHash
 	for {
-		rows, err := tx.Query(ctx, `
+		backfillQuery := `
 			SELECT event_id, schema_version, request_id, event_type, event_time, recorded_at,
 			       payload, chain_seq, prev_record_hash, record_hash, projection_version
 			FROM audit_events
 			WHERE chain_seq > $1
 			ORDER BY chain_seq
 			LIMIT 1000
-			FOR UPDATE`, lastSeq)
+			FOR UPDATE`
+		if hasCompactPayload {
+			backfillQuery = `
+			SELECT event_id, schema_version, request_id, event_type, event_time, recorded_at,
+			       payload, payload_compact, payload_encoding, chain_seq,
+			       prev_record_hash, record_hash, projection_version
+			FROM audit_events
+			WHERE chain_seq > $1
+			ORDER BY chain_seq
+			LIMIT 1000
+			FOR UPDATE`
+		}
+		rows, err := tx.Query(ctx, backfillQuery, lastSeq)
 		if err != nil {
 			return fmt.Errorf("read audit events for backfill: %w", err)
 		}
 		batch := make([]audit.Event, 0, 1000)
 		for rows.Next() {
-			var (
-				event   audit.Event
-				payload []byte
-			)
-			if err := rows.Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
-				&event.EventTime, &event.RecordedAt, &payload, &event.ChainSeq,
-				&event.PrevRecordHash, &event.RecordHash, &event.ProjectionVersion); err != nil {
-				rows.Close()
-				return fmt.Errorf("scan audit event for backfill: %w", err)
+			if hasCompactPayload {
+				var (
+					event          audit.Event
+					payload        []byte
+					payloadCompact []byte
+					payloadEnc     int16
+				)
+				if err := rows.Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
+					&event.EventTime, &event.RecordedAt, &payload, &payloadCompact, &payloadEnc,
+					&event.ChainSeq, &event.PrevRecordHash, &event.RecordHash,
+					&event.ProjectionVersion); err != nil {
+					rows.Close()
+					return fmt.Errorf("scan audit event for backfill: %w", err)
+				}
+				decoded, err := decodeCompactPayload(payloadEnc, payloadCompact, payload)
+				if err != nil {
+					rows.Close()
+					return fmt.Errorf("decode audit event for backfill: %w", err)
+				}
+				event.Payload = decoded
+				batch = append(batch, event)
+			} else {
+				var event audit.Event
+				if err := rows.Scan(&event.EventID, &event.SchemaVersion, &event.RequestID, &event.EventType,
+					&event.EventTime, &event.RecordedAt, &event.Payload,
+					&event.ChainSeq, &event.PrevRecordHash, &event.RecordHash,
+					&event.ProjectionVersion); err != nil {
+					rows.Close()
+					return fmt.Errorf("scan legacy audit event for backfill: %w", err)
+				}
+				batch = append(batch, event)
 			}
-			event.Payload = payload
-			batch = append(batch, event)
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()

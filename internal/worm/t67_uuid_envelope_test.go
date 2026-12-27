@@ -32,9 +32,16 @@ func TestExportHeaderKeepsSignedUUIDEnvelopeText(t *testing.T) {
 		EventType:     audit.EventTypeRequestReceived,
 		EventTime:     at,
 		RecordedAt:    at,
-		Payload:       []byte(`{"Subject_UUID":"a0000000-0000-4000-8000-000000000001"}`),
-		BatchID:       lowerBatch,
-		Source:        "DEVICE",
+		Payload: []byte(`{"Subject_UUID":"a0000000-0000-4000-8000-000000000001",` +
+			`"Subject_Account":"alice@example.com","Subject_Type":"HUMAN",` +
+			`"ConnectionMode":"DIRECT","Initiator_UUID":"c0000000-0000-4000-8000-000000000001",` +
+			`"Initiator_Hostname":"cli-alice","Initiator_IP":"10.0.0.10",` +
+			`"Target_UUID":"80000000-0000-4000-8000-000000000001",` +
+			`"Target_Hostname":"prod-db","Target_IP":"10.0.0.20",` +
+			`"App_Context":"ssh","App_Context_Source":"DECLARED",` +
+			`"Principals":["alice"],"TTL_Seconds":300,"Request_Origin":"CLI"}`),
+		BatchID: lowerBatch,
+		Source:  "DEVICE",
 	}
 	projected, err := audit.ProjectEvent(event)
 	if err != nil {
@@ -74,13 +81,20 @@ func TestExportHeaderKeepsSignedUUIDEnvelopeText(t *testing.T) {
 			Signature:      signature,
 		},
 		Events: []audit.Event{{
-			EventID:        upperEvent,
-			SchemaVersion:  audit.SchemaVersion,
-			RequestID:      "70000000-0000-4000-8000-000000000001",
-			EventType:      audit.EventTypeRequestReceived,
-			EventTime:      at,
-			RecordedAt:     at,
-			Payload:        []byte(`{"Subject_UUID":"a0000000-0000-4000-8000-000000000001"}`),
+			EventID:       upperEvent,
+			SchemaVersion: audit.SchemaVersion,
+			RequestID:     "70000000-0000-4000-8000-000000000001",
+			EventType:     audit.EventTypeRequestReceived,
+			EventTime:     at,
+			RecordedAt:    at,
+			Payload: []byte(`{"Subject_UUID":"a0000000-0000-4000-8000-000000000001",` +
+				`"Subject_Account":"alice@example.com","Subject_Type":"HUMAN",` +
+				`"ConnectionMode":"DIRECT","Initiator_UUID":"c0000000-0000-4000-8000-000000000001",` +
+				`"Initiator_Hostname":"cli-alice","Initiator_IP":"10.0.0.10",` +
+				`"Target_UUID":"80000000-0000-4000-8000-000000000001",` +
+				`"Target_Hostname":"prod-db","Target_IP":"10.0.0.20",` +
+				`"App_Context":"ssh","App_Context_Source":"DECLARED",` +
+				`"Principals":["alice"],"TTL_Seconds":300,"Request_Origin":"CLI"}`),
 			ChainSeq:       1,
 			PrevRecordHash: audit.GenesisHash,
 			RecordHash:     strings.Repeat("a", 64),

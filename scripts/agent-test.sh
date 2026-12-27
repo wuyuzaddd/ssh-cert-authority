@@ -27,6 +27,9 @@ run() {
   fi
 }
 
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_loadtest_storage.py
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_loadtest_script.py
+
 if [ -n "$(gofmt -l .)" ]; then
   echo "gofmt needs to run on:" >&2
   gofmt -l . >&2

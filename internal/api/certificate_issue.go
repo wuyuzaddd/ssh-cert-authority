@@ -45,19 +45,33 @@ func issueApproved(ctx context.Context, opts CertificateOptions, req *domain.Req
 		_ = opts.Requests.MarkFailed(ctx, req.ID, req.Revision, failure)
 		return req
 	}
-	if err := opts.Requests.MarkIssued(ctx, req.ID, req.Revision, encoded); err != nil {
+	var (
+		latest   *domain.Request
+		markErr  error
+		fastPath bool
+	)
+	if marker, ok := opts.Requests.(IssuedRequestMarker); ok {
+		latest, markErr = marker.MarkIssuedRequest(ctx, req.ID, req.Revision, encoded)
+		fastPath = true
+	} else {
+		markErr = opts.Requests.MarkIssued(ctx, req.ID, req.Revision, encoded)
+	}
+	if markErr != nil {
 		if opts.Logger != nil {
-			opts.Logger.Error("mark request issued", "request_id", req.ID, "error", err)
+			opts.Logger.Error("mark request issued", "request_id", req.ID, "error", markErr)
 		}
-		latest, getErr := opts.Requests.GetRequest(ctx, req.ID)
-		if getErr != nil {
-			return req
+		if latest == nil {
+			var getErr error
+			latest, getErr = opts.Requests.GetRequest(ctx, req.ID)
+			if getErr != nil {
+				return req
+			}
 		}
 		// MarkIssued normally commits terminal FAILED itself when break-glass
 		// authorization changed before commit. If a service double returned the
 		// sentinel without transitioning the request, finish the terminal
 		// failure here so the request can never remain APPROVED with no issuer.
-		if errors.Is(err, domain.ErrBreakGlassAuthorizationChanged) && latest.Status == domain.StatusApproved {
+		if errors.Is(markErr, domain.ErrBreakGlassAuthorizationChanged) && latest.Status == domain.StatusApproved {
 			failure := domain.Failure{
 				Code:      "INTERNAL_ERROR",
 				Message:   domain.ErrBreakGlassAuthorizationChanged.Error(),
@@ -72,7 +86,10 @@ func issueApproved(ctx context.Context, opts CertificateOptions, req *domain.Req
 		}
 		return latest
 	}
-	latest, err := opts.Requests.GetRequest(ctx, req.ID)
+	if fastPath && latest != nil {
+		return latest
+	}
+	latest, err = opts.Requests.GetRequest(ctx, req.ID)
 	if err != nil {
 		return req
 	}

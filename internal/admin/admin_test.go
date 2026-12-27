@@ -31,13 +31,16 @@ type adminHarness struct {
 func newAdminHarness(t *testing.T) *adminHarness {
 	t.Helper()
 	store := memory.New()
-	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
-	trust := domain.NewTrustService(store, domain.TrustConfig{
+	h := &adminHarness{
+		store: store,
+		now:   time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC),
+	}
+	h.trust = domain.NewTrustService(store, domain.TrustConfig{
 		MaxTTL:    60 * time.Minute,
 		ClockSkew: 30 * time.Second,
-	}).WithClock(func() time.Time { return now })
-	svc := admin.NewService(store, trust).WithClock(func() time.Time { return now })
-	return &adminHarness{store: store, trust: trust, svc: svc, now: now}
+	}).WithClock(func() time.Time { return h.now })
+	h.svc = admin.NewService(store, h.trust).WithClock(func() time.Time { return h.now })
+	return h
 }
 
 func (h *adminHarness) addKey(t *testing.T, keyID string) (ssh.Signer, string) {
@@ -248,6 +251,85 @@ func TestDeprecateAndRevokeLastActiveAreRejected(t *testing.T) {
 	}
 	if got := h.key(t, "ca-2026-02").Status; got != domain.CAKeyActive {
 		t.Fatalf("failed revoke mutated last ACTIVE key to %s", got)
+	}
+}
+
+func TestRevokeDeprecatedKeyGraceGate(t *testing.T) {
+	h := newAdminHarness(t)
+	h.addKey(t, "ca-2026-01")
+	h.addKey(t, "ca-2026-02")
+	if _, err := h.svc.DeprecateKey(t.Context(), admin.DeprecateKeyRequest{
+		KeyID:             "ca-2026-01",
+		ReplacedByKeyID:   "ca-2026-02",
+		DeprecatedAt:      h.now,
+		GracePeriodEndsAt: h.now.Add(60*time.Minute + 30*time.Second),
+		Actor:             "test",
+		Reason:            "rotation",
+	}); err != nil {
+		t.Fatalf("deprecate: %v", err)
+	}
+	bundlesBefore := len(h.store.Bundles())
+	eventsBefore := len(h.store.TrustEvents())
+
+	for _, dryRun := range []bool{true, false} {
+		_, err := h.svc.RevokeKey(t.Context(), admin.RevokeKeyRequest{
+			KeyID: "ca-2026-01", Reason: "too early", Actor: "test", DryRun: dryRun,
+		})
+		if !errors.Is(err, domain.ErrCAKeyGraceActive) {
+			t.Fatalf("dryRun=%v error = %v, want ErrCAKeyGraceActive", dryRun, err)
+		}
+	}
+	if got := h.key(t, "ca-2026-01").Status; got != domain.CAKeyDeprecated {
+		t.Fatalf("premature revoke mutated key to %s", got)
+	}
+	if len(h.store.Bundles()) != bundlesBefore || len(h.store.TrustEvents()) != eventsBefore {
+		t.Fatalf("premature revoke changed state: bundles %d->%d events %d->%d",
+			bundlesBefore, len(h.store.Bundles()), eventsBefore, len(h.store.TrustEvents()))
+	}
+
+	// Emergency override is explicit and recorded in the check list.
+	change, err := h.svc.RevokeKey(t.Context(), admin.RevokeKeyRequest{
+		KeyID: "ca-2026-01", Reason: "key compromise", Actor: "test",
+		DryRun: true, Emergency: true,
+	})
+	if err != nil {
+		t.Fatalf("emergency dry-run: %v", err)
+	}
+	found := false
+	for _, check := range change.Checks {
+		if check.Name == "grace period elapsed" && check.Detail == "explicit emergency override" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("emergency dry-run checks = %+v", change.Checks)
+	}
+	if _, err := h.svc.RevokeKey(t.Context(), admin.RevokeKeyRequest{
+		KeyID: "ca-2026-01", Reason: "key compromise", Actor: "test", Emergency: true,
+	}); err != nil {
+		t.Fatalf("emergency revoke: %v", err)
+	}
+	if got := h.key(t, "ca-2026-01").Status; got != domain.CAKeyRevoked {
+		t.Fatalf("emergency revoke status = %s", got)
+	}
+
+	// Normal revocation succeeds once the injected clock reaches the boundary.
+	h.addKey(t, "ca-2026-03")
+	if _, err := h.svc.DeprecateKey(t.Context(), admin.DeprecateKeyRequest{
+		KeyID:             "ca-2026-02",
+		ReplacedByKeyID:   "ca-2026-03",
+		DeprecatedAt:      h.now,
+		GracePeriodEndsAt: h.now.Add(60*time.Minute + 30*time.Second),
+		Actor:             "test",
+		Reason:            "rotation",
+	}); err != nil {
+		t.Fatalf("deprecate 02: %v", err)
+	}
+	h.now = h.now.Add(60*time.Minute + 30*time.Second)
+	if _, err := h.svc.RevokeKey(t.Context(), admin.RevokeKeyRequest{
+		KeyID: "ca-2026-02", Reason: "grace elapsed", Actor: "test",
+	}); err != nil {
+		t.Fatalf("revoke at grace boundary: %v", err)
 	}
 }
 

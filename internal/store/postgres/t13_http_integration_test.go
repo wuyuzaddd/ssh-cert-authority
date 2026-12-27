@@ -155,14 +155,19 @@ func TestIntegrationT13HTTPRetentionAndObservedIP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var observed, observedClass string
-	if err := store.Pool().QueryRow(context.Background(), `
-		SELECT payload->>'Observed_Source_IP', payload->>'Observed_IP_Class'
+	payloads := t163ReadPayloads(t, store, `
+		SELECT payload, payload_compact, payload_encoding
 		FROM audit_events
-		WHERE request_id = $1 AND event_type = 'REQUEST_RECEIVED'`, string(receipt.RequestID)).
-		Scan(&observed, &observedClass); err != nil {
+		WHERE request_id = $1 AND event_type = 'REQUEST_RECEIVED'`, string(receipt.RequestID))
+	if len(payloads) != 1 {
+		t.Fatalf("REQUEST_RECEIVED payloads = %d, want 1", len(payloads))
+	}
+	var payloadBody map[string]any
+	if err := json.Unmarshal(payloads[0], &payloadBody); err != nil {
 		t.Fatal(err)
 	}
+	observed, _ := payloadBody["Observed_Source_IP"].(string)
+	observedClass, _ := payloadBody["Observed_IP_Class"].(string)
 	if observed != "203.0.113.10" || observedClass != "PUBLIC" {
 		t.Fatalf("observed audit = %q/%q, want trusted proxy address", observed, observedClass)
 	}

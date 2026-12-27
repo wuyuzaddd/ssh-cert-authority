@@ -83,6 +83,12 @@ type Event struct {
 	BatchID string
 	Source  string
 
+	// PreparedProjection is an optional in-memory cache of the projected hash
+	// preimage. It is never persisted or compared; stores clear it before
+	// retaining an event. Device batch ingestion builds it once during strict
+	// parsing so the bulk append does not decode/canonicalize every event twice.
+	PreparedProjection *PreparedEvent
+
 	// WORM forwarder bookkeeping. These fields are only populated when an
 	// event is read back for export.
 	OutboxState   string

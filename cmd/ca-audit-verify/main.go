@@ -2,17 +2,20 @@
 //
 // Two formats are accepted. The T61 per-batch export file starts with a header
 // line (format_version=1) that carries the batch metadata once and the file's
-// chain anchor, followed by one projected event line per record; the header
-// anchor is what the verifier starts from. A legacy single-record T57/T58
-// envelope stream (one event per line, no header) is still accepted when it is
-// chain-only; a legacy envelope that embeds a "batch" object is rejected as
-// unverifiable because that format cannot prove the stream contains exactly the
-// signed batch members. In both accepted cases the command checks chain
-// contiguity, predecessor links, every record hash and (with -device-public-key
-// or -device-key-dir) every batch hash and detached signature. For a T61 batch
-// file it also proves every signed event appears exactly once with the same
-// normalized content, so a valid signature cannot be attached to an unrelated
-// event. It prints the first break and exits non-zero.
+// chain anchor, followed by one projected event line per record. By default the
+// verifier starts only from the implicit {1, genesis} anchor; a non-genesis T61
+// file (whose prefix was purged) requires an explicit -start-seq/-start-hash
+// from the independently persisted audit_chain anchor. The header's own anchor
+// is checked against that anchor and is never trusted as the starting point. A
+// legacy single-record T57/T58 envelope stream (one event per line, no header)
+// is still accepted when it is chain-only; a legacy envelope that embeds a
+// "batch" object is rejected as unverifiable because that format cannot prove
+// the stream contains exactly the signed batch members. In both accepted cases
+// the command checks chain contiguity, predecessor links, every record hash and
+// (with -device-public-key or -device-key-dir) every batch hash and detached
+// signature. For a T61 batch file it also proves every signed event appears
+// exactly once with the same normalized content, so a valid signature cannot be
+// attached to an unrelated event. It prints the first break and exits non-zero.
 package main
 
 import (
@@ -43,11 +46,25 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
+	startSeqSet, startHashSet := false, false
+	flags.Visit(func(flag *flag.Flag) {
+		switch flag.Name {
+		case "start-seq":
+			startSeqSet = true
+		case "start-hash":
+			startHashSet = true
+		}
+	})
+	if startSeqSet != startHashSet {
+		fmt.Fprintln(stderr, "ca-audit-verify: -start-seq and -start-hash must both be set")
+		return 2
+	}
 	anchor := audit.ChainAnchor{StartSeq: *startSeq, StartHash: *startHash}
 	if anchor.Normalize() != anchor {
 		fmt.Fprintln(stderr, "ca-audit-verify: -start-seq and -start-hash must both be set")
 		return 2
 	}
+	explicitAnchor := startSeqSet && startHashSet
 
 	var reader io.Reader = os.Stdin
 	if *inputPath != "-" {
@@ -86,7 +103,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if worm.IsExportFileStream(firstLine) {
-		return verifyExportFile(stream, lookup, *expectHeadSeq, *expectHeadHash, stdout, stderr)
+		return verifyExportFile(stream, lookup, anchor, explicitAnchor, *expectHeadSeq, *expectHeadHash, stdout, stderr)
 	}
 
 	envelopes, err := audit.DecodeEnvelopeJSONL(stream)
@@ -128,13 +145,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// verifyExportFile verifies a T61 per-batch export file from the anchor in its
-// header. -start-seq/-start-hash are not needed: the header carries them, and
-// they are part of what the checksum protects.
-func verifyExportFile(reader io.Reader, lookup audit.DeviceKeyLookup, expectSeq int64, expectHash string, stdout, stderr io.Writer) int {
-	file, err := worm.VerifyStreamWithKeys(reader, lookup)
+// verifyExportFile verifies a T61 export file from the supplied anchor. When
+// the operator supplies explicit -start-seq/-start-hash flags that anchor is
+// used; without them only the implicit {1, genesis} anchor is accepted, never
+// an unauthenticated non-genesis header anchor.
+func verifyExportFile(reader io.Reader, lookup audit.DeviceKeyLookup, anchor audit.ChainAnchor, explicitAnchor bool, expectSeq int64, expectHash string, stdout, stderr io.Writer) int {
+	file, err := worm.VerifyStreamFromWithKeys(reader, lookup, anchor)
 	if err != nil {
-		fmt.Fprintf(stderr, "ca-audit-verify: %v\n", err)
+		if !explicitAnchor && strings.Contains(err.Error(), "first export file") {
+			fmt.Fprintf(stderr, "ca-audit-verify: %v (non-genesis export files require explicit -start-seq and -start-hash)\n", err)
+		} else {
+			fmt.Fprintf(stderr, "ca-audit-verify: %v\n", err)
+		}
 		return 1
 	}
 	head := file.Head()

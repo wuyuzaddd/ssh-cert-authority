@@ -1,0 +1,25 @@
+# Contract-v1.5.3 §2.2 CI scale profile: 50k devices, 250 req/s, 1,250 audit events/s, batch 500.
+# T164 official staged S0-S2 acceptance passed on 2026-12-27; S3 100k requires explicit user confirmation; legacy 200k full is a non-blocking stretch.
+name: S13 load baseline (CI 50k scale)
+
+on:
+  push:
+    branches:
+      - main
+      - integration/s13
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  load-ci-scale:
+    uses: ./.github/workflows/load-harness.yml
+    with:
+      profile: ci
+      job_name: CA load harness CI scale (50k devices, 250 req/s)
+      timeout_minutes: 45
+      artifact_name: load-ci-scale-report
+      retention_days: 30

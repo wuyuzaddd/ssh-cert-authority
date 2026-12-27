@@ -33,14 +33,37 @@ func t61ExportFixture(t *testing.T) (string, string) {
 	return dir, publicPEM
 }
 
-// TestVerifyFileUsesHeaderAnchor proves a file that does not start at genesis is
-// verified from the anchor in its own header (the CA file starts at seq 3).
-func TestVerifyFileUsesHeaderAnchor(t *testing.T) {
+// TestVerifyFileRequiresExplicitAnchorForNonGenesisHeader proves a single file
+// that does not start at genesis is only verifiable with an independently
+// supplied explicit anchor; its own header anchor is never trusted implicitly.
+func TestVerifyFileRequiresExplicitAnchorForNonGenesisHeader(t *testing.T) {
 	dir, publicPEM := t61ExportFixture(t)
+	batchPath := filepath.Join(dir, "audit-v1-batch-b0000000-0000-4000-8000-000000000001.jsonl")
+	if _, err := VerifyFile(batchPath, publicPEM); err != nil {
+		t.Fatalf("genesis batch file VerifyFile: %v", err)
+	}
+
 	path := filepath.Join(dir, "audit-v1-ca-000000000003.jsonl")
-	file, err := VerifyFile(path, publicPEM)
+	if _, err := VerifyFile(path, publicPEM); err == nil {
+		t.Fatal("VerifyFile trusted a non-genesis header anchor without an explicit anchor")
+	} else if !strings.Contains(err.Error(), "first export file") &&
+		!strings.Contains(err.Error(), "anchor") {
+		t.Fatalf("implicit non-genesis VerifyFile error = %v, want anchor rejection", err)
+	}
+
+	handle, err := os.Open(path)
 	if err != nil {
-		t.Fatalf("VerifyFile: %v", err)
+		t.Fatal(err)
+	}
+	parsed, err := audit.ReadExportFile(handle, publicPEM)
+	handle.Close()
+	if err != nil {
+		t.Fatalf("ReadExportFile: %v", err)
+	}
+	anchor := audit.ChainAnchor{StartSeq: parsed.Header.StartSeq, StartHash: parsed.Header.PrevRecordHash}
+	file, err := VerifyFileFrom(path, publicPEM, anchor)
+	if err != nil {
+		t.Fatalf("VerifyFileFrom: %v", err)
 	}
 	if file.Header.StartSeq != 3 || file.Header.PrevRecordHash == audit.GenesisHash {
 		t.Fatalf("CA file header = %+v, want a non-genesis anchor at seq 3", file.Header)

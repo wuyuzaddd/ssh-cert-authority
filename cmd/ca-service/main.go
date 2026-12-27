@@ -21,6 +21,7 @@ import (
 	"github.com/cloudtools/ssh-cert-authority/internal/policy"
 	"github.com/cloudtools/ssh-cert-authority/internal/signer"
 	"github.com/cloudtools/ssh-cert-authority/internal/store/postgres"
+	"github.com/cloudtools/ssh-cert-authority/internal/trustguard"
 	"github.com/cloudtools/ssh-cert-authority/internal/worm"
 )
 
@@ -44,7 +45,7 @@ func run(logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	store, err := postgres.Open(ctx, cfg.DatabaseURL)
+	store, err := postgres.OpenWithMaxConns(ctx, cfg.DatabaseURL, cfg.DatabaseMaxConns)
 	if err != nil {
 		return err
 	}
@@ -240,6 +241,8 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	keyGuard := trustguard.New(store, caSigner, cfg.SignerKeyID)
+	guardedIssuer := trustguard.NewIssuer(issuer, keyGuard)
 
 	sourceIPResolver, err := api.NewSourceIPResolver(cfg.TrustedProxyCIDRs, cfg.VPNCIDRs)
 	if err != nil {
@@ -261,7 +264,15 @@ func run(logger *slog.Logger) error {
 		}
 		return claims.Subject, nil
 	}
-	handler := api.NewHandlerWithAll(store.Ping, logger, api.DeviceOptions{
+	handler := api.NewHandlerWithProbes(api.Probes{
+		Database: store.Ping,
+		Signer: func(ctx context.Context) error {
+			if err := keyGuard.Check(ctx); err != nil {
+				return err
+			}
+			return signer.ProbeSigning(ctx, caSigner)
+		},
+	}, logger, api.DeviceOptions{
 		Service:         deviceSvc,
 		Admin:           adminAuth,
 		RequirePeerCert: cfg.TLSCertFile != "",
@@ -269,7 +280,7 @@ func run(logger *slog.Logger) error {
 		Requests:   svc,
 		Devices:    deviceSvc,
 		Policy:     policyProvider,
-		Issuer:     issuer,
+		Issuer:     guardedIssuer,
 		BreakGlass: breakGlassSvc,
 		ApproverAuth: func(token, mtlsFingerprint string) (api.ApproverPrincipal, error) {
 			claims, err := tokenManager.VerifyApproverToken(token, mtlsFingerprint)

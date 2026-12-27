@@ -94,7 +94,12 @@ func requireTrustDevice(w http.ResponseWriter, r *http.Request, opts TrustOption
 	}
 	device, err := opts.Devices.AuthenticateDevice(r.Context(), token, fingerprint)
 	if err != nil {
+		if writeCancellationProblem(w, r, err) {
+			return nil, false
+		}
 		switch {
+		case errors.Is(err, domain.ErrStorageUnavailable):
+			writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "storage service unavailable")
 		case errors.Is(err, domain.ErrDeviceMismatch), errors.Is(err, domain.ErrForbidden),
 			errors.Is(err, domain.ErrDeviceNotApprovalCapable):
 			writeProblem(w, r, http.StatusForbidden, "FORBIDDEN", "device is not allowed to read CA trust data")
@@ -107,7 +112,12 @@ func requireTrustDevice(w http.ResponseWriter, r *http.Request, opts TrustOption
 }
 
 func writeTrustProblem(w http.ResponseWriter, r *http.Request, err error) {
+	if writeCancellationProblem(w, r, err) {
+		return
+	}
 	switch {
+	case errors.Is(err, domain.ErrStorageUnavailable):
+		writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "storage service unavailable")
 	case errors.Is(err, domain.ErrNoActiveCAKey):
 		writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "trust bundle requires at least one ACTIVE CA key")
 	case errors.Is(err, domain.ErrTooManyCAKeys):

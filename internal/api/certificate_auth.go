@@ -64,5 +64,18 @@ func requireApprover(w http.ResponseWriter, r *http.Request, opts CertificateOpt
 		writeDomainProblem(w, r, err, problemDevice)
 		return nil, ApproverPrincipal{}, false
 	}
+	// The token fingerprint binds to the presented certificate, and the
+	// registered device's mTLS fingerprint must also match the same peer. This
+	// prevents a token for one GUI device from authenticating with another
+	// device's certificate even if both are live. Empty or corrupt stored
+	// fingerprints fail closed whenever a peer fingerprint is in play or mTLS
+	// is required. The non-mTLS check is skipped only for legacy HTTP-only test
+	// doubles that neither require nor present a peer certificate.
+	if opts.RequirePeerCert || fingerprint != "" || device.MTLSFingerprintSHA256 != "" {
+		if err := domain.ValidateDeviceMTLSFingerprint(device, fingerprint); err != nil {
+			writeProblem(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "approver token mTLS binding does not match the registered device")
+			return nil, ApproverPrincipal{}, false
+		}
+	}
 	return device, principal, true
 }

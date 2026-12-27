@@ -50,6 +50,19 @@ func TestIntegrationT30ServiceOwnerHTTPCreateListDecide(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
+	if err := store.CreateDevice(context.Background(), &domain.Device{
+		UUID:            t30ServiceDevice,
+		Hostname:        "svc-deploy-01",
+		Platform:        domain.PlatformLinux,
+		ClientType:      domain.ClientTypeLinuxHeadless,
+		ApprovalCapable: false,
+		SubjectUUID:     t30ServiceSubject,
+		Revision:        1,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}); err != nil {
+		t.Fatalf("seed service device: %v", err)
+	}
 	requireAssertion := false
 	handler := api.NewHandlerWithServices(nil, slog.New(slog.NewTextHandler(io.Discard, nil)), api.DeviceOptions{}, api.CertificateOptions{
 		Requests:                 svc,

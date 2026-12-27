@@ -42,7 +42,7 @@ func handleDecideApproval(w http.ResponseWriter, r *http.Request, opts Certifica
 		DeviceUUID:  device.UUID,
 		AuthMethod:  principal.AuthMethod,
 	}
-	req, ok := loadApprovableRequestWithDenial(w, r, opts, device, &actor)
+	req, approvals, ok := loadApprovableRequestWithApprovals(w, r, opts, device, &actor)
 	if !ok {
 		return
 	}
@@ -54,8 +54,18 @@ func handleDecideApproval(w http.ResponseWriter, r *http.Request, opts Certifica
 	actor.AssertionVerified = assertion.Verified
 	actor.AuthenticatedAt = body.Approver.AuthenticatedAt
 	decision := domain.Decision(body.Decision)
-	result, _, err := opts.Requests.Decide(r.Context(), requestID, int64(body.ExpectedRevision), actor, decision,
-		body.Reason, idempotencyKey, hashRequest(raw, []byte(requestID), []byte(device.UUID)))
+	requestHash := hashRequest(raw, []byte(requestID), []byte(device.UUID))
+	var (
+		result *domain.Request
+		err    error
+	)
+	if preloaded, ok := opts.Requests.(PreloadedDecisionService); ok {
+		result, _, err = preloaded.DecideWithPreloaded(r.Context(), requestID, int64(body.ExpectedRevision), actor, decision,
+			body.Reason, idempotencyKey, requestHash, req, approvals)
+	} else {
+		result, _, err = opts.Requests.Decide(r.Context(), requestID, int64(body.ExpectedRevision), actor, decision,
+			body.Reason, idempotencyKey, requestHash)
+	}
 	if err != nil {
 		writeDomainProblem(w, r, err, problemCertificate)
 		return

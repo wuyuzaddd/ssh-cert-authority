@@ -48,19 +48,6 @@ func newT134InternalHarness(t *testing.T) (*s5Harness, *domain.BreakGlassEntitle
 	if err := h.store.CreateBreakGlassEntitlement(context.Background(), ent); err != nil {
 		t.Fatalf("seed entitlement: %v", err)
 	}
-	if err := h.store.CreateDevice(context.Background(), &domain.Device{
-		UUID:            s5Initiator,
-		Hostname:        "win-alice-01",
-		Platform:        domain.PlatformWindows,
-		ClientType:      domain.ClientTypeWindowsGUI,
-		ApprovalCapable: true,
-		SubjectUUID:     s5Subject1,
-		Revision:        1,
-		CreatedAt:       time.Date(2026, 12, 9, 7, 0, 0, 0, time.UTC),
-		UpdatedAt:       time.Date(2026, 12, 9, 7, 0, 0, 0, time.UTC),
-	}); err != nil {
-		t.Fatalf("seed device: %v", err)
-	}
 	h.policy.decision = policy.Decision{
 		Effect:            policy.EffectAllow,
 		PolicyID:          "test-policy",

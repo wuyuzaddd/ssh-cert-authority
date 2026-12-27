@@ -46,6 +46,10 @@ func t61BatchCanonical(t *testing.T, batchID string, padding, eventCount int) []
 func t61BatchCanonicalFrom(t *testing.T, batchID string, padding, eventCount, startIndex int) []byte {
 	t.Helper()
 	events := make([]any, 0, eventCount)
+	perEventPadding := 0
+	if padding > 0 && eventCount > 0 {
+		perEventPadding = padding/eventCount + 1
+	}
 	for i := 0; i < eventCount; i++ {
 		projected, err := audit.ProjectEvent(t61Event(startIndex+i, batchID, 0))
 		if err != nil {
@@ -55,6 +59,30 @@ func t61BatchCanonicalFrom(t *testing.T, batchID string, padding, eventCount, st
 		if err := json.Unmarshal(projected, &event); err != nil {
 			t.Fatal(err)
 		}
+		if perEventPadding > 0 {
+			remaining := perEventPadding
+			reasons := make([]any, 0, 32)
+			for len(reasons) < 32 && remaining > 0 {
+				n := 256
+				if remaining < n {
+					n = remaining
+				}
+				reasons = append(reasons, strings.Repeat("a", n))
+				remaining -= n
+			}
+			event["Policy_Reasons"] = reasons
+			if remaining > 0 {
+				n := 1024
+				if remaining < n {
+					n = remaining
+				}
+				event["Decision_Reason"] = strings.Repeat("b", n)
+				remaining -= n
+			}
+			if remaining > 0 {
+				t.Fatalf("t61 size padding %d per event exceeds valid AuditEvent field capacity", remaining)
+			}
+		}
 		events = append(events, event)
 	}
 	payload := map[string]any{
@@ -62,9 +90,6 @@ func t61BatchCanonicalFrom(t *testing.T, batchID string, padding, eventCount, st
 		"device_uuid": t61DeviceUUID,
 		"sent_at":     "2026-12-12T12:00:00Z",
 		"events":      events,
-	}
-	if padding > 0 {
-		payload["padding"] = strings.Repeat("a", padding)
 	}
 	canonical, err := audit.CanonicalizeValue(payload)
 	if err != nil {
@@ -114,11 +139,35 @@ func t61BatchFrom(t *testing.T, private ed25519.PrivateKey, batchID string, padd
 // t61Event builds one outbox event; batchID empty means a CA-originated event.
 func t61Event(seq int, batchID string, payloadSize int) audit.Event {
 	at := time.Date(2026, 12, 12, 12, 0, seq%60, 0, time.UTC)
-	payload := `{"Subject_UUID":"a0000000-0000-4000-8000-000000000001","TTL_Seconds":300}`
+	payloadMap := map[string]any{
+		"SchemaVersion":      audit.SchemaVersion,
+		"EventID":            fmt.Sprintf("e0000000-0000-4000-8000-%012d", seq),
+		"RequestID":          fmt.Sprintf("70000000-0000-4000-8000-%012d", seq),
+		"EventType":          "REQUEST_RECEIVED",
+		"EventTime":          at.Format(time.RFC3339Nano),
+		"RecordedAt":         at.Format(time.RFC3339Nano),
+		"ConnectionMode":     "DIRECT",
+		"Subject_UUID":       "a0000000-0000-4000-8000-000000000001",
+		"Subject_Account":    "alice@example.com",
+		"Subject_Type":       "HUMAN",
+		"Initiator_UUID":     "c0000000-0000-4000-8000-000000000001",
+		"Initiator_Hostname": "cli-alice",
+		"Initiator_IP":       "10.0.0.10",
+		"Target_UUID":        "80000000-0000-4000-8000-000000000001",
+		"Target_Hostname":    "prod-db",
+		"Target_IP":          "10.0.0.20",
+		"App_Context":        "ssh",
+		"App_Context_Source": "DECLARED",
+		"Principals":         []any{"alice"},
+		"TTL_Seconds":        300,
+		"Request_Origin":     "CLI",
+	}
 	if payloadSize > 0 {
-		payload = fmt.Sprintf(
-			`{"Subject_UUID":"a0000000-0000-4000-8000-000000000001","TTL_Seconds":300,"App_Context":%q}`,
-			strings.Repeat("x", payloadSize))
+		payloadMap["Policy_Reasons"] = []any{strings.Repeat("x", payloadSize)}
+	}
+	payload, err := json.Marshal(payloadMap)
+	if err != nil {
+		panic(err)
 	}
 	source := "CA"
 	if batchID != "" {
@@ -131,20 +180,60 @@ func t61Event(seq int, batchID string, payloadSize int) audit.Event {
 		EventType:     audit.EventTypeRequestReceived,
 		EventTime:     at,
 		RecordedAt:    at,
-		Payload:       []byte(payload),
+		Payload:       payload,
 		BatchID:       batchID,
 		Source:        source,
 	}
 }
 
-// t61SeedBatch stores a batch and appends its events in chain order.
+// t61SeedBatch stores a batch and appends the signed canonical events in chain
+// order, so even padded large-batch fixtures stay membership-identical to the
+// canonical payload the device signed.
 func t61SeedBatch(t *testing.T, store *memory.Store, batch *domain.AuditBatch, count int) {
 	t.Helper()
 	if err := store.CreateAuditBatch(context.Background(), batch); err != nil {
 		t.Fatal(err)
 	}
+	var payload struct {
+		Events []map[string]any `json:"events"`
+	}
+	if err := json.Unmarshal(batch.CanonicalBytes, &payload); err != nil {
+		t.Fatalf("decode batch canonical events: %v", err)
+	}
+	if len(payload.Events) < count {
+		t.Fatalf("signed canonical events = %d, want at least %d", len(payload.Events), count)
+	}
 	for i := 0; i < count; i++ {
-		if err := store.AppendAudit(context.Background(), t61Event(i, batch.BatchID, 0)); err != nil {
+		eventMap := payload.Events[i]
+		eventID, _ := eventMap["EventID"].(string)
+		requestID, _ := eventMap["RequestID"].(string)
+		eventType, _ := eventMap["EventType"].(string)
+		eventTimeText, _ := eventMap["EventTime"].(string)
+		recordedAtText, _ := eventMap["RecordedAt"].(string)
+		eventTime, err := time.Parse(time.RFC3339Nano, eventTimeText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recordedAt, err := time.Parse(time.RFC3339Nano, recordedAtText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payloadRaw, err := audit.CanonicalizeValue(eventMap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event := audit.Event{
+			EventID:       eventID,
+			SchemaVersion: audit.SchemaVersion,
+			RequestID:     requestID,
+			EventType:     audit.EventType(eventType),
+			EventTime:     eventTime,
+			RecordedAt:    recordedAt,
+			Payload:       payloadRaw,
+			BatchID:       batch.BatchID,
+			Source:        "DEVICE",
+		}
+		if err := store.AppendAudit(context.Background(), event); err != nil {
 			t.Fatalf("append batch event %d: %v", i, err)
 		}
 	}
@@ -358,9 +447,12 @@ func TestExportLargeBatchStaysProportionalToBatchSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	limit := int64(len(batch.CanonicalBytes))*4/3 + 2<<20
+	// The canonical bytes appear once base64-encoded in the header, and the
+	// per-event payload itself is about the same size as the canonical events;
+	// a per-event canonical copy would be hundreds of megabytes.
+	limit := int64(len(batch.CanonicalBytes))*4/3 + int64(len(batch.CanonicalBytes)) + 2<<20
 	if info.Size() > limit {
-		t.Fatalf("export file is %d bytes, want at most %d (canonical bytes once, not per event)",
+		t.Fatalf("export file is %d bytes, want at most %d (canonical bytes once plus event lines, not repeated per event)",
 			info.Size(), limit)
 	}
 	body, err := os.ReadFile(path)

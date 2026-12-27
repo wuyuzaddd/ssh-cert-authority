@@ -165,8 +165,8 @@ func TestOPAProviderTimeout(t *testing.T) {
 		t.Fatalf("timeout was not enforced: %v", time.Since(start))
 	}
 	assertDenied(t, decision, ReasonProviderUnavailable)
-	if len(decision.Reasons) < 2 {
-		t.Fatalf("expected a detail reason, got %v", decision.Reasons)
+	if len(decision.Reasons) != 1 {
+		t.Fatalf("provider failure must expose only the stable reason code, got %v", decision.Reasons)
 	}
 }
 
@@ -307,3 +307,34 @@ func TestOPAProviderPolicyIDFallback(t *testing.T) {
 		t.Fatalf("policy id = %q, want opa", decision.PolicyID)
 	}
 }
+
+func TestT152OPAProviderFailureReasonsAreStableAndRedacted(t *testing.T) {
+	secretURL := "http://user:super-secret-password@opa.internal:8181/v1/data/sshca/decision"
+	provider, err := NewOPAProvider(OPAConfig{
+		URL: secretURL,
+		Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, errors.New("Post " + secretURL + ": dial tcp Authorization: Bearer provider-token")
+		})},
+	})
+	if err != nil {
+		t.Fatalf("provider: %v", err)
+	}
+	decision, err := provider.Evaluate(context.Background(), baseInput())
+	if !errors.Is(err, ErrProviderError) {
+		t.Fatalf("error = %v, want ErrProviderError", err)
+	}
+	if decision.Effect != EffectDeny || len(decision.Reasons) != 1 || decision.Reasons[0] != ReasonProviderUnavailable {
+		t.Fatalf("decision = %+v, want only stable %s", decision, ReasonProviderUnavailable)
+	}
+	for _, secret := range []string{"super-secret-password", "provider-token", "opa.internal"} {
+		for _, reason := range decision.Reasons {
+			if strings.Contains(reason, secret) {
+				t.Fatalf("decision reason leaked %q: %v", secret, decision.Reasons)
+			}
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

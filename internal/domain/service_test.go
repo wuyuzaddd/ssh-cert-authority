@@ -48,6 +48,25 @@ func newHarness(t *testing.T) *harness {
 	return h
 }
 
+// seedStandardInitiatorDevice registers the active initiating device needed by
+// standard MarkIssued's revocation-race revalidation.
+func seedStandardInitiatorDevice(t *testing.T, h *harness) {
+	t.Helper()
+	if err := h.store.CreateDevice(context.Background(), &domain.Device{
+		UUID:            initiatorUUID,
+		Hostname:        "win-alice-01",
+		Platform:        domain.PlatformWindows,
+		ClientType:      domain.ClientTypeWindowsGUI,
+		ApprovalCapable: true,
+		SubjectUUID:     subjectUUID,
+		Revision:        1,
+		CreatedAt:       h.now,
+		UpdatedAt:       h.now,
+	}); err != nil {
+		t.Fatalf("seed initiator device: %v", err)
+	}
+}
+
 func (h *harness) advance(d time.Duration) { h.now = h.now.Add(d) }
 
 func baseRequest() *domain.Request {
@@ -95,6 +114,7 @@ func actor(subject, account string) domain.Actor {
 
 func TestCreateRequestPendingThenApproveThenIssue(t *testing.T) {
 	h := newHarness(t)
+	seedStandardInitiatorDevice(t, h)
 	req := h.create(nil)
 	if req.Status != domain.StatusPending || req.Revision != 0 {
 		t.Fatalf("got status=%s revision=%d, want PENDING/0", req.Status, req.Revision)

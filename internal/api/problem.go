@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -18,11 +19,36 @@ const (
 	problemCertificate
 )
 
+// writeCancellationProblem explicitly maps caller cancellation/request
+// deadlines distinct from a storage outage. Storage errors keep their 503
+// mapping; these lifecycle outcomes are reported as 408/504 with stable text
+// and never echo the underlying error.
+func writeCancellationProblem(w http.ResponseWriter, r *http.Request, err error) bool {
+	switch {
+	case errors.Is(err, context.Canceled):
+		writeProblem(w, r, http.StatusRequestTimeout, "SERVICE_UNAVAILABLE", "request canceled")
+		return true
+	case errors.Is(err, context.DeadlineExceeded):
+		writeProblem(w, r, http.StatusGatewayTimeout, "SERVICE_UNAVAILABLE", "request timed out")
+		return true
+	default:
+		return false
+	}
+}
+
 // writeDomainProblem is the single domain-error to RFC 9457 mapper used by both
 // device and certificate handlers. Status codes and problem codes are kept
 // compatible with the existing per-flow behaviour.
 func writeDomainProblem(w http.ResponseWriter, r *http.Request, err error, ctx problemContext) {
+	if writeCancellationProblem(w, r, err) {
+		return
+	}
 	switch {
+	case errors.Is(err, domain.ErrStorageUnavailable):
+		// Storage/database unavailability fails closed with a stable 503 and no
+		// internal driver/database detail.
+		writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "storage service unavailable")
+
 	case errors.Is(err, domain.ErrIdempotencyConflict):
 		writeProblem(w, r, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "Idempotency-Key was reused with a different request")
 
@@ -132,8 +158,11 @@ func writePolicyProblem(w http.ResponseWriter, r *http.Request, decision policy.
 		code = "SERVICE_UNAVAILABLE"
 	}
 	detail := reasonDetail(decision.Reasons)
-	if errors.Is(err, policy.ErrProviderError) && err != nil {
-		detail = "policy provider unavailable: " + err.Error()
+	if errors.Is(err, policy.ErrProviderError) {
+		// Provider errors may contain URLs/response bodies or credentials. Return
+		// only the stable availability text; the decision reasons remain the
+		// sanitized audit trail.
+		detail = "policy provider unavailable"
 	}
 	writeProblem(w, r, status, code, detail)
 }
