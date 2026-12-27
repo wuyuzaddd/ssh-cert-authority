@@ -527,8 +527,10 @@ with `pgx.QueryExecModeDescribeExec` after confirming the cached named
 statement's stale empty/small-table generic `Seq Scan on audit_events` plan
 caused the T164 R2/R3 audit timeouts (T171 monitor PID472/PID496; local 300k
 row repro 1,589.5 ms vs index scan); dedup SQL/classification/error semantics
-are unchanged. T164 `wuyuzaddd/ssh-ca-center#184` remains the staged
-S0→S1→S2 runner; pre-fix `auto_explain` evidence is recorded in T171 docs
+are unchanged. T164 `wuyuzaddd/ssh-ca-center#184` ran the official
+S0→S1→S2 staged acceptance and PASSED on 2026-12-27 on merged `c4d574e` /
+`contract-v1.5.3` (see docs/performance-testing.md); pre-fix `auto_explain`
+evidence is recorded in T171 docs
 (`t171-ae-aborted-stage2-50k-20261227T055404Z`) and exposed additional stale
 plans tracked by T172 `wuyuzaddd/ssh-ca-center#192` (fixed locally by setting
 `plan_cache_mode=force_custom_plan` on all `openStore` pooled sessions,

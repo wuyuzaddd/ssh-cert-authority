@@ -1,5 +1,13 @@
 # TODO — /v1 CA service
 
+> **Current status (2026-12-27):** T164 official staged S0→S1→S2 acceptance
+> PASSED on merged CA `c4d574ef35032c70848f4f704534f277854a0210` /
+> `contract-v1.5.3` (S2 50k 3/3 rounds; evidence
+> `/data/sshca-loadtest/evidence/t164-official-*-20261227T080211Z/`). S3 100k
+> has not been run and requires explicit user confirmation; S4 200k remains
+> non-blocking; manual gates remain not executed; T156 closeout pending.
+> Entries below retain their historical at-time status.
+
 This file tracks follow-ups for the new `/v1` service built on top of the
 `wuyuzaddd/ssh-cert-authority` fork. The legacy `sign_certd` package remains for
 signer/certificate-encoding reuse only; it is not the `/v1` API.

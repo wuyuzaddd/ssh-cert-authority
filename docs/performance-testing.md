@@ -1771,8 +1771,9 @@ a single-round non-official diagnostic taken before T171; T171 later confirmed
 the stale cached generic `Seq Scan on audit_events` plan as the
 `FindExistingAuditEvents` timeout root cause (see T171 below), while R3's
 separate global stall remains an environment event not fixed by T171.
-**T164 #184's official S0→S1→S2 3-round rerun/stage report remains the
-sole acceptance gate and S2 is not claimed passed.**
+**T164 #184's official S0→S1→S2 3-round rerun/stage report was the sole
+acceptance gate; it PASSED on 2026-12-27 on merged `c4d574e` /
+`contract-v1.5.3` (see the T164 official section below; S2 3/3 rounds PASS).**
 
 **T169 local verification (logs under `/tmp/opencode/T169-logs/`, not
 committed):** fail-before on clean base `a91f970`/`contract-v1.5.3` with the
@@ -1802,8 +1803,9 @@ T171 later confirmed the stale cached generic `Seq Scan on audit_events` plan
 of `FindExistingAuditEvents` as the query-timeout root cause and fixed it (see
 the T171 section below), while R3's separate ~7 s global stall remains a
 separate environment event. T164 #184's official S0→S1→S2 (3-round) rerun and
-stage report remain the sole acceptance gate and are pending; S2 is not
-claimed fixed/passed here. Both T169
+stage report were the sole acceptance gate; T164 official staged acceptance
+PASSED on 2026-12-27 on merged `c4d574e` / `contract-v1.5.3` (see the T164
+official section below; this T169 section retains its at-time status). Both T169
 non-official single-round VM diagnostics are complete: the first passed
 latency/throughput/audit/ETag/storage/cleanup with no audit timeout/loss but
 failed only the Postgres RSS boundary from a 3.5 GiB cgroup cap; T169 lowered
@@ -1905,8 +1907,9 @@ durability or T169 budget changes are made, and no T169 budget is reverted.
   fixed-code 3-round VM diagnostic PASS are recorded below, non-official).
   This adds a second Describe/Execute round trip per audit batch; the combined
   fixed-code VM diagnostic measured audit p95/p99 and PostgreSQL CPU within
-  budget (see T172 section), while T164 official acceptance remains pending.
-  SQL text, `UNION ALL` tombstone
+  budget (see T172 section); T164 official S0→S1→S2 acceptance subsequently
+  PASSED on merged `c4d574e` (see T164 official section below). SQL text,
+  `UNION ALL` tombstone
   branch, `audit.UUIDValueKey` classification maps, error wrapping and context
   cancellation semantics are unchanged.
 - **Regression tests:** the new
