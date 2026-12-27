@@ -512,7 +512,7 @@ Historical T154/T157/T160 and early T164 failures/diagnostics were fixed by
 T171/T172 query-plan cache fixes before that pass. S3 100k has not been run
 and requires explicit user confirmation; S4 200k remains a non-blocking
 stretch; no S3/S4 acceptance is claimed. T156 final closeout
-verification/handoff and CI/PR-merge disposition are recorded in local
+verification/handoff and CI/PR-merge disposition are tracked in local
 `.scratch/s13-handoff.md` and
 https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (do not claim a future
 T156 branch CI run). Production KMS/HSM auto key swap remains an operator

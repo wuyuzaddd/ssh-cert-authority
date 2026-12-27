@@ -330,7 +330,7 @@ requires the backup/restore procedure.
 
 ## 5. Performance baseline and manual acceptance gates (honest status)
 
-- **Performance baseline: T164 official staged S0→S1→S2 PASSED on
+- **Product v1.0.0; Performance baseline: T164 official staged S0→S1→S2 PASSED on
   2026-12-27 (current staged target met).** Contract docs-only
   `contract-v1.5.3` (contract commit
   `64c110d713f2c2c538900bc425860a11a4d6ea69`; wire contract `contract-v1.5.0`
@@ -375,8 +375,9 @@ requires the backup/restore procedure.
   T154/T156 pre-review artifacts failed CI-scale
   thresholds; the T157 full profile on `/data`
   FAILED 0/3; T160 stage0-5k single-round latency failures and
-  T164 VM-trial/early-official S2 failures (stale audit/linker query plans,
-  plus user-console/htop interference) were fixed by T171/T172; T169/T163
+  T164 VM-trial/early-official S2 stale audit/linker query-plan failures were
+  fixed by T171/T172, while the user-console/htop interference was a separate
+  external environment event avoided by the quiet-VM official rerun; T169/T163
   single-round or direct measurements were non-official diagnostics, not
   acceptance passes. See `docs/performance-testing.md` for the full historical
   record. Do not cite old historical failures or diagnostics as current
@@ -386,7 +387,7 @@ requires the backup/restore procedure.
   query-plan fixes (PRs 20/21 above) and T164 official PASS/docs (PR 22); CA
   wrapper (`scripts/agent-test.sh`) and local Postgres integration verification
   including the T171/T172 regression tests, plus final closeout CI/PR-merge
-  disposition, are recorded in the local `.scratch/s13-handoff.md` and
+  disposition, are tracked in the local `.scratch/s13-handoff.md` and
   https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (not committed; do not
   claim a future T156 branch CI run). Manual acceptance gates below remain not
   executed.

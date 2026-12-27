@@ -1,7 +1,8 @@
 # TODO — /v1 CA service
 
 > **Current status (2026-12-27):** S13 final closeout (T156,
-> https://github.com/wuyuzaddd/ssh-ca-center/issues/175) on `integration/s13`
+> https://github.com/wuyuzaddd/ssh-ca-center/issues/175) on product `v1.0.0`,
+> `integration/s13`
 > `687b19d242444558b67c9102e59a3b13612ab423` (includes T171 PR
 > https://github.com/wuyuzaddd/ssh-cert-authority/pull/20, T172 PR
 > https://github.com/wuyuzaddd/ssh-cert-authority/pull/21 and T164 docs PR
@@ -21,7 +22,7 @@
 > operator follow-up; macOS CI is deferred/manual and not green; Android S14 is
 > not started; Emergency CA is an optional product v1.1 milestone (not a contract
 > version and no endpoints). T156 final verification/handoff and closeout
-> CI/PR-merge disposition are recorded in local `.scratch/s13-handoff.md` and
+> CI/PR-merge disposition are tracked in local `.scratch/s13-handoff.md` and
 > https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (do not claim a future
 > T156 branch CI run). Entries below retain their historical at-time status.
 
@@ -65,11 +66,10 @@ pass is claimed here):
       remains a non-blocking stretch. T164 official S0→S1→S2 PASS on merged
       `c4d574e` / `contract-v1.5.3` is the current target result.
 - [ ] **Other existing CA TODO items** — remain open as listed in this file:
-      device-management audit contract, OPA approval-capability gating, device
-      attestation, idempotency cleanup, OpenAPI generated types, device CA key
-      HSM/rotation, contract type sourcing in CI, revocation notifications to
-      GUI peers, strong process binding, and the remaining unchecked entries
-      above/below.
+      OPA approval-capability gating, device attestation, idempotency cleanup,
+      OpenAPI generated types, device CA key HSM/rotation, contract type
+      sourcing in CI, revocation notifications to GUI peers, strong process
+      binding, and the remaining unchecked entries above/below.
 
 ## v2 follow-ups
 
@@ -203,11 +203,12 @@ pass is claimed here):
       `AuthenticateDevice`; approval list/detail/decision call
       `AuthorizeApprover`; `RecordApprovalActivity` runs after a successful
       decision. Headless devices receive 403. (2026-12-10 S5)
-- [ ] **Device-management audit contract** — the frozen `AuditEvent.EventType`
-      enum has no `DEVICE_ENROLLED` / `DEVICE_REVOKED` /
-      `APPROVAL_CAPABILITY_REVOKED`. S2 stores these in `device_events` and emits
-      `CERTIFICATE_REVOKED` per queued serial. Decide whether to extend the
-      contract or keep a separate management audit stream before S7.
+- [x] **Device-management audit contract** — resolved in contract v1.4.0
+      (wuyuzaddd/ssh-ca-center#113) as the separate `DeviceLifecycleEvent` stream
+      (`DEVICE_ENROLLED` / `DEVICE_REVOKED` / `APPROVAL_CAPABILITY_REVOKED`),
+      not merged into `AuditEvent`; CA persists `device_events` and implements
+      `GET /v1/devices/{device_uuid}/events` (with `GET /v1/devices/{device_uuid}`
+      status) while emitting `CERTIFICATE_REVOKED` per queued serial.
 - [x] **Policy-gated approval capability** — `approval_capable` is
       `token.client_type.IsGUI() && policy.AllowsApprovalCapability(...)`;
       body values are consistency-only. The built-in YAML policy exposes
@@ -728,7 +729,7 @@ pass is claimed here):
   https://github.com/wuyuzaddd/ssh-cert-authority/pull/20 merged as `bb887e0`;
   final `integration/s13` `687b19d` includes T171/T172 and T164 docs PR
   https://github.com/wuyuzaddd/ssh-cert-authority/pull/22; T156 closeout
-  verification/handoff and CI/PR disposition recorded in local
+  verification/handoff and CI/PR disposition tracked in local
   `.scratch/s13-handoff.md` and
   https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (not committed).
   (2026-12-27 T171)
@@ -781,7 +782,7 @@ pass is claimed here):
   T171 PR https://github.com/wuyuzaddd/ssh-cert-authority/pull/20 (merge
   `bb887e0`), T172 PR https://github.com/wuyuzaddd/ssh-cert-authority/pull/21
   and T164 docs PR https://github.com/wuyuzaddd/ssh-cert-authority/pull/22;
-  T156 closeout verification/handoff and CI/PR disposition recorded in local
+  T156 closeout verification/handoff and CI/PR disposition tracked in local
   `.scratch/s13-handoff.md` and
   https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (not committed).
   (2026-12-27 T172)
@@ -809,7 +810,7 @@ pass is claimed here):
   user confirmation; S4 200k non-blocking; manual gates not executed; macOS
   CI deferred; Android S14 not started; Emergency CA is optional product v1.1
   scope (not a contract version/no endpoints). T156 final closeout
-  verification/handoff and CI/PR-merge disposition are recorded in local
+  verification/handoff and CI/PR-merge disposition are tracked in local
   `.scratch/s13-handoff.md` and
   https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (do not claim a future
   T156 branch CI run). (2026-12-27 T164)

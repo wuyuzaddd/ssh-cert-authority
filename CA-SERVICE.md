@@ -1073,7 +1073,7 @@ T171 PR https://github.com/wuyuzaddd/ssh-cert-authority/pull/20 merged as
 `bb887e0`; T172 PR https://github.com/wuyuzaddd/ssh-cert-authority/pull/21
 merged as `c4d574e`; final `integration/s13` `687b19d` includes T164 docs PR
 https://github.com/wuyuzaddd/ssh-cert-authority/pull/22). T156 final closeout
-verification/handoff and CI/PR-merge disposition are recorded in local
+verification/handoff and CI/PR-merge disposition are tracked in local
 `.scratch/s13-handoff.md` and
 https://github.com/wuyuzaddd/ssh-ca-center/issues/175. S3 100k remains unrun
 pending explicit user confirmation; S4 200k non-blocking; manual gates not

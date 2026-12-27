@@ -61,7 +61,7 @@ confirmation after S2; S4 200k remains a non-blocking stretch; manual gates
 remain not executed; macOS CI is deferred/manual and not claimed green; Android
 S14 not started; Emergency CA is optional product v1.1 scope (not a contract
 version/no endpoints). T156 final closeout verification/handoff and CI/PR-merge
-disposition are recorded in local `.scratch/s13-handoff.md` and
+disposition are tracked in local `.scratch/s13-handoff.md` and
 https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (do not claim a future
 T156 branch CI run). The harness does not relax thresholds or change the frozen wire
 contract.
@@ -2194,7 +2194,7 @@ S2 `stage2-50k` order on one merged HEAD and contract tag:
   offline activation) remain **not executed**; macOS CI remains deferred and
   is not claimed green; Android S14 not started; Emergency CA is optional
   product v1.1 scope (not a contract version/no endpoints). T156 final closeout
-  verification/handoff and CI/PR-merge disposition are recorded in local
+  verification/handoff and CI/PR-merge disposition are tracked in local
   `.scratch/s13-handoff.md` and
   https://github.com/wuyuzaddd/ssh-ca-center/issues/175 (not committed; do not
   claim a future T156 branch CI run).
