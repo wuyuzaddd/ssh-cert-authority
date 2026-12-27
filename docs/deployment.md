@@ -370,8 +370,9 @@ requires the backup/restore procedure.
   summary `68d5b6aa0f1fe642c690d7524430c20827e20db2c93ad04f75fbf239d2678b03`.
   S3 100k has not been run and requires explicit user confirmation after S2;
   S4 200k legacy `full` remains non-blocking; no S3/S4 acceptance is claimed.
-  Historical context retained as historical only: T154/T156 pre-review
-  artifacts failed CI-scale thresholds; the T157 full profile on `/data`
+  Historical context retained as historical only (at that time Performance
+  baseline: NOT met): T154/T156 pre-review artifacts failed CI-scale
+  thresholds; the T157 full profile on `/data`
   FAILED 0/3; T160 stage0-5k single-round latency failures and
   T164 VM-trial/early-official S2 failures (stale audit/linker query plans,
   plus user-console/htop interference) were fixed by T171/T172; T169/T163

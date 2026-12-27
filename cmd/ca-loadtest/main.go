@@ -6,7 +6,8 @@
 // fixed mixed workload and audit throughput, verifies the exported audit hash
 // chain/batch signatures for the measurement window and writes a
 // machine-readable pass/fail report with diagnostics. Reports pin
-// contract-v1.5.3 as BaselineContract; staged acceptance remains T164. It is
+// contract-v1.5.3 as BaselineContract; T164 official staged acceptance
+// passed on 2026-12-27 (S3 remains conditional/pending user confirmation). It is
 // normally invoked through scripts/loadtest.sh, which starts the local
 // Postgres/mock/CA services.
 package main
